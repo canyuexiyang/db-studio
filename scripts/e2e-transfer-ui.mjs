@@ -115,9 +115,30 @@ function ok(name, pass, detail = '') {
   console.log(`${pass ? '✅' : '❌'} ${name}${detail ? ' — ' + detail : ''}`);
 }
 
-async function exportViaModal(format) {
-  await page.locator('[data-testid="btn-export"]').click();
+/**
+ * 打开导出弹窗 —— **必须兼容工具栏两种密度**。
+ *
+ * 0.9.0 起工具栏按「可用宽度」分密度（`workspace/identity.ts` 的
+ * `TOOLBAR_COMPACT_BELOW = 820`）：窄于 820px 时导出/导入/设计/粘贴收进
+ * `更多 ▾`（`btn-more` → `more-export`），`btn-export` **不在 DOM 里**。
+ *
+ * 本脚本不设窗口尺寸，跑的是真实 userData 里持久化的布局 —— 侧栏或详情面板
+ * 一宽就可能掉进 compact。2026-12-05 实测：只找 `btn-export` 会 30s 超时，
+ * 而功能本身完好（折叠后入口仍在）。故此处两条路径都走。
+ */
+async function openExportModal() {
+  const direct = page.locator('[data-testid="btn-export"]');
+  if ((await direct.count()) > 0) {
+    await direct.click();
+  } else {
+    await page.locator('[data-testid="btn-more"]').click();
+    await page.locator('[data-testid="more-export"]').click();
+  }
   await page.waitForSelector('[data-testid="export-modal"]', { timeout: 10_000 });
+}
+
+async function exportViaModal(format) {
+  await openExportModal();
   await page.locator(`[data-testid="export-format-${format}"]`).check();
   await page.locator('[data-testid="export-start"]').click();
   await page.waitForSelector('[data-testid="export-done"]', { timeout: 30_000 });
@@ -126,6 +147,9 @@ async function exportViaModal(format) {
   await page.waitForTimeout(300);
   return text;
 }
+
+/** 主流程抛错时记下来 —— 结尾必须据此判死，不能只看 `failed` 计数（见结尾注释） */
+let aborted = null;
 
 try {
   await page.waitForLoadState('domcontentloaded');
@@ -197,8 +221,7 @@ try {
     await gutter.nth(1).click();
     await page.keyboard.up('Shift');
     await page.waitForTimeout(200);
-    await page.locator('[data-testid="btn-export"]').click();
-    await page.waitForSelector('[data-testid="export-modal"]', { timeout: 10_000 });
+    await openExportModal();
     const selHint = await page.locator('[data-testid="export-scope-hint-selection"]').innerText();
     ok('选区范围选项可用且行数正确（2 行）', /2 行/.test(selHint), selHint);
     const colScopeDisabled = await page.locator('[data-testid="export-only-visible-columns"]').isDisabled();
@@ -272,8 +295,15 @@ try {
     await delimSel.selectOption(',');
     await page.waitForTimeout(800);
     const back = await colCount();
+    // 🔴 只数「导入到表列」那一列的 select（第 2 个 td）。
+    // 0.10.0 起每行有**两个** select：「导入到表列」+「解析为」，后者默认 `auto`
+    // 永远非空 —— 早先按 `select` 全量计数会把 4 行算成 8，把正确行为判成红。
+    // 断言原意是「映射没丢」，所以口径必须是「有映射目标的行数」。
     const mapped = await page.evaluate(
-      () => [...document.querySelectorAll('[data-testid="import-mapping"] select')].filter((n) => n.value).length,
+      () =>
+        [...document.querySelectorAll('[data-testid="import-mapping"] tbody tr')].filter(
+          (tr) => tr.querySelector('td:nth-child(2) select')?.value,
+        ).length,
     );
     ok('改回逗号 → 列数恢复且映射原样保留', back === 4 && mapped === 4, `列 ${back} / 已映射 ${mapped}`);
   }
@@ -339,6 +369,7 @@ try {
     .catch(() => null);
   console.error('❌ 异常：', String(e).slice(0, 200));
   console.error('   现场：', JSON.stringify(dump));
+  aborted = e;
   process.exitCode = 1;
 } finally {
   await electronApp.close().catch(() => {});
@@ -358,6 +389,15 @@ try {
 }
 
 const failed = results.filter((r) => !r.pass);
+// 🔴 异常中断时 `failed` 必然为空（已到达的断言都过了），原来这里会照常打印
+// 「通过 N/N」—— 看着像全绿，其实后半程一条都没跑。2026-12-05 实测踩过：
+// 导出入口找不到 → 抛错 → 仍输出「通过 2/2」。异常必须单独判死，不许走计数口径。
+if (aborted) {
+  console.log(
+    `\n❌ 异常中断：只执行到第 ${results.length} 项断言就抛错，后续断言一条未跑 —— 不能算通过（见上方「异常」与「现场」）`,
+  );
+  process.exit(1);
+}
 console.log(`\n通过 ${results.length - failed.length}/${results.length}`);
 if (failed.length) {
   console.log('失败项：');

@@ -10,6 +10,7 @@ DB Studio 的**发布历史与门禁基线**。每次打包发版后在这里追
 
 | 版本 | 日期 | 主题 | 门禁 | 分发 |
 |---|---|---|---|---|
+| **0.11.0** | 2026-12-05 | **列选择轮 + 审查清偿轮（20 项清单完成 16 项）**：表头列选择手柄（选整列 / ⌘ 多列 / ⇧ 范围 / Esc 清空 / ⌘⌥↑）+ 整列复制（上限 200 万格，截断显式提示）且**保留点击列名排序** · 快捷键面板 `⇧⌘/` · `⌘⇧P` 命令面板别名 · 最近 SQL 下拉 · 通用确认框替代 `window.confirm`（3 处） · 连接数上限 20 · 窄窗口状态栏不折行 · `.ob-*` 重复定义合并 · CSS 分区索引 · 选择器重复棘轮门禁 | **2611 单测（102 文件）** / verify **exit 0（21 道，含本轮新增 `e2e:perf`）** / e2e:ui **491** / e2e:app **72** / e2e:keys 47 / 首屏 618.9 KB / 发版期门禁：**verify:installed 22/22** · **verify:traffic-lights 6/6（彩色）** · **e2e:transfer:ui 35/35** | ✅ [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.11.0) + 本机安装 |
 | **0.10.0** | 2026-11-23 | **DBDelve 借鉴轮（P0/P1/P2 共 11 项）**：行检查器（当前行全字段/编辑）· 执行计划 2.0（估算条形/全表扫/估算行）· 导入 SQL 预览 + 空字段 NULL/空串 + 逐列解析 · 只读结构页（列/索引/FK）· 命令面板 `#` 连接 scope · 状态栏行数/截断/字节/耗时 · 外键感知 JOIN ON 补全 · 欢迎页 URL 粘贴 · 拖拽 `.sql`/`.csv` · 表体积/缓存年龄 · 工具栏外观下沉 | **2550 单测（101 文件）** / verify **exit 0（20 道）** / e2e:ui **484** / e2e:app **72** / e2e:keys 47 / e2e 74 / transfer 36 / ssh 18 / idle 16 / keepalive 17 / idle:ui 4 / toolbar-fit 22 / script:data 10 / affected 21 / conflict 17 / ddl:real 22 / script:ui 18 / 首屏 618.5 KB | ✅ [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.10.0) + 本机安装（未跑 verify:installed，按要求跳过） |
 | **0.9.0** | 2026-11-18 | **一次迭代：全站样式基线 v1.0 + 查询工具栏**：中性精修令牌/布局/组件全量落地；查询工具栏单行 44px、按钮按频率重排、超出时左右箭头横向滚动、徽标不压缩；保存按钮未关联文件统一「保存文件」 | **2537 单测（99 文件）** / verify **exit 0（20 道）** / e2e:ui **480** / e2e:app **72** / e2e:keys 47 / e2e 74 / transfer 36 / ssh 18 / idle 16 / keepalive 17 / idle:ui 4 / toolbar-fit 22 / script:data 10 / affected 21 / conflict 17 / ddl:real 22 / script:ui 18 / 首屏 598.5 KB / verify:installed **22/22** | ✅ GitHub Release + 本机安装 |
 | **0.8.0** | 2026-11-11 | **验收可信度与规模（P1 八项 + 新功能）**：① **12 个对象生命周期入口的真库回放**（新建 `e2e-ddl-real.mjs`，复用生产同款构造器 + `information_schema` 回读，取代此前 demo「恒 `committed:true`」的假绿）；② `loadTable` 并发闸门（`RequestGate` 按 tabId 请求序号，防慢的旧响应覆盖新条件结果）；③ 结果预算改**全量真实累计**（修「前 200 行采样在「前窄后宽」时低估 → 64MiB 预算形同虚设」）；④ EXPLAIN 补 `running` 守卫（三个执行入口统一并发口径）；⑤ 保存提交在飞标记（防二次提交撞 BUSY 报假「连接忙」）；⑥ 面板宽度**联合**约束（sidebar+detail ≤ 窗口宽−320，修「最小窗口下工作区被压成 0 且宽度已持久化」）；⑦ 门禁假绿修复（补**幽灵 token** 门禁：无 fallback 引用未定义变量=0、带 fallback 棘轮基线 3，证伪验证通过）；⑧ 配置损坏不再静默清空（备份 `.bak.<时间戳>` + 留痕 + UI 如实告知）+ 主进程生产环境落盘日志；⑨ **powerMonitor 休眠释放连接**（suspend 释放含 SSH 隧道 / resume 不主动重连 / 锁屏不动）；⑩ 脏改动守卫**单槽位并发收口**（修「truncate 后批量重载时前一个标签页重载静默消失 + Promise 泄漏」） | **2537 单测（99 文件）** / verify **exit 0（20 道）** / e2e:ui **480** / e2e:app **72** / e2e:keys 47 / e2e 74 / transfer 36 / ssh 18 / idle 16 / keepalive 17 / idle:ui 4 / toolbar-fit 22 / script:data 10 / affected 21 / conflict 17 / **ddl:real 22** / script:ui 18 / 首屏 597.2 KB | ✅ GitHub Release + 本机安装 |
@@ -29,6 +30,47 @@ DB Studio 的**发布历史与门禁基线**。每次打包发版后在这里追
 
 > 0.1.0~0.3.0 只在本地打了 dmg、未发 GitHub Release，也没有留下门禁数字；
 > 主题按同期 `devlog/` 与 dmg 产物时间对应，未做追溯补录。
+
+---
+
+## v0.11.0（2026-12-05）—— 列选择轮 + 审查清偿轮
+
+**范围**：[`product/PLAN-0.11.0-迭代清单.md`](product/PLAN-0.11.0-迭代清单.md)。20 项清单完成 16 项，7 项未做及原因见清单 §8。**不加新依赖。**
+
+**发布**：[GitHub Release v0.11.0](https://github.com/canyuexiyang/db-studio/releases/tag/v0.11.0)。
+
+**本机安装**：`npm run dist`（`env -u NODE_OPTIONS CODEBUDDY_BROKERED_FS_HOOK_ENABLED=0`）出 dmg + dir → 补**外层** ad-hoc 重签（`codesign --force --sign -`，禁用 `--deep`）→ 外层 `codesign --verify` 通过 → 旧 0.10.0 备份到 `apps/desktop/release/.prev-installed-0.10.0-before-0.11.0.app` → `ditto` 装到 `/Applications/DB Studio.app`（`CFBundleShortVersionString=0.11.0`，`Contents/MacOS` 非空、`app.asar` 67.7 MB）。产物 `app-update.yml` 的 owner 复核为 `canyuexiyang` ✓。
+
+### P0：表头列选择（与排序兼容）
+
+- **排序与选择分层**：表头右侧 14px 手柄（`.gd-col-select`，3px 可见条）负责选列，**点击列名仍是排序** —— 保住 Navicat / TablePlus / DBeaver 通用的单击排序肌肉记忆。`⌘` 多选、`⇧` 范围选、`Esc` 清空、`⌘⌥↑` 键盘入口。
+- **独立列选区**：`core-grid-view` 新增 `_cols` Set + `selectColumn / toggleColumn / clearColumns / selectedColumns / columnRanges / isColumnSelected / toColumnRanges`。列选区与单元格矩形选区 `ranges` **互不覆盖**（`selectAll()` 会清列选区，否则 ⌘C 退化成整列而非全表）。
+- **整列复制**：`core-clipboard` 新增 `selectedColumns` 入口，优先级 **列选区 > 行号勾选 > 矩形选区 > 聚焦行**；上限 `COPY_COLUMN_CELL_LIMIT = 2_000_000`（矩形选区仍是 2 万格 —— 2 万格对 20 万行结果集只给 10%），截断从静默改为**显式 toast**。实测 50000 行 × 2 列复制成功。
+
+### P1/P2：审查清偿
+
+- **快捷键面板** `⇧⌘/`（`⌘/` 已被 `sql-comment` 占用，跨层冲突门禁当场拦下）：46 项 / 4 分组 / 可搜索，从 `action-catalog` 派生不另建清单。
+- **`⌘⇧P` 命令面板别名**：`ActionEntry.aliases` 新字段，参与冲突检测。
+- **最近 SQL 下拉**：`SqlEditorHandle.insertAtCursor` 局部插入（不用 `setDoc` 全文拼接，撤销粒度不变、不覆盖已有语句）。
+- **通用确认框** `ui/ConfirmDialog.tsx` + `useConfirm`：迁移删除连接 / 删除筛选方案 / 关闭未保存表单 3 处。`beforeCloseTab` **刻意未迁**（见清单 §8：3s 超时 + 批量循环，正中红线 16）。
+- **连接数上限** `MAX_LIVE_SESSIONS = 20`，只数存活会话，超限抛 `TOO_MANY_CONNECTIONS`。
+- **窄窗口状态栏**：`overflow-x:auto` + `> span { flex:0 0 auto; white-space:nowrap }`（实测 `clientH 27 / scrollH 53` → 27/27）。
+- **`.ob-*` 重复定义合并** + **CSS 分区索引**（21 个行号区间 / 104 个分区）+ **选择器重复棘轮门禁**（基线 213 处 / 103 选择器）。
+- **`e2e:perf` 纳入 `verify`**（QA-01）。
+
+### 发版期门禁（本轮打包后补跑，暴露两处门禁过期）
+
+| 门禁 | 结果 | 本轮修的门禁问题 |
+|---|---|---|
+| `verify:installed` | **22/22** | 收尾「删除测试连接」只处理原生 `window.confirm`，而 FX-03 已把删除连接改成 DOM 弹窗 → 弹窗留着、`modal-mask` 拦截 pointer events，后续 hover 直接 TimeoutError。补 `confirm-ok-btn` 点击 + 等 mask 卸载（**清残留**与**收尾删除**两处都改） |
+| `verify:traffic-lights` | **6/6（彩色）** | 无（屏幕未锁 + 录制权限正常，0.9.0/0.10.0 遗留的 skipped 本轮解除） |
+| `e2e:transfer:ui` | **35/35** | ① 导出入口只找 `btn-export`，而 0.9.0 工具栏密度（可用宽度 < 820px）会把它收进 `更多 ▾ → more-export` → 30s 超时（**功能完好**，是脚本没跟上）；② 「映射原样保留」按 `select` 全量计数，而 0.10.0 起每行有「导入到表列」+「解析为」**两个** select（后者默认 `auto` 永不为空）→ 把 4 行算成 8，把正确行为判成红；③ 异常中断后仍打印「通过 N/N」**假绿** → 补 `aborted` 判死（已证伪：注入早抛后如实报「❌ 异常中断…不能算通过」+ exit 1） |
+
+> **`e2e:transfer:ui` 刻意不进 `verify` 链**：它测的是 `/Applications` 里的已装应用 —— 没装就 `exit 0` 静默跳过、装的是旧版就测旧版，放进开发门禁即「悄悄跳过 ≠ 通过」的假绿。它与 `verify:installed` / `verify:traffic-lights` 并列，属**发版期门禁**。
+
+### 未做（如实登记）
+
+`beforeCloseTab` 的 confirm 迁移 · UX-04 结果快照 · UX-05 详情停靠 · UX-06 列虚拟化 · RF-01 `App.tsx` 按域拆 hook —— 原因见清单 §8。
 
 ---
 

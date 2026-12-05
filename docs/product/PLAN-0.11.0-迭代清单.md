@@ -3,8 +3,8 @@
 > **来源**：2026-12-05 两轮全项目审查（本文档作者）+ codex 同日审查（`codex://threads/01a2445c…`，改动已全部落盘、verify 全链通过）。
 > **范围**：20 项。用户明确需求「表头列选择 + 整列复制 + 多列 + 保留排序」为 P0 核心；其余为审查遗留清偿与体验补齐。
 > **纪律**：不新增写路径（列选择是**只读选区**，不进脏单元格链路）；不引入新依赖；不碰 PRD §三 非目标；PostgreSQL 驱动**本轮不接入**（用户 2026-12-05 明确暂缓）。
-> **状态**：2026-12-05 研发完成。`verify` 全链通过（exit 0）：单测 **2611 / 102 文件**、bundle 9/9（首屏 618.9 KB）、`e2e:ui` **491**、`e2e:app` 72、`e2e:keys` 47、`e2e:perf` 性能预算达标（本轮新增纳链）。
-> **未做**：UX-04 结果快照 · UX-05 详情停靠 · UX-06 列虚拟化 · RF-01 App.tsx 拆分 · QA-02/03（需打包）· `e2e:transfer:ui` 纳链 —— 原因见 §8。
+> **状态**：2026-12-05 研发完成 **并已打包安装 + 发版**。`verify` 全链通过（exit 0）：单测 **2611 / 102 文件**、bundle 9/9（首屏 618.9 KB）、`e2e:ui` **491**、`e2e:app` 72、`e2e:keys` 47、`e2e:perf` 性能预算达标（本轮新增纳链）。**发版期门禁**：`verify:installed` **22/22** · `verify:traffic-lights` **6/6（彩色）** · `e2e:transfer:ui` **35/35**（后两者修了两处过期门禁，见 §8.1）。
+> **未做**：UX-04 结果快照 · UX-05 详情停靠 · UX-06 列虚拟化 · RF-01 App.tsx 拆分 · `beforeCloseTab` 的 confirm 迁移 —— 原因见 §8。
 
 ## 0. 基线（本轮起点，已实测）
 
@@ -241,7 +241,9 @@ const last = input.ranges[input.ranges.length - 1];
 | UX-02 | `⌘⇧P` 别名 | `ActionEntry.aliases` 新字段（参与冲突检测）+ `open-palette` 登记别名 |
 | UX-03 | 最近 SQL | `SqlEditorPanel` 工具栏下拉 + `SqlEditorHandle.insertAtCursor`（局部插入，不替换全文） |
 | RF-02 | CSS 分区索引 | `styles.css` 顶部 21 个行号区间索引（104 个分区） |
-| QA-01 | 门禁纳链 | `e2e:perf` 纳入 `verify`（3/3 稳定，0.67s，exit 0） |
+| QA-01 | 门禁纳链 | `e2e:perf` 纳入 `verify`（3/3 稳定，0.67s，exit 0）。`e2e:transfer:ui` **改为发版期门禁，不进 `verify`** —— 见 §8.1 |
+| QA-02 | `verify:installed` 复跑 | **22/22**（打包 + `ditto` 安装后跑；修了一处过期门禁，见 §8.1） |
+| QA-03 | `verify:traffic-lights` 复跑 | **6/6，彩色**（屏幕未锁 + 录制权限正常；0.9.0/0.10.0 遗留的 skipped 本轮解除） |
 | QA-04 | 连接数上限 | `MAX_LIVE_SESSIONS = 20`，超限抛 `TOO_MANY_CONNECTIONS`；只数存活会话，同 id 复用不占名额 |
 
 ### 未做及原因（如实登记）
@@ -252,8 +254,8 @@ const last = input.ranges[input.ranges.length - 1];
 | **UX-04** | 结果快照 / 多版本对比 | 需新增 workspace 纯函数 + 存储策略（保留几次 / 是否持久化），产品口径未定 |
 | **UX-05** | 详情面板可停靠/浮出 | 涉及 `clampLayoutJoint` 与三栏联合约束，属全局布局改造 |
 | **UX-06** | 列虚拟化 | **按计划先测再生效**：40 列实测 2,952 个网格 DOM 节点（34 可视行 × 41 格 + 40 表头），成本随列数**线性**增长 → 外推 200 列 ≈ 7,034、500 列 ≈ 17,534（5.9×）。但**帧率无法在 headless 下测**（项目方法论明确：headless 走虚拟 vsync，数字无意义，需有头模式）。且横向虚拟化要与冻结列 / 列宽拖拽 / 本轮新加的列选择三者协同，风险高于收益 —— 留专门迭代 |
-| **QA-02/03** | `verify:installed` / `verify:traffic-lights` | 需先打包安装（本轮只做研发，未打包） |
-| **QA-01（部分）** | `e2e:transfer:ui` 纳链 | 它测的是**已安装的 `/Applications/DB Studio.app`**（当前是 0.10.0），纳进 `verify` 会变成「测旧包的假绿门禁」。必须等打包后与 `verify:installed` 一起纳 |
+| **QA-02/03** | ~~`verify:installed` / `verify:traffic-lights`~~ | **已完成**（22/22 · 6/6），见上表 |
+| **QA-01（部分）** | `e2e:transfer:ui` **不进 `verify` 链** | 打包后实跑 **35/35**，但**刻意不纳链**：它测的是 `/Applications` 里的已装应用 —— 没装就 `exit 0` 静默跳过、装的是旧版就测旧版，放进开发门禁即「悄悄跳过 ≠ 通过」的假绿。改与 `verify:installed` / `verify:traffic-lights` 并列做**发版期门禁** |
 | **RF-01** | `App.tsx` 按域拆 hook | 6561 行 / 66 useState 的重构风险高于本轮任何一项，且与本轮所有改动都落在同一文件。单独迭代 |
 
 ### 本轮新增的证伪验证
@@ -265,3 +267,16 @@ const last = input.ranges[input.ranges.length - 1];
 | 点击列名仍是排序 | 手柄热区盖住整个表头 | `sort-mark 0 → 0` 报红 |
 | 状态栏不折行溢出 | 去掉 `overflow-x` 与 `nowrap` | `clientH 27 / scrollH 53` 报红 |
 | CSS 选择器重复棘轮 | 追加 `.ob-kind { min-width: 99px }` | 棘轮 + `.ob-*` 专项双红 |
+
+### 8.1 发版期补跑暴露的两处**过期门禁**（2026-12-05 打包后）
+
+打包安装后按计划补跑三道发版期门禁，**两道红**。两处都不是 0.11.0 的产品回归，而是门禁脚本没跟上 0.9.0 / 0.10.0 的既有功能 —— 它们从来没进过 `verify` 链，所以一直没人发现。
+
+| 门禁 | 现象 | 真因 | 修法 |
+|---|---|---|---|
+| `verify:installed` | 收尾删除连接时 `TimeoutError` 报在 `newConnRow.hover()` 上 | 脚本只处理原生 `window.confirm`（`page.on('dialog')` 自动 accept），而 **FX-03 已把删除连接改成 DOM 弹窗**（`ui/ConfirmDialog`）。弹窗留着 → `modal-mask` 拦截 pointer events → 后续 hover 全被挡 | 补 `confirm-ok-btn` 点击 + 等 `confirm-dialog` 卸载；**「清残留」与「收尾删除」两处都改**。原生 dialog 处理器保留（`beforeCloseTab` 仍在用） |
+| `e2e:transfer:ui` | ① `btn-export` 30s 超时；② 「映射原样保留」把 4 行算成 8 判红；③ 异常后仍打印「通过 2/2」**假绿** | ① 0.9.0 工具栏密度：可用宽度 < 820px 时导出收进 `更多 ▾ → more-export`，`btn-export` **不在 DOM 里**（脚本不设窗口尺寸，跑真实 userData 的持久化布局 → 环境相关偶发）；② 0.10.0 起每行有「导入到表列」+「解析为」**两个** select，后者默认 `auto` 永不为空；③ `failed` 计数在异常中断时必然为空 | ① 新增 `openExportModal()` 两条路径都走；② 计数口径改为「有映射目标的行数」（`td:nth-child(2) select`）；③ 新增 `aborted` 标记，异常中断单独判死 |
+
+**证伪**：`aborted` 判死 —— 临时注入 `throw new Error('证伪测试：故意早抛')`，实测输出「❌ 异常中断：只执行到第 0 项断言就抛错，后续断言一条未跑 —— 不能算通过」且 **exit 1**（修复前此处输出「通过 2/2」）。撤销注入后复跑 **35/35 / exit 0**。
+
+> 教训（与 0.7.5「断言全绿 ≠ 门禁跑完」同族）：**门禁不进链 = 门禁会烂**。`e2e:transfer:ui` 与 `verify:installed` 都是「只在发版时跑」的脚本，两轮迭代的产品改动（0.9.0 工具栏密度、0.10.0 逐列解析、0.11.0 确认框）各自让它们过期一截，而没有任何一道日常门禁能发现。发版期门禁也应**定期在研发期跑一次**（哪怕不纳链），否则修门禁的成本全部堆到发版当天。

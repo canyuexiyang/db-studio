@@ -164,8 +164,16 @@ if (!page) throw new Error('CDP 已连接但等不到页面 target');
 const consoleErrors = [];
 page.on('console', (m) => { if (m.type() === 'error') consoleErrors.push(m.text()); });
 page.on('pageerror', (e) => consoleErrors.push(String(e)));
-// 本脚本只会遇到 window.confirm（删除确认）—— 全局统一接受，避免 once 处理器重复 accept
+// 原生 window.confirm 全局统一接受，避免 once 处理器重复 accept。
+// 0.11.0 FX-03 起「删除连接」已改成 DOM 弹窗（ui/ConfirmDialog），不再走这里；
+// 仍会走到原生 confirm 的是 beforeCloseTab（App.tsx:2071，本轮刻意未迁移）。
 page.on('dialog', (d) => void d.accept().catch(() => {}));
+
+// 0.11.0 FX-03：「删除连接」改走 DOM 确认框（`ui/ConfirmDialog`），原生 dialog 通道
+// 不再覆盖这条路径。「清残留」与「收尾删除」两处都必须点「删除」把弹窗走完 ——
+// 留着 `modal-mask` 会拦截 pointer events，后续 hover 直接 TimeoutError。
+const confirmOk = page.locator('[data-testid="confirm-ok-btn"]');
+const confirmMask = page.locator('[data-testid="confirm-dialog"]');
 
 // ---------- 0. 版本号一致性：装进 /Applications 的版本必须等于根 package.json ----------
 /**
@@ -205,6 +213,10 @@ try {
     if ((await stale.count()) === 0) break;
     await stale.hover();
     await page.locator(`[data-testid="btn-del-conn-${CONN_NAME}"]`).first().click();
+    // FX-03：删除连接要过 DOM 确认框。不点「删除」的话弹窗留着，下一轮 hover 必超时。
+    await confirmOk.waitFor({ state: 'visible', timeout: 5000 });
+    await confirmOk.click();
+    await confirmMask.waitFor({ state: 'detached', timeout: 5000 });
     await page.waitForTimeout(800);
   }
 
@@ -397,17 +409,33 @@ try {
     console.log('ℹ️ VERIFY_SKIP_DELETE=1，保留测试连接供肉眼复核');
   } else {
     const del = page.locator(`[data-testid="btn-del-conn-${CONN_NAME}"]`);
-    await newConnRow.hover();
-    await page.waitForTimeout(200);
-    await del.click();
-    await page.waitForTimeout(800);
-    const gone = (await page.locator('.tree-row', { hasText: CONN_NAME }).count()) === 0;
+    const rowCount = () => page.locator('.tree-row', { hasText: CONN_NAME }).count();
+    /**
+     * 点删除按钮并把确认走完。
+     *
+     * 🔴 FX-03 起「删除连接」走 DOM 弹窗，**不再**经过 `page.on('dialog')`。
+     * 不点「删除」的话 `modal-mask` 会一直拦截 pointer events，后续
+     * `newConnRow.hover()` 直接超时 —— 2026-12-05 实测踩过，现象是 TimeoutError
+     * 报在 hover 上，看不出真因是弹窗没关。
+     *
+     * 两处都不静默吞错：等不到确认按钮就抛（说明删除路径又变了），
+     * 等不到弹窗卸载也抛（说明确认没落定，留着 mask 会污染后续断言）。
+     */
+    const deleteConn = async () => {
+      await newConnRow.hover();
+      await page.waitForTimeout(200);
+      await del.click();
+      await confirmOk.waitFor({ state: 'visible', timeout: 5000 });
+      await confirmOk.click();
+      await confirmMask.waitFor({ state: 'detached', timeout: 5000 });
+      await page.waitForTimeout(800);
+    };
+    await deleteConn();
+    const gone = (await rowCount()) === 0;
     ok('删除测试连接（收尾不污染）', gone);
     if (!gone) {
-      await newConnRow.hover();
-      await page.locator(`[data-testid="btn-del-conn-${CONN_NAME}"]`).click().catch(() => {});
-      await page.waitForTimeout(800);
-      ok('删除测试连接（重试）', (await page.locator('.tree-row', { hasText: CONN_NAME }).count()) === 0);
+      await deleteConn();
+      ok('删除测试连接（重试）', (await rowCount()) === 0);
     }
   }
 } finally {
