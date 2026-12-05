@@ -40,6 +40,14 @@ describe('classifyDanger（危险操作分级）', () => {
     expect(r.requireName).toBe('orders');
   });
 
+  it.each([
+    ['DROP DATABASE `mydb`', 'mydb'],
+    ['DROP SCHEMA IF EXISTS `a``b`;', 'a`b'],
+    ['DROP DATABASE `a  b`', 'a  b'],
+  ])('带引号删库仍要求确认原库名 %s', (sql, name) => {
+    expect(classifyDanger(sql)).toMatchObject({ level: 'danger', requireName: name, statements: [sql] });
+  });
+
   it('DROP DATABASE → 直接 danger（最高级）', () => {
     const r = classifyDanger('DROP DATABASE mydb');
     expect(r.level).toBe('danger');

@@ -154,22 +154,14 @@ function stripCommentsAndNormalize(s: string): string {
     .trim();
 }
 
-/**
- * 检测 SELECT 上的写副作用修饰符。
- *
- * 解析器能覆盖 INTO OUTFILE（ast.into.keyword），但实测 FOR UPDATE 与
- * LOCK IN SHARE MODE 的 ast.lock 为 undefined（解析器未保留该信息）。
- * 因此这两项用文本兜底——注意这是**在已确定为 select 类型的 AST 之上**做的
- * 附加检测，不是拿正则当主防线，误判风险可控。
- */
+/** 联合查询的后续分支在 _next 上，写文件和加锁修饰符可能只出现在末尾。 */
 function selectHasWriteSideEffect(ast: any, rawSql: string): string | null {
-  // INTO OUTFILE / INTO DUMPFILE：写文件
-  const into = ast?.into;
-  if (into && into.keyword) {
-    const kw = String(into.keyword).toUpperCase();
+  for (let branch = ast; branch; branch = branch._next) {
+    const kw = String(branch.into?.keyword ?? '').toUpperCase();
     if (kw === 'OUTFILE' || kw === 'DUMPFILE') {
       return `SELECT … INTO ${kw} 会写服务端文件`;
     }
+    if (branch.locking_read) return `SELECT … ${branch.locking_read} 会加锁`;
   }
 
   const norm = stripCommentsAndNormalize(rawSql).toUpperCase();
@@ -184,6 +176,13 @@ function selectHasWriteSideEffect(ast: any, rawSql: string): string | null {
 
   return null;
 }
+
+// 解析失败时只认可完整的字符集设置。直接检查原文，不能先抹掉可执行注释。
+const CHARSET_NAME = `(?:[a-z0-9_]+|'[a-z0-9_]+'|"[a-z0-9_]+")`;
+const CHARSET_SET = new RegExp(
+  String.raw`^\s*SET\s+(?:NAMES\s+${CHARSET_NAME}(?:\s+COLLATE\s+${CHARSET_NAME})?|(?:SESSION\s+)?(?:CHARACTER\s+SET|CHARSET)\s+${CHARSET_NAME})\s*;?\s*$`,
+  'i',
+);
 
 /**
  * SET 语句的二次校验。
@@ -221,8 +220,7 @@ function checkSet(ast: any, rawSql: string): string | null {
   // 退回文本白名单匹配
   if (exprs.length === 0) {
     const norm = stripCommentsAndNormalize(rawSql).toUpperCase();
-    if (/^SET\s+NAMES\b/.test(norm)) return null;
-    if (/^SET\s+(SESSION\s+)?(CHARACTER\s+SET|CHARSET)\b/.test(norm)) return null;
+    if (CHARSET_SET.test(rawSql)) return null;
     if (/^SET\s+(SESSION\s+)?TIME_ZONE\b/.test(norm)) return null;
     return 'SET 语句无法判定为安全，已阻止执行';
   }
@@ -248,10 +246,7 @@ export function checkReadOnly(sql: string, dialect: Dialect): GuardResult {
     // 注意：node-sql-parser 实测不支持 `SET NAMES utf8mb4`（无等号赋值形式），
     // 该写法会在 MySQL 方言下解析失败。这里对 SET NAMES 做前置放行，
     // 因为它是确定安全的会话级字符集设置，且用户高频使用。
-    const norm = stripCommentsAndNormalize(sql).toUpperCase();
-    if (/^SET\s+NAMES\b/.test(norm) || /^SET\s+(SESSION\s+)?(CHARACTER\s+SET|CHARSET)\b/.test(norm)) {
-      return ok(['set']);
-    }
+    if (CHARSET_SET.test(sql)) return ok(['set']);
     return reject(
       'parse-failed',
       `无法判定该语句是否为只读，已阻止执行（解析失败：${parsed.error.slice(0, 120)}）`,
@@ -336,8 +331,18 @@ export function classifyDanger(sql: string, dialect: Dialect = 'mysql'): DangerI
 
   const parsed = parseStatements(sql, dialect);
   if ('error' in parsed) {
-    // 解析失败不拦（那是只读守卫的事），但也不给任何危险放行信号：
-    // 未知语句就当普通语句走默认流程。这里宁可少报不能误报级别。
+    // 解析器不识别反引号包裹的库名。仅提高危险等级，不改变 DDL 执行许可。
+    // 直接取原文中的标识符，避免归一化吞掉库名内部的空格。
+    const drop = DROP_DATABASE_RE.exec(sql.trim().replace(/;$/, '').trimEnd());
+    if (drop && !/\/\*!/.test(sql) && !drop[1].includes(';')) {
+      const name = drop[1];
+      return {
+        level: 'danger',
+        statements: [sql],
+        reason: 'DROP DATABASE 将删除整个库（含全部表，不可恢复）',
+        requireName: name.startsWith('`') ? name.slice(1, -1).replace(/``/g, '`') : name,
+      };
+    }
     return none;
   }
 
@@ -638,10 +643,12 @@ const QUALIFIED_TEXT = `${IDENT_TEXT}(?:\\.${IDENT_TEXT})*`;
  *
  * 净效果：只把**此前必然被拒**的一类正常语句放进来，不改变任何既有判定。
  */
+const DROP_DATABASE_RE = new RegExp(`^DROP\\s+(?:DATABASE|SCHEMA)\\s+(?:IF\\s+EXISTS\\s+)?(${IDENT_TEXT})$`, 'i');
+
 const ADMIN_DDL_FORMS: { re: RegExp; type: string }[] = [
   // 删除库（P0-20）。IF EXISTS 只在用户显式要求时出现，本产品不拼，但放行无害
   {
-    re: new RegExp(`^DROP\\s+(?:DATABASE|SCHEMA)\\s+(?:IF\\s+EXISTS\\s+)?${IDENT_TEXT}$`, 'i'),
+    re: DROP_DATABASE_RE,
     type: 'drop',
   },
   // 表维护（P2-27）：不改行数据，但会重写/统计表，属结构级命令

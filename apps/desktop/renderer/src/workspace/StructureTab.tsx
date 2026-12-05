@@ -12,6 +12,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { TableMeta } from '@dbstudio/core-schema-cache';
 import type { Backend } from '../backend';
 import type { ForeignKeyDto, TableInfoDto } from '../../../src/shared/ipc-channels.js';
+import { formatResultBytes } from './resultMeta';
 import { IconDesign, IconRefresh } from '../ui/icons';
 
 export interface StructureTabProps {
@@ -23,14 +24,6 @@ export interface StructureTabProps {
   onToast?: (message: string) => void;
 }
 
-function bytes(n: number | null): string {
-  if (n === null || !Number.isFinite(n)) return '—';
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
-  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
-}
-
 function count(n: number | null): string {
   if (n === null || !Number.isFinite(n)) return '—';
   return `约 ${Math.round(n).toLocaleString('zh-CN')}`;
@@ -38,6 +31,17 @@ function count(n: number | null): string {
 
 function orDash(v: string | null | undefined): string {
   return v === null || v === undefined || v === '' ? '—' : v;
+}
+
+export async function readStructure(
+  backend: Pick<Backend, 'schemaGetTableInfo' | 'schemaGetForeignKeys'>,
+  connId: string, database: string, table: string,
+) {
+  // SessionRegistry 同一连接只允许一个查询在途。任一分区失败仍要读取另一分区。
+  const req = { connId, database, table };
+  const [info] = await Promise.allSettled([backend.schemaGetTableInfo({ ...req, includeIndexes: true })]);
+  const [fks] = await Promise.allSettled([backend.schemaGetForeignKeys(req)]);
+  return [info, fks] as const;
 }
 
 export function StructureTab({ backend, connId, database, table, onEdit, onToast }: StructureTabProps) {
@@ -54,16 +58,13 @@ export function StructureTab({ backend, connId, database, table, onEdit, onToast
     () => async () => {
       setLoading(true);
       setError(null);
-      const [infoRes, fkRes] = await Promise.allSettled([
-        backend.schemaGetTableInfo({ connId, database, table: table.name, includeIndexes: true }),
-        backend.schemaGetForeignKeys({ connId, database, table: table.name }),
-      ]);
+      const [infoRes, fkRes] = await readStructure(backend, connId, database, table.name);
       if (infoRes.status === 'fulfilled') setInfo(infoRes.value);
       else {
         setInfo(null);
         setError(infoRes.reason instanceof Error ? infoRes.reason.message : String(infoRes.reason));
       }
-      setFks(fkRes.status === 'fulfilled' ? fkRes.value : []);
+      setFks(fkRes.status === 'fulfilled' ? fkRes.value : null);
       if (fkRes.status === 'rejected' && infoRes.status === 'fulfilled') {
         onToastRef.current?.(`外键读取失败：${fkRes.reason instanceof Error ? fkRes.reason.message : String(fkRes.reason)}`);
       }
@@ -103,8 +104,8 @@ export function StructureTab({ backend, connId, database, table, onEdit, onToast
           <dl className="structure-kv">
             <dt>引擎</dt><dd>{orDash(info?.engine ?? table.engine)}</dd>
             <dt>估算行数</dt><dd>{count(info?.rowsEstimate ?? table.estimatedRows)}</dd>
-            <dt>数据大小</dt><dd>{bytes(info?.dataLength ?? null)}</dd>
-            <dt>索引大小</dt><dd>{bytes(info?.indexLength ?? null)}</dd>
+            <dt>数据大小</dt><dd>{info?.dataLength == null ? '—' : formatResultBytes(info.dataLength)}</dd>
+            <dt>索引大小</dt><dd>{info?.indexLength == null ? '—' : formatResultBytes(info.indexLength)}</dd>
             <dt>字符集</dt><dd>{orDash(info?.charset)}</dd>
             <dt>排序规则</dt><dd>{orDash(info?.collation ?? table.collation)}</dd>
             <dt>创建时间</dt><dd>{orDash(info?.createTime)}</dd>
@@ -169,7 +170,7 @@ export function StructureTab({ backend, connId, database, table, onEdit, onToast
         <section className="structure-section">
           <h4>外键{fks ? `（${fks.length}）` : ''}</h4>
           {fks === null ? (
-            <div className="detail-empty">正在读取外键…</div>
+            <div className="detail-empty">{loading ? '正在读取外键…' : '外键读取失败，请刷新重试。'}</div>
           ) : fks.length === 0 ? (
             <div className="detail-empty">这张表没有外键。</div>
           ) : (

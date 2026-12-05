@@ -46,6 +46,10 @@ describe('action-catalog：目录自身的完整性', () => {
     }
   });
 
+  it('加号键不能被当成分隔符移除', () => {
+    expect(toDisplay('CmdOrCtrl+Plus')).toBe('⌘+');
+  });
+
   it('display 由 accelerator 派生（禁止手写展示串）', () => {
     for (const a of ACTIONS) {
       expect(a.display, `${a.id} 的 display 与 accelerator 不一致`).toBe(toDisplay(a.accelerator));

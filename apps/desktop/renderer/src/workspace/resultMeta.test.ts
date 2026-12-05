@@ -8,6 +8,11 @@ describe('resultMetaLabel（0.10.0 P1-06）', () => {
     ).toBe('1,000 行 · 已截断 · 4.0 MB · 127 ms');
   });
 
+  it('行数口径已包含截断与估算时只提示一次', () => {
+    const rowsLabel = '已加载 100 行（已截断，约 200 行）';
+    expect(resultMetaLabel({ rowsLabel, bytes: 10, queryMs: null, truncated: true })).toBe(rowsLabel + ' · 10 B');
+  });
+
   it('未知大小/耗时不编造 0', () => {
     expect(resultMetaLabel({ rowsLabel: '50 行', bytes: null, queryMs: null, truncated: false })).toBe('50 行');
   });

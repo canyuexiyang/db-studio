@@ -398,7 +398,7 @@ npm run verify:traffic-lights # 原生交通灯像素级门禁（6 项，渲染�
 | e2e:keys（五焦点键盘矩阵） | 47 |
 | e2e:idle / e2e:idle:ui（空闲断开自动重连） | 16 / 4 |
 | e2e:keepalive（心跳保活 + 对照组） | 17 |
-| 真库冒烟（e2e:smoke） | 74 |
+| 真库冒烟（npm run e2e） | 74 |
 | 导入导出（e2e:transfer） | 36 |
 | SSH 真机（e2e:ssh） | 18 |
 | 影响行数三口径（e2e:affected） | 21 |
@@ -407,7 +407,7 @@ npm run verify:traffic-lights # 原生交通灯像素级门禁（6 项，渲染�
 | 工具栏四档视口（verify:toolbar-fit） | 22 |
 | 脚本导入数据完整性（e2e:script:data） | 10 |
 | 脚本导入 UI（e2e:script:ui） | 18 |
-| verify:installed（装好的 .app） | **22/22** |
+| verify:installed（装好的 .app） | 0.10.0 未运行，0.9.0 为 22/22 |
 | verify:traffic-lights（像素） | 未复跑：宿主 `screencapture` 无屏幕录制权限（0.8.0 基线为 6/6；窗口参数未改） |
 
 > 🔴 **不跑 `npm run verify` 不许宣告完成**（AGENTS.md §五）。

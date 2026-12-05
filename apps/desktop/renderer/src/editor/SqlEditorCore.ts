@@ -144,6 +144,14 @@ export interface SqlEditorHandle {
   /** B1 规格用名：与 getDoc() 等价（保留别名，避免调用方口径混乱） */
   getText(): string;
   setDoc(text: string): void;
+  /**
+   * 0.11.0 UX-03：在光标处插入（替换当前选区），走 dispatch 事务 —— 一步 ⌘Z 可撤回。
+   *
+   * 🔴 为什么不用 `setDoc(全文拼接)`：setDoc 替换整篇文档，会把用户已有的语句
+   * 一起卷进同一次变更（撤销粒度变粗，且 `docChanged` 会把草稿整体覆盖）。
+   * 「最近 SQL」是「往我正在写的地方插一段」，必须是局部插入。
+   */
+  insertAtCursor(text: string): void;
   selection(): { from: number; to: number };
   /** 光标所在的整条语句（§6.4.1 无选中时的执行目标） */
   statementAtCursor(): string | null;
@@ -1288,6 +1296,16 @@ export function createSqlEditor(opts: SqlEditorOptions): SqlEditorHandle {
     getText: () => view.state.doc.toString(),
     setDoc(text: string) {
       view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } });
+    },
+    insertAtCursor(text: string) {
+      const r = view.state.selection.main;
+      view.dispatch({
+        changes: { from: r.from, to: r.to, insert: text },
+        // 光标落到插入内容之后，用户可以接着改
+        selection: { anchor: r.from + text.length },
+        userEvent: 'input.insert',
+      });
+      view.focus();
     },
     selection: () => {
       const r = view.state.selection.main;

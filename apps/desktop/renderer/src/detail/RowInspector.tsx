@@ -142,7 +142,7 @@ export function RowInspector({ source, table, row, activeCol, writable, onEdit, 
   // 切行 / 切表时退出编辑：旧行的草稿不能落到新行上
   useEffect(() => {
     setEditing(null);
-  }, [row, table.name]);
+  }, [source, row, table.name]);
 
   useEffect(() => {
     if (editing) editRef.current?.focus();
@@ -194,7 +194,7 @@ export function RowInspector({ source, table, row, activeCol, writable, onEdit, 
     if (!editing) return;
     const before = source.value(row, editing.col);
     const next = editing.text;
-    if (editTextOf(before) !== next) onEdit(row, editing.col, next);
+    if (before === null || editTextOf(before) !== next) onEdit(row, editing.col, next);
     setEditing(null);
   }, [editing, onEdit, row, source]);
 
@@ -265,11 +265,11 @@ export function RowInspector({ source, table, row, activeCol, writable, onEdit, 
                 <button
                   type="button"
                   className="ri-icon-btn"
-                  onClick={() => void copy(f)}
-                  title={`复制 ${f.name} 的原文`}
-                  aria-label={`复制 ${f.name}`}
+                  onClick={() => f.kind === 'binary' ? onInspect(row, f.col) : void copy(f)}
+                  title={f.kind === 'binary' ? '打开完整值查看并复制 HEX' : `复制 ${f.name} 的原文`}
+                  aria-label={f.kind === 'binary' ? `查看 ${f.name} 的二进制值` : `复制 ${f.name}`}
                 >
-                  {copied === f.col ? <IconCheck size={10} /> : <IconCopy size={10} />}
+                  {f.kind === 'binary' ? <IconBinary size={10} /> : copied === f.col ? <IconCheck size={10} /> : <IconCopy size={10} />}
                 </button>
                 {writable && f.editable ? (
                   <button
@@ -312,7 +312,7 @@ export function RowInspector({ source, table, row, activeCol, writable, onEdit, 
                     <button type="button" onClick={() => setEditing(null)}>
                       取消
                     </button>
-                    <span className="ri-hint">⌘↵ 保存 · Esc 取消</span>
+                    <span className="ri-hint">{f.kind === 'null' && editing.text === '' ? '保存为空串 · Esc 取消' : '⌘↵ 保存 · Esc 取消'}</span>
                   </div>
                 </div>
               ) : (
@@ -334,7 +334,7 @@ export function RowInspector({ source, table, row, activeCol, writable, onEdit, 
           );
         })}
       </div>
-      {!writable ? <div className="ri-readonly">当前表只读；可查看与复制，编辑请使用 SQL。</div> : null}
+      {!writable ? <div className="ri-readonly">当前表只读，可查看与复制。</div> : null}
     </div>
   );
 }

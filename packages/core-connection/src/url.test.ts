@@ -17,6 +17,9 @@ describe('parseMysqlUrl（0.10.0 P2-08）', () => {
     expect(parseMysqlUrl('postgres://u:p@h/d')).toBeNull();
     expect(parseMysqlUrl('not a url')).toBeNull();
   });
+  it.each(['mysql://%zz@h', 'mysql://u:%@h', 'mysql://h/%E0%A4'])('非法编码返回 null：%s', (url) => {
+    expect(parseMysqlUrl(url)).toBeNull();
+  });
   it('IPv6 方括号剥掉', () => {
     expect(parseMysqlUrl('mysql://u:p@[::1]:3306/d')?.host).toBe('::1');
   });

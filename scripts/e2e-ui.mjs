@@ -287,6 +287,55 @@ try {
     await page.waitForTimeout(200);
   }
 
+  // 0.11.0 CS-01~05：表头列选择 + 整列复制（排序肌肉记忆零变化）
+  {
+    const heads = page.locator('.grid-header-cell.gd-header-cell');
+    const colName = (await heads.first().locator('span').first().textContent())?.trim() ?? '';
+    ok('0.11.0 前提：表头列可测量', (await heads.count()) > 1, `${await heads.count()} 列，首列 ${colName}`);
+
+    // 🔴 回归保护：点列名**仍是排序**（方案 A 的核心承诺）
+    const markBefore = await page.locator('.grid-header-cell .sort-mark').count();
+    await heads.first().click();
+    await page.waitForTimeout(250);
+    const markAfter = await page.locator('.grid-header-cell .sort-mark').count();
+    ok('0.11.0 🔴 点击列名仍是排序（手柄不得吞掉排序热区）', markAfter > markBefore,
+      `sort-mark ${markBefore} → ${markAfter}`);
+    // 复位排序（三态：升 → 降 → 无）
+    await heads.first().click(); await page.waitForTimeout(150);
+    await heads.first().click(); await page.waitForTimeout(150);
+
+    // 手柄选单列
+    await page.getByTestId(`col-select-${colName}`).click();
+    await page.waitForTimeout(250);
+    const selHeads = await page.locator('.grid-header-cell.gd-col-selected').count();
+    const selCells = await page.locator('.grid-cell.gd-col-selected').count();
+    ok('0.11.0 手柄选中整列（表头高亮 + 整列底色）', selHeads === 1 && selCells > 0,
+      `表头 ${selHeads} / 单元格 ${selCells}`);
+
+    // ⌘ 非连续多列（username + email + uuid 场景）
+    const col2 = (await heads.nth(1).locator('span').first().textContent())?.trim() ?? '';
+    await page.getByTestId(`col-select-${col2}`).click({ modifiers: ['Meta'] });
+    await page.waitForTimeout(250);
+    ok('0.11.0 ⌘ 追加成非连续多列', (await page.locator('.grid-header-cell.gd-col-selected').count()) === 2,
+      `已选 ${await page.locator('.grid-header-cell.gd-col-selected').count()} 列`);
+
+    // ⌘C 走整列语义：行数 = 全部行（不是可视区），列数 = 选中列数
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']).catch(() => {});
+    await page.locator('.grid-canvas').click({ position: { x: 5, y: 5 } }).catch(() => {});
+    await page.keyboard.press('Meta+c');
+    await page.waitForTimeout(500);
+    const clip = await page.evaluate(() => navigator.clipboard.readText().catch(() => ''));
+    const clipLines = clip.split('\n').filter(Boolean);
+    ok('0.11.0 整列复制：行数 = 全部行 × 列数 = 选中列数',
+      clipLines.length > 100 && clipLines[0]?.split('\t').length === 2,
+      `${clipLines.length} 行 × ${clipLines[0]?.split('\t').length ?? 0} 列`);
+
+    // Esc 清空
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(250);
+    ok('0.11.0 Esc 清空列选区', (await page.locator('.grid-header-cell.gd-col-selected').count()) === 0);
+  }
+
   // 2.5 树右键菜单（Navicat 式，2026-09-26 二轮）：表节点与库节点各出各级操作
   {
     await tableNode.click({ button: 'right' });
@@ -4259,6 +4308,33 @@ try {
     ok('900px：左右面板没有把工作区压成 0（仍有可用宽度且三栏不靠溢出假装）',
       m.workspaceW > 120 && m.sidebarW + m.workspaceW + m.detailW <= m.innerWidth + 12,
       `工作区 ${m.workspaceW}px，三栏合计 ${m.sidebarW + m.workspaceW + m.detailW} / 视口 ${m.innerWidth}`);
+
+    // ⑤ 0.11.0 FX-01：状态栏在 900px 不得折行溢出。
+    //    修复前实测 clientHeight 27 / scrollHeight 53 —— 容器高度固定为 --status-h，
+    //    9 个条目折成两行后第二行直接溢出到窗口外（overflow:visible），用户看不到。
+    //    🔴 判据是 scrollHeight <= clientHeight **且** 条目本身不折行：
+    //    只断 scrollHeight 会漏掉「容器跟着长高」的情况（verify-toolbar-fit 的教训）。
+    //    能证伪的错误输入：去掉 .statusbar 的 overflow-x:auto 与 > span 的 nowrap
+    //    → 条目折行 → scrollHeight 翻倍 → 红。
+    const sb = await page.evaluate(() => {
+      const n = document.querySelector('.statusbar');
+      if (!n) return null;
+      const spans = [...n.querySelectorAll(':scope > span')];
+      const r = n.getBoundingClientRect();
+      return {
+        clientH: n.clientHeight,
+        scrollH: n.scrollHeight,
+        clientW: n.clientWidth,
+        scrollW: n.scrollWidth,
+        bottom: Math.round(r.bottom),
+        vh: window.innerHeight,
+        spanCount: spans.length,
+        wrapped: spans.filter((sp) => sp.getBoundingClientRect().height > 20).length,
+      };
+    });
+    ok('900px：状态栏不折行溢出（条目单行 + 容器高度守住）',
+      !!sb && sb.scrollH <= sb.clientH + 1 && sb.wrapped === 0 && sb.bottom <= sb.vh + 1,
+      sb ? `clientH ${sb.clientH} / scrollH ${sb.scrollH}，条目 ${sb.spanCount} 个（折行 ${sb.wrapped}），横向可滚 ${sb.scrollW > sb.clientW ? '是' : '否'}` : '状态栏不在 DOM');
 
     // 恢复主视口：既有断言继续跑 1440×900，不受这一组影响。
     await page.setViewportSize({ width: 1440, height: 900 });

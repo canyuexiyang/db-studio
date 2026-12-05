@@ -54,7 +54,7 @@ SQL 只读守卫 —— D6 只读模式的**安全层**。
 - `INTO OUTFILE` / `INTO DUMPFILE` —— 通过 `ast.into.keyword` 检测
 - `FOR UPDATE` / `LOCK IN SHARE MODE` —— 加锁会阻塞他人写入
 
-> ⚠️ 实现注意：实测 `node-sql-parser@5.4.0` **没有保留** `FOR UPDATE` / `LOCK IN SHARE MODE` 的信息（`ast.lock` 为 `undefined`），因此这两项用文本匹配兜底（已先剥离注释、用词边界匹配避免误伤 `for_updated_at` 这类字段名）。
+联合查询沿 AST 的 `_next` 逐分支检查 `into.keyword` 与 `locking_read`，防止遗漏末尾分支。
 
 ## 用法
 
@@ -84,8 +84,8 @@ npm test
 
 ## 已知限制
 
-1. **`SET NAMES utf8mb4` 解析器不支持**（无 `=` 赋值形式，MySQL 方言下直接抛错）。已做前置放行——它是确定安全的会话级字符集设置且用户高频使用。若无此放行，fail-closed 会误拦所有 `SET NAMES`。
-2. `FOR UPDATE` / `LOCK IN SHARE MODE` 靠文本兜底（解析器未保留该 AST 信息）。已剥离注释 + 词边界匹配降低误判。
+1. 解析器不支持部分字符集设置。解析失败时仅允许完整匹配的单条 `SET NAMES`、`SET CHARACTER SET` 或 `SET CHARSET`，附带注释或其他语句时拒绝。
+2. 加锁检查保留文本兜底。字符串中的锁定关键字仍可能引起误判。
 3. PG 方言未覆盖 PG 特有的写操作语法全量（如 `SELECT ... FOR NO KEY UPDATE`），后续按需补。
 4. 本模块只做**判定**，不做连接层拦截。第二道闸（`SET SESSION TRANSACTION READ ONLY`）需在连接管理层实现，且不可作为唯一防线。
 

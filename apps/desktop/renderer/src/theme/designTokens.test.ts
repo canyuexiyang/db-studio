@@ -242,3 +242,139 @@ describe('幽灵 token：引用了从未定义的 CSS 变量（P1-8 补盲）', 
     expect(g.size).toBeLessThanOrEqual(3);
   });
 });
+
+// ---------- 0.11.0 FX-05：CSS 选择器重复定义门禁（棘轮） ----------
+
+/**
+ * 0.11.0 FX-02 的教训：`.ob-conn` / `.ob-db` / `.ob-kind` 在两个顶层块各定义一次，
+ * 后块只覆盖 color/font-size/border/radius，前块的 flex/tabular-nums/ellipsis
+ * 仍在生效 —— 改样式时只改一处、另一处静默覆盖，**没有任何编译期信号**。
+ *
+ * 🔴 为什么是**棘轮**而不是「不许重复」：
+ * 本仓库是「基础块 + 中性精修覆盖块」的双块架构（AGENTS.md §六：0.8.0 存量按手册
+ * §13 分批迁移），后块**刻意**覆盖前块。实测基线有 213 处「同选择器 + 同属性 +
+ * 不同值」，一律禁掉等于要求一次性重写 8000 行样式 —— 那不是门禁，是阻塞。
+ *
+ * 棘轮的作用：新增的静默覆盖会立刻报红（可证伪），存量只许减不许增。
+ * 迁移掉一批就把基线调小，逐步收敛。
+ */
+describe('CSS 选择器重复定义（0.11.0 FX-05 棘轮）', () => {
+  interface Rule {
+    selector: string;
+    decls: Map<string, string>;
+  }
+
+  /** 只取顶层规则块（@media 内的不参与：媒体查询里的覆盖是刻意的响应式调整） */
+  function topLevelRules(src: string): Rule[] {
+    const out: Rule[] = [];
+    let depth = 0;
+    let buf = '';
+    for (let i = 0; i < src.length; i++) {
+      const ch = src[i];
+      if (ch === '{') {
+        if (depth === 0) {
+          const sel = buf.trim();
+          // 按深度配平找闭合
+          let d = 0;
+          let k = i;
+          for (; k < src.length; k++) {
+            if (src[k] === '{') d++;
+            else if (src[k] === '}') {
+              d--;
+              if (d === 0) break;
+            }
+          }
+          const body = src.slice(i + 1, k);
+          if (sel && !sel.startsWith('@')) {
+            const decls = new Map<string, string>();
+            for (const m of body.matchAll(/([-A-Za-z]+)\s*:\s*([^;{}]+);/g)) {
+              decls.set(m[1].trim(), m[2].trim().replace(/\s+/g, ' '));
+            }
+            out.push({ selector: sel, decls });
+          }
+        }
+        depth++;
+        buf = '';
+      } else if (ch === '}') {
+        depth--;
+        buf = '';
+      } else if (ch === ';') {
+        buf = '';
+      } else if (depth === 0) {
+        buf += ch;
+      }
+    }
+    return out;
+  }
+
+  /** 单一类选择器（`.a` / `.a.b`），排除后代/伪类/属性选择器 —— 那些重复多半是刻意的状态覆盖 */
+  function isPlainClass(sel: string): boolean {
+    return sel.startsWith('.') && !/[ >:[\]]/.test(sel);
+  }
+
+  function collect(): { conflicts: number; selectors: number } {
+    const bySel = new Map<string, Map<string, string>[]>();
+    for (const r of topLevelRules(css)) {
+      for (const part of r.selector.split(',')) {
+        const p = part.trim();
+        if (!isPlainClass(p)) continue;
+        const arr = bySel.get(p) ?? [];
+        arr.push(r.decls);
+        bySel.set(p, arr);
+      }
+    }
+    let conflicts = 0;
+    let selectors = 0;
+    for (const [, blocks] of bySel) {
+      if (blocks.length < 2) continue;
+      const seen = new Map<string, string>();
+      let hit = false;
+      for (const decls of blocks) {
+        for (const [prop, val] of decls) {
+          const prev = seen.get(prop);
+          if (prev !== undefined && prev !== val) {
+            conflicts++;
+            hit = true;
+          }
+          seen.set(prop, val);
+        }
+      }
+      if (hit) selectors++;
+    }
+    return { conflicts, selectors };
+  }
+
+  it('解析器本身能跑（解析失败必须红，不许静默跳过）', () => {
+    const rules = topLevelRules(css);
+    expect(rules.length).toBeGreaterThan(100);
+    // 抽查一个必然存在的选择器，确认声明被正确解析出来
+    const gridCell = rules.find((r) => r.selector.split(',').some((p) => p.trim() === '.grid-cell'));
+    expect(gridCell, '找不到 .grid-cell 规则 —— 解析器坏了').toBeDefined();
+    expect(gridCell!.decls.size).toBeGreaterThan(0);
+  });
+
+  it('🔴 同选择器 + 同属性 + 不同值 的静默覆盖不增长（棘轮基线 213 处 / 103 个选择器）', () => {
+    // 证伪靶子：在 styles.css 任意顶层块复制一条 `.ob-kind { min-width: 99px; }`
+    //（与覆盖块的 44px 冲突）→ conflicts +1 → 本断言立即红。
+    const { conflicts, selectors } = collect();
+    expect(conflicts).toBeLessThanOrEqual(213);
+    expect(selectors).toBeLessThanOrEqual(103);
+  });
+
+  it('🔴 FX-02 已合并的 .ob-* 不再有静默覆盖', () => {
+    // 合并前：.ob-conn / .ob-db / .ob-kind 各自在两块里声明 color 与 font-size 且值不同。
+    // 合并后：颜色/字号只在「中性精修」块声明，结构性属性只在基础块声明。
+    // 判据是「**同一个属性**不许跨块重复声明」，而不是「只许出现在一个块里」——
+    // 合并后 .ob-conn 仍分散在 3 个块（基础块写 ellipsis/max-width、另一块写
+    // padding/border/color），但属性集两两不相交，这才是真正的安全状态。
+    const rules = topLevelRules(css);
+    const obSel = ['.ob-conn', '.ob-db', '.ob-kind'];
+    for (const target of obSel) {
+      const blocks = rules.filter((r) => r.selector.split(',').some((p) => p.trim() === target));
+      const owner = new Map<string, number>();
+      for (const b of blocks) for (const prop of b.decls.keys()) owner.set(prop, (owner.get(prop) ?? 0) + 1);
+      const dup = [...owner.entries()].filter(([, n]) => n > 1).map(([prop]) => prop);
+      expect(dup, `${target} 有属性跨块重复声明（改一处会被另一处静默覆盖）`).toEqual([]);
+    }
+  });
+});

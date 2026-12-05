@@ -1,10 +1,12 @@
 # 模块总览
 
-## 验证入口（一条命令跑全）
+> 下文的批次、测试数量和性能数据记录 2026 年 9 月的开发基线。现行模块见[项目说明](../README.md)，各版验收见[发布记录](../docs/RELEASES.md)。
+
+## 验证入口
 
 ```bash
-npm run verify     # typecheck(tsc --noEmit) + 301 单测 + 真库 e2e 36 项
-npm test           # 301 passed / 301
+npm run verify     # 类型、动作目录、单测、体积和端到端验证
+npm test           # 工作区单元测试
 npm run typecheck  # 全项目 TS 严格模式，0 error
 npm run e2e        # 真库端到端（需 fixture 在 13306）
 npm run e2e:perf   # 真库性能预算（1000 万行表）
@@ -40,7 +42,7 @@ npm run e2e:perf   # 真库性能预算（1000 万行表）
 
 `apps/desktop/src/main/window.ts` 已按 S1 结论固化窗口形态与降级路径，可直接作为正式开发起点。
 
-## 跨模块的三个关键契约
+## 跨模块的四个关键契约
 
 ### 1. 只读模式是两层，只有第二层算数
 

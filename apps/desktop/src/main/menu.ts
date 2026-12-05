@@ -42,6 +42,8 @@ export const MENU_COMMANDS = [
   'toggle-theme',
   // 偏好设置（V5，macOS ⌘,）
   'open-preferences',
+  // 0.11.0 UX-01：快捷键一览（⇧⌘/ = ⌘?）
+  'open-shortcuts',
   // 应用维护（V21 自动更新）
   'check-update',
   // 窗口
@@ -87,6 +89,9 @@ export function buildMenuTemplate(input: MenuTemplateInput): MenuItemConstructor
         { type: 'separator' },
         // V5：macOS 惯例 —— 应用菜单里的「偏好设置…」（⌘,）
         item('open-preferences'),
+        // 0.11.0 UX-01：快捷键一览（⇧⌘/）。放应用菜单而非「帮助」——
+        // 本项目没有「帮助」菜单，且它与偏好设置同属「了解这个应用」类入口。
+        item('open-shortcuts'),
         { type: 'separator' },
         // V21：检查更新。目录里标了 accelerator: null —— 低频动作不该占全局键位。
         item('check-update'),

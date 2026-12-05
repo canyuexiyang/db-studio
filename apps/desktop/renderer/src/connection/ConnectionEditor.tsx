@@ -46,6 +46,7 @@ import {
 } from '@dbstudio/core-connection';
 import { duplicateSaveConfig, hasStoredSecret } from './duplicate';
 import { useEscapeClose } from '../ui/useEscapeClose';
+import { useConfirm } from '../ui/ConfirmDialog';
 
 export interface ConnectionEditorProps {
   /** null = 新建；否则预填这条已有连接（创建副本时传的是源连接） */
@@ -320,10 +321,22 @@ export function ConnectionEditor({
    * 蒙层/取消都可能丢用户填的一堆东西 —— 先确认再关。
    * 保存成功走 doSave 里的 onCancel（此时表单已落盘），不经过这里。
    */
-  const requestClose = useCallback(() => {
-    if (touched && !window.confirm('表单有未保存的修改，确定关闭吗？')) return;
+  const { confirm, dialog: confirmDialog } = useConfirm();
+
+  const requestClose = useCallback(async () => {
+    if (touched) {
+      // 0.11.0 FX-03：原生 window.confirm → 项目对话框。
+      // 调用点不会并发（一次关闭请求只问一次），满足 useConfirm 的单槽位前提。
+      const ok = await confirm({
+        title: '放弃未保存的修改',
+        message: '表单有未保存的修改，确定关闭吗？\n关闭后这些修改会丢失。',
+        confirmLabel: '放弃修改',
+        danger: true,
+      });
+      if (!ok) return;
+    }
     onCancel();
-  }, [touched, onCancel]);
+  }, [touched, onCancel, confirm]);
 
   // Esc 关闭退路：与遮罩点击 /「取消」按钮共用 requestClose，未保存确认守卫原样继承。
   useEscapeClose(requestClose);
@@ -714,6 +727,7 @@ export function ConnectionEditor({
           )}
         </footer>
       </div>
+      {confirmDialog}
     </div>
   );
 }

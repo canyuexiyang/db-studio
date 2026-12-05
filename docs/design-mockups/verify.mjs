@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 
-const ROOT = join(homedir(), 'software/ai-project/work-buddy/database-app');
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '../..');
 const require = createRequire(join(ROOT, 'package.json'));
 const { chromium } = require('playwright-core');
 

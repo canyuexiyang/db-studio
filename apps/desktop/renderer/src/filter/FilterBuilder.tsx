@@ -36,6 +36,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useConfirm } from '../ui/ConfirmDialog';
 import {
   OPERATOR_LABELS,
   operatorsForColumn,
@@ -589,9 +590,19 @@ function SavedFilterBlock(props: {
     });
   }
 
-  function onDelete(f: SavedFilter): void {
-    // 删除不可恢复，先问一句 —— 方案是用户攒出来的，误删成本比多点一次高
-    if (!window.confirm(`删除方案「${f.name}」？`)) return;
+  const { confirm, dialog: confirmDialog } = useConfirm();
+
+  async function onDelete(f: SavedFilter): Promise<void> {
+    // 删除不可恢复，先问一句 —— 方案是用户攒出来的，误删成本比多点一次高。
+    // 0.11.0 FX-03：原生 window.confirm 换成项目对话框（样式手册 §7.14 迁移项）。
+    // 调用点不会并发（用户点一下删一个），满足 useConfirm 的单槽位前提。
+    const ok = await confirm({
+      title: '删除筛选方案',
+      message: `确定删除方案「${f.name}」吗？\n删除后无法恢复。`,
+      confirmLabel: '删除',
+      danger: true,
+    });
+    if (!ok) return;
     // deleteFilter 直接返回剩余列表（已排序），省一次重读
     setList(deleteFilter(store, tableKey, f.id));
   }
@@ -662,6 +673,8 @@ function SavedFilterBlock(props: {
           onClose={() => setNameDialog(null)}
         />
       ) : null}
+      {/* 0.11.0 FX-03：删除方案的项目内确认框（替代 window.confirm） */}
+      {confirmDialog}
     </div>
   );
 }

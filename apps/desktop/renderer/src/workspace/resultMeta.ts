@@ -31,7 +31,7 @@ export function formatResultBytes(bytes: number): string {
  */
 export function resultMetaLabel(input: ResultMetaInput): string {
   const parts: string[] = [input.rowsLabel];
-  if (input.truncated) parts.push('已截断');
+  if (input.truncated && !input.rowsLabel.includes('已截断')) parts.push('已截断');
   if (input.bytes !== null) parts.push(formatResultBytes(input.bytes));
   if (input.queryMs !== null && Number.isFinite(input.queryMs)) parts.push(`${Math.round(input.queryMs)} ms`);
   return parts.join(' · ');

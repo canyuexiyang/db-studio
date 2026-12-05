@@ -126,7 +126,7 @@ const HINT_SEEDS: readonly HintSeed[] = [
   { action: 'filter', label: '筛选当前表' },
   { action: 'open-preferences', label: '偏好设置' },
   { action: 'refresh-schema', label: '刷新表结构' },
-  { action: 'save', label: '保存改动（走 SQL 预演）' },
+  { action: 'save', label: '表格预演 / 查询保存片段' },
   { action: 'new-query', label: '新建查询标签' },
   { action: 'close-tab', label: '关闭当前标签' },
   // 原生「编辑」菜单的 role（undo/redo/cut/copy/paste/selectAll），不属动作目录

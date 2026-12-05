@@ -687,8 +687,13 @@ export function parseMysqlUrl(raw: string): ParsedMysqlUrl | null {
   if (host === '') return null;
   const port = u.port === '' ? 3306 : Number(u.port);
   if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
-  const user = decodeURIComponent(u.username ?? '');
-  const password = u.password === '' ? null : decodeURIComponent(u.password);
-  const db = decodeURIComponent((u.pathname ?? '').replace(/^\//, ''));
-  return { host, port, user, password, database: db === '' ? null : db };
+  // URL 构造器保留非法百分号序列，解码失败同样属于无效输入。
+  try {
+    const user = decodeURIComponent(u.username ?? '');
+    const password = u.password === '' ? null : decodeURIComponent(u.password);
+    const db = decodeURIComponent((u.pathname ?? '').replace(/^\//, ''));
+    return { host, port, user, password, database: db === '' ? null : db };
+  } catch {
+    return null;
+  }
 }

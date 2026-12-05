@@ -275,6 +275,35 @@ export interface SelectionSnapshot {
   anchor: CellPos;
   ranges: CellRange[];
   selectedRows: number[];
+  selectedColumns: number[];
+}
+
+/** 列选区的一段连续列区间（c0<=c1，均为原始数据列下标） */
+export interface ColumnRange {
+  c0: number;
+  c1: number;
+}
+
+export interface ColumnSelectModifiers {
+  /** ⌘+点击：追加/取消该列（非连续多列，如 username + email + uuid） */
+  additive?: boolean;
+  /** ⇧+点击：从上次落点列到本次列的范围选 */
+  range?: boolean;
+}
+
+/**
+ * 把升序去重的列下标压成连续区间（[1,2,5,6,7] → [{c0:1,c1:2},{c0:5,c1:7}]）。
+ * 供复制侧按「连续段合并、非连续段按列序拼接」产出规整矩形。
+ */
+export function toColumnRanges(cols: readonly number[]): ColumnRange[] {
+  const sorted = [...new Set(cols)].filter((c) => Number.isInteger(c) && c >= 0).sort((a, b) => a - b);
+  const out: ColumnRange[] = [];
+  for (const c of sorted) {
+    const last = out[out.length - 1];
+    if (last && c === last.c1 + 1) last.c1 = c;
+    else out.push({ c0: c, c1: c });
+  }
+  return out;
 }
 
 /**
@@ -286,6 +315,13 @@ export interface SelectionSnapshot {
  *  3. **整行选择** selectedRows —— `Space` 逐行勾选，用于删除/导出
  *
  * 边界：rowCount/colCount 为 0 时 focus 固定 (0,0)，所有操作退化为空选区而不抛异常。
+ *
+ * 🔴 **列选区（_cols）是第四类选择，刻意独立于 ranges**：
+ *  - 复制侧 `rowsFromSelection` 只取 `ranges` 的**最后一块**（Excel「复制最后一块」直觉，
+ *    有意设计），非连续多列若塞进 ranges 会被静默丢掉；
+ *  - 列选区与单元格选区**互不覆盖**：改单元格选区不清列选区，反之亦然 ——
+ *    两者是「看数据」的两种视角，用户常先选列再点格子看细节。
+ *  - 列选区**只读**：它不参与脏单元格、不进撤销栈、不触发 core-mutation 任何路径。
  */
 export class SelectionModel {
   private _rowCount: number;
@@ -300,6 +336,14 @@ export class SelectionModel {
    * 否则「点了别的格子再按 ⌥↑」会从上一轮的档位继续爬，行为不可预期。
    */
   private _expandLevel: ExpandLevel = 0;
+  /**
+   * 整列选择（表头手柄 / ⌘⌥↑）。独立于 _ranges —— 见类注释的红线说明。
+   * 用 Set 存列下标而非区间数组：colCount 有界（列数远小于行数），
+   * 合并成连续区间交给 toColumnRanges 按需派生，滚动路径零分配。
+   */
+  private _cols = new Set<number>();
+  /** ⇧+点击范围选的锚点列（null = 尚无落点） */
+  private _colAnchor: number | null = null;
 
   constructor(rowCount: number, colCount: number) {
     this._rowCount = Math.max(0, Math.floor(rowCount));
@@ -340,6 +384,75 @@ export class SelectionModel {
     return [...this._rows].sort((a, b) => a - b);
   }
 
+  /** 已选列（原始数据列下标，升序）。空数组 = 没有列选区 */
+  get selectedColumns(): number[] {
+    return [...this._cols].sort((a, b) => a - b);
+  }
+
+  /** 已选列压成连续区间（[1,2,5] → [{c0:1,c1:2},{c0:5,c1:5}]） */
+  get columnRanges(): ColumnRange[] {
+    return toColumnRanges(this.selectedColumns);
+  }
+
+  get hasColumnSelection(): boolean {
+    return this._cols.size > 0;
+  }
+
+  /** 列是否处于选中态（表头高亮 + 整列底色用） */
+  isColumnSelected(col: number): boolean {
+    return this._cols.has(col);
+  }
+
+  /**
+   * 表头手柄 / 键盘选列。
+   *
+   * - 默认（无修饰键）：**替换**为仅这一列
+   * - `additive`（⌘）：已选则取消、未选则追加 —— 非连续多列的唯一入口
+   * - `range`（⇧）：从 `_colAnchor` 到本次列整段（无锚点时退化为单列）
+   *
+   * 越界列号静默忽略（快照可能早于 resize）。返回该列当前是否处于选中态。
+   */
+  selectColumn(col: number, mods: ColumnSelectModifiers = {}): boolean {
+    // 先验整数再钳制：Math.floor(1.5) 会把非整数悄悄变成合法列号
+    if (!Number.isInteger(col)) return false;
+    const c = col;
+    if (this._colCount === 0 || c < 0 || c >= this._colCount) return false;
+
+    if (mods.range) {
+      const anchor = this._colAnchor ?? c;
+      const lo = Math.min(anchor, c);
+      const hi = Math.max(anchor, c);
+      // 范围选是「替换」语义：先清空再整段塞入，否则上次 ⌘ 追加的列会残留
+      this._cols.clear();
+      for (let i = lo; i <= hi; i++) this._cols.add(i);
+      this._colAnchor = anchor;
+      return true;
+    }
+
+    if (mods.additive) {
+      if (this._cols.has(c)) this._cols.delete(c);
+      else this._cols.add(c);
+      this._colAnchor = c;
+      return this._cols.has(c);
+    }
+
+    this._cols.clear();
+    this._cols.add(c);
+    this._colAnchor = c;
+    return true;
+  }
+
+  /** 键盘 ⌘⌥↑ / 菜单：把当前焦点列加入/移出列选区（不清空已有列） */
+  toggleColumn(col: number): boolean {
+    return this.selectColumn(col, { additive: true });
+  }
+
+  /** Esc / 选区被显式重置：清空列选区（不动 ranges / 行勾选） */
+  clearColumns(): void {
+    this._cols.clear();
+    this._colAnchor = null;
+  }
+
   /** 结果集尺寸变化时（重新查询/加载更多）重建，保留仍合法的焦点 */
   resize(rowCount: number, colCount: number): void {
     this._rowCount = Math.max(0, Math.floor(rowCount));
@@ -347,6 +460,9 @@ export class SelectionModel {
     this._focus = clampCell(this._focus, this._rowCount, this._colCount);
     this._anchor = clampCell(this._anchor, this._rowCount, this._colCount);
     this._rows = new Set([...this._rows].filter((r) => r < this._rowCount));
+    // 列选区只受 colCount 约束（行数变化不影响"选的是哪几列"）
+    this._cols = new Set([...this._cols].filter((c) => c < this._colCount));
+    if (this._colAnchor !== null && this._colAnchor >= this._colCount) this._colAnchor = null;
     this._ranges = this._ranges
       .map((r) =>
         normalizeRange({
@@ -506,12 +622,17 @@ export class SelectionModel {
     if (this._rowCount === 0 || this._colCount === 0) {
       this._ranges = [];
       this._rows.clear();
+      this._cols.clear();
+      this._colAnchor = null;
       this._expandLevel = 0;
       return;
     }
     // ⌘A 语义 = 全选（单元格矩形）。行勾选一并清空：否则 ⌘C 的行选优先级
     // 会让「全选后复制」悄悄退化成复制旧的行勾选，行为不可预期。
+    // 列选区同理：残留的话 ⌘C 会复制"整列 × 全部行"而不是全表。
     this._rows.clear();
+    this._cols.clear();
+    this._colAnchor = null;
     // V11：⌘A 后档位直接对齐到「整个网格」，⌥↓ 从 3 档往下收才有正确起点
     this._expandLevel = EXPAND_LEVEL_MAX;
     this._anchor = { row: 0, col: 0 };
@@ -616,6 +737,7 @@ export class SelectionModel {
       anchor: this.anchor,
       ranges: this.ranges,
       selectedRows: this.selectedRows,
+      selectedColumns: this.selectedColumns,
     };
   }
 }

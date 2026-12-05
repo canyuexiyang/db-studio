@@ -3,7 +3,7 @@
  *
  * 覆盖（P0-1 验收口径）：
  *  1. 导出四格式：xlsx / csv / json / sql —— 文件落盘、行数正确、内容抽查
- *  2. xlsx 日期保真（E4 红线：不退化为裸数字 —— exceljs 读回 Date 类型）
+ *  2. xlsx 日期保真（当前断言检查 DATETIME(6) 微秒原文，不验证 Date 类型）
  *  3. CSV 大值转义（引号/逗号/换行 RFC 4180）
  *  4. SQL 导出是可重放的多值 INSERT 文本
  *  5. 导入闭环：CSV → import-worker → 行真的进库

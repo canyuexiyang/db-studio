@@ -78,6 +78,8 @@ import {
   cellToDisplay,
   buildInList,
   IN_LIST_LIMIT,
+  COPY_CELL_LIMIT,
+  COPY_COLUMN_CELL_LIMIT,
   type CopyFormat,
 } from '@dbstudio/core-clipboard';
 import { IconSearch, IconColumns, IconWrap, IconJumpDown, IconX, IconCopy, IconFreeze, IconTranspose, IconFn, IconLink, IconBatchEdit, IconPlus, IconClock, IconUndo, IconRedo, IconRowHeight } from '../ui/icons';
@@ -1236,15 +1238,22 @@ export function DataGrid(props: DataGridProps) {
    */
   const copySelection = useCallback(
     (format: CopyFormat, includeHeader = false): boolean => {
-      const res = rowsFromSelection({
-        ranges: selection.ranges,
-        focusRow: selection.focus.row,
-        selectedRows: selection.selectedRows,
-        rowCount,
-        colCount: columns.length,
-        columnIndexes: visibleColumns.map((v) => v.originalIndex),
-        valueAt: (r, c) => source.value(r, c),
-      });
+      // 0.11.0 CS-03/CS-05：有列选区时走「整列」语义 —— 上限换成 COPY_COLUMN_CELL_LIMIT。
+      // 🔴 不能沿用 2 万格：SQL 结果集可达 20 万行，2 万格只给 10%，等于静默丢 90%。
+      const hasCols = selection.hasColumnSelection;
+      const res = rowsFromSelection(
+        {
+          ranges: selection.ranges,
+          focusRow: selection.focus.row,
+          selectedRows: selection.selectedRows,
+          selectedColumns: selection.selectedColumns,
+          rowCount,
+          colCount: columns.length,
+          columnIndexes: visibleColumns.map((v) => v.originalIndex),
+          valueAt: (r, c) => source.value(r, c),
+        },
+        hasCols ? COPY_COLUMN_CELL_LIMIT : COPY_CELL_LIMIT,
+      );
       if (res.rows.length === 0) {
         // P2-18b：复制"没反应"是最难自查的一类问题 —— 说清是哪一步为空
         onNotice?.('没有可复制的内容（先选中单元格或勾选行）');
@@ -1280,6 +1289,20 @@ export function DataGrid(props: DataGridProps) {
       void writer.catch((e: unknown) => {
         onNotice?.(`复制失败：${e instanceof Error ? e.message : String(e)}`);
       });
+      /**
+       * 🔴 CS-05：截断**必须**让用户看见。
+       * 复制是同步写剪贴板，`truncated` 标记留在返回值里用户永远看不到 ——
+       * 「以为复制了整列，其实只有前 2 万行」是最坏的一类静默数据丢失。
+       */
+      if (res.truncated) {
+        onNotice?.(
+          res.columnMode
+            ? `已复制 ${res.rows.length.toLocaleString()} 行，另有 ${res.omittedRows.toLocaleString()} 行因超出上限未复制`
+            : `已复制 ${res.cells.toLocaleString()} 格，超出上限的部分未复制`,
+        );
+      } else if (res.columnMode) {
+        onNotice?.(`已复制 ${res.columnIndexes.length} 列 × ${res.rows.length.toLocaleString()} 行`);
+      }
       return true;
     },
     [selection, source, columns, visibleColumns, rowCount, database, tableName, locateColumns, onNotice],
@@ -1548,6 +1571,21 @@ export function DataGrid(props: DataGridProps) {
         return;
       }
 
+      /**
+       * 0.11.0 CS-01：⌘⌥↑ 把当前焦点列加入/移出**列选区**（⌥↑ 是矩形选区递进，
+       * 两者刻意分开：⌥↑ 仍走 ranges，⌘⌥↑ 走独立的 _cols）。
+       *
+       * 🔴 必须在上面的 ⌥↑ 分支**之后**、下面的 `dir` 分支**之前**：
+       *    否则 ⌘⌥↑ 会先被当成「⌘+↑ = 跳到首行」，焦点跑掉。
+       */
+      if (e.altKey && meta && !e.shiftKey && e.key === 'ArrowUp') {
+        const on = selection.toggleColumn(selection.focus.col);
+        bumpSelection();
+        onNotice?.(on ? `已选中列（共 ${selection.selectedColumns.length} 列）` : '已取消该列');
+        e.preventDefault();
+        return;
+      }
+
       if (dir) {
         selection.navigate(dir, { cmd: meta && !e.shiftKey, shift: e.shiftKey });
         revealRow(selection.focus.row);
@@ -1607,6 +1645,15 @@ export function DataGrid(props: DataGridProps) {
           setDraftVersion((v) => v + 1);
           bumpSelection();
           onNotice?.('已清空该格草稿');
+          e.preventDefault();
+          return;
+        }
+        // 0.11.0 CS-01：草稿清空优先（上面的分支），其次清列选区。
+        // 与行勾选同理 —— 列选区是显式动作，Esc 是它的自然取消键。
+        if (selection.hasColumnSelection) {
+          selection.clearColumns();
+          bumpSelection();
+          onNotice?.('已取消列选择');
           e.preventDefault();
           return;
         }
@@ -2635,12 +2682,14 @@ export function DataGrid(props: DataGridProps) {
               const typeText = showColumnTypes ? headerMeta[originalIndex].typeText : null;
               // V15：来源表名（JOIN 结果里这一列属于哪张表）；null = 不显示任何 tooltip
               const srcTable = headerMeta[originalIndex].sourceTable;
+              // 0.11.0 CS-04：列选中态（表头高亮 + 整列底色）
+              const colSelected = selection.isColumnSelected(originalIndex);
               return (
                 <div
                   key={c.name}
                   className={`grid-header-cell gd-header-cell${isFrozen ? ' gd-frozen' : ''}${
                     isFrozen && vi === effectiveFrozen - 1 ? ' gd-frozen-last' : ''
-                  }${srcTable ? ' gd-has-src' : ''}`}
+                  }${srcTable ? ' gd-has-src' : ''}${colSelected ? ' gd-col-selected' : ''}`}
                   style={{
                     width: w,
                     flex: `0 0 ${w}px`,
@@ -2649,7 +2698,9 @@ export function DataGrid(props: DataGridProps) {
                   // C4：名称 · 类型 · 注释；V9 追加外键引用说明；V15 追加来源表
                   title={`${c.name} · ${c.dataType}${c.comment ? ` · ${c.comment}` : ''}${
                     fk ? `\n外键 → ${fk.referencedDatabase}.${fk.referencedTable}.${fk.referencedColumn}` : ''
-                  }${srcTable ? `\n来源表：${srcTable}` : ''}`}
+                  }${srcTable ? `\n来源表：${srcTable}` : ''}${
+                    colSelected ? '\n（已选中整列 · ⌘C 复制 · Esc 取消）' : ''
+                  }`}
                   onClick={(e) => onSortChange(c.name, e.shiftKey)}
                   onContextMenu={(e) => onHeaderContextMenu(e, c.name, originalIndex)}
                 >
@@ -2673,6 +2724,27 @@ export function DataGrid(props: DataGridProps) {
                       来源表：{srcTable}
                     </span>
                   ) : null}
+                  {/*
+                    0.11.0 CS-01：列选择手柄。
+                    🔴 三个约束：
+                      1. 必须 stopPropagation —— 否则点击会冒泡到表头的 onClick 触发**排序**；
+                      2. 热区必须与 .gd-col-resize（右缘 4px）**错开**（CSS 里 right:4px）——
+                         参照红线「加 drag 必查同坐标带的旧交互」，两个绝对定位热区重叠会互相吞命中；
+                      3. 排序肌肉记忆零变化：点列名仍是排序，只有这条竖条才是选列。
+                  */}
+                  <div
+                    className={`gd-col-select${colSelected ? ' on' : ''}`}
+                    data-testid={`col-select-${c.name}`}
+                    title="选中整列（⌘ 多选 · ⇧ 范围选 · Esc 取消）"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      selection.selectColumn(originalIndex, {
+                        additive: e.metaKey || e.ctrlKey,
+                        range: e.shiftKey,
+                      });
+                      bumpSelection();
+                    }}
+                  />
                   {/* A7：右边缘 4px 热区 —— 拖拽调宽，双击自适应 */}
                   <div
                     className="gd-col-resize"
@@ -2762,6 +2834,8 @@ export function DataGrid(props: DataGridProps) {
                       canFollow ? 'gd-fk' : '',
                       // P1-9：暂存草稿的可见标记（不然用户不知道为什么这格有个点）
                       hasDraft ? 'gd-draft' : '',
+                      // 0.11.0 CS-04：整列选中底色（复用现有选中语言，不引入新配色）
+                      selection.isColumnSelected(originalIndex) ? 'gd-col-selected' : '',
                     ]
                       .filter(Boolean)
                       .join(' ');

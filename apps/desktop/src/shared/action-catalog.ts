@@ -58,8 +58,21 @@ export interface ActionEntry {
    *    局部 scope 的键位由各自 keydown 处理，写在这里会与菜单层冲突。
    */
   accelerator: string | null;
+  /**
+   * 0.11.0 UX-02：同一动作的**备用键位**（如命令面板的 `⌘⇧P`）。
+   *
+   * 🔴 为什么不新开一条 ActionEntry：两条 entry 会让「同一个动作」在命令面板里出现两次、
+   * 在文档里占两行、且 `assertNoConflicts` 判不出「它们其实是一回事」。
+   * 别名与主键位**同等参与冲突检测**（见 findAcceleratorConflicts / findCrossLayerConflicts）——
+   * 否则别名会悄悄抢走别的动作的键。
+   *
+   * 别名**不进原生菜单**（Electron 菜单项只认一个 accelerator），只在页面 keydown 生效。
+   */
+  aliases?: readonly string[];
   /** 桌面展示串（tooltip / 右键菜单用），由 accelerator 派生，保证不手写错 */
   display: string | null;
+  /** 别名的展示串（由 aliases 派生） */
+  displayAliases: string[];
   /** 出现在哪些入口 */
   surfaces: (
     | 'menu'
@@ -98,20 +111,20 @@ export function toDisplay(acc: string | null): string | null {
     .replace(/Return|Enter/g, '⏎')
     .replace(/Backspace/g, '⌫')
     .replace(/Delete/g, '⌫')
-    .replace(/Plus/g, '+')
-    .replace(/\+/g, '');
+    .replace(/\+/g, '')
+    .replace(/Plus/g, '+');
 }
 
 // ---------- 事实表 ----------
 
-type Raw = Omit<ActionEntry, 'display'>;
+type Raw = Omit<ActionEntry, 'display' | 'displayAliases'>;
 
 const RAW: Raw[] = [
   // ===== 文件 =====
   { id: 'new-connection', target: 'connection', label: '新建连接…', accelerator: 'CmdOrCtrl+N', surfaces: ['menu', 'palette', 'tree-context'], scope: 'global', availableWhen: '始终可用', localDraftOnly: false, requiresSqlConfirm: false },
   { id: 'new-query', target: 'tab', label: '新建查询标签', accelerator: 'CmdOrCtrl+T', surfaces: ['menu', 'palette', 'toolbar', 'tree-context'], scope: 'global', availableWhen: '始终可用', localDraftOnly: true, requiresSqlConfirm: false },
   { id: 'close-tab', target: 'tab', label: '关闭标签', accelerator: 'CmdOrCtrl+W', surfaces: ['menu', 'tab-context'], scope: 'global', availableWhen: '有激活标签；有未保存改动时先确认', localDraftOnly: false, requiresSqlConfirm: false },
-  { id: 'open-palette', target: 'app', label: '命令面板…', accelerator: 'CmdOrCtrl+K', surfaces: ['menu', 'toolbar'], scope: 'global', availableWhen: '始终可用', localDraftOnly: true, requiresSqlConfirm: false },
+  { id: 'open-palette', target: 'app', label: '命令面板…', accelerator: 'CmdOrCtrl+K', aliases: ['Shift+CmdOrCtrl+P'], surfaces: ['menu', 'toolbar', 'palette'], scope: 'global', availableWhen: '始终可用', localDraftOnly: true, requiresSqlConfirm: false, note: '0.11.0 UX-02：补 ⌘⇧P 别名（VS Code / JetBrains 肌肉记忆）。别名不进原生菜单（Electron 菜单项只认一个 accelerator），只在页面 keydown 生效，与 ⌘K 并存无冲突' },
 
   // ===== 视图 / 数据 =====
   { id: 'save', target: 'table', label: '保存修改…', accelerator: 'CmdOrCtrl+S', surfaces: ['menu', 'palette', 'toolbar'], scope: 'global', availableWhen: '表标签且有待提交改动；SQL 标签下改为保存片段', localDraftOnly: false, requiresSqlConfirm: true, note: '裁定：⌘S 归「保存表修改」。SQL 标签下必须给出明确反馈（打开保存片段对话框），不能静默无响应' },
@@ -140,6 +153,17 @@ const RAW: Raw[] = [
 
   // ===== 应用菜单 =====
   { id: 'open-preferences', target: 'app', label: '偏好设置…', accelerator: 'CmdOrCtrl+,', surfaces: ['menu', 'palette'], scope: 'global', availableWhen: '始终可用', localDraftOnly: true, requiresSqlConfirm: false },
+  /**
+   * 0.11.0 UX-01：快捷键面板。
+   *
+   * 🔴 键位**不是** `⌘/`：实测 `⌘/` 已被 `sql-comment`（scope=sql）占用，
+   * 全局抢它会被原生菜单抢先拦截、SQL 注释从此失效（findCrossLayerConflicts 会报红）。
+   * 改用 `⇧⌘/`（= `⌘?`）—— Slack / Google Docs / Notion 的「键盘快捷键」惯例。
+   *
+   * 面板内容**必须**从 ACTIONS 派生（见 ui/ShortcutPanel.tsx），不许另建清单 ——
+   * 「目录 / 菜单 / 文档」三处漂移正是这张表当初要解决的问题。
+   */
+  { id: 'open-shortcuts', target: 'app', label: '快捷键一览…', accelerator: 'Shift+CmdOrCtrl+/', surfaces: ['menu', 'palette'], scope: 'global', availableWhen: '始终可用', localDraftOnly: true, requiresSqlConfirm: false },
   { id: 'check-update', target: 'app', label: '检查更新…', accelerator: null, surfaces: ['menu', 'palette'], scope: 'global', availableWhen: '始终可用', localDraftOnly: true, requiresSqlConfirm: false },
 
   // ===== 窗口 / 标签 =====
@@ -200,7 +224,7 @@ const RAW: Raw[] = [
   { id: 'grid-add-row', target: 'row', label: '新增空白行', accelerator: 'Alt+CmdOrCtrl+N', surfaces: ['menu', 'palette', 'grid-toolbar', 'grid-context', 'cell-context'], scope: 'global', availableWhen: '表标签且表可编辑；只读连接禁用', localDraftOnly: true, requiresSqlConfirm: false },
   { id: 'grid-expr-mode', target: 'cell', label: '切换 SQL 表达式模式', accelerator: 'CmdOrCtrl+E', surfaces: ['cell-context'], scope: 'grid', availableWhen: '仅单元格编辑态', localDraftOnly: true, requiresSqlConfirm: false, note: '🔴 裁定：原 ⇧⌘E 与「导出数据」同键且被菜单吃掉 ⇒ 编辑态改 ⌘E' },
   { id: 'grid-search', target: 'table', label: '查找本页（本地）', accelerator: 'CmdOrCtrl+F', surfaces: ['grid-toolbar'], scope: 'grid', availableWhen: '表标签', localDraftOnly: true, requiresSqlConfirm: false, note: '范围明确为「本页已加载行」，不是服务端检索' },
-  { id: 'grid-column-finder', target: 'table', label: '列快速定位', accelerator: 'F12', surfaces: ['grid-toolbar', 'palette'], scope: 'grid', availableWhen: '表标签', localDraftOnly: true, requiresSqlConfirm: false },
+  { id: 'grid-column-finder', target: 'table', label: '列快速定位', accelerator: 'F12', surfaces: ['grid-toolbar', 'palette'], scope: 'global', availableWhen: '表标签', localDraftOnly: true, requiresSqlConfirm: false, note: '实现在 App 全局 keydown（无原生菜单 accelerator，不抢键）；scope 标 global 以对齐实现位置 —— 标 grid 会让「目录说网格内、实际全局生效」长期漂移' },
 
   // ===== 树（scope: tree）=====
   {
@@ -226,7 +250,11 @@ const RAW: Raw[] = [
   { id: 'tree-delete-object', target: 'table', label: '删除表…', accelerator: 'Delete', surfaces: ['tree-context'], scope: 'tree', availableWhen: '树中选中表对象；只读连接禁用', localDraftOnly: false, requiresSqlConfirm: true },
 ];
 
-export const ACTIONS: ActionEntry[] = RAW.map((a) => ({ ...a, display: toDisplay(a.accelerator) }));
+export const ACTIONS: ActionEntry[] = RAW.map((a) => ({
+  ...a,
+  display: toDisplay(a.accelerator),
+  displayAliases: (a.aliases ?? []).map((x) => toDisplay(x) ?? x),
+}));
 
 export const ACTIONS_BY_ID: Record<string, ActionEntry> = Object.fromEntries(
   ACTIONS.map((a) => [a.id, a]),
@@ -301,12 +329,15 @@ export function findAcceleratorConflicts(actions: ActionEntry[] = ACTIONS): stri
   const conflicts: string[] = [];
   const buckets = new Map<string, ActionEntry[]>();
   for (const a of actions) {
-    if (!a.accelerator) continue;
-    // 全局层与各局部层各自成桶
-    const key = `${a.scope}\u0000${keySignature(a.accelerator)}`;
-    const list = buckets.get(key) ?? [];
-    list.push(a);
-    buckets.set(key, list);
+    // 0.11.0 UX-02：别名与主键位同等参与查重 —— 否则别名会悄悄抢走别的动作的键
+    for (const acc of [a.accelerator, ...(a.aliases ?? [])]) {
+      if (!acc) continue;
+      // 全局层与各局部层各自成桶
+      const key = `${a.scope}\u0000${keySignature(acc)}`;
+      const list = buckets.get(key) ?? [];
+      list.push(a);
+      buckets.set(key, list);
+    }
   }
   for (const [key, list] of buckets) {
     if (list.length > 1) {
@@ -326,13 +357,19 @@ export function findAcceleratorConflicts(actions: ActionEntry[] = ACTIONS): stri
 export function findCrossLayerConflicts(actions: ActionEntry[] = ACTIONS): string[] {
   const globalSigs = new Set<string>();
   for (const a of actions) {
-    if (a.accelerator && a.scope === 'global') globalSigs.add(keySignature(a.accelerator));
+    if (a.scope !== 'global') continue;
+    for (const acc of [a.accelerator, ...(a.aliases ?? [])]) {
+      if (acc) globalSigs.add(keySignature(acc));
+    }
   }
   const out: string[] = [];
   for (const a of actions) {
-    if (!a.accelerator || a.scope === 'global') continue;
-    if (globalSigs.has(keySignature(a.accelerator))) {
-      out.push(`${a.id}（scope=${a.scope}）的 ${a.accelerator} 与全局键位冲突 —— 会被原生菜单抢先拦截`);
+    if (a.scope === 'global') continue;
+    for (const acc of [a.accelerator, ...(a.aliases ?? [])]) {
+      if (!acc) continue;
+      if (globalSigs.has(keySignature(acc))) {
+        out.push(`${a.id}（scope=${a.scope}）的 ${acc} 与全局键位冲突 —— 会被原生菜单抢先拦截`);
+      }
     }
   }
   return out;

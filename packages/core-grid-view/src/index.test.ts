@@ -13,6 +13,7 @@ import {
   rangeRowCount,
   rangeRows,
   SelectionModel,
+  toColumnRanges,
   nextSortDirection,
   applySort,
   applySortDirection,
@@ -511,5 +512,161 @@ describe('加载状态', () => {
 
   it('默认页大小 3000', () => {
     expect(DEFAULT_PAGE_SIZE).toBe(3000);
+  });
+});
+
+// ---------- 0.11.0 CS-02：整列选择（独立于 ranges 的第四类选择） ----------
+
+describe('toColumnRanges：列下标压成连续区间', () => {
+  it('连续列合并成一段', () => {
+    expect(toColumnRanges([1, 2, 3])).toEqual([{ c0: 1, c1: 3 }]);
+  });
+
+  it('非连续列拆成多段（按列序）', () => {
+    expect(toColumnRanges([5, 1, 2])).toEqual([
+      { c0: 1, c1: 2 },
+      { c0: 5, c1: 5 },
+    ]);
+  });
+
+  it('去重 + 丢弃非法值', () => {
+    expect(toColumnRanges([1, 1, -1, 2.5, NaN])).toEqual([{ c0: 1, c1: 1 }]);
+  });
+
+  it('空输入返回空数组', () => {
+    expect(toColumnRanges([])).toEqual([]);
+  });
+});
+
+describe('SelectionModel 整列选择', () => {
+  const mk = (rows = 5, cols = 6) => new SelectionModel(rows, cols);
+
+  it('默认单选：替换为仅这一列', () => {
+    const s = mk();
+    s.selectColumn(2);
+    expect(s.selectedColumns).toEqual([2]);
+    s.selectColumn(4);
+    expect(s.selectedColumns).toEqual([4]);
+  });
+
+  it('⌘ 追加：非连续多列（username + email + uuid 场景）', () => {
+    const s = mk();
+    s.selectColumn(1);
+    s.selectColumn(3, { additive: true });
+    s.selectColumn(5, { additive: true });
+    expect(s.selectedColumns).toEqual([1, 3, 5]);
+    expect(s.columnRanges).toEqual([
+      { c0: 1, c1: 1 },
+      { c0: 3, c1: 3 },
+      { c0: 5, c1: 5 },
+    ]);
+  });
+
+  it('⌘ 再点已选列 = 取消', () => {
+    const s = mk();
+    s.selectColumn(1);
+    s.selectColumn(3, { additive: true });
+    expect(s.selectColumn(3, { additive: true })).toBe(false);
+    expect(s.selectedColumns).toEqual([1]);
+  });
+
+  it('⇧ 范围选：从锚点到本次列，且替换掉此前追加的列', () => {
+    const s = mk();
+    s.selectColumn(1);
+    s.selectColumn(5, { additive: true }); // 追加 5，锚点移到 5
+    s.selectColumn(3, { range: true }); // 从锚点 5 到 3
+    expect(s.selectedColumns).toEqual([3, 4, 5]);
+  });
+
+  it('⇧ 无锚点时退化为单列', () => {
+    const s = mk();
+    s.selectColumn(2, { range: true });
+    expect(s.selectedColumns).toEqual([2]);
+  });
+
+  it('越界列号静默忽略', () => {
+    const s = mk();
+    expect(s.selectColumn(-1)).toBe(false);
+    expect(s.selectColumn(99)).toBe(false);
+    expect(s.selectColumn(1.5)).toBe(false);
+    expect(s.hasColumnSelection).toBe(false);
+  });
+
+  it('空网格不抛异常', () => {
+    const s = new SelectionModel(0, 0);
+    expect(s.selectColumn(0)).toBe(false);
+    expect(s.selectedColumns).toEqual([]);
+  });
+
+  it('🔴 列选区与单元格选区互不覆盖', () => {
+    const s = mk();
+    s.selectColumn(2);
+    s.selectCell({ row: 1, col: 3 });
+    expect(s.selectedColumns).toEqual([2]); // 点格子不清列选区
+    s.selectColumn(4);
+    expect(s.ranges).toEqual([{ r0: 1, c0: 3, r1: 1, c1: 3 }]); // 选列不清单元格选区
+  });
+
+  it('🔴 列选区与行勾选互不覆盖', () => {
+    const s = mk();
+    s.selectColumn(2);
+    s.toggleRow(3);
+    expect(s.selectedColumns).toEqual([2]);
+    expect(s.selectedRows).toEqual([3]);
+  });
+
+  it('⌘A 清空列选区（否则 ⌘C 会退化成整列而非全表）', () => {
+    const s = mk();
+    s.selectColumn(2);
+    s.selectAll();
+    expect(s.hasColumnSelection).toBe(false);
+  });
+
+  it('clearColumns 只清列选区', () => {
+    const s = mk();
+    s.selectColumn(2);
+    s.toggleRow(1);
+    s.selectCell({ row: 0, col: 0 });
+    s.clearColumns();
+    expect(s.hasColumnSelection).toBe(false);
+    expect(s.selectedRows).toEqual([1]);
+    expect(s.ranges.length).toBe(1);
+  });
+
+  it('toggleColumn 等价于 additive（不清空已有列）', () => {
+    const s = mk();
+    s.selectColumn(1);
+    s.toggleColumn(3);
+    expect(s.selectedColumns).toEqual([1, 3]);
+  });
+
+  it('resize 后越界列被丢弃，锚点一并清掉', () => {
+    const s = mk(5, 6);
+    s.selectColumn(5);
+    s.resize(5, 3);
+    expect(s.selectedColumns).toEqual([]);
+    s.selectColumn(1, { range: true }); // 锚点已失效 → 退化为单列
+    expect(s.selectedColumns).toEqual([1]);
+  });
+
+  it('removeRows 不影响列选区（删行不改变"选的是哪几列"）', () => {
+    const s = mk(5, 6);
+    s.selectColumn(2);
+    s.removeRows([0, 1]);
+    expect(s.selectedColumns).toEqual([2]);
+  });
+
+  it('isColumnSelected 供表头高亮与整列底色用', () => {
+    const s = mk();
+    s.selectColumn(2);
+    expect(s.isColumnSelected(2)).toBe(true);
+    expect(s.isColumnSelected(3)).toBe(false);
+  });
+
+  it('snapshot 带上列选区', () => {
+    const s = mk();
+    s.selectColumn(1);
+    s.selectColumn(3, { additive: true });
+    expect(s.snapshot().selectedColumns).toEqual([1, 3]);
   });
 });

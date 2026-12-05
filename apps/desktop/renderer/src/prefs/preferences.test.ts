@@ -105,6 +105,10 @@ describe('savePreferences / patchPreferences', () => {
 });
 
 describe('SHORTCUT_HINTS', () => {
+  it('保存快捷键区分表数据预演与查询片段', () => {
+    expect(SHORTCUT_HINTS.find((h) => h.keys === '⌘S')?.label).toMatch(/预演.*片段/);
+  });
+
   it('快捷键一览含 V5 新增的 ⌘, 且无重复键位', () => {
     const keys = SHORTCUT_HINTS.map((h) => h.keys);
     expect(keys).toContain('⌘,');

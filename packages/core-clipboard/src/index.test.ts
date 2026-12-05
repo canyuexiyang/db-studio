@@ -14,6 +14,8 @@ import {
   DEFAULT_MAX_PASTE_ROWS,
   COPY_FORMATS,
   rowsFromSelection,
+  COPY_CELL_LIMIT,
+  COPY_COLUMN_CELL_LIMIT,
   formatNeedsTableContext,
   sqlLiteral,
   buildInList,
@@ -720,5 +722,107 @@ describe('T23 buildInList（单列 IN 清单）', () => {
     const r = buildInList({ column: 'note', values: [null] });
     expect(r.ok).toBe(true);
     expect(r.condition).toBe('`note` IS NULL');
+  });
+});
+
+// ---------- 0.11.0 CS-03/CS-05：整列复制 ----------
+
+describe('整列复制（rowsFromSelection + selectedColumns）', () => {
+  /** 3×4 网格，值 = `${row},${col}` */
+  function grid() {
+    return {
+      rowCount: 3,
+      colCount: 4,
+      columnIndexes: [0, 1, 2, 3],
+      valueAt: (r: number, c: number) => `${r},${c}`,
+      ranges: [],
+      focusRow: 0,
+    };
+  }
+
+  it('单列 × 全部行', () => {
+    const res = rowsFromSelection({ ...grid(), selectedColumns: [2] }, COPY_COLUMN_CELL_LIMIT);
+    expect(res.columnMode).toBe(true);
+    expect(res.columnIndexes).toEqual([2]);
+    expect(res.rows).toEqual([['0,2'], ['1,2'], ['2,2']]);
+    expect(res.cells).toBe(3);
+  });
+
+  it('非连续多列按列序拼接，产出规整矩形（TSV 可回贴）', () => {
+    const res = rowsFromSelection({ ...grid(), selectedColumns: [3, 1] }, COPY_COLUMN_CELL_LIMIT);
+    expect(res.columnIndexes).toEqual([1, 3]); // 升序，不是点击序
+    expect(res.rows).toEqual([
+      ['0,1', '0,3'],
+      ['1,1', '1,3'],
+      ['2,1', '2,3'],
+    ]);
+  });
+
+  it('连续多列自然成段', () => {
+    const res = rowsFromSelection({ ...grid(), selectedColumns: [1, 2] }, COPY_COLUMN_CELL_LIMIT);
+    expect(res.columnIndexes).toEqual([1, 2]);
+    expect(res.rows[0]).toEqual(['0,1', '0,2']);
+  });
+
+  it('🔴 列选区优先级最高：压过行勾选与矩形选区', () => {
+    const res = rowsFromSelection(
+      {
+        ...grid(),
+        selectedColumns: [1],
+        selectedRows: [0],
+        ranges: [{ r0: 0, c0: 0, r1: 0, c1: 3 }],
+      },
+      COPY_COLUMN_CELL_LIMIT,
+    );
+    expect(res.columnIndexes).toEqual([1]);
+    expect(res.rows.length).toBe(3); // 全部行，不是勾选的那一行
+  });
+
+  it('隐藏列不进剪贴板（与矩形选区同一口径）', () => {
+    const res = rowsFromSelection(
+      { ...grid(), columnIndexes: [0, 2], selectedColumns: [1, 2] },
+      COPY_COLUMN_CELL_LIMIT,
+    );
+    expect(res.columnIndexes).toEqual([2]); // 列 1 已隐藏
+  });
+
+  it('越界列号被丢弃；全部越界则退化为普通语义', () => {
+    const res = rowsFromSelection({ ...grid(), selectedColumns: [9, -1] }, COPY_COLUMN_CELL_LIMIT);
+    expect(res.columnMode).toBe(false);
+    expect(res.rows).toEqual([['0,0', '0,1', '0,2', '0,3']]); // 退化为聚焦行
+  });
+
+  it('空结果集：columnMode 仍为 true 但零行', () => {
+    const res = rowsFromSelection(
+      { ...grid(), rowCount: 0, selectedColumns: [1] },
+      COPY_COLUMN_CELL_LIMIT,
+    );
+    expect(res.columnMode).toBe(true);
+    expect(res.rows).toEqual([]);
+  });
+
+  it('🔴 CS-05：整列上限远大于矩形选区（2 万格只给 20 万行的 10%）', () => {
+    expect(COPY_COLUMN_CELL_LIMIT).toBeGreaterThan(COPY_CELL_LIMIT * 10);
+  });
+
+  it('截断时如实标记 omittedRows（调用方必须转成可见回执）', () => {
+    const res = rowsFromSelection({ ...grid(), selectedColumns: [0, 1] }, 2);
+    expect(res.truncated).toBe(true);
+    expect(res.columnMode).toBe(true);
+    expect(res.rows.length).toBe(1); // 上限 2 格 = 1 行 × 2 列
+    expect(res.omittedRows).toBe(2); // 3 行里漏了 2 行
+  });
+
+  it('未截断时 omittedRows 恒为 0', () => {
+    const res = rowsFromSelection({ ...grid(), selectedColumns: [0] }, COPY_COLUMN_CELL_LIMIT);
+    expect(res.truncated).toBe(false);
+    expect(res.omittedRows).toBe(0);
+  });
+
+  it('矩形选区语义不受影响：columnMode=false 且 omittedRows=0', () => {
+    const res = rowsFromSelection({ ...grid(), ranges: [{ r0: 0, c0: 1, r1: 1, c1: 2 }], focusRow: 0 });
+    expect(res.columnMode).toBe(false);
+    expect(res.omittedRows).toBe(0);
+    expect(res.rows.length).toBe(2);
   });
 });

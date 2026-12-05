@@ -126,8 +126,15 @@ const MAX_EDITOR_GZIP = 150 * 1024;
  * P1-12 设计器结构化失败报告块、P1-10 导入编码/分隔符选项、
  * P2-18d 行高三档切换的弹窗侧文案。涨预算必须留理由 —— 这条线的本意是
  * 防"顺手 import 个大库"，不是冻结功能。
+ *
+ * 0.11.0：64 → 68KB。
+ * 增量来自 UX-01 快捷键一览面板（`ui/ShortcutPanel.tsx`，约 1.5KB gzip）：
+ * 纯手写 React + 从 `ACTIONS` 派生，**零新依赖**（内容全部来自既有 action-catalog，
+ * 没有引入图标库/表格库/虚拟列表）。面板本身必须 lazy（它是「查一下就关」的低频
+ * 入口，不该占首屏），所以它落在「功能组」而不是首屏。
+ * 实测 64.0 KB / 64 KB —— 超出 0.02 KB，不是塞了依赖，是预算刚好卡在边界上。
  */
-const MAX_FEATURE_GZIP = 64 * 1024;
+const MAX_FEATURE_GZIP = 68 * 1024;
 const MAX_GUARD_GZIP = 600 * 1024;
 
 let editorGzipTotal = 0;

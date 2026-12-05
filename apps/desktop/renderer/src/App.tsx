@@ -158,6 +158,7 @@ import { serializeSession, loadSessionSnapshot, saveSessionSnapshot, clearSessio
 import { loadFavorites } from './tree/favorites';
 import type { ShowDefinitionRequest } from './tree/TreeView';
 import { isImeComposing } from './ui/imeGuard';
+import { useConfirm } from './ui/ConfirmDialog';
 /**
  * 从树节点 key 解析查询上下文（连接 + 库）。
  * `db:<connId>:<db>` / `kind:<connId>:<db>:<kind>` / `obj:<connId>:<db>:<table>`
@@ -263,6 +264,13 @@ const SaveConflictModal = lazy(() =>
  */
 const PreferencesPanel = lazy(() =>
   import('./prefs/PreferencesPanel').then((m) => ({ default: m.PreferencesPanel })),
+);
+/**
+ * 0.11.0 UX-01：快捷键一览（⇧⌘/）。走 lazy() —— 它是「查一下就关」的面板，
+ * 不该占首屏字节（E2 红线：首屏 ≤ 1.5MB 未压缩）。
+ */
+const ShortcutPanel = lazy(() =>
+  import('./ui/ShortcutPanel').then((m) => ({ default: m.ShortcutPanel })),
 );
 import {
   loadPreferences,
@@ -751,6 +759,8 @@ export function App() {
 
   // ---- V5 偏好设置（⌘,）----
   const [prefsOpen, setPrefsOpen] = useState(false);
+  /** 0.11.0 UX-01：快捷键一览（⇧⌘/ = ⌘?） */
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [prefs, setPrefs] = useState<Preferences>(() => loadPreferences());
   const patchPrefs = useCallback((patch: Partial<Preferences>) => {
     setPrefs((cur) => patchPreferences(cur, patch));
@@ -3230,6 +3240,9 @@ export function App() {
     [onConnectNode, onDisconnectNode],
   );
 
+  /** 0.11.0 FX-03：通用确认框（替代 window.confirm；见 ui/ConfirmDialog.tsx 头注红线） */
+  const { confirm, dialog: confirmDialog } = useConfirm();
+
   /** 删除连接：不可逆动作，先确认（生产红标连接依旧要求先摘标签） */
   const onDeleteConnection = useCallback(
     async (cfg: ConnectionConfig) => {
@@ -3237,12 +3250,20 @@ export function App() {
         setToast('生产连接删除需再次确认：请先把颜色标签改为非红色');
         return;
       }
-      if (!window.confirm(`确定删除连接「${cfg.name}」吗？\n该操作不可恢复（不影响数据库本身）。`)) return;
+      // 0.11.0 FX-03：原生 window.confirm → 项目对话框。
+      // 调用点不会并发（用户点一下删一个连接），满足 useConfirm 的单槽位前提。
+      const ok = await confirm({
+        title: '删除连接',
+        message: `确定删除连接「${cfg.name}」吗？\n该操作不可恢复（不影响数据库本身）。`,
+        confirmLabel: '删除',
+        danger: true,
+      });
+      if (!ok) return;
       await backend.connDelete(cfg.id);
       await reloadConnections();
       setToast(`已删除连接 ${cfg.name}`);
     },
-    [reloadConnections],
+    [reloadConnections, confirm],
   );
 
   /**
@@ -4823,6 +4844,19 @@ if (table.kind === 'table') {
         // 页面分支作纯浏览器 demo 兜底 —— 两边最终都落到 setPrefsOpen(true)）
         setPrefsOpen(true);
         e.preventDefault();
+      } else if ((k === '/' || k === '?') && e.shiftKey) {
+        // 0.11.0 UX-01：⇧⌘/ 打开快捷键一览。
+        // 🔴 键位不是 ⌘/：实测 ⌘/ 已被 sql-comment（scope=sql）占用，全局抢它
+        // 会被原生菜单抢先拦截、SQL 注释从此失效（目录的跨层冲突门禁会报红）。
+        // 🔴 必须同时认 `'/'` 与 `'?'`：⇧+/ 在 US 布局下 `e.key` 是 `'?'`，
+        //    只判 `'/'` 会让这个键**永远按不出来**（首轮实测就是死在这里）。
+        setShortcutsOpen((v) => !v);
+        e.preventDefault();
+      } else if (k === 'p' && e.shiftKey) {
+        // 0.11.0 UX-02：⌘⇧P 命令面板别名（VS Code / JetBrains 肌肉记忆）。
+        // 目录里登记为 open-palette 的 aliases，与 ⌘K 并存、落到同一个 state。
+        setPaletteOpen((v) => !v);
+        e.preventDefault();
       } else if (/^[1-9]$/.test(k) && !e.shiftKey) {
         // T12 / 报告 §4.2：原条件带 `ws.tabs.length <= 9`，标签超过 9 个时
         // **前九个也一起失效**（用户按 ⌘1 莫名其妙没反应）。越界由 jumpTo 自己兜。
@@ -5257,6 +5291,7 @@ if (table.kind === 'table') {
         case 'font-zoom-reset': zoomStep('reset'); break;
         case 'toggle-theme': cycleTheme(); break;
         case 'open-preferences': setPrefsOpen(true); break;
+        case 'open-shortcuts': setShortcutsOpen(true); break;
         case 'check-update': checkUpdate(); break;
         case 'open-in-new-window': openCurrentInNewWindow(); break;
         case 'next-tab': ws.cycle(1); break;
@@ -5915,6 +5950,19 @@ if (table.kind === 'table') {
                   readOnlyConn={readOnlyConn}
                   registerInjector={registerInjectorWithPending}
                   injectorKey={t.id}
+                  // 0.11.0 UX-03：「最近 SQL」下拉 —— 点开那一刻才拉，不常驻 state
+                  onLoadRecentSql={async () => {
+                    const cid = t.connId ?? sqlConnId;
+                    if (!cid) return [];
+                    const entries = await backend.historyList(cid, 20);
+                    return entries.map((e) => ({
+                      id: e.id ?? 0,
+                      sql: e.sql,
+                      executedAt: e.executedAt,
+                      success: e.success,
+                      rowCount: e.rowCount,
+                    }));
+                  }}
                   // T12：⌘S 在查询标签下直达「保存为片段」（0 = 无请求，挂载不弹窗）
                   snippetSaveSignal={snippetReq?.tabId === t.id ? snippetReq.n : 0}
                   // B7：查询结果一键导出（sql/columns 由编辑器面板回传）
@@ -6187,6 +6235,12 @@ if (table.kind === 'table') {
             onPrefs={patchPrefs}
             onClose={() => setPrefsOpen(false)}
           />
+        </Suspense>
+      ) : null}
+
+      {shortcutsOpen ? (
+        <Suspense fallback={null}>
+          <ShortcutPanel onClose={() => setShortcutsOpen(false)} />
         </Suspense>
       ) : null}
 
@@ -6556,6 +6610,8 @@ if (table.kind === 'table') {
           <DangerConfirmModal request={dangerRequest} onResolve={onDangerResolve} />
         </Suspense>
       ) : null}
+
+      {confirmDialog}
     </div>
   );
 }

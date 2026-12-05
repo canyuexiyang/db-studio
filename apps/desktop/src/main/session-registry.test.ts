@@ -18,6 +18,7 @@ import {
   SessionError,
   realDriverFactory,
   quoteDb,
+  MAX_LIVE_SESSIONS,
   type DriverLike,
   type TunnelManager,
 } from './session-registry.js';
@@ -330,6 +331,32 @@ describe('查询的库上下文（2026-09-26 真机修复）', () => {
     expect(useCount('other_db')).toBe(0); // 用户已切过去，不需要再发
     await registry.runQuery('c1', 'SELECT 2', [], { database: 'app_db' });
     expect(useCount('app_db')).toBe(1); // 库真的变了，补发
+  });
+
+  /**
+   * 🔴 回归：前置注释的 USE 曾经匹配不到（正则锚定 `^\s*USE`），
+   * 导致 currentDb 停在旧库 → 下一条带 database 的查询误判「库没变」跳过补 USE，
+   * 语句在**错误库里**执行且不报错。
+   */
+  it('前置注释的 USE 同样以它为准（不送错库）', async () => {
+    await registry.runQuery('c1', '/* 切换库 */ USE other_db', []);
+    await registry.runQuery('c1', 'SELECT 1', [], { database: 'other_db' });
+    expect(useCount('other_db')).toBe(0); // 已切过去，不重复发
+    await registry.runQuery('c1', 'SELECT 2', [], { database: 'app_db' });
+    expect(useCount('app_db')).toBe(1); // 必须补发，否则语句跑在 other_db
+  });
+
+  it('行注释前缀的 USE 同样识别', async () => {
+    await registry.runQuery('c1', '-- 切库\nUSE other_db', []);
+    await registry.runQuery('c1', 'SELECT 1', [], { database: 'app_db' });
+    expect(useCount('app_db')).toBe(1);
+  });
+
+  it('可执行注释里的 USE 不被当作切库（交给守卫层）', async () => {
+    await registry.runQuery('c1', '/*! USE other_db */', []);
+    await registry.runQuery('c1', 'SELECT 1', [], { database: 'app_db' });
+    // 注释里的 USE 没有真的切库，所以下一条仍需补发
+    expect(useCount('app_db')).toBe(1);
   });
 });
 
@@ -743,6 +770,10 @@ describe('Schema', () => {
 });
 
 describe('quoteDb（USE 不支持参数绑定，必须转义）', () => {
+  it.each(['', 'db\0name', 'a'.repeat(65)])('与统一标识符校验一致，拒绝非法库名 %j', (db) => {
+    expect(() => quoteDb(db)).toThrow();
+  });
+
   it('反引号被转义', () => {
     expect(quoteDb('a`b')).toBe('`a``b`');
   });
@@ -1475,5 +1506,38 @@ describe('0.7.1 心跳保活（替身驱动 + 假定时器）', () => {
     expect(timerOf()).not.toBeNull();
     await reg.disconnect('c3');
     expect(timerOf()).toBeNull();
+  });
+});
+
+// ---------- 0.11.0 QA-04：连接数上限 ----------
+
+describe('连接数上限（MAX_LIVE_SESSIONS）', () => {
+  it('上限值 = 20（口径：防批量建连打满 MySQL max_connections，不限制标签数）', () => {
+    expect(MAX_LIVE_SESSIONS).toBe(20);
+  });
+
+  it('🔴 超限时拒绝新建并抛出 TOO_MANY_CONNECTIONS', async () => {
+    // 用本文件既有的 FakeDriver（实现完整 DriverLike）—— 手写半截替身过不了 typecheck
+    const reg = new SessionRegistry(new SchemaCache('.tmp/probe-011'), () => new FakeDriver());
+    const mk = (id: string) => ({ ...defaultConnectionConfig(), id, name: id, host: 'h', user: 'u' });
+
+    for (let i = 0; i < MAX_LIVE_SESSIONS; i++) {
+      await reg.connect(mk(`c${i}`), '');
+    }
+    await expect(reg.connect(mk('overflow'), '')).rejects.toMatchObject({
+      code: 'TOO_MANY_CONNECTIONS',
+    });
+    await expect(reg.connect(mk('overflow'), '')).rejects.toThrow(/连接数上限/);
+  });
+
+  it('已存在的连接重复 connect 是复用，不占新名额', async () => {
+    const reg = new SessionRegistry(new SchemaCache('.tmp/probe-011'), () => new FakeDriver());
+    const mk = (id: string) => ({ ...defaultConnectionConfig(), id, name: id, host: 'h', user: 'u' });
+
+    for (let i = 0; i < MAX_LIVE_SESSIONS; i++) {
+      await reg.connect(mk(`c${i}`), '');
+    }
+    // 重复连已存在的那条：不应被拒
+    await expect(reg.connect(mk('c0'), '')).resolves.toBeTruthy();
   });
 });

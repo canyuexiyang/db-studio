@@ -38,7 +38,7 @@ import {
 import { DataGrid, type GridColumn } from '../grid/DataGrid';
 import type { GridSnapshotSource } from '../grid/exportSnapshot';
 import { useGridDataSource } from '../grid/useGridData';
-import { IconX, IconSave, IconExport, IconBraces, IconStarFilled, IconFolder, IconRun, IconStop, IconInfo, IconAlert, IconPin, IconChevronLeft, IconChevronRight } from '../ui/icons';
+import { IconX, IconSave, IconExport, IconBraces, IconStarFilled, IconFolder, IconRun, IconStop, IconInfo, IconAlert, IconPin, IconChevronLeft, IconChevronRight, IconClock } from '../ui/icons';
 // T33：值查看器**只调用不改**（detail/ 归别的并行任务）
 import { CellValueModal } from '../detail/CellValueModal';
 // T33：结果网格取值的纯逻辑（值与原字节一致 + 回调装配）
@@ -120,6 +120,15 @@ function lazyCodemirror(): Promise<CoreModule> {
   return corePromise;
 }
 
+/** 0.11.0 UX-03：「最近 SQL」下拉的一项（HistoryEntry 的最小投影） */
+export interface RecentSqlItem {
+  id: number;
+  sql: string;
+  executedAt: number;
+  success: boolean;
+  rowCount: number;
+}
+
 export interface SqlEditorPanelProps {
   connId: string | null;
   database: string | null;
@@ -166,6 +175,16 @@ export interface SqlEditorPanelProps {
    */
   registerInjector?: (key: string, fn: ((sql: string) => void) | null) => void;
   injectorKey?: string;
+  /**
+   * 0.11.0 UX-03：「最近 SQL」下拉的数据源。
+   *
+   * 🔴 刻意是**按需拉取**的回调而不是把列表当 prop 传进来：历史随每次执行变化，
+   * 常驻 prop 会让 App 每次执行都重渲染所有查询标签（`ws.tabs.map` 里每个都是
+   * 独立实例）。用户点开下拉那一刻才拉，拉完只影响本面板。
+   *
+   * 缺省 = 不渲染该按钮（纯浏览器 demo / 测试里的手写面板都没有历史可拉）。
+   */
+  onLoadRecentSql?: () => Promise<RecentSqlItem[]>;
   /**
    * T12 / I04：宿主投递的「保存为片段」请求信号（递增计数，0 = 无请求）。
    *
@@ -384,6 +403,39 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
 
   const hostRef = useRef<HTMLDivElement | null>(null);
   const handleRef = useRef<SqlEditorHandle | null>(null);
+
+  /**
+   * 0.11.0 UX-03：「最近 SQL」下拉。
+   *
+   * 拉取只发生在**点开下拉那一刻**（见 onLoadRecentSql 的 prop 注释）——
+   * 列表不常驻 state，避免每次执行都让本面板重渲染。
+   */
+  const [recentOpen, setRecentOpen] = useState(false);
+  const [recentList, setRecentList] = useState<RecentSqlItem[] | null>(null);
+  const [recentLoading, setRecentLoading] = useState(false);
+
+  const toggleRecent = useCallback(async () => {
+    if (recentOpen) {
+      setRecentOpen(false);
+      return;
+    }
+    setRecentOpen(true);
+    setRecentLoading(true);
+    try {
+      const list = (await propsRef.current.onLoadRecentSql?.()) ?? [];
+      setRecentList(list);
+    } catch {
+      setRecentList([]);
+    } finally {
+      setRecentLoading(false);
+    }
+  }, [recentOpen]);
+
+  const pickRecent = useCallback((item: RecentSqlItem) => {
+    // 局部插入而非整篇替换 —— 见 SqlEditorHandle.insertAtCursor 的注释
+    handleRef.current?.insertAtCursor(item.sql);
+    setRecentOpen(false);
+  }, []);
   const queryIdRef = useRef<string | null>(null);
   /** 查询工具栏横向滚动容器（0.9.0：单行 + 左右滑动） */
   const toolbarRef = useRef<HTMLDivElement | null>(null);
@@ -1542,6 +1594,44 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
           >
             <span className="sql-btn-label">另存为</span>
           </button>
+          {props.onLoadRecentSql ? (
+            <span className="sql-recent-wrap">
+              <button
+                onClick={() => void toggleRecent()}
+                title="从历史里挑一条插到光标处（不替换已有内容）"
+                aria-label="最近 SQL"
+                aria-expanded={recentOpen}
+                data-testid="sql-recent"
+              >
+                <IconClock size={11} />
+                <span className="sql-btn-label">最近 SQL</span>
+              </button>
+              {recentOpen ? (
+                <div className="sql-recent-pop" data-testid="sql-recent-pop">
+                  {recentLoading ? (
+                    <div className="sql-recent-empty">正在读取历史…</div>
+                  ) : !recentList || recentList.length === 0 ? (
+                    <div className="sql-recent-empty">还没有执行记录</div>
+                  ) : (
+                    recentList.map((it) => (
+                      <button
+                        key={it.id}
+                        className="sql-recent-item"
+                        onClick={() => pickRecent(it)}
+                        title={it.sql}
+                        data-testid="sql-recent-item"
+                      >
+                        <span className={it.success ? 'sql-recent-ok' : 'sql-recent-fail'}>
+                          {it.success ? '✓' : '✕'}
+                        </span>
+                        <span className="sql-recent-sql">{it.sql.replace(/\s+/g, ' ').trim()}</span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              ) : null}
+            </span>
+          ) : null}
           <span
             className="sql-file-badge"
             data-testid="sql-file-badge"

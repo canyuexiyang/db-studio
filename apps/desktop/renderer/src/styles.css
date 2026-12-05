@@ -1,3 +1,42 @@
+
+/* ======================================================================
+ * 0.11.0 RF-02：分区锚点索引
+ *
+ * 本文件是单文件 CSS（不用 CSS Modules 是既定决策，见 AGENTS.md §六）。
+ * 8033 行 + 102 个「---------- 主题 ----------」分区注释（行首的块注释）。
+ *
+ * 🔴 为什么要索引：FX-02 暴露的真实缺陷是「同名选择器散落在两个顶层块」
+ *   （`.ob-conn` 在基础块写 ellipsis、在覆盖块写 color）—— 改一处被另一处
+ *   静默覆盖，**没有任何编译期信号**。加这份索引是为了让「这个域的样式在哪」
+ *   一眼可查；重复定义本身由 `designTokens.test.ts` 的棘轮门禁守住。
+ *
+ * 用法：先在索引里定位行号区间，再跳过去；新增分区时顺手补一行。
+ *
+ * 🔴 本注释块内**不许**出现字面「斜杠+星号」—— 那会提前闭合注释，
+ *    剩下的文本被 lightningcss 当成空选择器，构建直接失败（首轮实测踩到）。
+ * ======================================================================
+ *     1–400    三栏骨架 …
+ *   401–800    A19 行号列（gutter）：sticky 左钉，宽表横滚不脱锚 …
+ *   801–1200   V7 目标库选择（连接级「运行 SQL 脚本」前置，首屏就位 红线 9） …
+ *  1201–1600   命令面板 …
+ *  1601–2000   右侧详情面板（§6.7） …
+ *  2001–2400   T34：图片查看器（ImageViewer） …
+ *  2401–2800   组头 / 组间连接 …
+ *  2801–3200   表设计器（§6.5）
+ *  3201–3600   危险操作确认（§8.5） …
+ *  3601–4000   工具栏（A5） …
+ *  4001–4400   单元格右键菜单（A3，网格 B 代理追加） …
+ *  4401–4800   B4：EXPLAIN 树形视图 …
+ *  4801–5200   V8 冻结列（sticky 左钉 + 实色底） …
+ *  5201–5600   T09 / R15 提交冲突弹窗 …
+ *  5601–6000   V15 JOIN 结果列头的来源表名 tooltip …
+ *  6001–6400   T46 身份条 + 工具栏密度 …
+ *  6401–6800   P0-2：树搜索的结果计数 + 清空按钮 …
+ *  6801–7200   标签条 …
+ *  7201–7600   详情栏 …
+ *  7601–8000   命令面板 …
+ *  8001–8400   对象浏览清单：与树同一套选中语言 …
+ */
 /**
  * DB Studio 渲染层样式
  *
@@ -515,6 +554,19 @@ body.resizing { cursor: col-resize; user-select: none; -webkit-user-select: none
   border-top: var(--hairline) solid var(--border-subtle);
   color: var(--text-dim);
   font-size: var(--fs-sm);
+  /* 0.11.0 FX-01：窄窗口（900px，主区仅 ~396px）下 9 个条目会折成两行，
+     而容器高度是固定的 --status-h —— 实测 clientHeight 27 / scrollHeight 53，
+     第二行文字直接溢出到窗口外（overflow:visible），用户看不到也点不到。
+     与 .toolbar 同一处置：条目永不收缩、永不折行，放不下就横向滚动。 */
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.statusbar::-webkit-scrollbar { display: none; }
+/* 条目本身不折行也不压缩 —— 压缩会把「定位键：无」挤成两行 */
+.statusbar > span {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .banner {
@@ -3300,6 +3352,135 @@ pre.import-sql { margin: 0; padding: 8px 10px; max-height: 240px; overflow: auto
   width: 560px;
 }
 
+/* ---------- 0.11.0 FX-03：通用确认框（替代 window.confirm） ----------
+   比 .danger-modal 窄：它只问一句话，不需要展示 SQL 原文那种宽度。
+   结构完全复用 .modal-mask + .modal，不另起一套对话框语言。 */
+.confirm-modal {
+  width: 420px;
+}
+.confirm-modal header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.confirm-modal header.danger {
+  color: var(--error-bar);
+}
+.confirm-line {
+  margin: 0 0 6px;
+  color: var(--text-2);
+  font-size: var(--fs-base);
+  line-height: 1.6;
+  /* 保留调用方传进来的换行意图，但不自动折成窄列 */
+  white-space: pre-wrap;
+}
+.confirm-line:last-child { margin-bottom: 0; }
+
+/* ---------- 0.11.0 UX-01：快捷键一览（⇧⌘/） ---------- */
+.shortcut-modal {
+  width: min(680px, calc(100vw - 48px));
+  max-height: min(640px, calc(100vh - 96px));
+}
+.shortcut-modal > header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.shortcut-count {
+  color: var(--text-caption);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+/* 面板右上角的关闭按钮（20×20 命中区，图标居中） */
+.shortcut-modal .icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--text-dim);
+  cursor: default;
+}
+.shortcut-modal .icon-btn:hover { background: var(--row-hover); color: var(--text); }
+.shortcut-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-bottom: var(--hairline) solid var(--border-subtle);
+  color: var(--text-caption);
+}
+.shortcut-search input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-base);
+  outline: none;
+}
+.shortcut-body { padding: 8px 14px 14px; }
+.shortcut-empty {
+  margin: 24px 0;
+  color: var(--text-dim);
+  text-align: center;
+}
+.shortcut-group { margin-bottom: 14px; }
+.shortcut-group h4 {
+  margin: 0 0 4px;
+  color: var(--text-caption);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+}
+.shortcut-row {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 4px 0;
+  border-bottom: var(--hairline) solid var(--border-subtle);
+}
+.shortcut-row:last-child { border-bottom: 0; }
+.shortcut-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text);
+  font-size: var(--fs-base);
+}
+.shortcut-when {
+  display: block;
+  color: var(--text-caption);
+  font-size: var(--fs-2xs);
+  font-style: normal;
+  line-height: 1.5;
+}
+/* 键位不压缩、永不换行 —— 与工具栏按钮同一纪律（折行会让 kbd 长高） */
+.shortcut-keys {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.shortcut-keys kbd {
+  padding: 1px 6px;
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--r-xs);
+  background: var(--bg-alt);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+}
+.shortcut-alias {
+  color: var(--text-caption);
+  font-size: var(--fs-2xs);
+}
+
 .danger-modal header.danger {
   color: var(--error-bar);
 }
@@ -3763,6 +3944,56 @@ pre.import-sql { margin: 0; padding: 8px 10px; max-height: 240px; overflow: auto
   z-index: 1;
 }
 .gd-col-resize:hover { background: color-mix(in srgb, var(--accent) 45%, transparent); }
+
+/* ---------- 0.11.0 CS-01/CS-04：表头列选择手柄 + 整列选中态 ----------
+   设计取舍（2026-12-05）：
+   - 手柄是** hover 才显形**的 3px 竖条，命中区 14px —— 常态不占视觉，
+     用户不需要知道它存在也不会被它挡到列名。
+   - 🔴 热区必须与 .gd-col-resize（右缘 4px）**错开**：right:4px 起算。
+     两个绝对定位热区重叠会互相吞命中，且 DOM 命中测试查不出来。
+   - 颜色只用 token + color-mix，不写死 hex（深浅主题自动跟随）。
+   - 蓝色只用于「选中条」（设计手册允许），底色是极淡的 accent 混色 ——
+     与行选中的中性灰（--row-sel-solid）刻意区分开，行列同时选中时仍可辨认。 */
+.gd-col-select {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 4px; /* 让开 .gd-col-resize 的 4px 拖拽热区 */
+  width: 14px;
+  z-index: 1;
+  cursor: pointer;
+  /* 命中区透明，可见条靠 ::after 画 —— 避免一条粗色带压住列名 */
+  background: transparent;
+}
+.gd-col-select::after {
+  content: '';
+  position: absolute;
+  top: 7px;
+  bottom: 7px;
+  right: 5px;
+  width: 3px;
+  border-radius: var(--r-pill);
+  background: var(--text-caption);
+  opacity: 0; /* 常态不可见 */
+  transition: opacity 120ms ease;
+}
+.grid-header-cell:hover .gd-col-select::after { opacity: 0.55; }
+.gd-col-select:hover::after { opacity: 1; background: var(--accent); }
+.gd-col-select.on::after { opacity: 1; background: var(--accent); }
+
+/* 列头选中：底部 accent 选中条 + 淡底 */
+.grid-header-cell.gd-col-selected {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+/* 整列底色：极淡，与行选中的中性灰区分 */
+.grid-cell.gd-col-selected {
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+}
+/* 冻结列是实色底（要盖住横滚内容），选中态叠在上面不能变成半透明 */
+.grid-cell.gd-col-selected.gd-frozen {
+  background-color: color-mix(in srgb, var(--accent) 10%, var(--bg-alt));
+}
 
 /* ---------- A1 匹配高亮 ---------- */
 
@@ -5671,13 +5902,16 @@ button.es-card:hover {
   min-width: 0;
 }
 
-/* 库名与类别压灰并靠右：主信息是表名，其余是定位信息 */
+/* 库名与类别压灰并靠右：主信息是表名，其余是定位信息。
+   🔴 0.11.0 FX-02：本块原本与「中性精修」覆盖块（见 .ob-conn / .ob-db / .ob-kind 的
+   第二处定义）**重复**，且两处都在顶层 —— 后块只覆盖 color/font-size/border/radius，
+   本块的 flex/tabular-nums/ellipsis/max-width 仍在生效。直接删本块会丢省略号与防压缩。
+   现已合并：唯一属性（margin-left / text-align / ellipsis）留在本块，
+   被覆盖的 color/font-size 交给后块，两处不再各写一半。 */
 .ob-db,
 .ob-conn,
 .ob-kind {
   flex: 0 0 auto;
-  color: var(--text-dim);
-  font-size: var(--fs-xs);
   font-variant-numeric: tabular-nums;
 }
 /* 跨连接概览时显示连接名，用于区分同名库（T02/R02）；靠左紧贴表名，
@@ -5686,12 +5920,9 @@ button.es-card:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   max-width: 90px;
-  padding: 0 4px;
-  border: 1px solid var(--border);
-  border-radius: 3px;
 }
 .ob-db { margin-left: auto; }
-.ob-kind { min-width: 48px; text-align: right; }
+.ob-kind { text-align: right; }
 
 .ob-empty {
   flex: 1 1 auto;
@@ -7864,6 +8095,9 @@ button.es-card:hover {
   color: var(--text-caption);
 }
 
+/* 0.11.0 FX-02：颜色/字号/边框/圆角/最小宽度的**唯一**来源。
+   结构性属性（flex / tabular-nums / ellipsis / max-width / margin-left / text-align）
+   留在上面的基础块 —— 两处各写一半会让「改一处被另一处静默覆盖」。 */
 .ob-conn {
   padding: 0 4px;
   border: var(--hairline) solid var(--border);
@@ -8031,3 +8265,57 @@ button.es-card:hover {
 .drop-card { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 18px 24px; border: 1px solid var(--border-strong); border-radius: var(--r-lg); background: var(--bg-elevated); box-shadow: var(--shadow-pop); color: var(--text); }
 .drop-card strong { font-size: var(--fs-lg); }
 .drop-card span { color: var(--text-dim); font-size: var(--fs-sm); }
+
+/* ---------- 0.11.0 UX-03：「最近 SQL」下拉 ---------- */
+.sql-recent-wrap {
+  position: relative;
+  display: inline-flex;
+  flex: 0 0 auto;
+}
+.sql-recent-pop {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 40;
+  width: min(460px, 60vw);
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 4px;
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-pop);
+}
+.sql-recent-empty {
+  padding: 12px;
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+  text-align: center;
+}
+.sql-recent-item {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-sm);
+  text-align: left;
+  cursor: default;
+}
+.sql-recent-item:hover { background: var(--row-hover); }
+.sql-recent-ok { flex: 0 0 auto; color: var(--ok-text); }
+.sql-recent-fail { flex: 0 0 auto; color: var(--error); }
+/* SQL 原文单行省略：下拉是「挑一条」，不是「读全文」（全文在 title 里） */
+.sql-recent-sql {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+}

@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const ROOT = join(homedir(), 'software/ai-project/work-buddy/database-app');
+const ROOT = join(HERE, '../../..');
 const require = createRequire(join(ROOT, 'package.json'));
 const { chromium } = require('playwright-core');
 

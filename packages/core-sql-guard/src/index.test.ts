@@ -66,6 +66,9 @@ describe('SQL 只读守卫 — 允许的场景', () => {
     ['DESC t', M, 'DESC 简写'],
     ['EXPLAIN SELECT * FROM t', M, 'EXPLAIN'],
     ['USE db1', M, 'USE'],
+    ["SET NAMES 'utf8mb4' COLLATE utf8mb4_bin;", M, '带引号的字符集和排序规则'],
+    ['SET CHARACTER SET utf8mb4', M, '字符集'],
+    ['SELECT 1 UNION SELECT 2', M, '只读联合查询'],
     ['SET NAMES utf8mb4', M, 'SET NAMES（解析器不支持，走前置放行）'],
     ['SET SESSION time_zone = "+00:00"', M, 'SET 会话时区（白名单内）'],
     ['SET SESSION sql_mode = "STRICT_ALL_TABLES"', M, 'SET 会话 sql_mode'],
@@ -91,6 +94,11 @@ describe('SQL 只读守卫 — 允许的场景', () => {
 
 describe('SQL 只读守卫 — 拒绝的场景（安全红线）', () => {
   const rejected: Array<[string, 'mysql' | 'postgresql', string]> = [
+    ['SET NAMES utf8mb4; DELETE FROM t', M, '字符集后追加写语句'],
+    ['SET NAMES utf8mb4, GLOBAL max_connections=2', M, '字符集后追加赋值'],
+    ['SET CHARACTER SET utf8mb4; DROP TABLE t', M, '字符集后追加 DDL'],
+    ["SELECT 1 UNION SELECT 2 INTO OUTFILE '/tmp/x'", M, '联合查询末尾写文件'],
+    ["SELECT '#' FROM t FOR UPDATE", M, '字符串内的井号不能遮蔽锁'],
     // 基础写操作
     ['UPDATE t SET a = 1', M, 'UPDATE'],
     ['DELETE FROM t WHERE id = 1', M, 'DELETE'],

@@ -29,3 +29,6 @@ spike/*/dist/
 .vscode/
 *.swp
 Thumbs.db
+
+# 本地审查与验证的临时产物
+.tmp/

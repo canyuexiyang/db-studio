@@ -336,6 +336,16 @@ export function serializeCopy(o: CopyOptions): string {
  */
 export const COPY_CELL_LIMIT = 20_000;
 
+/**
+ * 整列复制的格数上限。
+ *
+ * 🔴 刻意远大于 `COPY_CELL_LIMIT`：列选择是「整列」语义，用户预期拿到**整列**，
+ * 而 SQL 结果集可达 20 万行 —— 2 万格只给 10%，等于静默丢 90% 的数据。
+ * 截断仍然如实标记（`truncated`），调用方**必须**把它变成用户可见的回执：
+ * 复制是同步写剪贴板，用户看不到截断标记。
+ */
+export const COPY_COLUMN_CELL_LIMIT = 2_000_000;
+
 /** core-grid-view SelectionModel.ranges 的形状（刻意不用 import，保持本包无交叉依赖） */
 export interface SelectionRangeLike {
   r0: number;
@@ -354,6 +364,15 @@ export interface SelectionRowsInput {
    * 用户点了行号就是明确要「复制这几整行」，不该被残留的单元格选区劫持。
    */
   selectedRows?: readonly number[];
+  /**
+   * 表头手柄 / ⌘⌥↑ 选中的整列（原始下标，升序）。非空时**优先级最高** ——
+   * 语义是「这些列 × 全部行」，产出仍是规整矩形（连续列自然合并、非连续列
+   * 按列序拼接），TSV 回贴 Excel 依然成立。
+   *
+   * 🔴 刻意不放进 `ranges`：本函数只取最后一块（Excel「复制最后一块」直觉，
+   * 有意设计），非连续多列塞进 ranges 会被静默丢掉。
+   */
+  selectedColumns?: readonly number[];
   /** 网格边界：钳制快照里的越界值（快照可能早于 resize） */
   rowCount: number;
   colCount: number;
@@ -373,18 +392,37 @@ export interface SelectionRowsResult {
   cells: number;
   /** 超上限被截断 */
   truncated: boolean;
+  /**
+   * 本次复制是否走了「整列」语义（调用方据此决定上限与截断回执口径）。
+   * 整列复制的默认上限是 `COPY_COLUMN_CELL_LIMIT`（远大于矩形选区的 2 万格）。
+   */
+  columnMode: boolean;
+  /** 整列语义下应有但被截断未复制的行数（columnMode=false 时恒为 0） */
+  omittedRows: number;
 }
 
 /**
  * 把选中区解码为行列数据，供 serializeCopy 消费。
  *
- * 语义：多重选区（Cmd+点击叠加出多个 range）取**最近一次框选** ——
- * TSV/JSON/Markdown 都是矩形语义，跨块拼接会产出无法回贴的表格；
- * 这与 Excel「复制最后一块」的直觉一致。无选区时退化为复制聚焦行的
- * 全部参与列。
+ * 语义优先级：**列选区 > 行号列勾选 > 矩形选区（取最近一块）> 聚焦行**。
+ *
+ * - 列选区（`selectedColumns`）：这些列 × 全部行，产出规整矩形。
+ * - 矩形选区多重时取**最近一次框选** —— TSV/JSON/Markdown 都是矩形语义，
+ *   跨块拼接会产出无法回贴的表格；这与 Excel「复制最后一块」的直觉一致。
+ * - 无选区时退化为复制聚焦行的全部参与列。
+ *
+ * `limit` 默认按矩形选区的 2 万格；调用方传了 `selectedColumns` 时应显式传
+ * `COPY_COLUMN_CELL_LIMIT`（见该常量注释）。
  */
 export function rowsFromSelection(input: SelectionRowsInput, limit = COPY_CELL_LIMIT): SelectionRowsResult {
-  const empty: SelectionRowsResult = { rows: [], columnIndexes: [], cells: 0, truncated: false };
+  const empty: SelectionRowsResult = {
+    rows: [],
+    columnIndexes: [],
+    cells: 0,
+    truncated: false,
+    columnMode: false,
+    omittedRows: 0,
+  };
   if (input.columnIndexes.length === 0) return empty;
 
   const cap = limit > 0 ? limit : Infinity;
@@ -395,8 +433,19 @@ export function rowsFromSelection(input: SelectionRowsInput, limit = COPY_CELL_L
   let row1: number;
   let cols: number[];
   let rowSet: number[] | null = null;
+  let columnMode = false;
 
-  if (input.selectedRows && input.selectedRows.length > 0) {
+  const pickedCols = (input.selectedColumns ?? []).filter(
+    (c) => Number.isInteger(c) && c >= 0 && c < input.colCount && allCols.includes(c),
+  );
+  if (pickedCols.length > 0) {
+    // 列选区优先（见字段注释）：选中列 × 全部行。隐藏列已被 allCols 交集挡掉。
+    columnMode = true;
+    cols = [...new Set(pickedCols)].sort((a, b) => a - b);
+    if (input.rowCount <= 0) return { ...empty, columnMode };
+    row0 = 0;
+    row1 = input.rowCount - 1;
+  } else if (input.selectedRows && input.selectedRows.length > 0) {
     // 行勾选优先（见字段注释）：整行 × 全部参与列
     const seen = new Set<number>();
     const picked: number[] = [];
@@ -455,7 +504,9 @@ export function rowsFromSelection(input: SelectionRowsInput, limit = COPY_CELL_L
       if (!emit(r)) break;
     }
   }
-  return { rows, columnIndexes: cols, cells, truncated };
+  const totalRows = rowSet ? rowSet.length : row1 - row0 + 1;
+  const omittedRows = truncated ? Math.max(0, totalRows - rows.length) : 0;
+  return { rows, columnIndexes: cols, cells, truncated, columnMode, omittedRows };
 }
 
 // ---------- 文本 → 表格（粘贴侧） ----------

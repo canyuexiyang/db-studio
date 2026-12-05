@@ -19,6 +19,7 @@
  *     （mysql2 行为），判定取消成功要看「提前返回」，不能看「抛异常」。
  */
 
+import { quoteIdentifier } from '@dbstudio/core-sql-ident';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import {
@@ -307,6 +308,15 @@ interface Session {
    */
   gen: number;
 }
+
+/**
+ * 0.11.0 QA-04：同时存活的数据库连接上限。
+ *
+ * 20 条的依据：MySQL 默认 `max_connections = 151`，本应用每个**连接配置**只开一条
+ * 会话（标签共用连接，不按标签开），20 足以覆盖「十几个库同时开着」的实际用法，
+ * 又能挡住「脚本批量建连」把服务端打满。超限行为是**拒绝 + 明确告知**，不静默排队。
+ */
+export const MAX_LIVE_SESSIONS = 20;
 
 export class SessionRegistry {
   private readonly sessions = new Map<string, Session>();
@@ -690,6 +700,25 @@ export class SessionRegistry {
   async connect(cfg: ConnectionConfig, password: string | null): Promise<{ serverVersion: string; elapsedMs: number }> {
     let s = this.sessions.get(cfg.id);
     if (!s) {
+      /**
+       * 0.11.0 QA-04：连接数上限。
+       *
+       * 口径（2026-12-05 定）：上限 20 条**已建连**的会话；超限时**拒绝新建**并
+       * 抛出带 code 的错误，由渲染层 toast 告知「请先断开不用的连接」。
+       *
+       * 🔴 为什么只数「已存在且活着」的：
+       *  - 同一个 cfg.id 重复 connect 是**复用**（下面的 `if (!s)` 分支），不算新增；
+       *  - 已 closed/failed 的会话不占名额 —— 否则用户断开后仍连不上，体验像 bug；
+       *  - 上限的目的是防「每个标签开一条连接把 MySQL max_connections 打满」，
+       *    不是限制用户打开多少个标签。
+       */
+      const liveCount = [...this.sessions.values()].filter((x) => x.runtime.isLive()).length;
+      if (liveCount >= MAX_LIVE_SESSIONS) {
+        throw Object.assign(
+          new Error(`已达连接数上限（${MAX_LIVE_SESSIONS} 条）。请先断开不用的连接再试。`),
+          { code: 'TOO_MANY_CONNECTIONS' },
+        );
+      }
       s = {
         cfg,
         // 时钟带观测：runtime 内部定时器（自动重连/空闲超时）引发的迁移要补推送
@@ -1185,8 +1214,13 @@ export class SessionRegistry {
       }
       const res = await s.driver.query(sql, params);
       // 用户自己写了 USE xxx：以它为准 —— 否则 currentDb 缓存是陈旧的，
-      // 后续带 database 的查询会误判"库没变"而送错库
-      const useMatch = /^\s*USE\s+`?([^`;\s]+)`?/i.exec(sql);
+      // 后续带 database 的查询会误判"库没变"而送错库。
+      //
+      // 🔴 锚定必须容忍前置注释/空白行：脚本里 `/* 切换库 */ USE other_db` 很常见，
+      //    旧正则 `^\s*USE` 匹配不到 → currentDb 仍停在上一条声明的库 → 下一条带
+      //    database 的查询会误判「库没变」而**跳过补 USE**，语句在错误库里执行。
+      //    只跳过普通块注释与行注释，不解析可执行注释（`/*!`）—— 那种语句由守卫层判。
+      const useMatch = /^(?:\s|\/\*[\s\S]*?\*\/|--[^\n]*\n)*USE\s+`?([^`;\s]+)`?/i.exec(sql);
       if (useMatch) s.currentDb = useMatch[1];
       const elapsedMs = Date.now() - startedAt;
       // V15：这里刻意传列描述符而不是列名数组 —— 描述符能带上 sourceTable，
@@ -1452,9 +1486,7 @@ export class SessionRegistry {
 }
 
 /** 库名转义。USE 不支持参数绑定，只能内联 —— 所以必须转义 */
-export function quoteDb(name: string): string {
-  return '`' + String(name).replace(/`/g, '``') + '`';
-}
+export const quoteDb = quoteIdentifier;
 
 // ---------- 错误归类（断线检测 / NOT_FOUND 判定） ----------
 
