@@ -11,7 +11,7 @@
  *    所以非激活 pane 只剩一份 payload 引用 + 脏单元格 Map（R8 内存有界）。
  */
 
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DataGrid, type GridColumn, type GridForeignKey } from '../grid/DataGrid';
 import type { GridSnapshotSource } from '../grid/exportSnapshot';
 import type { Backend } from '../backend';
@@ -255,6 +255,50 @@ export function TablePane({
   const [view, setView] = useState<'data' | 'structure'>('data');
   /** 结构页首次打开才挂载：不打开就不查 information_schema；挂载后保持，避免来回切重复请求 */
   const [structureMounted, setStructureMounted] = useState(false);
+  const countRequest = useRef<string | null>(null);
+  const [counting, setCounting] = useState(false);
+  const [exactCount, setExactCount] = useState<string | null>(null);
+
+  useEffect(() => {
+    setExactCount(null);
+    setCounting(false);
+    return () => {
+      const queryId = countRequest.current;
+      countRequest.current = null;
+      if (queryId) void backend.queryCancel(queryId).catch(() => undefined);
+    };
+  }, [backend, tab.filter, source]);
+
+  const countRows = async () => {
+    const activeId = countRequest.current;
+    if (activeId) {
+      try {
+        if (!await backend.queryCancel(activeId) && countRequest.current === activeId) {
+          handlers.onNotice?.(tab.id, '计数即将结束');
+        }
+      } catch (error) {
+        handlers.onNotice?.(tab.id, `取消计数失败：${String(error)}`);
+      }
+      return;
+    }
+    const queryId = crypto.randomUUID();
+    countRequest.current = queryId;
+    setCounting(true);
+    setExactCount(null);
+    try {
+      const result = await backend.queryCountTable({
+        connId: tab.connId, database: tab.database, table: tab.tableName, filter: tab.filter, queryId,
+      });
+      if (countRequest.current === queryId) setExactCount(result);
+    } catch (error) {
+      if (countRequest.current === queryId) handlers.onNotice?.(tab.id, `计数失败：${String(error)}`);
+    } finally {
+      if (countRequest.current === queryId) {
+        countRequest.current = null;
+        setCounting(false);
+      }
+    }
+  };
 
   // ---- 可编辑性：B5 红线，只有 isEditable() 说了算，本组件不自己判主键 ----
   const strategy: LocateStrategy = useMemo(() => locateStrategy(table), [table]);
@@ -533,7 +577,8 @@ export function TablePane({
       data-tab-id={tab.id}
     >
       {/* 0.10.0 P1-04：Data / Structure 视图切换（只读结构页，编辑仍走设计器） */}
-      <div className="table-view-tabs" role="tablist" aria-label="表视图">
+      <div className="table-view-tabs">
+        <div role="tablist" aria-label="表视图" className="table-view-switch">
         <button
           type="button"
           role="tab"
@@ -557,6 +602,16 @@ export function TablePane({
         >
           结构
         </button>
+        </div>
+        {view === 'data' && source ? (
+          <div className="table-count-actions">
+            {exactCount !== null ? <output>{BigInt(exactCount).toLocaleString('zh-CN')} 行（精确）</output> : null}
+            <button data-testid="table-count" onClick={() => void countRows()} disabled={disconnected || tab.loading}
+              title="按当前筛选向服务器发起精确计数，可取消">
+              {counting ? '取消计数' : '计算行数'}
+            </button>
+          </div>
+        ) : null}
       </div>
 
       <div className={view === 'data' ? 'ws-view' : 'ws-view-hidden'}>

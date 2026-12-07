@@ -14,7 +14,7 @@ import type { ColumnMeta } from '@dbstudio/core-schema-cache';
 
 /** runtime.cjs 的类型化形状（与实现一一对应） */
 interface ImportRuntime {
-  parseDelimited(text: string, delimiter: string): string[][];
+  parseDelimited(text: string, delimiter: string, maxRows?: number): string[][];
   stripBom(s: string): string;
   utf8BomLength(bytes: Uint8Array): number;
   sniffEncoding(bytes: Uint8Array): ImportEncoding;

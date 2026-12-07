@@ -135,6 +135,7 @@ export default defineConfig({
     ],
   },
   build: {
+    manifest: true,
     outDir: 'dist',
     target: 'es2023',
     // 超过此值构建失败，把 S2 的硬约束变成 CI 可见的红线

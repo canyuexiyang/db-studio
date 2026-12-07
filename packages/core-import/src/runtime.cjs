@@ -71,7 +71,8 @@ function decodeBytes(bytes, encoding) {
   }
 }
 
-function parseDelimited(text, delimiter) {
+function parseDelimited(text, delimiter, maxRows = Infinity) {
+  if (maxRows <= 0) return [];
   const rows = [];
   let row = [];
   let field = '';
@@ -110,6 +111,7 @@ function parseDelimited(text, delimiter) {
     if (c === '\n') {
       row.push(field);
       rows.push(row);
+      if (rows.length >= maxRows) return rows;
       row = [];
       field = '';
       i++;
@@ -118,6 +120,7 @@ function parseDelimited(text, delimiter) {
     if (c === '\r') {
       row.push(field);
       rows.push(row);
+      if (rows.length >= maxRows) return rows;
       row = [];
       field = '';
       i++;

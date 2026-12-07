@@ -78,10 +78,12 @@ function toRows(actions: readonly ActionEntry[]): Row[] {
 
 export interface ShortcutPanelProps {
   onClose: () => void;
+  focusScope?: ActionScope | null;
 }
 
-export function ShortcutPanel({ onClose }: ShortcutPanelProps) {
+export function ShortcutPanel({ onClose, focusScope }: ShortcutPanelProps) {
   const [query, setQuery] = useState('');
+  const [currentOnly, setCurrentOnly] = useState(Boolean(focusScope));
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -112,9 +114,9 @@ export function ShortcutPanel({ onClose }: ShortcutPanelProps) {
     return SCOPE_ORDER.map((scope) => ({
       scope,
       title: SCOPE_LABELS[scope],
-      rows: hit.filter((r) => r.scope === scope),
+      rows: hit.filter((r) => r.scope === scope && (!currentOnly || scope === focusScope || scope === 'global')),
     })).filter((g) => g.rows.length > 0);
-  }, [all, query]);
+  }, [all, query, currentOnly, focusScope]);
 
   const total = grouped.reduce((n, g) => n + g.rows.length, 0);
 
@@ -142,6 +144,11 @@ export function ShortcutPanel({ onClose }: ShortcutPanelProps) {
           />
         </div>
         <div className="body shortcut-body">
+          {focusScope ? (
+            <button type="button" aria-pressed={currentOnly} onClick={() => setCurrentOnly((value) => !value)}>
+              {currentOnly ? '显示全部区域' : '只显示当前区域'}
+            </button>
+          ) : null}
           {grouped.length === 0 ? (
             <p className="shortcut-empty">没有匹配的快捷键</p>
           ) : (

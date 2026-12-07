@@ -494,7 +494,6 @@ body.resizing { cursor: col-resize; user-select: none; -webkit-user-select: none
   cursor: pointer;
   border-right: 1px solid var(--border-strong);
 }
-.grid-row.alt .gd-rowno { background: var(--bg-alt); }
 .grid-row:hover .gd-rowno { background-image: linear-gradient(var(--row-hover), var(--row-hover)); }
 .gd-rowno-head {
   /* 压过表头单元格与它们的列宽热区（横滚时行号头要钉在左上角） */
@@ -1428,6 +1427,14 @@ body.resizing { cursor: col-resize; user-select: none; -webkit-user-select: none
   border-bottom: 0;
   flex: 1 1 auto;
   min-width: 0;
+}
+
+.sql-toolbar-scroll {
+  display: flex;
+  align-items: center;
+  gap: inherit;
+  flex: 1 1 auto;
+  min-width: 0;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
@@ -1435,7 +1442,7 @@ body.resizing { cursor: col-resize; user-select: none; -webkit-user-select: none
   scroll-behavior: smooth;
 }
 
-.sql-toolbar::-webkit-scrollbar { display: none; }
+.sql-toolbar-scroll::-webkit-scrollbar { display: none; }
 
 .sql-scroll-btn {
   flex: 0 0 auto;
@@ -6983,14 +6990,12 @@ button.es-card:hover {
   border-bottom: var(--hairline) solid var(--border-subtle);
 }
 
-.grid-row.alt,
-.grid-row.alt .gd-rowno {
+.grid-row.alt {
   background: transparent;
   background-image: none;
 }
 
-.grid-row:hover,
-.grid-row:hover .gd-rowno {
+.grid-row:hover {
   background: var(--row-hover);
   background-image: none;
 }
@@ -8267,16 +8272,14 @@ button.es-card:hover {
 .drop-card span { color: var(--text-dim); font-size: var(--fs-sm); }
 
 /* ---------- 0.11.0 UX-03：「最近 SQL」下拉 ---------- */
-.sql-recent-wrap {
-  position: relative;
-  display: inline-flex;
-  flex: 0 0 auto;
-}
 .sql-recent-pop {
-  position: absolute;
-  top: calc(100% + 4px);
-  left: 0;
-  z-index: 40;
+  /* 原生浮层脱离工具栏裁切，借触发按钮定位并在窗口右侧留出边距。 */
+  position: fixed;
+  position-anchor: auto;
+  inset: auto;
+  top: calc(anchor(bottom) + 4px);
+  left: clamp(8px, anchor(left), calc(100% - min(460px, 60vw) - 8px));
+  margin: 0;
   width: min(460px, 60vw);
   max-height: 320px;
   overflow-y: auto;
@@ -8292,7 +8295,7 @@ button.es-card:hover {
   font-size: var(--fs-sm);
   text-align: center;
 }
-.sql-recent-item {
+.sql-toolbar .sql-recent-item {
   display: flex;
   align-items: baseline;
   gap: 6px;
@@ -8307,7 +8310,7 @@ button.es-card:hover {
   text-align: left;
   cursor: default;
 }
-.sql-recent-item:hover { background: var(--row-hover); }
+.sql-toolbar .sql-recent-item:hover { background: var(--row-hover); }
 .sql-recent-ok { flex: 0 0 auto; color: var(--ok-text); }
 .sql-recent-fail { flex: 0 0 auto; color: var(--error); }
 /* SQL 原文单行省略：下拉是「挑一条」，不是「读全文」（全文在 title 里） */
@@ -8319,3 +8322,73 @@ button.es-card:hover {
   white-space: nowrap;
   font-family: var(--font-mono);
 }
+
+/* 查询历史 */
+.table-view-switch, .table-count-actions { display: flex; align-items: center; gap: var(--sp-2); }
+.table-count-actions { margin-left: auto; color: var(--text-dim); font-size: var(--fs-sm); }
+.table-count-actions output { white-space: nowrap; }
+.query-history { width: min(720px, calc(100vw - 40px)); }
+.query-history-filters { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-bottom: var(--sp-3); }
+.query-history-filters input { flex: 1 1 180px; }
+.query-history-filters :is(input, select) {
+  min-height: 28px;
+  padding: 0 var(--sp-2);
+  background: var(--bg-elevated);
+  color: var(--text);
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--r-sm);
+}
+.query-history-content { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: var(--sp-3); }
+.query-history-list, .query-history-content pre { max-height: 45vh; overflow: auto; }
+.query-history-list button {
+  display: grid;
+  gap: var(--sp-1);
+  width: 100%;
+  min-width: 0;
+  text-align: left;
+  padding: var(--sp-2);
+}
+.query-history-list button[aria-pressed='true'] { background: var(--sel-bg); }
+.query-history-list button span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.query-history-list small { color: var(--text-dim); }
+.query-history-content pre { margin: 0; padding: var(--sp-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* 查询工作区在分栏、编辑器和结果之间切换时保留 DOM 与宽度状态。 */
+.app[data-query-focus]:not([data-query-focus='split']) > .sidebar,
+.app[data-query-focus]:not([data-query-focus='split']) > .detail-panel,
+.app[data-query-focus]:not([data-query-focus='split']) > .panel-resizer,
+.sql-editor[data-focus-mode='sql'] .sql-results,
+.sql-editor[data-focus-mode='grid'] .sql-host { display: none; }
+.sql-editor[data-focus-mode='sql'] .sql-host { flex: 1 1 auto; }
+
+.sql-run-group {
+  display: flex;
+  flex: 0 0 auto;
+  gap: var(--sp-1);
+}
+.sql-focus-select, .grid-copy-format {
+  flex: 0 0 auto;
+  min-height: 26px;
+  color: var(--text);
+  background: var(--bg-elevated);
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--r-sm);
+  font-size: var(--fs-sm);
+}
+.sql-file-menu { width: max-content; left: clamp(8px, anchor(left), calc(100% - 160px)); }
+.sql-toolbar .sql-file-menu button { display: flex; width: 100%; justify-content: flex-start; }
+.sql-toolbar .sql-file-menu .sql-btn-label { display: inline; }
+
+.detail-panel.detail-floating {
+  position: absolute;
+  inset: var(--tabs-h) var(--sp-3) var(--sp-3) auto;
+  width: min(var(--detail-w), calc(100% - 32px));
+  z-index: 12;
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-pop);
+}
+.result-snapshots { width: min(640px, calc(100vw - 40px)); }
+.result-snapshot-changes { max-height: 45vh; overflow: auto; font: var(--fs-sm)/1.5 var(--font-mono); }
+.result-snapshot-changes > div { border-bottom: var(--hairline) solid var(--border-subtle); overflow-wrap: anywhere; }

@@ -419,6 +419,12 @@ try {
   ok('命中 3000 行截断提示', qRes.ok && qRes.data.truncated === true,
     qRes.ok ? `truncated=${qRes.data.truncated}（总 5000 行）` : '');
 
+  const exactCount = await page.evaluate((database) => window.dbStudio.queryCountTable({
+    connId: 'e2e-conn', database, table: 'order', queryId: 'count-order',
+    filter: { groups: [{ id: '1', conditions: [{ id: '1', column: 'id', operator: 'eq', value: '1' }] }] },
+  }), dbName);
+  ok('真库精确计数遵循当前筛选', exactCount.ok && exactCount.data === '1', JSON.stringify(exactCount));
+
   // 列式载荷跨进程后仍可解码 —— 这是列式 IPC 的关键不变量
   const decodeRes = await page.evaluate((t) => {
     const r = window.dbStudio.queryOpenTable({ connId: 'e2e-conn', database: t.db, table: 'order', limit: 5 });

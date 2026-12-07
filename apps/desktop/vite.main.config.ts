@@ -33,6 +33,7 @@ const CORE_ALIAS: Record<string, string> = {
   '@dbstudio/core-secret': resolve(root, 'packages/core-secret/src/index.ts'),
   '@dbstudio/core-connection': resolve(root, 'packages/core-connection/src/index.ts'),
   '@dbstudio/core-driver-mysql': resolve(root, 'packages/core-driver-mysql/src/index.ts'),
+  '@dbstudio/core-filter': resolve(root, 'packages/core-filter/src/index.ts'),
   '@dbstudio/core-ipc-codec': resolve(root, 'packages/core-ipc-codec/src/index.ts'),
   '@dbstudio/core-mutation': resolve(root, 'packages/core-mutation/src/index.ts'),
   '@dbstudio/core-export': resolve(root, 'packages/core-export/src/index.ts'),

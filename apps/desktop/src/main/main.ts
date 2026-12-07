@@ -85,11 +85,8 @@ async function boot(): Promise<void> {
   logger.info(`[dbstudio] 启动 v${app.getVersion()}`);
 
   // ---- 子系统（顺序无关，都不阻塞窗口）----
+  // 首次读写凭据时才探测钥匙串，启动和手输密码场景无需等待系统授权。
   const secrets = new SecretStore(safeStorage as any);
-  // 刻意不 await：凭据探测不该挡住首屏。窗口先出来，探测完了自己更新状态。
-  void secrets.init().then((s) => {
-    logger.info(`[dbstudio] safeStorage: ${s.mode}${s.reason ? ' — ' + s.reason : ''}`);
-  });
 
   const connections = new ConnectionStore(dataDir, secrets);
   const cache = new SchemaCache(dataDir);
@@ -260,12 +257,16 @@ async function boot(): Promise<void> {
     }
   };
 
-  app.on('before-quit', () => {
-    void shutdown();
+  let shutdownFinished = false;
+  app.on('will-quit', (event) => {
+    if (shutdownFinished) return;
+    event.preventDefault();
+    void shutdown().finally(() => {
+      shutdownFinished = true;
+      app.quit();
+    });
   });
-  app.on('window-all-closed', () => {
-    void shutdown().finally(() => app.quit());
-  });
+  app.on('window-all-closed', () => app.quit());
 }
 
 export { boot };

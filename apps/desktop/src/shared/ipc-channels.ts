@@ -14,7 +14,8 @@
 import type { ColumnarPayload } from '@dbstudio/core-ipc-codec';
 import type { ConnectionConfig, ConnectionState } from '@dbstudio/core-connection';
 import type { DatabaseMeta, TableMeta } from '@dbstudio/core-schema-cache';
-import type { HistoryEntry, Snippet } from '@dbstudio/core-history';
+import type { FilterModel } from '@dbstudio/core-filter';
+import type { HistoryEntry, HistoryListOptions, Snippet } from '@dbstudio/core-history';
 
 /** 通道名常量 —— 避免字符串散落各处 */
 export const IPC = {
@@ -44,6 +45,7 @@ export const IPC = {
   // 查询
   QUERY_RUN: 'query:run',
   QUERY_OPEN_TABLE: 'query:openTable',
+  QUERY_COUNT_TABLE: 'query:countTable',
   QUERY_CANCEL: 'query:cancel',
   QUERY_RUNNING: 'query:running',
 
@@ -207,6 +209,14 @@ export interface ConnectResult {
   state: ConnectionState;
   serverVersion: string | null;
   elapsedMs: number;
+}
+
+export interface CountTableRequest {
+  connId: string;
+  database: string;
+  table: string;
+  filter: FilterModel | null;
+  queryId: string;
 }
 
 export interface OpenTableRequest {
@@ -754,6 +764,7 @@ export interface DbStudioApi {
   // ---- 查询 ----
   queryRun(req: RunQueryRequest): Promise<IpcResult<QueryOutcomeDto>>;
   queryOpenTable(req: OpenTableRequest): Promise<IpcResult<QueryOutcomeDto>>;
+  queryCountTable(req: CountTableRequest): Promise<IpcResult<string | null>>;
   queryCancel(queryId: string): Promise<IpcResult<boolean>>;
   queryRunning(): Promise<IpcResult<{ queryId: string; connectionId: string; sql: string; elapsedMs: number }[]>>;
 
@@ -790,7 +801,7 @@ export interface DbStudioApi {
   scriptPickPath(): Promise<IpcResult<string | null>>;
 
   // ---- 历史 ----
-  historyList(connId: string | null, limit?: number): Promise<IpcResult<HistoryEntry[]>>;
+  historyList(connId: string | null, limit?: number, options?: HistoryListOptions): Promise<IpcResult<HistoryEntry[]>>;
   historySearch(keyword: string, limit?: number): Promise<IpcResult<HistoryEntry[]>>;
   historyClear(connId?: string | null): Promise<IpcResult<number>>;
   /** V6：删单条历史（返回是否命中） */
@@ -843,7 +854,7 @@ export interface DbStudioApi {
    * 渲染层必须在收到 APP_BEFORE_CLOSE_ASK 后**一定**答复一次，
    * 否则主进程 3s 兜底会强制关闭（防止渲染层崩溃后窗口关不掉）。
    */
-  replyBeforeClose(ok: boolean): Promise<IpcResult<null>>;
+  replyBeforeClose(ok: boolean | 'pending', requestId?: number): Promise<IpcResult<null>>;
 
   /** V21：手动检查更新，返回中文结论（开发态返回「开发模式不检查更新」） */
   appCheckUpdate(): Promise<IpcResult<UpdateCheckResult>>;

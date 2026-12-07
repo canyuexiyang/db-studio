@@ -124,7 +124,7 @@ try {
       const panel = document.querySelector('.sql-editor');
       const tb = document.querySelector('.sql-toolbar');
       if (!panel || !tb) return null;
-      const btns = [...tb.querySelectorAll('button')];
+      const btns = [...tb.querySelectorAll('button')].filter((button) => button.getClientRects().length);
       const kbd = tb.querySelector('.sql-btn-kbd');
       const label = tb.querySelector('.sql-btn-label');
       const cs = (el) => (el ? getComputedStyle(el) : null);
@@ -191,6 +191,53 @@ try {
   const back = await measure();
   ok('拉宽后快捷键文字回来了（证明不是永久隐藏）', back && back.kbdShown === true && back.labelShown === true,
     back ? `面板 ${back.panelWidth}px kbd=${back.kbdShown} label=${back.labelShown}` : '测不到');
+
+  const runButtons = await page.locator('.sql-toolbar button').evaluateAll((buttons) =>
+    buttons.slice(0, 2).map((button) => ({
+      id: button.dataset.testid,
+      primary: button.classList.contains('primary'),
+      left: button.getBoundingClientRect().left,
+    })),
+  );
+  const [first, second] = runButtons;
+  ok('执行当前语句在执行全部左侧',
+    first?.id === 'sql-run-selection' && second?.id === 'sql-run-all' && first.left < second.left);
+  ok('执行当前语句使用主按钮样式，执行全部使用次按钮样式',
+    runButtons.find(({ id }) => id === 'sql-run-selection')?.primary === true &&
+    runButtons.find(({ id }) => id === 'sql-run-all')?.primary === false);
+
+  await page.setViewportSize({ width: 900, height: 680 });
+  const fixedControls = await page.locator('.sql-toolbar').evaluate(async (toolbar) => {
+    const scroll = toolbar.querySelector('.sql-toolbar-scroll');
+    const buttons = [toolbar.querySelector('[data-testid="sql-run-selection"]'), toolbar.querySelector('.sql-focus-select')];
+    if (!scroll || buttons.some((button) => !button)) return false;
+    const lefts = buttons.map((button) => button.getBoundingClientRect().left);
+    scroll.scrollTo({ left: scroll.scrollWidth, behavior: 'instant' });
+    await new Promise(requestAnimationFrame);
+    return scroll.scrollLeft > 0 && buttons.every((button, index) => {
+      const { left, top, width, height } = button.getBoundingClientRect();
+      return Math.abs(left - lefts[index]) < 1 &&
+        button.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+    });
+  });
+  ok('900px：横向滚动时执行按钮和布局选择器固定且可点击', fixedControls);
+  await page.locator('.sql-toolbar-scroll').evaluate((scroll) => scroll.scrollTo({ left: 0, behavior: 'instant' }));
+  await page.getByTestId('sql-file-more').click();
+  ok('900px：另存为在更多文件操作中仍有可见图标',
+    await page.getByTestId('sql-save-as-file').locator('svg').isVisible());
+  await page.keyboard.press('Escape');
+  const recent = page.getByTestId('sql-recent');
+  await recent.click();
+  const recentItem = page.getByTestId('sql-recent-item').first();
+  // DOM 上有面积也可能被滚动容器裁切，需检查真实点击的命中元素。
+  const recentHit = await recentItem.evaluate((item) => {
+    const { left, right, top, width, height } = item.getBoundingClientRect();
+    const hit = document.elementFromPoint(left + width / 2, top + height / 2);
+    return left >= 0 && right <= window.innerWidth && item.contains(hit);
+  });
+  ok('900px：最近 SQL 浮层在窗口内且历史行可点击', recentHit);
+  await page.keyboard.press('Escape');
+  ok('Esc 可关闭最近 SQL 浮层', await page.getByTestId('sql-recent-pop').isHidden());
 
   ok('无控制台错误', errors.length === 0, errors.slice(0, 2).join(' | '));
 } catch (e) {

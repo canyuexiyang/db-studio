@@ -45,7 +45,7 @@
  *    的 no-drag 让位逻辑照旧生效（见 styles.css W1/W4 注释），不需要额外改动。
  */
 
-import { BrowserWindow } from 'electron';
+import { BrowserWindow, dialog } from 'electron';
 import type { IpcMain } from 'electron';
 import { release } from 'node:os';
 import { join } from 'node:path';
@@ -319,80 +319,79 @@ function safeBool(fn: () => boolean, fallback: boolean): boolean {
  *    两套真相）。改成发一条询问、等渲染层答复 —— 这样原生红按钮、⌘W、
  *    标签上的 × 走的是同一份 beforeCloseTab 逻辑，口径唯一。
  *
- * 兜底：BEFORE_CLOSE_TIMEOUT_MS 内没答复就强制关闭。渲染层崩了或还没挂载时，
- *    不能把用户锁在一个关不掉的窗口里（宁可丢数据也不能卡死，且此时本来也没有
- *    可交互的界面来让用户选择）。
+ * 收到渲染层的确认中回执后，停止首个回执计时，等待用户完成选择。
+ * 渲染层未响应时由主进程提供原生确认，取消会保留窗口。
  */
 export const BEFORE_CLOSE_TIMEOUT_MS = 3000;
 
-/**
- * V23 多窗口适配：关闭守卫必须**每个窗口一份 resolver**。
- *
- * 为什么不能像单窗口时那样在 installCloseGuard 里直接 handle：
- *  多窗口下 installCloseGuard 会被调用 N 次，而 ipcMain.handle 对同一通道
- *  重复注册会抛 "Attempted to register a second handler" —— 第二个窗口直接建不出来。
- *  所以这里拆成「全局注册一次」+「每窗口装一个」两段，用 WeakMap 关联。
- */
-const closeResolvers = new WeakMap<BrowserWindow, (ok: boolean) => void>();
+type CloseReply = boolean | 'pending';
+let closeRequestId = 0;
+const closeResolvers = new WeakMap<BrowserWindow, { id: number; reply: (value: CloseReply) => void }>();
 
-/** 全局只需调一次（主进程 boot 时） */
 export function registerCloseGuardIpc(ipcMain: IpcMain): void {
-  ipcMain.handle(IPC.APP_BEFORE_CLOSE_REPLY, (event, payload: unknown) => {
-    const ok = !!(payload && typeof payload === 'object' && (payload as { ok?: unknown }).ok);
-    // 用发起方窗口定位 resolver —— 多窗口下不能靠"当前窗口"这个隐含状态
-    const win = BrowserWindow.fromWebContents(event.sender);
-    const resolve = win ? closeResolvers.get(win) : undefined;
-    if (win) closeResolvers.delete(win);
-    resolve?.(ok);
-    return { ok: true, data: null };
+  ipcMain.handle(IPC.APP_BEFORE_CLOSE_REPLY, (event, payload?: { ok?: CloseReply; requestId?: number }) => {
+    const win = event?.sender ? BrowserWindow.fromWebContents(event.sender) : null;
+    const request = win ? closeResolvers.get(win) : undefined;
+    if (request && payload?.requestId === request.id &&
+        (payload.ok === 'pending' || typeof payload.ok === 'boolean')) {
+      request.reply(payload.ok);
+      return { ok: true, data: null };
+    }
+    return payload?.requestId === undefined
+      ? { ok: true, data: null }
+      : { ok: false, error: { code: 'VALIDATION', message: '关闭请求已结束' } };
   });
 }
 
 export function installCloseGuard(win: BrowserWindow): void {
-  let approved = false; // 渲染层已放行 → 下次 close 不再拦
-  let asking = false; // 正在等答复 → 忽略重复触发的 close
-
-  win.on('close', (e) => {
-    if (approved || win.isDestroyed()) return;
-    e.preventDefault();
-    if (asking) return; // 已在等答复：用户又点了一次红按钮，忽略
-    asking = true;
-
-    let timer: NodeJS.Timeout | undefined;
-    const finish = (ok: boolean): void => {
-      if (timer) clearTimeout(timer);
-      asking = false;
-      closeResolvers.delete(win);
-      if (!ok) return; // 用户反悔：什么都不做，窗口保持原样
-      approved = true;
-      // 再次 close() 会重新触发本事件，但 approved 已置位 → 直接放行
-      if (!win.isDestroyed()) win.close();
-    };
-
-    const ask = new Promise<boolean>((resolve) => {
-      closeResolvers.set(win, resolve);
-      // 兜底：渲染层无应答（崩溃 / 尚未挂载 / 页面卡死）→ 强制放走
-      timer = setTimeout(() => {
-        closeResolvers.delete(win);
-        resolve(true);
-      }, BEFORE_CLOSE_TIMEOUT_MS);
-    });
-
-    try {
-      win.webContents.send(EVENT_BEFORE_CLOSE_ASK, {});
-    } catch {
-      // 页面已销毁 / 通道不可用 → 直接放行，别把窗口锁死
-      finish(true);
-      return;
-    }
-    void ask.then(finish);
-  });
-
-  // 窗口销毁时必须清掉残留 resolver，否则 WeakMap 虽不泄漏但 timer 会空转
-  win.on('closed', () => {
+  let approved = false;
+  let asking = false;
+  let timer: NodeJS.Timeout | undefined;
+  const clearRequest = () => {
+    clearTimeout(timer);
     closeResolvers.delete(win);
-    approved = true; // 已销毁的窗口再收到 close 直接放行
+  };
+  const finish = (ok: boolean) => {
+    clearRequest();
+    asking = false;
+    if (!ok || win.isDestroyed()) return;
+    approved = true;
+    win.close();
+  };
+  const askNative = () => {
+    clearRequest();
+    if (win.isDestroyed()) return;
+    void dialog.showMessageBox(win, {
+      type: 'warning',
+      message: '窗口未响应',
+      detail: '强制关闭可能丢弃尚未保存的改动。',
+      buttons: ['继续等待', '强制关闭'],
+      defaultId: 0,
+      cancelId: 0,
+    }).then(({ response }) => finish(response === 1), () => finish(false));
+  };
+
+  win.on('close', (event) => {
+    if (approved || win.isDestroyed()) return;
+    event.preventDefault();
+    if (asking) return;
+    asking = true;
+    const id = ++closeRequestId;
+    closeResolvers.set(win, { id, reply(value) {
+      if (value === 'pending') clearTimeout(timer);
+      else finish(value);
+    } });
+    timer = setTimeout(askNative, BEFORE_CLOSE_TIMEOUT_MS);
+    try {
+      win.webContents.send(EVENT_BEFORE_CLOSE_ASK, { requestId: id });
+    } catch {
+      askNative();
+    }
   });
+  win.webContents.on('render-process-gone', () => {
+    if (asking && closeResolvers.has(win)) askNative();
+  });
+  win.on('closed', clearRequest);
 }
 
 /**

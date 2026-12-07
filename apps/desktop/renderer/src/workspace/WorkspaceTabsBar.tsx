@@ -2,7 +2,7 @@
  * 多标签条（P0-4）—— 工作区顶部 tab UI
  *
  * 交互：
- *  - 单击切换；中键/关闭按钮关闭（table tab 有脏数据时 onBeforeClose 返回 false 拦截）
+ *  - 单击切换；中键/关闭按钮关闭（由宿主确认未保存改动）
  *  - 【T27】右键菜单：关闭 / 关闭其他 / 关闭右侧 / 在树定位 / 复制完整对象身份
  *  - ＋ 新建查询标签
  *  - 只读连接的 tab 标题后带锁图标（PRD §6.2 只读标识）
@@ -13,15 +13,13 @@
  * 1. **集合计算与脏清单全部走 `tabContextMenuModel` 的纯函数** —— 「关闭右侧」
  *    的边界（无右侧 / 只剩自己 / 不可关闭）和「批量关闭一次列出全部脏表」都是
  *    纯计算，留在组件里就没法单测，只能靠真机点。
- * 2. **批量关闭只弹一次框**：`planBatchClose` 一次算出全部脏标签清单，交给
- *    `TabDirtyCloseModal` 列全；空清单（没有脏表）直接关，不弹框。
+ * 2. **批量关闭只弹一次框**：所有入口都由宿主统一处理未保存清单。
  */
 
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import type { WorkspaceTab } from './useWorkspaceTabs';
 import { IconTable, IconTerminal, IconLock, IconX, IconPlus, IconPin, IconDatabase } from '../ui/icons';
 import { TabContextMenu } from './TabContextMenu';
-import { TabDirtyCloseModal } from './TabDirtyCloseModal';
 // P2-18f：同名表标签带连接标识（纯函数，单测在 tabOrder.test.ts）
 import { tabDisplayTitle } from './tabOrder';
 import {
@@ -32,9 +30,7 @@ import {
   closeRightIds,
   formatObjectIdentity,
   objectIdentityOf,
-  planBatchClose,
   treeKeyOfTab,
-  type BatchClosePlan,
   type TabMenuAction,
 } from './tabContextMenuModel';
 
@@ -44,16 +40,10 @@ export interface WorkspaceTabsBarProps {
   onSelect: (id: string) => void;
   onClose: (id: string) => void;
   onNewQuery: () => void;
-  /** 关闭前确认（table tab 有脏数据时弹确认）；返回 true 才真正关 */
-  onBeforeClose?: (tab: WorkspaceTab) => boolean;
   /** 连接只读标记（connId → readOnly） */
   readOnlyConns: Record<string, boolean>;
-  /**
-   * T27：批量关闭（已经过一次性的脏清单确认）。
-   * 必须传 —— 否则只能退化为逐个 `onClose`，而 `onClose` 对每个脏标签各问一次
-   * 就是需求要消灭的「连弹十个框」。
-   */
-  onCloseBatch?: (ids: string[]) => void;
+  /** 宿主统一检查关闭请求。 */
+  onCloseBatch: (ids: string[]) => void;
   /** T27：在树中定位（参数是树节点 key，展开祖先由宿主走真实树算） */
   onRevealInTree?: (treeKey: string) => void;
   /** T27：轻量反馈（复制身份等） */
@@ -94,7 +84,6 @@ export const WorkspaceTabsBar = memo(function WorkspaceTabsBar({
   onSelect,
   onClose,
   onNewQuery,
-  onBeforeClose,
   readOnlyConns,
   onCloseBatch,
   onRevealInTree,
@@ -106,8 +95,6 @@ export const WorkspaceTabsBar = memo(function WorkspaceTabsBar({
 }: WorkspaceTabsBarProps) {
   /** 右键菜单：命中标签 id + 视口坐标 */
   const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
-  /** 待确认的批量关闭清单（null = 不弹框） */
-  const [pending, setPending] = useState<BatchClosePlan | null>(null);
   /** P1-7：拖拽源下标（null = 没在拖） */
   const [dragFrom, setDragFrom] = useState<number | null>(null);
   /**
@@ -133,54 +120,26 @@ export const WorkspaceTabsBar = memo(function WorkspaceTabsBar({
   // 标签可能在菜单打开期间被别处关掉（⌘W / 删表后关标签）→ 菜单随之消失
   const menuTab = menu ? tabs.find((t) => t.id === menu.id) ?? null : null;
 
-  const closeIds = useCallback(
-    (ids: string[]) => {
-      if (ids.length === 0) return;
-      if (onCloseBatch) {
-        onCloseBatch(ids);
-        return;
-      }
-      // 宿主没接批量关闭时的退化路径（不该发生：那样脏标签会被逐个确认）
-      for (const id of ids) onClose(id);
-    },
-    [onCloseBatch, onClose],
-  );
-
-  /** 批量关闭入口：先算清单，脏的一次列全，干净的当场关 */
-  const runBatch = useCallback(
-    (ids: string[]) => {
-      // P1-7：固定标签不参与批量关闭（isClosable 钩子 —— 该场景早已在单测里留好）
-      const plan = planBatchClose(tabs, ids, { isClosable });
-      if (plan.closableIds.length === 0) return;
-      if (!plan.needsConfirm) {
-        closeIds(plan.closableIds);
-        return;
-      }
-      setPending(plan);
-    },
-    [tabs, closeIds],
-  );
-
   const onMenuAction = useCallback(
     (action: TabMenuAction) => {
       const tab = menuTab;
       if (!tab) return;
       switch (action) {
         case 'close':
-          runBatch([tab.id]);
+          onClose(tab.id);
           return;
         case 'closeOthers':
-          runBatch(closeOthersIds(tabs, tab.id));
+          onCloseBatch(closeOthersIds(tabs, tab.id, { isClosable }));
           return;
         case 'closeRight':
-          runBatch(closeRightIds(tabs, tab.id, { isClosable }));
+          onCloseBatch(closeRightIds(tabs, tab.id, { isClosable }));
           return;
         /** 0.7.3（P1-26）：左侧 / 全部同样走 planBatchClose（脏标签一次列全，不连弹框） */
         case 'closeLeft':
-          runBatch(closeLeftIds(tabs, tab.id, { isClosable }));
+          onCloseBatch(closeLeftIds(tabs, tab.id, { isClosable }));
           return;
         case 'closeAll':
-          runBatch(closeAllIds(tabs, { isClosable }));
+          onCloseBatch(closeAllIds(tabs, { isClosable }));
           return;
         case 'togglePin':
           onTogglePin?.(tab.id);
@@ -200,7 +159,7 @@ export const WorkspaceTabsBar = memo(function WorkspaceTabsBar({
         }
       }
     },
-    [menuTab, tabs, runBatch, onRevealInTree, onToast, onTogglePin],
+    [menuTab, tabs, onClose, onCloseBatch, onRevealInTree, onToast, onTogglePin],
   );
 
   if (tabs.length === 0) return null;
@@ -254,13 +213,13 @@ export const WorkspaceTabsBar = memo(function WorkspaceTabsBar({
                 // P1-7：双击关闭（浏览器/编辑器通例）。点关闭按钮时的双击不触发关闭
                 onDoubleClick={(e) => {
                   if ((e.target as HTMLElement).closest('.ws-tab-close')) return;
-                  if (!onBeforeClose || onBeforeClose(t)) onClose(t.id);
+                  onClose(t.id);
                 }}
                 onAuxClick={(e) => {
                   // 中键关闭（macOS 惯例）
                   if (e.button === 1) {
                     e.preventDefault();
-                    if (!onBeforeClose || onBeforeClose(t)) onClose(t.id);
+                    onClose(t.id);
                   }
                 }}
                 onContextMenu={(e) => {
@@ -282,8 +241,8 @@ export const WorkspaceTabsBar = memo(function WorkspaceTabsBar({
                 <span className="ws-tab-label">
                   {label}
                   {readOnly ? <span className="ws-tab-readonly" title="只读连接"><IconLock size={10} /></span> : null}
-                  {t.kind === 'table' && t.dirtyCount > 0 ? (
-                    <span className="ws-tab-dirty" title={`${t.dirtyCount} 个未保存改动`}>
+                  {(t.kind === 'table' ? t.dirtyCount > 0 : t.fileDirty) ? (
+                    <span className="ws-tab-dirty" title={t.kind === 'table' ? `${t.dirtyCount} 个未保存改动` : 'SQL 文件未保存'}>
                       {' •'}
                     </span>
                   ) : null}
@@ -293,7 +252,7 @@ export const WorkspaceTabsBar = memo(function WorkspaceTabsBar({
                   title="关闭（⌘W）"
                   onClick={(e) => {
                     e.stopPropagation();
-                    if (!onBeforeClose || onBeforeClose(t)) onClose(t.id);
+                    onClose(t.id);
                   }}
                 >
                   <IconX size={10} />
@@ -347,16 +306,6 @@ export const WorkspaceTabsBar = memo(function WorkspaceTabsBar({
         />
       ) : null}
 
-      {pending ? (
-        <TabDirtyCloseModal
-          plan={pending}
-          onCancel={() => setPending(null)}
-          onConfirm={(ids) => {
-            setPending(null);
-            closeIds(ids);
-          }}
-        />
-      ) : null}
     </>
   );
 });

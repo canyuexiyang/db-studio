@@ -241,21 +241,21 @@ export function columnName(index0: number): string {
   return s;
 }
 
-/**
- * 生成 CSV 行（RFC 4180）。
- * 导出 CSV 时不走 exceljs，直接手写更快且内存可控。
- */
+/** CSV 写入按格式编译转义规则，避免每一格创建正则。 */
+export function makeCsvCellWriter(delimiter: string, nullText: string): (value: unknown) => string {
+  const escaped = delimiter.replace(/[.*+?^${}()|[\]\\-]/g, '\\$&');
+  const needsQuote = new RegExp('["\\r\\n' + escaped + ']');
+  return (value) => {
+    if (value == null) return nullText;
+    const text = value instanceof Date ? value.toISOString() : String(value);
+    return needsQuote.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+  };
+}
+
+const defaultCsvCell = makeCsvCellWriter(',', '');
+
 export function csvRow(values: unknown[]): string {
-  return values
-    .map((v) => {
-      if (v === null || v === undefined) return '';
-      if (v instanceof Date) return v.toISOString();
-      const s = String(v);
-      // 含逗号/引号/换行 → 加引号并转义内部引号
-      if (/[",\n\r]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
-      return s;
-    })
-    .join(',');
+  return values.map(defaultCsvCell).join(',');
 }
 
 /**
@@ -288,11 +288,16 @@ export function markdownEscapeCell(s: string): string {
   return s.replace(/\|/g, '\\|').replace(/\r\n|\r|\n/g, '<br>');
 }
 
+export function markdownCellText(value: unknown, nullText: string): string {
+  if (value == null) return nullText;
+  if (value instanceof Date) return value.toISOString();
+  return markdownEscapeCell(String(value));
+}
+
 /**
  * 生成 Markdown 表格（E1）：表头行 + `|---|` 分隔行 + 值行。
  *
- * export-worker 的 markdown 路径按【行】流式写同一套规则（内存有界），
- * 本函数是整表形态的纯引用实现 —— 改转义规则必须两处同步（见 worker 注释）。
+ * export-worker 的 markdown 路径按行流式写，复用同一套单元格转义规则。
  */
 export function toMarkdownTable(
   columns: { name: string }[],
@@ -300,16 +305,11 @@ export function toMarkdownTable(
   options?: MarkdownTableOptions,
 ): string {
   const nullText = options?.nullText == null ? '\\N' : String(options.nullText);
-  const cell = (v: unknown): string => {
-    if (v === null || v === undefined) return nullText;
-    if (v instanceof Date) return v.toISOString();
-    return markdownEscapeCell(String(v));
-  };
   const lines: string[] = [];
   lines.push(`| ${columns.map((c) => markdownEscapeCell(c.name)).join(' | ')} |`);
   lines.push(`| ${columns.map(() => '---').join(' | ')} |`);
   for (const r of rows) {
-    lines.push(`| ${columns.map((_, i) => cell(r[i])).join(' | ')} |`);
+    lines.push(`| ${columns.map((_, i) => markdownCellText(r[i], nullText)).join(' | ')} |`);
   }
   return lines.join('\n');
 }

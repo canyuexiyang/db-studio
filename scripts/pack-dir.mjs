@@ -19,21 +19,21 @@
  * electron-builder.yml 的 `identity: null` 会让 EB **直接跳过签名**，产物残留
  * Electron 模板旧签名 → `codesign --verify` 报
  *   "code has no resources but signature indicates they must be present"
- * 按配置里的红线补一次【外层】ad-hoc 重签。
- * 🔴 绝不能用 --deep：它会把内嵌 Helper 的 entitlements 抹掉，
- *    网络服务反复崩溃、渲染层加载不出（2026-09-27 真机踩坑）。
+ * 先逐个签内嵌 framework 和 Helper，再签外层。保留 Helper 的 entitlements。
+ * 🔴 禁止使用 --deep 签名。--deep 只用于只读校验。
  *
  * 用法：node scripts/pack-dir.mjs
  * 产物：apps/desktop/release/mac-arm64/DB Studio.app（已 ad-hoc 签名）
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import yaml from 'js-yaml';
 
 const ROOT = join(import.meta.dirname, '..');
-const OUT_APP = join(ROOT, 'apps/desktop/release/mac-arm64/DB Studio.app');
+const outputDirectory = resolve(ROOT, process.env.DB_STUDIO_PACK_DIR ?? 'apps/desktop/release');
+const OUT_APP = join(outputDirectory, 'mac-arm64/DB Studio.app');
 const APP_UPDATE_YML = join(OUT_APP, 'Contents/Resources/app-update.yml');
 
 /** 解掉宿主 IDE 沙箱的 fs broker 注入（见文件头说明） */
@@ -59,6 +59,7 @@ run('electron-builder --mac --arm64 --dir', 'npx', [
   '--mac',
   '--arm64',
   '--dir',
+  `--config.directories.output=${outputDirectory}`,
   '--publish',
   'never',
 ]);
@@ -105,11 +106,18 @@ function writeAppUpdateYml() {
 }
 writeAppUpdateYml();
 
-// 3. 补外层 ad-hoc 重签（绝不能用 --deep）
+// 3. 先补齐内嵌资源封印，再签外层。保留各组件原有标识与 entitlements。
+const frameworks = join(OUT_APP, 'Contents/Frameworks');
+for (const component of readdirSync(frameworks).sort()) {
+  if (!component.endsWith('.framework') && !component.endsWith('.app')) continue;
+  run(`ad-hoc 重签（${component}）`, 'codesign', [
+    '--force', '--sign', '-', '--preserve-metadata=entitlements,identifier', join(frameworks, component),
+  ]);
+}
 run('ad-hoc 重签（外层）', 'codesign', ['--force', '--sign', '-', OUT_APP]);
 
 // 4. 签名自检 —— 不许"签完就走"
-run('签名自检', 'codesign', ['--verify', '--verbose=1', OUT_APP]);
+run('签名自检', 'codesign', ['--verify', '--deep', '--strict', '--verbose=2', OUT_APP]);
 
 console.log(`\n✅ 打包完成：${OUT_APP}`);
 console.log('   安装：ditto "<产物>" "/Applications/DB Studio.app"  然后 xattr -dr com.apple.quarantine');

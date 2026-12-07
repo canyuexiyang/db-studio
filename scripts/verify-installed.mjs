@@ -9,6 +9,7 @@
  * 用法：node scripts/verify-installed.mjs
  * 环境变量：
  *   DB_STUDIO_INSTALLED_APP  被测 .app 路径（默认 /Applications/DB Studio.app）
+ *   DB_STUDIO_VERIFY_PROFILE  独立验收目录，同时隔离主进程数据和 Chromium 存储
  *   VERIFY_SKIP_DELETE=1     收尾不删除测试连接（保留给用户肉眼复核）
  */
 
@@ -42,9 +43,10 @@ function ok(name, pass, detail = '') {
   console.log(`${pass ? '✅' : '❌'} ${name}${detail ? ' — ' + detail : ''}`);
 }
 
-// ⚠️ 不设 DB_STUDIO_E2E_USER_DATA：走真实 userData（用户实际的数据目录）。
-// 单实例锁保持开启：真机上就是单实例。
+// 指定 profile 时独立存储，否则沿用已安装应用的默认目录。两种模式均保留单实例锁。
 const childEnv = { ...process.env };
+const profile = process.env.DB_STUDIO_VERIFY_PROFILE;
+if (profile) childEnv.DB_STUDIO_E2E_USER_DATA = join(profile, 'data');
 delete childEnv.ELECTRON_RUN_AS_NODE;
 // ⚠️ 宿主的 NODE_OPTIONS 注入（node-language-shim.cjs，IDE 沙箱专用）对打包应用无意义，
 //    会触发 Electron 的 "Most NODE_OPTIONs are not supported in packaged apps" ERROR 噪音
@@ -63,11 +65,16 @@ delete childEnv.NODE_OPTIONS;
  *    自动附加，绕开整类问题。
  */
 const { spawn } = await import('node:child_process');
-const child = spawn(BIN, ['--no-sandbox', '--remote-debugging-port=0'], {
+const args = ['--remote-debugging-port=0'];
+if (profile) args.push(`--user-data-dir=${profile}`);
+const child = spawn(BIN, args, {
   env: childEnv,
   stdio: ['ignore', 'ignore', 'pipe'],
 });
 child.on('exit', (code) => console.log(`[main] 进程退出：code=${code}`));
+process.once('exit', () => {
+  if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+});
 
 /** 从 stderr 解析 DevTools 的 browser 端 ws 地址（--remote-debugging-port=0 时系统分配） */
 const wsUrl = await new Promise((resolve, reject) => {
@@ -146,7 +153,7 @@ for (let attempt = 1; attempt <= 3 && !browser; attempt++) {
     continue;
   }
   try {
-    browser = await chromium.connectOverCDP(wsUrl, { timeout: 20_000 });
+    browser = await chromium.connectOverCDP(wsUrl, { timeout: 20_000, isLocal: true, noDefaults: true });
   } catch (e) {
     console.log(`[cdp] 第 ${attempt} 次连接失败：${String(e.message).split('\n')[0]}`);
     await dumpDevToolsState(`fail${attempt}`);
@@ -164,11 +171,6 @@ if (!page) throw new Error('CDP 已连接但等不到页面 target');
 const consoleErrors = [];
 page.on('console', (m) => { if (m.type() === 'error') consoleErrors.push(m.text()); });
 page.on('pageerror', (e) => consoleErrors.push(String(e)));
-// 原生 window.confirm 全局统一接受，避免 once 处理器重复 accept。
-// 0.11.0 FX-03 起「删除连接」已改成 DOM 弹窗（ui/ConfirmDialog），不再走这里；
-// 仍会走到原生 confirm 的是 beforeCloseTab（App.tsx:2071，本轮刻意未迁移）。
-page.on('dialog', (d) => void d.accept().catch(() => {}));
-
 // 0.11.0 FX-03：「删除连接」改走 DOM 确认框（`ui/ConfirmDialog`），原生 dialog 通道
 // 不再覆盖这条路径。「清残留」与「收尾删除」两处都必须点「删除」把弹窗走完 ——
 // 留着 `modal-mask` 会拦截 pointer events，后续 hover 直接 TimeoutError。

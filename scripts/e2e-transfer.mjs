@@ -91,7 +91,7 @@ function runWorker(script, job, timeoutMs) {
     // 🔴 Electron 44 实测：主进程侧 message 事件参数是裸消息（无 {data} 包装）
     child.on('message', (msg) => {
       if (!msg) return;
-      if (msg.type === 'done' || msg.type === 'error') { clearTimeout(timer); resolve(msg); }
+      if (msg.type === 'done' || msg.type === 'error' || msg.preview || msg.error) { clearTimeout(timer); resolve(msg); }
     });
     child.postMessage(job);
   });
@@ -151,6 +151,9 @@ async function main() {
     );
     check('xlsx 文本列保真', String(ws.getRow(2).getCell(4).value) === 'plain', String(ws.getRow(2).getCell(4).value));
     check('xlsx 含逗号文本保真', String(ws.getRow(3).getCell(4).value) === 'has,comma', String(ws.getRow(3).getCell(4).value));
+    const peek = await runWorker(join(workersDir, 'import-preview-worker.cjs'), { filePath: out, maxRows: 2 });
+    check('XLSX 流式预览保留表头和微秒原文，只取指定行数',
+      peek.preview?.rows.length === 2 && peek.preview.rows[0][0] === 'id' && peek.preview.rows[1][4] === String(tsCell), peek.error);
   }
 
   // 2. csv
@@ -183,6 +186,13 @@ async function main() {
     check('json 是 4 元素数组且首行 name=alpha', Array.isArray(parsed) && parsed.length === 4 && parsed[0].name === 'alpha');
     check('json bigint 保留精度', String(parsed[0].big_no).includes('9007199254740993'), typeof parsed[0].big_no);
     check('json NULL 是 null', parsed[3].ts === null, String(parsed[3].ts));
+    const duplicate = await runWorker(join(workersDir, 'export-worker.cjs'), {
+      jobId: 'duplicate', format: 'json', outputPath: join(workDir, 'duplicate.json'),
+      connection: connInfo, sql: 'SELECT 1 AS same_name, 2 AS same_name',
+      columns: [{ name: 'stale_one' }, { name: 'stale_two' }],
+    });
+    check('JSON 重查遇到重复列名时失败并清理临时文件', duplicate.type === 'error'
+      && /列名重复/.test(duplicate.message) && !existsSync(join(workDir, 'duplicate.json')), duplicate.message);
   }
 
   // 4. sql + 重放
@@ -326,6 +336,73 @@ async function main() {
     });
     check('快照列数不符 → error（不写错位文件）', msg.type === 'error' && /列数不一致/.test(String(msg.message)), JSON.stringify(msg).slice(0, 140));
     check('快照失败后不留半截文件', !existsSync(out), existsSync(out) ? '残留 ' + out : '已清理');
+  }
+
+  // 表名内含反引号，列名内含点和反引号。实际回放验证转义后仍指向原列。
+  {
+    const mark = String.fromCharCode(96);
+    const table = 'source' + mark + 'copy';
+    const column = 'column.' + mark + 'name';
+    const quotedTable = mark + 'source' + mark + mark + 'copy' + mark;
+    const quotedColumn = mark + 'column.' + mark + mark + 'name' + mark;
+    await admin.query('CREATE TABLE ' + quotedTable + ' (' + quotedColumn + ' INT)');
+    await admin.query('INSERT INTO ' + quotedTable + ' VALUES (37)');
+    const out = join(workDir, 'quoted.sql');
+    const result = await runWorker(join(workersDir, 'export-worker.cjs'), {
+      jobId: 'quoted', format: 'sql', outputPath: out, tableName: table,
+      columns: [{ name: column, dataType: 'int' }], connection: connInfo,
+    });
+    check('特殊库表列标识符可用于导出查询', result.type === 'done', result.message);
+    if (result.type === 'done') {
+      await admin.query(readFileSync(out, 'utf8'));
+      const [rows] = await admin.query('SELECT ' + quotedColumn + ' FROM ' + quotedTable);
+      check('带特殊标识符的生成 SQL 原样回放成功', rows.length === 2 && rows.every((row) => row[column] === 37));
+    }
+  }
+
+  {
+    const out = join(workDir, 'tls.json');
+    const msg = await runWorker(join(workersDir, 'export-worker.cjs'), {
+      jobId: 'tls', format: 'json', outputPath: out, columns: [],
+      connection: { ...connInfo, ssl: { rejectUnauthorized: false } }, sql: "SHOW STATUS LIKE 'Ssl_cipher'",
+    });
+    const cipher = msg.type === 'done' ? JSON.parse(readFileSync(out, 'utf8'))[0]?.Value : '';
+    check('导出 worker 查询实际经过 TLS', typeof cipher === 'string' && cipher.length > 0, msg.message);
+  }
+
+  {
+    const { Server } = require('ssh2');
+    const { generateKeyPairSync } = require('node:crypto');
+    const { connect } = require('node:net');
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs1', format: 'pem' } });
+    let forwarded = 0;
+    const gateway = new Server({ hostKeys: [privateKey] }, (client) => {
+      client.on('authentication', (request) => {
+        if (request.method === 'password' && request.username === 'fixture') request.accept();
+        else request.reject();
+      });
+      client.on('ready', () => client.on('tcpip', (accept, reject, target) => {
+        if (target.destIP !== CRED.host || target.destPort !== CRED.port) return reject();
+        const upstream = connect(CRED.port, CRED.host, () => {
+          forwarded++;
+          const stream = accept();
+          upstream.pipe(stream).pipe(upstream);
+          stream.on('close', () => upstream.destroy());
+        });
+        upstream.on('error', () => upstream.destroy());
+      }));
+    });
+    await new Promise((resolve) => gateway.listen(0, '127.0.0.1', resolve));
+    try {
+      const out = join(workDir, 'ssh.csv');
+      const msg = await runWorker(join(workersDir, 'export-worker.cjs'), {
+        jobId: 'ssh', format: 'csv', outputPath: out, columns: [], sql: 'SELECT 81 AS val',
+        connection: { ...connInfo, ssh: { host: '127.0.0.1', port: gateway.address().port, user: 'fixture', authType: 'password', password: 'local-fixture' } },
+      });
+      check('导出 worker 通过真实 SSH channel 完成查询', msg.type === 'done' && forwarded === 1 && readFileSync(out, 'utf8').includes('81'), msg.message);
+    } finally {
+      gateway.close();
+    }
   }
 
   await admin.query('DROP DATABASE \\\`' + db + '\\\`');

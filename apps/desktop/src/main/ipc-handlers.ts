@@ -13,8 +13,8 @@
  * 不需要起 Electron、不需要真 MySQL。
  */
 
-import type { IpcMain, BrowserWindow } from 'electron';
-import { dialog } from 'electron';
+import type { IpcMain } from 'electron';
+import { BrowserWindow, dialog } from 'electron';
 import { join } from 'node:path';
 import {
   IPC,
@@ -48,6 +48,10 @@ import type { WindowManager } from './window-manager.js';
 import { getGlassState, setGlassEnabled, darwinMajor } from './window.js';
 import { buildColumnIndex } from '@dbstudio/core-schema-cache';
 import { checkReadOnly } from '@dbstudio/core-sql-guard';
+import { buildWhere } from '@dbstudio/core-filter';
+import { quoteQualified } from '@dbstudio/core-sql-ident';
+import { ColumnarReader } from '@dbstudio/core-ipc-codec';
+import type { CountTableRequest } from '../shared/ipc-channels.js';
 import { logger } from './logger.js';
 import { randomUUID } from 'node:crypto';
 import { getObjectDdl, getTableInfo } from './object-meta.js';
@@ -435,6 +439,27 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
     }),
   );
 
+  ipcMain.handle(IPC.QUERY_COUNT_TABLE, (_e, req: CountTableRequest) =>
+    wrap(async () => {
+      const filter = req.filter;
+      const validLogic = (logic: unknown) => logic === undefined || logic === 'AND' || logic === 'OR';
+      if (filter?.groups.some((group) =>
+        !validLogic(group.logic) || !validLogic(group.join) ||
+        group.conditions.some((condition) => !validLogic(condition.logic)),
+      )) {
+        throw Object.assign(new Error('筛选逻辑无效'), { code: ERROR_CODES.VALIDATION });
+      }
+      const where = filter ? buildWhere(filter) : null;
+      const table = quoteQualified([req.database, req.table]);
+      const sql = `SELECT COUNT(*) FROM ${table}` + (where?.sql ? ` WHERE ${where.sql}` : '');
+      const out = await sessions.runQuery(req.connId, sql, where?.params, { queryId: req.queryId });
+      if (out.cancelled) return null;
+      const count = new ColumnarReader(out.payload).decodeCell(0, 0);
+      if (count === null || !/^\d+$/.test(String(count))) throw new Error('数据库未返回有效行数');
+      return String(count);
+    }),
+  );
+
   ipcMain.handle(IPC.QUERY_CANCEL, (_e, queryId: string) =>
     wrap<boolean>(async () => sessions.cancelQuery(queryId)),
   );
@@ -480,9 +505,11 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
 
   // ---------- 历史 ----------
 
-  ipcMain.handle(IPC.HISTORY_LIST, (_e, req: { connId: string | null; limit?: number }) =>
+  ipcMain.handle(IPC.HISTORY_LIST, (_e, req: { connId: string | null; limit?: number; options?: import('@dbstudio/core-history').HistoryListOptions }) =>
     wrap(async () =>
-      req.connId ? history.listHistory(req.connId, req.limit ?? 200) : history.listHistoryAll(req.limit ?? 200),
+      req.options
+        ? history.listFiltered(req.connId, req.limit ?? 200, req.options)
+        : req.connId ? history.listHistory(req.connId, req.limit ?? 200) : history.listHistoryAll(req.limit ?? 200),
     ),
   );
 
@@ -586,7 +613,7 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
     }),
   );
 
-  ipcMain.handle(IPC.SECRET_STATE, () => wrap(async () => secrets.getState()));
+  ipcMain.handle(IPC.SECRET_STATE, () => wrap(() => secrets.init()));
 
   // ---------- 文件选择（渲染层沙箱无 fs） ----------
 
@@ -837,10 +864,10 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
   // ---------- 导出/导入（utilityProcess，见 transfer-manager.ts） ----------
 
   ipcMain.handle(IPC.EXPORT_START, (_e, req: ExportStartRequest) =>
-    wrap(async () => transfers.exportStart(req)),
+    wrap(async () => transfers.exportStart(req, _e?.sender)),
   );
   ipcMain.handle(IPC.EXPORT_CANCEL, (_e, jobId: string) =>
-    wrap(async () => transfers.exportCancel(jobId)),
+    wrap(async () => transfers.exportCancel(jobId, _e?.sender)),
   );
   ipcMain.handle(IPC.EXPORT_PICK_PATH, (_e, req: { table: string; format: string }) =>
     wrap(async () => {
@@ -851,7 +878,7 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
         const ext = req?.format === 'xlsx' ? 'xlsx' : req?.format || 'csv';
         return join(dir, `${req?.table || 'export'}.${ext}`);
       }
-      return transfers.pickExportPath(req?.table ?? 'export', req?.format ?? 'csv');
+      return transfers.pickExportPath(req?.table ?? 'export', req?.format ?? 'csv', _e?.sender ? BrowserWindow.fromWebContents(_e.sender) : undefined);
     }),
   );
 
@@ -862,16 +889,16 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
       if (cfg?.readOnly) {
         throw Object.assign(new Error('只读连接不允许导入'), { code: ERROR_CODES.READ_ONLY });
       }
-      return transfers.importStart(req);
+      return transfers.importStart(req, _e?.sender);
     }),
   );
   ipcMain.handle(IPC.IMPORT_CANCEL, (_e, jobId: string) =>
-    wrap(async () => transfers.importCancel(jobId)),
+    wrap(async () => transfers.importCancel(jobId, _e?.sender)),
   );
-  ipcMain.handle(IPC.IMPORT_PICK_PATH, () =>
+  ipcMain.handle(IPC.IMPORT_PICK_PATH, (_e) =>
     wrap(async () => {
       // e2e 接缝：DB_STUDIO_E2E_IMPORT_FILE 指定待导入文件，跳过原生打开框
-      return process.env.DB_STUDIO_E2E_IMPORT_FILE ?? transfers.pickImportPath();
+      return process.env.DB_STUDIO_E2E_IMPORT_FILE ?? transfers.pickImportPath(_e?.sender ? BrowserWindow.fromWebContents(_e.sender) : undefined);
     }),
   );
   ipcMain.handle(
@@ -881,7 +908,7 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
         transfers.peekImportFile(req.filePath, req.maxRows ?? 50, {
           encoding: req.encoding ?? null,
           delimiter: req.delimiter ?? null,
-        }),
+        }, _e?.sender),
       ),
   );
 
@@ -894,16 +921,16 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
       if (cfg?.readOnly) {
         throw Object.assign(new Error('只读连接不允许执行 SQL 脚本'), { code: ERROR_CODES.READ_ONLY });
       }
-      return transfers.scriptStart(req);
+      return transfers.scriptStart(req, _e?.sender);
     }),
   );
   ipcMain.handle(IPC.SCRIPT_CONFIRM, (_e, jobId: string) =>
-    wrap(async () => transfers.scriptConfirm(jobId)),
+    wrap(async () => transfers.scriptConfirm(jobId, _e?.sender)),
   );
   ipcMain.handle(IPC.SCRIPT_CANCEL, (_e, jobId: string) =>
-    wrap(async () => transfers.scriptCancel(jobId)),
+    wrap(async () => transfers.scriptCancel(jobId, _e?.sender)),
   );
-  ipcMain.handle(IPC.SCRIPT_PICK_PATH, () =>
+  ipcMain.handle(IPC.SCRIPT_PICK_PATH, (_e) =>
     wrap(async () => {
       // e2e 接缝：与 IMPORT_PICK_PATH 同族。FILES 支持换行分隔的多文件队列
       //（一次启动里按选择顺序依次消费 —— 脚本 UI 的多场景自测用），
@@ -914,7 +941,7 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
           .map((s) => s.trim())
           .filter(Boolean);
       }
-      return scriptE2EQueue.shift() ?? transfers.pickScriptPath();
+      return scriptE2EQueue.shift() ?? transfers.pickScriptPath(_e?.sender ? BrowserWindow.fromWebContents(_e.sender) : undefined);
     }),
   );
 }

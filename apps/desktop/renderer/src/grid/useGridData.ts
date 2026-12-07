@@ -1,7 +1,7 @@
 /**
  * 网格数据源：列式载荷 + 脏单元格叠加层。
  *
- * 关键设计：**只解可视区**。滚动时调 `reader.decodeRowRange()`，
+ * 关键设计：**只解可视区**。滚动时按可见单元格解码，
  * 而不是把整个结果集物化 —— 这是列式 IPC 的立身之本（S5 实测：
  * 3千→10万行，首屏解码 0.092→0.149ms 恒定；全量物化 46.7ms）。
  *
@@ -89,17 +89,21 @@ export class GridDataSource {
 
   /** 展示值：脏单元格优先 */
   value(row: number, col: number): CellValue {
-    const d = this.dirty.get(cellKey(row, col));
+    const d = this.dirtyCellAt(row, col);
     if (d) return d.value;
     return this.raw(row, col);
   }
 
+  dirtyCellAt(row: number, col: number): Readonly<DirtyCell> | undefined {
+    return this.dirty.size ? this.dirty.get(cellKey(row, col)) : undefined;
+  }
+
   isDirty(row: number, col: number): boolean {
-    return this.dirty.has(cellKey(row, col));
+    return this.dirtyCellAt(row, col) !== undefined;
   }
 
   invalidReason(row: number, col: number): string | undefined {
-    return this.dirty.get(cellKey(row, col))?.invalid;
+    return this.dirtyCellAt(row, col)?.invalid;
   }
 
   setDirty(row: number, col: number, value: string | null, invalid?: string, valueKind?: 'literal' | 'sql-expr'): void {

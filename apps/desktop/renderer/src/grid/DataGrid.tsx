@@ -46,6 +46,7 @@
  * 分组条纹用模块级常量查表，不拼字符串）。
  */
 
+import { columnAtOffset, columnSlots } from './columnViewport';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   SelectionModel,
@@ -293,6 +294,7 @@ export interface DataGridProps {
    * 未接线的宿主（比如把 DataGrid 直接用在别处）→ 导出弹窗的
    * 「选区 / 当前已加载」保持禁用并给出原因，不偷偷降级成重查。
    */
+  showCopyFormats?: boolean;
   onExportSnapshot?: (get: (() => GridSnapshotSource) | null) => void;
   /** F5：选中统计回报（null = 无选择）；App 状态栏显示「选中 N 行 / M 格」 */
   onSelectionSummary?: (summary: { rows: number; cells: number } | null) => void;
@@ -369,6 +371,8 @@ export interface DataGridProps {
 }
 
 const OVERSCAN = 10;
+const WIDE_READONLY_OVERSCAN = 6;
+const WIDE_COLUMN_THRESHOLD = 24;
 /** A1：分块扫描的块大小 —— 每块解码 ≤2000 行后让出主线程 */
 const FIND_CHUNK_ROWS = 2000;
 /** A7：自适应列宽只量可视区起 ≤200 行样本 */
@@ -449,6 +453,7 @@ export function DataGrid(props: DataGridProps) {
     memoryKey,
     onVisibleColumnsChange,
     onExportSnapshot,
+    showCopyFormats,
     onSelectionSummary,
     onActiveCellChange,
     onCopy,
@@ -471,6 +476,8 @@ export function DataGrid(props: DataGridProps) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
+  const [firstColumn, setFirstColumn] = useState(0);
+  const [lastColumn, setLastColumn] = useState(0);
 
   const rowCount = source.totalRows;
   const colCount = columns.length;
@@ -489,16 +496,17 @@ export function DataGrid(props: DataGridProps) {
 
   // 视口高度：见下方 V12 转置说明（effect 必须在 transposed 声明之后，依赖数组会立即求值）
 
+  // 宽结果集纵横一起滚动时，减少每帧要更新的缓冲格。可编辑表沿用完整缓冲。
+  const overscan = colCount > WIDE_COLUMN_THRESHOLD && !editable ? WIDE_READONLY_OVERSCAN : OVERSCAN;
   const range = useMemo(
-    () => computeVisibleRange({ scrollTop, viewportHeight, rowHeight, rowCount, overscan: OVERSCAN }),
-    [scrollTop, viewportHeight, rowHeight, rowCount],
+    () => computeVisibleRange({ scrollTop, viewportHeight, rowHeight, rowCount, overscan }),
+    [scrollTop, viewportHeight, rowHeight, rowCount, overscan],
   );
 
-  // 只解可视区（约束 1）
-  const rows = useMemo(
-    () => source.decodeRange(range.start, range.end),
-    // selVersion 参与依赖：脏单元格变化后要重解
-    [source, range.start, range.end, selVersion],
+  // 正文单元格按需解码，避免先整行解码再逐格重复取值。
+  const renderedRows = useMemo(
+    () => Array.from({ length: range.end - range.start }, (_, index) => range.start + index),
+    [range.start, range.end],
   );
 
   const [editing, setEditing] = useState<CellPos | null>(null);
@@ -693,6 +701,40 @@ export function DataGrid(props: DataGridProps) {
     const c = visibleColumns[last]?.col;
     return frozenLefts[last] + (c ? widthOf(c) : 0) - GUTTER_WIDTH;
   }, [effectiveFrozen, frozenLefts, visibleColumns, widthOf]);
+
+  const offsets = useMemo(() => {
+    const result = [0];
+    for (const { col } of visibleColumns) result.push(result[result.length - 1] + widthOf(col));
+    return result;
+  }, [visibleColumns, widthOf]);
+  // 120 Hz 实测：40 列全量挂载会拖慢纵向滚动。
+  const virtualColumns = visibleColumns.length > WIDE_COLUMN_THRESHOLD;
+  const updateColumnWindow = useCallback((viewport: HTMLDivElement) => {
+    if (!virtualColumns) return;
+    const left = viewport.scrollLeft;
+    const right = left + viewport.clientWidth - GUTTER_WIDTH;
+    setFirstColumn(Math.max(effectiveFrozen, columnAtOffset(offsets, left + frozenWidth) - 2));
+    setLastColumn(Math.min(visibleColumns.length, columnAtOffset(offsets, right) + 3));
+  }, [virtualColumns, offsets, effectiveFrozen, frozenWidth, visibleColumns.length]);
+
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!virtualColumns || !viewport || transposed) return;
+    const observer = new ResizeObserver(() => updateColumnWindow(viewport));
+    observer.observe(viewport);
+    updateColumnWindow(viewport);
+    return () => observer.disconnect();
+  }, [virtualColumns, transposed, updateColumnWindow]);
+
+  const editingColumn = editing ? visibleColumns.findIndex((column) => column.originalIndex === editing.col) : -1;
+  const renderedColumns = useMemo(() => {
+    const end = virtualColumns ? lastColumn || 24 : visibleColumns.length;
+    return columnSlots(offsets, effectiveFrozen, virtualColumns ? firstColumn : 0, end, editingColumn);
+  }, [offsets, effectiveFrozen, virtualColumns, visibleColumns.length, firstColumn, lastColumn, editingColumn]);
+  const columnStyles = useMemo(() => visibleColumns.map(({ col }, index) => {
+    const width = widthOf(col);
+    return { width, flex: `0 0 ${width}px`, left: frozenLefts[index] };
+  }), [visibleColumns, widthOf, frozenLefts]);
 
   /** V8：列头右键「冻结到此列」/「取消冻结」 */
   const freezeUpTo = useCallback(
@@ -1273,7 +1315,9 @@ export function DataGrid(props: DataGridProps) {
         onNotice?.(
           format === 'update'
             ? '复制为 UPDATE 需要主键/唯一键（当前表没有定位列）'
-            : '当前选择无法生成该格式的文本',
+            : format === 'json'
+              ? 'JSON 列名重复，请为同名列指定别名，或复制为 CSV'
+              : '当前选择无法生成该格式的文本',
         );
         return false;
       }
@@ -1808,8 +1852,9 @@ export function DataGrid(props: DataGridProps) {
   );
 
   const onScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    updateColumnWindow(e.currentTarget);
     setScrollTop((e.target as HTMLDivElement).scrollTop);
-  }, []);
+  }, [updateColumnWindow]);
 
   const onCellMouseDown = useCallback(
     (e: React.MouseEvent, row: number, col: number) => {
@@ -2208,6 +2253,19 @@ export function DataGrid(props: DataGridProps) {
     [selection, bumpSelection, columns, displayValueOf],
   );
 
+  // 从事件目标取原始行列，滚动挂载单元格时无需为每格创建三份回调。
+  const onGridCellMouse = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
+    if (!(event.target instanceof Element)) return;
+    const cell = event.target.closest<HTMLElement>('.grid-cell[data-col]');
+    const row = cell?.parentElement?.dataset.row;
+    if (row === undefined || !cell) return;
+    const rowIndex = Number(row);
+    const columnIndex = Number(cell.dataset.col);
+    if (event.type === 'mousedown') onCellMouseDown(event, rowIndex, columnIndex);
+    else if (event.type === 'dblclick') onCellDoubleClick(rowIndex, columnIndex);
+    else onCellContextMenu(event, rowIndex, columnIndex);
+  }, [onCellContextMenu, onCellDoubleClick, onCellMouseDown]);
+
   // ---- A21：列头右键菜单 ----
   const [headMenu, setHeadMenu] = useState<HeaderContextMenuState | null>(null);
   const onHeaderContextMenu = useCallback(
@@ -2366,9 +2424,22 @@ export function DataGrid(props: DataGridProps) {
         </button>
 
         {/* A17：网格内复制入口（工具栏按钮复制选中区为 TSV，⌘C 等价） */}
-        <button type="button" className="gd-tool-btn" title="复制选中区为 TSV（⌘C；单次上限 2 万格）" onClick={() => copySelection('tsv')}>
-          <IconCopy size={13} />
-        </button>
+        {showCopyFormats ? (
+          <select className="grid-copy-format" aria-label="复制查询结果为" value="" onChange={(event) => {
+            const format = event.target.value as CopyFormat;
+            if (format) copySelection(format, format === 'csv');
+          }}>
+            <option value="">复制为…</option>
+            <option value="tsv">TSV</option>
+            <option value="csv">CSV（含列名）</option>
+            <option value="json">JSON</option>
+            <option value="markdown">Markdown</option>
+          </select>
+        ) : (
+          <button type="button" className="gd-tool-btn" title="复制选中区为 TSV（⌘C；单次上限 2 万格）" onClick={() => copySelection('tsv')}>
+            <IconCopy size={13} />
+          </button>
+        )}
 
         <div className="gd-tool-anchor" ref={colMenuAnchorRef}>
           <button
@@ -2657,6 +2728,7 @@ export function DataGrid(props: DataGridProps) {
 
       <div
         className="grid-viewport"
+        data-workspace-focus="grid"
         ref={viewportRef}
         tabIndex={0}
         onScroll={onScroll}
@@ -2672,7 +2744,10 @@ export function DataGrid(props: DataGridProps) {
             >
               #
             </div>
-            {visibleColumns.map(({ col: c, originalIndex }, vi) => {
+            {renderedColumns.map((slot) => {
+              if ('width' in slot) return <div key={`gap-${slot.start}`} aria-hidden="true" style={{ flex: `0 0 ${slot.width}px` }} />;
+              const vi = slot.index;
+              const { col: c, originalIndex } = visibleColumns[vi];
               const mark = sortMark(c.name);
               const w = widthOf(c);
               // V8：前 N 个可见列 sticky 左钉（left 由 frozenLefts 预算好，滚动路径零计算）
@@ -2686,7 +2761,7 @@ export function DataGrid(props: DataGridProps) {
               const colSelected = selection.isColumnSelected(originalIndex);
               return (
                 <div
-                  key={c.name}
+                  key={originalIndex}
                   className={`grid-header-cell gd-header-cell${isFrozen ? ' gd-frozen' : ''}${
                     isFrozen && vi === effectiveFrozen - 1 ? ' gd-frozen-last' : ''
                   }${srcTable ? ' gd-has-src' : ''}${colSelected ? ' gd-col-selected' : ''}`}
@@ -2760,14 +2835,20 @@ export function DataGrid(props: DataGridProps) {
             })}
           </div>
 
-          <div className="grid-rows" style={{ transform: `translateY(${range.offsetTop}px)` }}>
+          <div
+            className="grid-rows"
+            style={{ transform: `translateY(${range.offsetTop}px)` }}
+            onMouseDown={onGridCellMouse}
+            onDoubleClick={onGridCellMouse}
+            onContextMenu={onGridCellMouse}
+          >
             {/* 行数据取自 source（脏单元格叠加层生效），rows 只用来确定区间长度 */}
-            {rows.map((_rowValues, i) => {
-              const rowIndex = range.start + i;
+            {renderedRows.map((rowIndex) => {
               const selectedRow = selection.isRowSelected(rowIndex);
               return (
                 <div
                   key={rowIndex}
+                  data-row={rowIndex}
                   /* V19：STRIPE_SUFFIX 查表（O(1)、零分配）；关闭时表长 0 → 空后缀。
                      🔴 斑马纹仍按全局行号算（rowIndex % 2），条纹是**另一条**维度，
                         不改动既有 .alt —— 虚拟滚动下用 nth-child 会错位。 */
@@ -2786,11 +2867,15 @@ export function DataGrid(props: DataGridProps) {
                   >
                     {rowIndex + 1}
                   </div>
-                  {visibleColumns.map(({ col: c, originalIndex }, vi) => {
+                  {renderedColumns.map((slot) => {
+                    if ('width' in slot) return <div key={`gap-${slot.start}`} aria-hidden="true" style={{ flex: `0 0 ${slot.width}px` }} />;
+                    const vi = slot.index;
+                    const { col: c, originalIndex } = visibleColumns[vi];
                     const isEditing = editing?.row === rowIndex && editing?.col === originalIndex;
-                    const v = source.value(rowIndex, originalIndex);
-                    const dirty = source.isDirty(rowIndex, originalIndex);
-                    const invalid = source.invalidReason(rowIndex, originalIndex);
+                    const draftCell = source.dirtyCellAt(rowIndex, originalIndex);
+                    const v = draftCell ? draftCell.value : source.raw(rowIndex, originalIndex);
+                    const dirty = draftCell !== undefined;
+                    const invalid = draftCell?.invalid;
                     const isFocus = focus.row === rowIndex && focus.col === originalIndex;
                     const isNull = v === null || v === undefined;
                     // A1 匹配高亮：数字编码，热路径零字符串分配
@@ -2803,7 +2888,7 @@ export function DataGrid(props: DataGridProps) {
                     const fk = fkByColumn.get(c.name);
                     const canFollow = !!fk && !!onFollowForeignKey && !isNull;
                     // V10：本格是表达式脏值 → 用 fx 原文展示（区别于字面量的橙色脏底）
-                    const isExprDirty = dirty && source.valueKindOf(rowIndex, originalIndex) === 'sql-expr';
+                    const isExprDirty = draftCell?.valueKind === 'sql-expr';
 
                     /**
                      * 🔴 P0-6（审计）：正文渲染**必须走 `cellToDisplay`**。
@@ -2815,30 +2900,17 @@ export function DataGrid(props: DataGridProps) {
                      */
                     const display = isExprDirty ? String(v) : cellToDisplay(v);
                     /** P1-9：该格有暂存草稿（Esc 保留的那份） */
-                    const hasDraft = draftRef.current.has(`${rowIndex}:${originalIndex}`);
+                    const hasDraft = draftRef.current.size > 0 && draftRef.current.has(`${rowIndex}:${originalIndex}`);
 
-                    const cls = [
-                      'grid-cell',
-                      isNull ? 'null' : '',
-                      typeof v === 'number' ? 'numeric' : '',
-                      dirty ? 'dirty' : '',
-                      isExprDirty ? 'gd-expr' : '',
-                      invalid ? 'invalid' : '',
-                      isFocus ? 'focus' : '',
-                      isMatch ? 'gd-cell-match' : '',
-                      isCurMatch ? 'gd-cell-match-current' : '',
-                      wrap ? 'gd-cell-wrap' : '',
-                      isFrozen ? 'gd-frozen' : '',
-                      // V8：冻结块的最后一列画右缘分隔线（用户要看清「钉住的到哪为止」）
-                      isFrozen && vi === effectiveFrozen - 1 ? 'gd-frozen-last' : '',
-                      canFollow ? 'gd-fk' : '',
-                      // P1-9：暂存草稿的可见标记（不然用户不知道为什么这格有个点）
-                      hasDraft ? 'gd-draft' : '',
-                      // 0.11.0 CS-04：整列选中底色（复用现有选中语言，不引入新配色）
-                      selection.isColumnSelected(originalIndex) ? 'gd-col-selected' : '',
-                    ]
-                      .filter(Boolean)
-                      .join(' ');
+                    const cls = 'grid-cell' +
+                      (isNull ? ' null' : '') + (typeof v === 'number' ? ' numeric' : '') +
+                      (dirty ? ' dirty' : '') + (isExprDirty ? ' gd-expr' : '') +
+                      (invalid ? ' invalid' : '') + (isFocus ? ' focus' : '') +
+                      (isMatch ? ' gd-cell-match' : '') + (isCurMatch ? ' gd-cell-match-current' : '') +
+                      (wrap ? ' gd-cell-wrap' : '') +
+                      (isFrozen ? (vi === effectiveFrozen - 1 ? ' gd-frozen gd-frozen-last' : ' gd-frozen') : '') +
+                      (canFollow ? ' gd-fk' : '') + (hasDraft ? ' gd-draft' : '') +
+                      (selection.isColumnSelected(originalIndex) ? ' gd-col-selected' : '');
 
                     /**
                      * 🔴 P0-6（审计）：正文渲染**必须走 `cellToDisplay`**。
@@ -2853,19 +2925,12 @@ export function DataGrid(props: DataGridProps) {
 
                     return (
                       <div
-                        key={c.name}
+                        key={originalIndex}
                         className={cls}
-                        style={{
-                          width: widthOf(c),
-                          flex: `0 0 ${widthOf(c)}px`,
-                          ...(isFrozen ? { left: frozenLefts[vi] } : null),
-                        }}
+                        style={columnStyles[vi]}
                         title={title}
                         /* V3：拖选按原始列索引命中（不用 offsetLeft 遍历） */
                         data-col={originalIndex}
-                        onMouseDown={(e) => onCellMouseDown(e, rowIndex, originalIndex)}
-                        onDoubleClick={() => onCellDoubleClick(rowIndex, originalIndex)}
-                        onContextMenu={(e) => onCellContextMenu(e, rowIndex, originalIndex)}
                       >
                         {isEditing ? (
                           <div className="gd-editor-wrap">

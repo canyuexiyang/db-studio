@@ -166,6 +166,12 @@ const RAW: Raw[] = [
   { id: 'open-shortcuts', target: 'app', label: '快捷键一览…', accelerator: 'Shift+CmdOrCtrl+/', surfaces: ['menu', 'palette'], scope: 'global', availableWhen: '始终可用', localDraftOnly: true, requiresSqlConfirm: false },
   { id: 'check-update', target: 'app', label: '检查更新…', accelerator: null, surfaces: ['menu', 'palette'], scope: 'global', availableWhen: '始终可用', localDraftOnly: true, requiresSqlConfirm: false },
 
+  { id: 'open-history', target: 'sql', label: '查询历史…', accelerator: null, surfaces: ['palette', 'sql-toolbar'], scope: 'global', availableWhen: '始终可用', localDraftOnly: true, requiresSqlConfirm: false },
+  { id: 'focus-tree', target: 'window', label: '聚焦对象树', accelerator: 'Alt+Shift+CmdOrCtrl+1', surfaces: ['palette'], scope: 'global', availableWhen: '对象树可见', localDraftOnly: true, requiresSqlConfirm: false },
+  { id: 'focus-sql', target: 'window', label: '聚焦 SQL 编辑器', accelerator: 'Alt+Shift+CmdOrCtrl+2', surfaces: ['palette'], scope: 'global', availableWhen: '查询标签', localDraftOnly: true, requiresSqlConfirm: false },
+  { id: 'focus-grid', target: 'window', label: '聚焦数据或查询结果', accelerator: 'Alt+Shift+CmdOrCtrl+3', surfaces: ['palette'], scope: 'global', availableWhen: '表或查询结果', localDraftOnly: true, requiresSqlConfirm: false },
+  { id: 'focus-detail', target: 'window', label: '聚焦详情面板', accelerator: 'Alt+Shift+CmdOrCtrl+4', surfaces: ['palette'], scope: 'global', availableWhen: '详情面板可见', localDraftOnly: true, requiresSqlConfirm: false },
+
   // ===== 窗口 / 标签 =====
   { id: 'open-in-new-window', target: 'table', label: '在新窗口打开当前表', accelerator: 'Shift+CmdOrCtrl+N', surfaces: ['menu', 'palette', 'tab-context'], scope: 'global', availableWhen: '表标签', localDraftOnly: true, requiresSqlConfirm: false },
   { id: 'next-tab', target: 'tab', label: '下一个标签', accelerator: 'Ctrl+Tab', surfaces: ['menu'], scope: 'global', availableWhen: '有多个标签', localDraftOnly: true, requiresSqlConfirm: false },

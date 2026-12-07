@@ -24,6 +24,7 @@
  *    向导 UI 明确提示）；正在执行的单条语句随进程死亡被 MySQL 断连中止。
  */
 
+const { connectWorker } = require('./worker-connection.cjs');
 const parentPort = process.parentPort;
 
 function send(msg) {
@@ -164,38 +165,15 @@ async function main() {
   if (!go) return; // 用户取消：主进程会 kill；这里兜底静默退出
 
   // ---- 阶段 2：建连执行 ----
-  let mysql2;
+  let connected;
   try {
-    mysql2 = require('mysql2/promise');
-  } catch (e) {
-    send({ type: 'error', jobId, message: 'worker 无法加载 mysql2：' + String(e && e.message) });
-    return;
-  }
-
-  let conn;
-  try {
-    conn = await mysql2.createConnection({
-      host: connection.host,
-      port: connection.port,
-      user: connection.user,
-      password: connection.password ?? '',
-      database: connection.database,
-      supportBigNumbers: true,
-      bigNumberStrings: true,
-      decimalNumbers: false,
-      dateStrings: true,
-      timezone: 'local',
-      jsonStrings: true,
-      // 🔴 逐条执行（multipleStatements: false）—— 一条语句一问一答，
-      //    进度/错误定位/取消语义都靠它；批量拼接会让错误行号失去意义
-      multipleStatements: false,
-      rowsAsArray: true,
-    });
+    connected = await connectWorker(connection);
   } catch (e) {
     send({ type: 'error', jobId, message: '脚本执行建连失败：' + String((e && e.message) || e) });
     return;
   }
 
+  const conn = connected.connection;
   let executed = 0;
   let failed = 0;
   /** MySQL 实际写入行数（affectedRows 之和）—— 用于与 executed 做一致性核对 */
@@ -401,9 +379,7 @@ async function main() {
     // forEachStatement 的同步异常（读文件失败 / 语句超长）—— 任务级失败
     send({ type: 'error', jobId, message: String((e && e.message) || e), executed, failed });
   } finally {
-    try {
-      await conn.end();
-    } catch {}
+    await connected.close();
   }
 }
 

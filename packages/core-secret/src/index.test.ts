@@ -75,6 +75,25 @@ class AsyncFakeSafeStorage extends FakeSafeStorage {
 }
 
 describe('SecretStore — 模式探测', () => {
+  it('异步可用性检查未完成时不调用同步钥匙串，并让并发读写等待同一次检查', async () => {
+    const storage = new class extends AsyncFakeSafeStorage {
+      checks = 0;
+      override isEncryptionAvailable(): boolean { throw new Error('不应同步检查钥匙串'); }
+      isAsyncEncryptionAvailable(): Promise<boolean> {
+        this.checks++;
+        return new Promise((resolve) => { finish = resolve; });
+      }
+    }();
+    let finish: (available: boolean) => void = () => undefined;
+    const store = new SecretStore(storage);
+    const pending = store.init();
+    const sealed = sealSecrets(store, { password: 'fixture' });
+    finish(true);
+    expect((await pending).mode).toBe('async');
+    expect((await sealed).passwordEnc).toBeTruthy();
+    expect(storage.checks).toBe(1);
+  });
+
   it('有异步 API 时走 async 模式', async () => {
     const s = new SecretStore(new AsyncFakeSafeStorage({ available: true }));
     const st = await s.init();

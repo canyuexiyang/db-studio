@@ -102,6 +102,12 @@ describe('复制序列化', () => {
     expect(JSON.parse(t)).toEqual([{ a: 1, b: null }]);
   });
 
+  it('JSON 拒绝同名列并保留普通的 __proto__ 列名', () => {
+    expect(serializeCopy({ format: 'json', columns: ['id', 'id'], rows: [[1, 2]] })).toBe('');
+    const output = serializeCopy({ format: 'json', columns: ['__proto__'], rows: [[42]] });
+    expect(Object.entries(JSON.parse(output)[0])).toEqual([['__proto__', 42]]);
+  });
+
   it('INSERT：带真实值（文本导出语义），标识符仍 quote', () => {
     const t = serializeCopy({ format: 'insert', columns, rows, database: 'db', table: 't' });
     expect(t).toBe(

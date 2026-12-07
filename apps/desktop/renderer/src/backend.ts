@@ -30,6 +30,7 @@ import type {
   ConnectResult,
   QueryOutcomeDto,
   OpenTableRequest,
+  CountTableRequest,
   RunQueryRequest,
   MutationApplyRequest,
   MutationApplyResult,
@@ -56,7 +57,7 @@ import type {
 } from '@dbstudio/shared-ipc';
 import type { ConnectionConfig } from '@dbstudio/core-connection';
 import type { DatabaseMeta } from '@dbstudio/core-schema-cache';
-import type { HistoryEntry, Snippet } from '@dbstudio/core-history';
+import type { HistoryEntry, HistoryListOptions, Snippet } from '@dbstudio/core-history';
 import {
   DEMO_DATABASES,
   DEMO_TABLE_META,
@@ -149,6 +150,7 @@ export interface Backend {
 
   queryRun(req: RunQueryRequest): Promise<QueryOutcomeDto>;
   queryOpenTable(req: OpenTableRequest): Promise<QueryOutcomeDto>;
+  queryCountTable(req: CountTableRequest): Promise<string | null>;
   queryCancel(queryId: string): Promise<boolean>;
 
   mutationApply(req: MutationApplyRequest): Promise<MutationApplyResult>;
@@ -173,7 +175,7 @@ export interface Backend {
   /** 订阅主进程推送（导出/导入/脚本进度），返回退订函数 */
   onTransferEvent(kind: 'export' | 'import' | 'script', cb: (payload: unknown) => void): () => void;
 
-  historyList(connId: string | null, limit?: number): Promise<HistoryEntry[]>;
+  historyList(connId: string | null, limit?: number, options?: HistoryListOptions): Promise<HistoryEntry[]>;
   historySearch(keyword: string, limit?: number): Promise<HistoryEntry[]>;
   /** V6：删单条历史 */
   historyDelete(id: number): Promise<boolean>;
@@ -268,6 +270,7 @@ export const ipcBackend: Backend = {
 
   queryRun: (req) => unwrap(api().queryRun(req)),
   queryOpenTable: (req) => unwrap(api().queryOpenTable(req)),
+  queryCountTable: (req) => unwrap(api().queryCountTable(req)),
   queryCancel: (queryId) => unwrap(api().queryCancel(queryId)),
 
   mutationApply: (req) => unwrap(api().mutationApply(req)),
@@ -286,7 +289,7 @@ export const ipcBackend: Backend = {
   onTransferEvent: (kind, cb) =>
     api().on(kind === 'export' ? 'event:export' : kind === 'script' ? 'event:script' : 'event:import', cb),
 
-  historyList: (connId, limit) => unwrap(api().historyList(connId, limit)),
+  historyList: (connId, limit, options) => unwrap(api().historyList(connId, limit, options)),
   historySearch: (keyword, limit) => unwrap(api().historySearch(keyword, limit)),
   historyDelete: (id) => unwrap(api().historyDelete(id)),
   historyStar: (id, starred) => unwrap(api().historyStar(id, starred)),
@@ -350,9 +353,16 @@ const demoHistory = (() => {
   const sort = () =>
     [...rows].sort((a, b) => (Number(b.starred) - Number(a.starred)) || (b.executedAt - a.executedAt));
   return {
-    list(connId: string | null, limit: number): HistoryEntry[] {
-      const base = connId ? rows.filter((r) => r.connectionId === connId) : rows;
-      return [...base].sort((a, b) => (Number(b.starred) - Number(a.starred)) || (b.executedAt - a.executedAt)).slice(0, limit);
+    list(connId: string | null, limit: number, options?: HistoryListOptions): HistoryEntry[] {
+      const keyword = options?.keyword?.trim().toLowerCase() ?? '';
+      return rows.filter((entry) =>
+        (!connId || entry.connectionId === connId) &&
+        (options?.success === undefined || entry.success === options.success) &&
+        entry.sql.toLowerCase().includes(keyword),
+      ).sort((a, b) =>
+        (options?.chronological ? 0 : Number(b.starred) - Number(a.starred)) ||
+        b.executedAt - a.executedAt || (b.id ?? 0) - (a.id ?? 0),
+      ).slice(0, limit);
     },
     search(keyword: string, limit: number): HistoryEntry[] {
       const k = keyword.toLowerCase();
@@ -719,6 +729,7 @@ const demoBackend: Backend = {
       queryId: 'demo-query',
     };
   },
+  queryCountTable: async () => { throw new Error('演示模式没有服务端精确计数'); },
   queryCancel: async () => true,
 
   mutationApply: async (req) => {
@@ -757,7 +768,7 @@ const demoBackend: Backend = {
   scriptPickPath: async () => null,
   onTransferEvent: () => () => {},
 
-  historyList: async (connId, limit) => demoHistory.list(connId, limit ?? 200),
+  historyList: async (connId, limit, options) => demoHistory.list(connId, limit ?? 200, options),
   historySearch: async (keyword, limit) => demoHistory.search(keyword, limit ?? 100),
   historyDelete: async (id) => demoHistory.remove(id),
   historyStar: async (id, starred) => demoHistory.star(id, starred),

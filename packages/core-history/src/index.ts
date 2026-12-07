@@ -15,6 +15,12 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
+export interface HistoryListOptions {
+  keyword?: string;
+  success?: boolean;
+  chronological?: boolean;
+}
+
 export interface HistoryEntry {
   id?: number;
   /** 连接 ID，用于按连接过滤历史 */
@@ -307,6 +313,32 @@ this.stmts.insertSnippet = this.db.prepare(`
   searchHistory(keyword: string, limit = 100): HistoryEntry[] {
     const escaped = keyword.replace(/[\\%_]/g, (c: string) => '\\' + c);
     return this.stmts.searchHistory.all(`%${escaped}%`, limit).map(this.mapHistory);
+  }
+
+  listFiltered(connectionId: string | null, limit: number, options: HistoryListOptions): HistoryEntry[] {
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+    if (connectionId) {
+      clauses.push('connectionId = ?');
+      params.push(connectionId);
+    }
+    if (typeof options.success === 'boolean') {
+      clauses.push('success = ?');
+      params.push(Number(options.success));
+    }
+    if (typeof options.keyword === 'string' && options.keyword.trim()) {
+      clauses.push("sql LIKE ? ESCAPE '\\'");
+      params.push('%' + options.keyword.trim().replace(/[\\%_]/g, (c) => '\\' + c) + '%');
+    }
+    const where = clauses.length ? 'WHERE ' + clauses.join(' AND ') : '';
+    const order = options.chronological ? 'executedAt DESC, id DESC' : 'starred DESC, executedAt DESC, id DESC';
+    const maxRows = Number.isFinite(limit) ? Math.min(200, Math.max(1, Math.trunc(limit))) : 200;
+    return this.db.prepare(`
+      SELECT id, connectionId, database, sql, success, error, durationMs, rowCount, executedAt, starred
+      FROM query_history ${where}
+      ORDER BY ${order}
+      LIMIT ?
+    `).all(...params, maxRows).map(this.mapHistory);
   }
 
   getHistory(id: number): HistoryEntry | null {

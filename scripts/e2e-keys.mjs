@@ -386,9 +386,18 @@ try {
   ok('K0.2 展开树后能定位到「e2e-keys → 临时库 → orders」节点', tableNode !== null);
   if (!tableNode) throw new Error('K0 前置条件缺失：树里没有 orders，后续断言无立足点');
 
+  await tableNode.evaluate((row) => row.addEventListener('dblclick', () => performance.mark('table-open'), { once: true }));
   await tableNode.dblclick();
   await page.waitForSelector('.grid-row', { timeout: 20_000 });
   ok('K0.3 双击表节点后网格载入数据', (await page.locator('.grid-row').count()) > 0, `${await page.locator('.grid-row').count()} 行`);
+  const frameMs = await page.evaluate(() => new Promise((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      const start = performance.getEntriesByName('table-open', 'mark').at(-1)?.startTime;
+      resolve(start === undefined ? null : performance.now() - start);
+    }));
+  }));
+  ok('K0.3a Electron 记录首行可见后的绘制帧', typeof frameMs === 'number' && frameMs > 0,
+    `${Math.round(frameMs ?? 0)}ms（60 行键盘 fixture，含查询与两帧绘制等待）`);
   await page.waitForTimeout(400);
   const statusText = await page.locator('.statusbar').innerText();
   ok('K0.4 打开的是可定位表（状态栏「定位键：有」）', statusText.includes('定位键：有'), statusText.replace(/\n/g, ' '));
@@ -396,6 +405,10 @@ try {
   ok('K0.5 非只读连接下「可写：是」且无只读横幅',
     statusText.includes('可写：是') && (await page.locator('[data-testid="readonly-banner"]').count()) === 0,
     statusText.replace(/\n/g, ' '));
+  await page.getByTestId('table-count').click();
+  const exact = page.locator('.table-count-actions output');
+  await exact.waitFor();
+  ok('K0.6 网格通过真实 IPC 显示精确计数', (await exact.textContent())?.trim() === '60 行（精确）');
 
   // ---------- K1：焦点在「树」 ----------
   console.log('\n【K1】焦点在树');
@@ -630,9 +643,8 @@ try {
     ok('K6.1 ⌘K 打开命令面板', paletteOpen);
     if (paletteOpen) {
       const input = page.locator('.palette input').first();
-      // 清空输入 = 展示全部候选（面板的条目按当前上下文构建，先不假设某条命令一定在）
-      await input.fill('');
-      await page.waitForTimeout(300);
+      await input.fill(':聚焦对象树');
+      await page.locator('.palette li:not(.palette-empty)', { hasText: '聚焦对象树' }).first().waitFor();
       /**
        * 🔴 前置断言：面板里必须真的有候选项。
        *
@@ -652,18 +664,14 @@ try {
         (await page.locator('.palette').count()) === 1,
         `面板数=${await page.locator('.palette').count()}`);
 
-      // 对照：普通 Enter 必须执行 —— run() 会关闭面板，用「面板消失」当客观判据
-      // （比「标签 +1」更稳：不依赖哪个命令被高亮）
+      // 对照：普通 Enter 会关闭面板，并把焦点真正交给对象树。
       // 🔴 用真实按键：合成事件在「执行命令」这条路径上是另一种输入源
       await input.focus();
       await page.keyboard.press('Enter');
       await page.waitForTimeout(700);
-      ok('K6.3 对照：普通 Enter 执行命令（面板关闭，证明 K6.2 不是恒真）',
-        (await page.locator('.palette').count()) === 0,
-        `面板数=${await page.locator('.palette').count()}`);
-      // 收尾：关掉可能新建的标签
-      await page.keyboard.press('Meta+w').catch(() => {});
-      await page.waitForTimeout(300);
+      ok('K6.3 对照：普通 Enter 关闭面板并聚焦对象树',
+        (await page.locator('.palette').count()) === 0 &&
+        await page.evaluate(() => document.activeElement.closest('[data-workspace-focus="tree"]') !== null));
     }
 
     // 保证面板已关：面板开着时 modal-mask 会拦截背景点击（30s 超时）
@@ -853,6 +861,28 @@ try {
     await page.keyboard.press('Escape').catch(() => {});
     await page.waitForTimeout(250);
   }
+
+  console.log('\n【K10】原生关窗等待用户确认');
+  const writableTab = page.locator('.ws-tab[data-conn-id="e2e-keys-conn"]').filter({ hasText: 'orders' }).first();
+  await writableTab.click();
+  const writableGrid = page.locator('.ws-tab-pane:not(.hidden)');
+  await writableGrid.locator('.grid-row').first().locator('.grid-cell').nth(1).dblclick();
+  const editBeforeClose = writableGrid.getByTestId('cell-editor');
+  await editBeforeClose.fill('close guard check');
+  await editBeforeClose.press('Enter');
+  await page.waitForFunction(() => /脏单元格：[1-9]/.test(document.querySelector('.statusbar')?.textContent ?? ''));
+  await electronApp.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
+  const closeDialog = page.getByTestId('tab-dirty-close-modal');
+  await closeDialog.getByText(/关闭窗口会丢弃/).waitFor();
+  await page.waitForTimeout(3300);
+  ok('K10.1 等待超过旧超时仍保留窗口与确认清单', !page.isClosed() && await closeDialog.isVisible());
+  await closeDialog.getByTestId('tab-dirty-close-cancel').click();
+  ok('K10.2 取消关窗后保留未提交改动', await closeDialog.isHidden() && (await dirtyCells()) > 0);
+  const closed = page.waitForEvent('close');
+  await electronApp.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
+  await closeDialog.getByTestId('tab-dirty-close-confirm').click();
+  await closed;
+  ok('K10.3 显式确认后关闭原生窗口', page.isClosed());
 
   // ---------- K7：覆盖不到的原生菜单 accelerator（诚实登记）----------
   console.log('\n【K7】本脚本覆盖不到、必须人工按的项');

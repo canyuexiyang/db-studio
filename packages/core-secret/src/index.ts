@@ -86,6 +86,7 @@ export interface SecretStoreState {
 
 export class SecretStore {
   private readonly safeStorage: SafeStorageLike;
+  private initialization: Promise<SecretStoreState> | null = null;
   private state: SecretStoreState = {
     mode: 'unavailable',
     available: false,
@@ -100,15 +101,25 @@ export class SecretStore {
    * 初始化探测。必须在 app.whenReady() 之后调用。
    * 注意：不要为了等它而阻塞窗口创建（PRD §7.2 明确要求）。
    */
-  async init(): Promise<SecretStoreState> {
+  init(): Promise<SecretStoreState> {
+    return this.initialization ??= this.checkAvailability();
+  }
+
+  private async checkAvailability(): Promise<SecretStoreState> {
     if (!this.safeStorage || typeof this.safeStorage.isEncryptionAvailable !== 'function') {
       this.state = { mode: 'unavailable', available: false, reason: 'safeStorage 不可用' };
       return this.state;
     }
 
+    const hasAsync =
+      typeof this.safeStorage.encryptStringAsync === 'function' &&
+      typeof this.safeStorage.decryptStringAsync === 'function';
     let available = false;
     try {
-      available = this.safeStorage.isEncryptionAvailable();
+      // macOS 的同步检查会等钥匙串响应，即使调用方没有 await init()。
+      available = hasAsync && typeof this.safeStorage.isAsyncEncryptionAvailable === 'function'
+        ? await this.safeStorage.isAsyncEncryptionAvailable()
+        : this.safeStorage.isEncryptionAvailable();
     } catch {
       available = false;
     }
@@ -121,11 +132,6 @@ export class SecretStore {
       };
       return this.state;
     }
-
-    // 优先异步路径（避免阻塞主线程）
-    const hasAsync =
-      typeof this.safeStorage.encryptStringAsync === 'function' &&
-      typeof this.safeStorage.decryptStringAsync === 'function';
 
     if (hasAsync) {
       this.state = { mode: 'async', available: true, reason: null };
@@ -239,7 +245,7 @@ export async function sealSecrets(
   store: SecretStore,
   opts: { password?: string | null; passphrase?: string | null },
 ): Promise<ConnectionSecretFields> {
-  if (!store.canPersist) {
+  if (!(await store.init()).available) {
     // 红线：绝不明文落盘。不可用时强制每次手输。
     return { passwordEnc: null, passphraseEnc: null, promptEveryTime: true };
   }
@@ -258,7 +264,7 @@ export async function openSecrets(
   store: SecretStore,
   fields: ConnectionSecretFields,
 ): Promise<{ password: string | null; passphrase: string | null }> {
-  if (fields.promptEveryTime || !store.canPersist) {
+  if (fields.promptEveryTime || (!fields.passwordEnc && !fields.passphraseEnc) || !(await store.init()).available) {
     return { password: null, passphrase: null }; // 由 UI 弹窗索取
   }
   return {

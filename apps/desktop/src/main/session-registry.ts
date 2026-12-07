@@ -200,7 +200,7 @@ export type DriverFactory = (
  *
  * 路径本来就是 null 的项直接跳过 —— 那是"没配置"，不是"配置了读不到"。
  */
-async function readSslMaterial(ssl: SslConfig | null | undefined): Promise<MySqlSslOptions | null> {
+export async function readSslMaterial(ssl: SslConfig | null | undefined): Promise<MySqlSslOptions | null> {
   if (!ssl?.enabled) return null;
   const out: MySqlSslOptions = { rejectUnauthorized: ssl.rejectUnauthorized };
   const files = [
@@ -320,6 +320,7 @@ export const MAX_LIVE_SESSIONS = 20;
 
 export class SessionRegistry {
   private readonly sessions = new Map<string, Session>();
+  private readonly handshakes = new Map<string, Promise<{ serverVersion: string; elapsedMs: number }>>();
   private readonly running = new Map<string, RunningQuery>();
   /** D1 状态推送回调。null = 无人订阅 */
   private onStateChangeCb:
@@ -698,27 +699,29 @@ export class SessionRegistry {
 
   /** 建立连接。密码由调用方（ConnectionStore）解密后传入，不在这里碰密钥环 */
   async connect(cfg: ConnectionConfig, password: string | null): Promise<{ serverVersion: string; elapsedMs: number }> {
+    const pending = this.handshakes.get(cfg.id);
+    if (pending) return pending;
+    const existing = this.sessions.get(cfg.id);
+    if (!existing?.runtime.isLive()) {
+      const occupied = [...this.sessions.values()].filter((session) =>
+        session.runtime.isLive() || session.connecting || session.driver !== null,
+      ).length;
+      if (occupied >= MAX_LIVE_SESSIONS) {
+        throw new SessionError('TOO_MANY_CONNECTIONS', `已达连接数上限（${MAX_LIVE_SESSIONS} 条）。请先断开不用的连接再试。`);
+      }
+    }
+    const handshake = this.connectSession(cfg, password);
+    this.handshakes.set(cfg.id, handshake);
+    try {
+      return await handshake;
+    } finally {
+      this.handshakes.delete(cfg.id);
+    }
+  }
+
+  private async connectSession(cfg: ConnectionConfig, password: string | null): Promise<{ serverVersion: string; elapsedMs: number }> {
     let s = this.sessions.get(cfg.id);
     if (!s) {
-      /**
-       * 0.11.0 QA-04：连接数上限。
-       *
-       * 口径（2026-12-05 定）：上限 20 条**已建连**的会话；超限时**拒绝新建**并
-       * 抛出带 code 的错误，由渲染层 toast 告知「请先断开不用的连接」。
-       *
-       * 🔴 为什么只数「已存在且活着」的：
-       *  - 同一个 cfg.id 重复 connect 是**复用**（下面的 `if (!s)` 分支），不算新增；
-       *  - 已 closed/failed 的会话不占名额 —— 否则用户断开后仍连不上，体验像 bug；
-       *  - 上限的目的是防「每个标签开一条连接把 MySQL max_connections 打满」，
-       *    不是限制用户打开多少个标签。
-       */
-      const liveCount = [...this.sessions.values()].filter((x) => x.runtime.isLive()).length;
-      if (liveCount >= MAX_LIVE_SESSIONS) {
-        throw Object.assign(
-          new Error(`已达连接数上限（${MAX_LIVE_SESSIONS} 条）。请先断开不用的连接再试。`),
-          { code: 'TOO_MANY_CONNECTIONS' },
-        );
-      }
       s = {
         cfg,
         // 时钟带观测：runtime 内部定时器（自动重连/空闲超时）引发的迁移要补推送
@@ -767,6 +770,10 @@ export class SessionRegistry {
         this.emitState(cfg.id);
         throw new SessionError('SSH_FAILED', msg);
       }
+      if (s.gen !== genAtStart) {
+        await this.closeTunnel(ctx.tunnel);
+        throw new SessionError('CONNECT_ABORTED', '建连已被取消');
+      }
       s.tunnel = ctx.tunnel;
 
       // 工厂自身也可能失败（SSL 证书文件读取失败等）。不接住的话：隧道变孤儿、
@@ -791,8 +798,8 @@ export class SessionRegistry {
           } catch {
             /* 释放失败不影响归属判定 */
           }
-          await this.closeTunnel(s.tunnel);
-          s.tunnel = null;
+          await this.closeTunnel(ctx.tunnel);
+          if (s.tunnel === ctx.tunnel) s.tunnel = null;
           throw new SessionError('CONNECT_ABORTED', '建连已被取消（会话已断开或重新连接）');
         }
         s.driver = driver;
@@ -805,8 +812,10 @@ export class SessionRegistry {
         // 归属已变的失败不再推进状态机（状态归新的持有者管）
         if (e instanceof SessionError && e.code === 'CONNECT_ABORTED') throw e;
         const msg = e instanceof DriverError ? e.message : String(e instanceof Error ? e.message : e);
-        s.runtime.onConnectFailed(msg);
-        this.emitState(cfg.id);
+        if (s.gen === genAtStart) {
+          s.runtime.onConnectFailed(msg);
+          this.emitState(cfg.id);
+        }
         try {
           await driver.close();
         } catch {
@@ -814,8 +823,8 @@ export class SessionRegistry {
         }
         // 兜底：驱动建连失败时它自己不持有隧道（构造参数传进去了，但
         // connect 失败不会触发 driver 内部的释放路径），这里必须关掉。
-        await this.closeTunnel(s.tunnel);
-        s.tunnel = null;
+        await this.closeTunnel(ctx.tunnel);
+        if (s.tunnel === ctx.tunnel) s.tunnel = null;
         throw new SessionError('CONNECT_FAILED', msg);
       }
     } finally {

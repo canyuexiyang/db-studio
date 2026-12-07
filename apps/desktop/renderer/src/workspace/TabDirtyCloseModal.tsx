@@ -21,9 +21,10 @@ export interface TabDirtyCloseModalProps {
   onCancel: () => void;
   /** 用户确认后要真正关闭的 id（已剔除"保留"的脏标签） */
   onConfirm: (ids: string[]) => void;
+  wholeWindow?: boolean;
 }
 
-export function TabDirtyCloseModal({ plan, onCancel, onConfirm }: TabDirtyCloseModalProps) {
+export function TabDirtyCloseModal({ plan, onCancel, onConfirm, wholeWindow = false }: TabDirtyCloseModalProps) {
   /** 用户选择**保留**的脏标签 id（默认空 = 全部丢弃并关闭） */
   const [kept, setKept] = useState<Set<string>>(() => new Set());
 
@@ -47,9 +48,9 @@ export function TabDirtyCloseModal({ plan, onCancel, onConfirm }: TabDirtyCloseM
   const dirtyTotal = plan.dirty.reduce((n, d) => n + d.dirtyCount, 0);
 
   return (
-    <div className="modal-mask" data-testid="tab-dirty-close-modal">
-      <div className="modal tab-dirty-modal" onClick={(e) => e.stopPropagation()}>
-        <header>
+    <div className="modal-mask" data-testid="tab-dirty-close-modal" onClick={onCancel}>
+      <div className="modal tab-dirty-modal" role="dialog" aria-modal="true" aria-labelledby="tab-dirty-title" onClick={(e) => e.stopPropagation()}>
+        <header id="tab-dirty-title">
           <span className="ic">
             <IconAlert />
           </span>
@@ -57,8 +58,9 @@ export function TabDirtyCloseModal({ plan, onCancel, onConfirm }: TabDirtyCloseM
         </header>
         <div className="body">
           <p className="tab-dirty-summary">
-            共 {dirtyTotal} 处未保存改动。下面一次列全：取消勾选 = 保留该标签，确认后
-            关闭其余 {plan.cleanIds.length} 个无改动标签与勾选中的标签。
+            {wholeWindow
+              ? `关闭窗口会丢弃这 ${dirtyTotal} 处未保存改动。`
+              : `共 ${dirtyTotal} 处未保存改动。取消勾选可保留对应标签。`}
           </p>
           <ul className="tab-dirty-list">
             {plan.dirty.map((d) => (
@@ -69,7 +71,7 @@ export function TabDirtyCloseModal({ plan, onCancel, onConfirm }: TabDirtyCloseM
                 data-tab-id={d.id}
               >
                 <label>
-                  <input
+                  {wholeWindow ? null : <input
                     type="checkbox"
                     checked={!kept.has(d.id)}
                     onChange={(e) => {
@@ -82,10 +84,10 @@ export function TabDirtyCloseModal({ plan, onCancel, onConfirm }: TabDirtyCloseM
                       });
                     }}
                     data-testid="tab-dirty-close-keep"
-                  />
+                  />}
                   <span className="tab-dirty-name">{d.objectLabel}</span>
                   <span className="tab-dirty-meta">
-                    {d.dirtyCount} 处未保存改动
+                    {d.name ? `${d.dirtyCount} 处未提交改动` : 'SQL 文件未保存'}
                     {d.connId ? ` · 连接 ${d.connId}` : ''}
                   </span>
                 </label>
@@ -94,7 +96,7 @@ export function TabDirtyCloseModal({ plan, onCancel, onConfirm }: TabDirtyCloseM
           </ul>
         </div>
         <footer>
-          <button onClick={onCancel} data-testid="tab-dirty-close-cancel">
+          <button autoFocus onClick={onCancel} data-testid="tab-dirty-close-cancel">
             取消
           </button>
           <button
@@ -108,7 +110,7 @@ export function TabDirtyCloseModal({ plan, onCancel, onConfirm }: TabDirtyCloseM
             }
             data-testid="tab-dirty-close-confirm"
           >
-            丢弃并关闭 {closeIds.length} 个标签
+            {wholeWindow ? '丢弃并关闭窗口' : `丢弃并关闭 ${closeIds.length} 个标签`}
           </button>
         </footer>
       </div>

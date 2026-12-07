@@ -268,8 +268,9 @@ export function serializeCopy(o: CopyOptions): string {
       return lines.join('\n');
     }
     case 'json': {
+      if (new Set(cols).size !== cols.length) return '';
       const objs = norm.map((r) => {
-        const obj: Record<string, unknown> = {};
+        const obj: Record<string, unknown> = Object.create(null);
         cols.forEach((c, i) => {
           const v = r[i];
           obj[c] = v instanceof Date ? v.toISOString() : (v ?? null);

@@ -1,6 +1,6 @@
 // 用 vite dev(demo 后端)打开真实 renderer,点开一张表,截浅色/深色两图
-import { readdirSync, statSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { mkdirSync, readdirSync, statSync } from 'node:fs';
+import { join, dirname, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
@@ -37,7 +37,10 @@ while (Date.now() - t0 < 30000) {
   await new Promise((r) => setTimeout(r, 300));
 }
 
-const here = dirname(fileURLToPath(import.meta.url));
+const here = process.env.DB_STUDIO_SCREENSHOT_DIR
+  ? resolve(process.env.DB_STUDIO_SCREENSHOT_DIR)
+  : dirname(fileURLToPath(import.meta.url));
+mkdirSync(here, { recursive: true });
 const browser = await chromium.launch({ executablePath: findChromium(), headless: true });
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
 await page.goto(`http://localhost:${PORT}/`, { waitUntil: 'networkidle' });

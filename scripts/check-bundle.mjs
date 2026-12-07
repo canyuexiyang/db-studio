@@ -12,13 +12,13 @@
  * 用法：npm run check:bundle
  */
 
-import { readdirSync, readFileSync, existsSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
 const ROOT = join(fileURLToPath(new URL('.', import.meta.url)), '..');
-const DIST = join(ROOT, 'apps/desktop/renderer/dist/assets');
+const DIST = join(ROOT, 'apps/desktop/renderer/dist');
 
 /** S2 硬约束：首屏 ≤1.5MB 未压缩 */
 const MAX_FIRST_SCREEN_BYTES = 1_500_000;
@@ -35,55 +35,36 @@ const FORBIDDEN_IN_FIRST_SCREEN = [
 ];
 
 /**
- * 产物不存在就自己构建。
- *
- * 不能要求调用方先跑 build —— `npm run verify` 里本脚本排在 `e2e:app` 之前，
- * 而 build 是 e2e:app 干的事。干净仓库下直接跑 verify 会永远卡在这里。
+ * 每次从当前源码构建。dist 会保留上一轮产物，目录存在不能证明测到的是当前代码。
+ * `verify` 的后续 Electron 构建晚于这道门禁，因此这里独立刷新渲染层产物。
  */
-if (!existsSync(DIST)) {
-  console.log('⏳ 产物不存在，先构建渲染层…');
-  const r = spawnSync('npm', ['run', 'build:renderer'], { cwd: ROOT, stdio: 'inherit' });
-  if (r.status !== 0) {
-    console.error('❌ 渲染层构建失败');
-    process.exit(1);
-  }
-}
-
-/**
- * 🔴 只统计 **index.html 实际引用** 的产物，不扫整个 dist 目录。
- *
- * Vite 用内容 hash 命名，每次构建的旧 chunk 会残留在 dist 里。
- * 扫目录会把这些"上一代的 chunk"也算进体积 —— 数字虚高且不可复现。
- * 从 index.html 解析才是"用户真正会加载的东西"。
- */
-const html = readFileSync(join(ROOT, 'apps/desktop/renderer/dist/index.html'), 'utf8');
-/**
- * lazy chunk 不会出现在 `<script src>` 里 —— 它们只以字符串形式存在于
- * 入口 chunk 的 `import("./SqlEditorCore-xxx.js")` 中。
- * 所以这里退一步：**扫描所有产物文件名，看谁出现在 index.html 或入口 chunk 的文本里**。
- *
- * 🔴 入口 chunk 只取【index.html 直接引用的那个 index-*.js】。
- *    dist 用 emptyOutDir:false（撞宿主批量删除护栏的妥协，见 vite.config.ts），
- *    历代 index-*.js 会残留；扫所有 index 会把上一代的引用链也算进来
- *    —— firstScreen 体积虚高（实测 298KB 被算成 2672KB），数字不可复现。
- */
-const htmlScripts = [...html.matchAll(/([A-Za-z0-9_.-]+\.js)/g)].map((m) => m[1]);
-const entryChunks = htmlScripts.filter((f) => f.startsWith('index-') && f.endsWith('.js'));
-const referenced = new Set(htmlScripts);
-for (const f of entryChunks) {
-  const txt = readFileSync(join(DIST, f), 'utf8');
-  for (const m of txt.matchAll(/([A-Za-z0-9_.-]+\.js)/g)) referenced.add(m[1]);
-}
-
-const files = readdirSync(DIST).filter((f) => f.endsWith('.js') && referenced.has(f));
-// 首屏 chunk = 入口 index-*.js；其余是 lazy chunk
-const firstScreen = files.filter((f) => f.startsWith('index-'));
-const lazy = files.filter((f) => !f.startsWith('index-'));
-
-if (firstScreen.length === 0) {
-  console.error('❌ index.html 里找不到首屏 chunk（index-*.js）');
+const build = spawnSync('npm', ['run', 'build:renderer'], { cwd: ROOT, stdio: 'inherit' });
+if (build.status !== 0) {
+  console.error('❌ 渲染层构建失败');
   process.exit(1);
 }
+
+/** 只走当前构建的 manifest，从入口递归统计静态依赖与动态依赖。 */
+const manifest = JSON.parse(readFileSync(join(DIST, '.vite/manifest.json'), 'utf8'));
+const entries = Object.keys(manifest).filter((key) => manifest[key].isEntry);
+function collect(keys, includeDynamic) {
+  const visited = new Set();
+  const pending = [...keys];
+  while (pending.length) {
+    const key = pending.pop();
+    if (visited.has(key)) continue;
+    const chunk = manifest[key];
+    if (!chunk) throw new Error(`构建清单缺少 ${key}`);
+    visited.add(key);
+    pending.push(...(chunk.imports ?? []));
+    if (includeDynamic) pending.push(...(chunk.dynamicImports ?? []));
+  }
+  return [...new Set([...visited].map((key) => manifest[key].file).filter((file) => file.endsWith('.js')))];
+}
+
+const firstScreen = collect(entries, false);
+const lazy = collect(entries, true).filter((file) => !firstScreen.includes(file));
+if (firstScreen.length === 0) throw new Error('构建清单里找不到首屏 JS 入口');
 
 const results = [];
 function ok(name, pass, detail = '') {

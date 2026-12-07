@@ -33,13 +33,15 @@ import {
   parseConnectionBundle,
   planConnectionImport,
 } from './connection/connectionBundle';
-import { useWorkspaceTabs, type TableTabState, type WorkspaceTab } from './workspace/useWorkspaceTabs';
+import { useWorkspaceTabs, type TableTabState } from './workspace/useWorkspaceTabs';
 // 0.8.0（#46）：表数据拉取的并发闸门（同一 tab 只有最新请求的结果能写入）
 import { RequestGate } from './workspace/requestGate';
 // 0.8.0（#68）：SQL 执行前置流程期间的可中止闸门
 import { QueryCancelGate } from './editor/queryCancelGate';
 // 0.8.0（#79）：单槽位模态（脏改动守卫）的并发收口
 import { SingleModalGate } from './workspace/singleModalGate';
+import { useWorkspaceClose } from './workspace/useWorkspaceClose';
+import { focusWorkspaceTarget, workspaceFocusCommands, workspaceFocusHotkey, WORKSPACE_TARGETS, type WorkspaceTarget } from './workspace/workspaceFocus';
 import { WorkspaceTabsBar } from './workspace/WorkspaceTabsBar';
 import { TablePane, type TablePaneHandlers } from './workspace/TablePane';
 import { resultMetaLabel } from './workspace/resultMeta';
@@ -87,7 +89,7 @@ import {
 } from '@dbstudio/core-mutation';
 import { applySort, applySortDirection, type RowHeightMode, type SortDirection, type SortSpec } from '@dbstudio/core-grid-view';
 import { planPasteFromText } from '@dbstudio/core-clipboard';
-import { quoteQualified } from '@dbstudio/core-sql-ident';
+import { joinIdentifiers, quoteQualified } from '@dbstudio/core-sql-ident';
 // ⚠️ core-sql-guard（node-sql-parser ~500KB gzip）不能同步进首屏：
 //    classifyDanger 走动态 import，第一次执行危险语句时才加载（异步路径无感）
 import type { ConnectionConfig } from '@dbstudio/core-connection';
@@ -98,7 +100,7 @@ import { BUILTIN_COMMANDS } from '@dbstudio/core-command-palette';
 import type { HistoryEntry, Snippet } from '@dbstudio/core-history';
 import {
   IconPlus, IconSearch, IconTerminal, IconSave, IconFilter,
-  IconExport, IconImport, IconDesign, IconCopy, IconPaste, IconRefresh,
+  IconExport, IconImport, IconDesign, IconCopy, IconPaste, IconRefresh, IconColumns,
   IconPlug, IconPower, IconGear, IconX as IconXSmall, IconTable, IconFileCode,
 } from './ui/icons';
 import { TreeContextMenu, type TreeContextMenuState, type ContextMenuItem } from './tree/TreeContextMenu';
@@ -196,6 +198,7 @@ function findTreeNode(roots: TreeNode[], key: string): TreeNode | null {
  * 走 lazy 之后首屏只多一个 chunk 地址表（≤5KB，E2 预算）。
  */
 const SqlEditorPanel = lazy(() => import('./editor/SqlEditorPanel').then((m) => ({ default: m.SqlEditorPanel })));
+const QueryHistoryDialog = lazy(() => import('./editor/QueryHistoryDialog').then((m) => ({ default: m.QueryHistoryDialog })));
 // 预热器单独成文件且不引 CodeMirror：它要在【首屏】被调用，
 // 如果它自己引了编辑器，预热就等于把 377KB 拖进首屏（违反 E2）
 import { warmupEditorChunk } from './editor/warmup';
@@ -595,6 +598,7 @@ export function App() {
 
   // ---- 多标签工作区（P0-4）：表/查询混排，切换保留状态 ----
   const ws = useWorkspaceTabs();
+  const [focusedWorkspace, setFocusedWorkspace] = useState<WorkspaceTarget | null>(null);
   /** 当前激活的 table tab（激活的是 query tab 时为 null） */
   const openTab: TableTabState | null = ws.active?.kind === 'table' ? ws.active : null;
   const activeTab = ws.active;
@@ -792,8 +796,8 @@ export function App() {
    * 编辑器注入句柄登记表：查询标签 id → setDoc 函数。
    * SqlEditorPanel 挂载后登记、卸载时注销（CodeMirror 实例归它私有，App 层够不着）。
    */
-  const injectorsRef = useRef(new Map<string, (sql: string) => void>());
-  const registerInjector = useCallback((key: string, fn: ((sql: string) => void) | null) => {
+  const injectorsRef = useRef(new Map<string, (sql: string, insert?: boolean) => void>());
+  const registerInjector = useCallback((key: string, fn: ((sql: string, insert?: boolean) => void) | null) => {
     if (fn) injectorsRef.current.set(key, fn);
     else injectorsRef.current.delete(key);
   }, []);
@@ -969,6 +973,7 @@ export function App() {
 
   // ---- 右侧详情面板（§6.7） ----
   const [detailCollapsed, setDetailCollapsed] = useState(false);
+  const [detailFloating, setDetailFloating] = useState(false);
   const [cell, setCell] = useState<CellSelection | null>(null);
   /**
    * 缺陷 5：单元格完整值弹窗（原详情面板第三块搬过来的能力）。
@@ -1985,7 +1990,7 @@ export function App() {
 
   // 登记一旦发生，先补写 pending 的注入，再正常登记
   const registerInjectorWithPending = useCallback(
-    (key: string, fn: ((sql: string) => void) | null) => {
+    (key: string, fn: ((sql: string, insert?: boolean) => void) | null) => {
       registerInjector(key, fn);
       const pending = pendingInjectRef.current;
       if (fn && pending && pending.tabId === key) {
@@ -2023,6 +2028,7 @@ export function App() {
 
   /** V6：历史刷新信号 —— 删/星标后自增，迫使 ⌘K @ 模式重拉列表 */
   const [historyReload, setHistoryReload] = useState(0);
+  const [queryHistoryOpen, setQueryHistoryOpen] = useState(false);
 
   /**
    * V6：⌘K @ 模式删单条历史。
@@ -2046,10 +2052,9 @@ export function App() {
     [],
   );
 
-  /** V6：⌘K @ 模式星标/取消星标 */
-  const onToggleHistoryStar = useCallback(
-    async (item: PaletteItem, starred: boolean) => {
-      const id = (item as HistoryPaletteItem).histId;
+  /** 查询历史与命令面板共用星标回执与刷新信号。 */
+  const toggleHistoryStar = useCallback(
+    async (id: number | null, starred: boolean) => {
       if (id == null) {
         setToast('这条历史没有可星标的 id');
         return;
@@ -2065,23 +2070,7 @@ export function App() {
     [],
   );
 
-  /** 关闭前拦截：table tab 有脏数据 → 确认（PRD §8.5） */
-  const beforeCloseTab = useCallback((t: WorkspaceTab): boolean => {
-    if (t.kind === 'table' && t.dirtyCount > 0) {
-      return window.confirm(
-        `标签「${t.title}」有 ${t.dirtyCount} 个未保存的改动。\n关闭将丢弃这些改动，确定关闭吗？`,
-      );
-    }
-    return true;
-  }, []);
-
-  const requestCloseTab = useCallback(
-    (id: string) => {
-      const t = ws.tabs.find((x) => x.id === id);
-      if (t && beforeCloseTab(t)) ws.closeTab(id);
-    },
-    [ws, beforeCloseTab],
-  );
+  const { requestCloseTab, requestCloseTabs, workspaceCloseDialog } = useWorkspaceClose(ws);
 
   // ---- 排序（服务端执行）：改目标 tab 的 sorts 后重拉该 tab ----
   // direction 由列头右键菜单给（A21）：'ASC'/'DESC' = 显式单列，null = 清空全部；
@@ -4238,6 +4227,18 @@ export function App() {
    * 树节点右键菜单（Navicat 式，按级别出操作）。
    * 右键同时选中该节点 —— 与 Navicat 行为一致，且保证后续动作的上下文可预期。
    */
+  const insertTreeSql = useCallback((connId: string, database: string, sql: string) => {
+    const tab = ws.active;
+    if (tab?.kind === 'query' && tab.connId === connId && tab.database === database) {
+      const inject = injectorsRef.current.get(tab.id);
+      if (inject) {
+        inject(sql, true);
+        return;
+      }
+    }
+    ws.newQuery(connId, database, sql);
+  }, [ws]);
+
   const openNodeMenu = useCallback(
     (node: TreeNode, x: number, y: number, extra?: { treeItems: ContextMenuItem[] }) => {
       const items: ContextMenuItem[] = [];
@@ -4433,6 +4434,14 @@ export function App() {
           push('select-in-query', '在新查询中插入 SELECT', <IconTerminal size={12} />, () =>
             ws.newQuery(connId, node.database!, `SELECT * FROM ${qualified} LIMIT 100;`),
           );
+          push('insert-object', '插入限定名到查询', <IconTerminal size={12} />, () =>
+            insertTreeSql(connId, node.database!, qualified),
+          );
+          if (table.columns.length) {
+            push('insert-columns', '插入列清单到查询', <IconColumns size={12} />, () =>
+              insertTreeSql(connId, node.database!, joinIdentifiers(table.columns.map((column) => column.name))),
+            );
+          }
         }
         /**
          * 0.7.3（P2-30）：视图改定义一步到位（CREATE OR REPLACE）。
@@ -4561,7 +4570,7 @@ if (table.kind === 'table') {
 
       if (items.length > 0) setCtxMenu({ x, y, title: node.label, items });
     },
-    [connStates, connections, onToggleConnectionNode, onDeleteConnection, onRefreshConnSchema, onOpenObject, ws, copyText, onTableDestructive, openScriptModal, openConnScriptPick, treeSelection, resolveSelectedTables, dropSelectedTables, onExportConnections, onImportConnections, openCreateDb, onDropDatabase, onTestStoredConnection, openObjectTemplate, onOpenViewDefinition, onMaintainTable, commitEmptyGroups, emptyGroups],
+    [connStates, connections, onToggleConnectionNode, onDeleteConnection, onRefreshConnSchema, onOpenObject, insertTreeSql, ws, copyText, onTableDestructive, openScriptModal, openConnScriptPick, treeSelection, resolveSelectedTables, dropSelectedTables, onExportConnections, onImportConnections, openCreateDb, onDropDatabase, onTestStoredConnection, openObjectTemplate, onOpenViewDefinition, onMaintainTable, commitEmptyGroups, emptyGroups],
   );
 
   /** 树空白区右键：新建连接 */
@@ -4731,6 +4740,17 @@ if (table.kind === 'table') {
       );
   }, [openTab, closeFilter, loadTable]);
 
+  const focusRegion = useCallback((target: WorkspaceTarget) => {
+    const query = ws.active?.kind === 'query' ? ws.active : null;
+    if (query?.focusMode && query.focusMode !== 'split' && query.focusMode !== target) {
+      ws.patchQuery(query.id, { focusMode: 'split' });
+    }
+    if (target === 'detail') setDetailCollapsed(false);
+    requestAnimationFrame(() => {
+      if (!focusWorkspaceTarget(target)) setToast('当前视图没有可聚焦的目标');
+    });
+  }, [ws]);
+
   // ---- 全局快捷键（§9.2 键盘优先）----
   // 必须挂在 window 上：焦点可能在树、工具栏、弹窗里，
   // 只挂网格容器会导致 ⌘S / ⌘K 时灵时不灵（真机实测抓到过）。
@@ -4775,6 +4795,12 @@ if (table.kind === 'table') {
        *    一部分机器上变成"按了没反应"。所以两条都认，并在命令面板里另留一条
        *    同名入口（真正收不到事件时的兜底路径）。
        */
+      const workspaceTarget = workspaceFocusHotkey(e);
+      if (workspaceTarget) {
+        focusRegion(workspaceTarget);
+        e.preventDefault();
+        return;
+      }
       if (e.key === 'F12') {
         // 0.7.5：焦点在任何可编辑控件里（含 SQL 编辑器）都不抢 F12（列定位浮层不该打断打字）；
         // openColumnFinder 内部已有 openTab 判空，这里只补焦点约束。
@@ -4866,7 +4892,7 @@ if (table.kind === 'table') {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [newQueryTab, requestCloseTab, ws, requestSaveActive, openColumnFinder, openFilter, openTab]);
+  }, [newQueryTab, requestCloseTab, ws, requestSaveActive, openColumnFinder, openFilter, openTab, focusRegion]);
 
   // ---- 命令面板候选项 ----
   const paletteItems: PaletteItem[] = useMemo(() => {
@@ -5059,6 +5085,8 @@ if (table.kind === 'table') {
       const nameOf = new Map(connections.map((c) => [c.id, c.name]));
       return [
         ...BUILTIN_COMMANDS,
+        ...workspaceFocusCommands(),
+        { id: 'cmd.open-history', title: '查询历史', action: 'open-history', keywords: ['history', '历史'] },
         ...snippets.map((s) => snippetToCommand(s, nameOf.get(s.connectionId))),
         /**
          * 0.7.5：给两条「有契约、无 UI」的 IPC 各补一个最小入口。
@@ -5139,6 +5167,16 @@ if (table.kind === 'table') {
 
   const onPaletteCommand = useCallback(
     (action: string) => {
+      if (action === 'open-history') {
+        setQueryHistoryOpen(true);
+        return;
+      }
+      const focusTarget = WORKSPACE_TARGETS.find((target) => action === `focus-${target}`);
+      if (focusTarget) {
+        focusRegion(focusTarget);
+        return;
+      }
+
       setPaletteOpen(false);
       if (action === 'newConnection') setEditorState('new');
       else if (action === 'newQuery') openSql();
@@ -5225,7 +5263,7 @@ if (table.kind === 'table') {
         setToast(s.database ? `已插入片段：${s.name}（${s.database}）` : `已插入片段：${s.name}`);
       } else setToast(`执行命令：${action}`);
     },
-    [openSql, cycleTheme, snippets, fillSqlToEditor, zoomStep, refreshCurrent, toggleReadOnlyCurrent, checkUpdate, openCurrentInNewWindow, openFilter, openTab, activeKey, sqlConnId, openCreateDb],
+    [openSql, cycleTheme, snippets, fillSqlToEditor, zoomStep, refreshCurrent, toggleReadOnlyCurrent, checkUpdate, openCurrentInNewWindow, openFilter, openTab, activeKey, sqlConnId, openCreateDb, focusRegion],
   );
 
   // ---- F1 原生菜单命令订阅 ----
@@ -5300,40 +5338,6 @@ if (table.kind === 'table') {
     });
     return off;
   }, [newQueryTab, requestCloseTab, ws, requestSaveActive, openFilter, onRefreshSchemas, cycleTheme, zoomStep, checkUpdate, openCurrentInNewWindow, onAddBlankRow, openTab, sources, readOnlyConns]);
-
-  /**
-   * ---- W 板块：答复主进程的关闭询问（原生红按钮 / 菜单「关闭窗口」）----
-   *
-   * 🔴 为什么要有这条链路：frame:false 窗口的红按钮是 macOS 原生控件，
-   *    不产生 DOM 事件，⌘W 与标签 × 的那套拦截它绕得过去。这里把同一份
-   *    beforeCloseTab 复用到窗口级，保证「有脏改动 → 一定先问」只有一处口径。
-   *
-   * 必须**每条询问都答复**：主进程等不到答复会走 3s 兜底强制关闭，
-   * 那时就没有确认弹窗了。所以下面 try/catch 里失败也按「放行」答复，
-   * 而不是沉默 —— 沉默等于把决定权交给兜底，比明确放行更糟。
-   */
-  useEffect(() => {
-    if (!hasIpc()) return;
-    const off = window.dbStudio.on('app:beforeCloseAsk', () => {
-      let canClose = true;
-      try {
-        // 逐个脏标签确认，与 ⌘W / 标签 × 完全同口径
-        for (const t of ws.tabs) {
-          if (!beforeCloseTab(t)) {
-            canClose = false;
-            break;
-          }
-        }
-      } catch {
-        // 确认流程本身出错时不该把窗口锁死 —— 按放行处理，由主进程关闭
-        canClose = true;
-      }
-      void window.dbStudio.replyBeforeClose(canClose).catch(() => {
-        /* 答复失败主进程有兜底超时，这里不再处理 */
-      });
-    });
-    return off;
-  }, [ws.tabs, beforeCloseTab]);
 
   // ---- 状态栏：跟随激活 tab ----
   const statusSource = openTab ? sources.get(openTab.id) ?? null : null;
@@ -5416,30 +5420,6 @@ if (table.kind === 'table') {
     readOnlyReason: statusReadOnlyReason || (openTab ? '' : '当前没有打开表标签'),
   });
 
-  // ---- A14：大表行数估算（information_schema，绝不做全表 COUNT）----
-  // 状态栏显示「约 N 行」；失败（权限/视图）静默降级为不显示
-  const [rowsEstimate, setRowsEstimate] = useState<{ key: string; rows: number | null } | null>(null);
-  const estimateKey = openTab ? `${openTab.connId}:${openTab.database}:${openTab.tableName}` : null;
-  useEffect(() => {
-    if (!openTab || !estimateKey) {
-      setRowsEstimate(null);
-      return;
-    }
-    let alive = true;
-    void backend
-      .schemaGetTableInfo({ connId: openTab.connId, database: openTab.database, table: openTab.tableName })
-      .then((info) => {
-        if (alive) setRowsEstimate({ key: estimateKey, rows: info.rowsEstimate });
-      })
-      .catch(() => {
-        if (alive) setRowsEstimate({ key: estimateKey, rows: null });
-      });
-    return () => {
-      alive = false;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [estimateKey]);
-
   // F5：切标签时清掉上一个 tab 的选中统计（只有激活 pane 会回报，不清会挂旧值）
   useEffect(() => {
     setSelectionSummary(null);
@@ -5478,7 +5458,7 @@ if (table.kind === 'table') {
    */
   const statusRowCount = rowCountBasis({
     rowCount: openTab?.payload?.rowCount ?? 0,
-    estimated: rowsEstimate?.key === estimateKey ? rowsEstimate.rows : null,
+    estimated: openTab?.table?.estimatedRows ?? null,
     truncated: openTab?.truncated ?? false,
     hasPayload: !!openTab?.payload,
   });
@@ -5534,9 +5514,14 @@ if (table.kind === 'table') {
   return (
     <div
       className="app"
+      data-query-focus={ws.active?.kind === 'query' ? ws.active.focusMode ?? 'split' : 'split'}
+      onFocusCapture={(event) => {
+        const target = (event.target as HTMLElement).closest<HTMLElement>('[data-workspace-focus]')?.dataset.workspaceFocus;
+        if (WORKSPACE_TARGETS.includes(target as WorkspaceTarget)) setFocusedWorkspace(target as WorkspaceTarget);
+      }}
       style={{ '--sidebar-w': `${layout.sidebarW}px`, '--detail-w': `${layout.detailW}px` } as React.CSSProperties}
     >
-      <aside className="sidebar">
+      <aside className="sidebar" data-workspace-focus="tree" tabIndex={-1}>
         <div className="sidebar-head">
           {/* W4：交通灯的 no-drag 命中区（透明，仅用于把 hover/click 让给原生按钮） */}
           <div className="traffic-light-safe" aria-hidden="true" data-testid="traffic-light-safe" />
@@ -5645,13 +5630,8 @@ if (table.kind === 'table') {
           onSelect={ws.activate}
           onClose={requestCloseTab}
           onNewQuery={newQueryTab}
-          onBeforeClose={beforeCloseTab}
           readOnlyConns={readOnlyConns}
-          // T27：标签右键菜单的三个宿主能力
-          // 1) 批量关闭：已经过「一次性列出全部脏标签」的确认，不再逐个问
-          onCloseBatch={(ids) => {
-            for (const id of ids) ws.closeTab(id);
-          }}
+          onCloseBatch={requestCloseTabs}
           // 2) 在树中定位：选中该节点并展开它的祖先链（组/连接/库/类别）
           onRevealInTree={(key) => {
             setActiveKey(key);
@@ -5908,8 +5888,8 @@ if (table.kind === 'table') {
             // V22：截断提示条。truncated 来自最近一次 loadTable 的返回；
             // rowLimit 与实际请求的 limit 同源（见 loadTable / loadMoreRows）
             truncated={t.truncated}
-            // A14：估算行数只算激活 tab（effect 按 estimateKey 走），非激活 pane 传 null
-            estimatedRows={rowsEstimate?.key === estimateKey ? rowsEstimate.rows : null}
+            // 复用 schema 的估算值，避免和打开表争用同一连接。
+            estimatedRows={t.table?.estimatedRows ?? null}
             rowLimit={rowLimits[t.id] ?? TABLE_PAGE_LIMIT}
             onLoadMore={loadMoreRows}
             // T47：连接不可用时空白区说「已断开」而不是「零行」
@@ -5950,17 +5930,19 @@ if (table.kind === 'table') {
                   readOnlyConn={readOnlyConn}
                   registerInjector={registerInjectorWithPending}
                   injectorKey={t.id}
+                  onFileDirtyChange={(fileDirty) => ws.patchQuery(t.id, { fileDirty })}
+                  onOpenHistory={() => setQueryHistoryOpen(true)}
+                  focusMode={t.focusMode ?? 'split'}
+                  onFocusMode={(focusMode) => ws.patchQuery(t.id, { focusMode })}
                   // 0.11.0 UX-03：「最近 SQL」下拉 —— 点开那一刻才拉，不常驻 state
                   onLoadRecentSql={async () => {
                     const cid = t.connId ?? sqlConnId;
                     if (!cid) return [];
-                    const entries = await backend.historyList(cid, 20);
+                    const entries = await backend.historyList(cid, 20, { chronological: true });
                     return entries.map((e) => ({
                       id: e.id ?? 0,
                       sql: e.sql,
-                      executedAt: e.executedAt,
                       success: e.success,
-                      rowCount: e.rowCount,
                     }));
                   }}
                   // T12：⌘S 在查询标签下直达「保存为片段」（0 = 无请求，挂载不弹窗）
@@ -6125,10 +6107,15 @@ if (table.kind === 'table') {
           ) : null}
           {filterCount > 0 ? <span>筛选：{filterCount} 条</span> : null}
           {sqlConnId ? <span>连接：{connStateLabel(connStates[sqlConnId])}</span> : null}
+          {focusedWorkspace ? (
+            <span title="按 ⇧⌘/ 查看当前区域的快捷键">
+              {{ tree: '对象树 · ↑↓ 导航', sql: 'SQL · ⌘⏎ 执行', grid: '网格 · ⌘F 查找', detail: '详情 · ⇧⌘/ 键位' }[focusedWorkspace]}
+            </span>
+          ) : null}
         </div>
       </main>
 
-      {!detailCollapsed ? (
+      {!detailCollapsed && !detailFloating ? (
         <PanelResizer
           title="拖动调整详情面板宽度"
           onDrag={(dx) => setLayout((l) => clampLayoutJoint({ ...l, detailW: clampW(l.detailW - dx, DETAIL_W.min, DETAIL_W.max) }, winW))}
@@ -6141,6 +6128,8 @@ if (table.kind === 'table') {
         database={detailDatabase}
         connId={detailConnId}
         collapsed={detailCollapsed}
+        floating={detailFloating}
+        onToggleFloating={() => setDetailFloating((value) => !value)}
         onToggle={() => setDetailCollapsed((v) => !v)}
         onToast={setToast}
         rowInspector={rowInspector}
@@ -6240,7 +6229,7 @@ if (table.kind === 'table') {
 
       {shortcutsOpen ? (
         <Suspense fallback={null}>
-          <ShortcutPanel onClose={() => setShortcutsOpen(false)} />
+          <ShortcutPanel focusScope={focusedWorkspace === 'detail' ? null : focusedWorkspace} onClose={() => setShortcutsOpen(false)} />
         </Suspense>
       ) : null}
 
@@ -6333,6 +6322,28 @@ if (table.kind === 'table') {
         />
       ) : null}
 
+      {queryHistoryOpen ? (
+        <Suspense fallback={null}>
+          <QueryHistoryDialog
+            connections={connections}
+            initialConnection={sqlConnId}
+            canInsert={ws.active?.kind === 'query' && injectorsRef.current.has(ws.active.id)}
+            reloadKey={historyReload}
+            onToggleStar={toggleHistoryStar}
+            onClose={() => setQueryHistoryOpen(false)}
+            onSelect={(entry, destination) => {
+              if (destination === 'editor' && ws.active?.kind === 'query') {
+                injectorsRef.current.get(ws.active.id)?.(entry.sql, true);
+              } else {
+                const connId = connections.some((connection) => connection.id === entry.connectionId) ? entry.connectionId : null;
+                ws.newQuery(connId, connId ? entry.database : null, entry.sql);
+              }
+              setQueryHistoryOpen(false);
+            }}
+          />
+        </Suspense>
+      ) : null}
+
       {paletteOpen ? (
         <CommandPalette
           items={paletteItems}
@@ -6353,7 +6364,7 @@ if (table.kind === 'table') {
             setToast(`已回填历史到查询标签：${it.title.slice(0, 40)}`);
           }}
           onDeleteHistory={(it) => void onDeleteHistory(it)}
-          onToggleHistoryStar={(it, starred) => void onToggleHistoryStar(it, starred)}
+          onToggleHistoryStar={(it, starred) => void toggleHistoryStar((it as HistoryPaletteItem).histId, starred)}
           historyReloadKey={historyReload}
           onCommand={onPaletteCommand}
         />
@@ -6611,6 +6622,7 @@ if (table.kind === 'table') {
         </Suspense>
       ) : null}
 
+      {workspaceCloseDialog}
       {confirmDialog}
     </div>
   );

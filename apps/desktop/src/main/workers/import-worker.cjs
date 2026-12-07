@@ -11,7 +11,7 @@
  *      按 UTF-8 硬读 GBK 文件不会报错，只会把乱码写进库。
  *
  * 阶段：
- *   parse   —— 读文件 → 二维表格（xlsx 用 exceljs 流式读；json 用 core-import 规范化）
+ *   parse   —— 读文件 → 二维表格（完整导入加载工作簿，预览另走流式 worker）
  *   insert  —— buildInsertBatches 分批执行（每批一个事务语义：MySQL 默认每句独立提交）
  *   错误行  —— 逐行校验失败的行不进 INSERT，汇总在 done 消息的 invalidRows 字段
  *
@@ -26,6 +26,7 @@
  * 用户重跑前自己清掉；向导 UI 会提示）。这里不做"撤销"—— 5 万行回滚反而更危险。
  */
 
+const { connectWorker } = require('./worker-connection.cjs');
 const parentPort = process.parentPort;
 
 function send(msg) {
@@ -155,36 +156,15 @@ async function main() {
   }
 
   // ---- 3. 执行 ----
-  let mysql2;
+  let connected;
   try {
-    mysql2 = require('mysql2/promise');
-  } catch (e) {
-    send({ type: 'error', jobId, message: 'worker 无法加载 mysql2：' + String(e && e.message) });
-    return;
-  }
-
-  let conn;
-  try {
-    conn = await mysql2.createConnection({
-      host: connection.host,
-      port: connection.port,
-      user: connection.user,
-      password: connection.password ?? '',
-      database: connection.database,
-      supportBigNumbers: true,
-      bigNumberStrings: true,
-      decimalNumbers: false,
-      dateStrings: true,
-      timezone: 'local',
-      jsonStrings: true,
-      multipleStatements: false,
-      rowsAsArray: true,
-    });
+    connected = await connectWorker(connection);
   } catch (e) {
     send({ type: 'error', jobId, message: '导入建连失败：' + String((e && e.message) || e) });
     return;
   }
 
+  const conn = connected.connection;
   let rowsDone = 0;
   let failedAt = null;
   try {
@@ -219,9 +199,7 @@ async function main() {
       rowsDone,
     });
   } finally {
-    try {
-      await conn.end();
-    } catch {}
+    await connected.close();
   }
 }
 

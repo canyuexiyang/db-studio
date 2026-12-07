@@ -2,7 +2,7 @@
  * 真库性能验证 —— 用 S5 fixture 的 1000 万行 big_table
  *
  * 对齐 PRD §7 性能预算里"当前阶段可验"的两条：
- *   - 表首屏 ≤1000ms
+ *   - 查询至可视区解码 ≤1000ms（实际绘制另见 Electron 验收）
  *   - 结果首行渲染（这里测"列式编码 + 首屏可视区解码"）≤500ms
  *
  * 运行：node scripts/e2e-perf.mjs
@@ -32,7 +32,7 @@ const big = dbs[0].tables.find((t) => t.name === 'big_table');
 console.log(`big_table：约 ${big.estimatedRows?.toLocaleString()} 行 / ${big.columns.length} 列`);
 
 // ---- 表首屏（含服务端查询 + 列式编码 + 首屏解码）----
-const samples = { query: [], encode: [], firstPaint: [], total: [] };
+const samples = { query: [], encode: [], decode: [], total: [] };
 
 for (let i = 0; i < 5; i++) {
   const t0 = performance.now();
@@ -50,7 +50,7 @@ for (let i = 0; i < 5; i++) {
 
   samples.query.push(t1 - t0);
   samples.encode.push(t2 - t1);
-  samples.firstPaint.push(t3 - t2);
+  samples.decode.push(t3 - t2);
   samples.total.push(t3 - t0);
 }
 
@@ -63,11 +63,11 @@ const report = (label, arr, budget) => {
   return ok;
 };
 
-console.log('\n【表首屏分解】（5 次采样）');
+console.log('\n【查询至可视区解码】（5 次采样）');
 const okQuery = report('服务端查询', samples.query, 1000);
 const okEncode = report('列式编码', samples.encode, 500);
-const okPaint = report('首屏可视区解码', samples.firstPaint, 500);
-const okTotal = report('端到端总耗时', samples.total, 1000);
+const okPaint = report('首屏可视区解码', samples.decode, 500);
+const okTotal = report('查询至解码总耗时', samples.total, 1000);
 
 // ---- 排序（服务端执行，PRD §6.3.3）----
 const sortT = [];

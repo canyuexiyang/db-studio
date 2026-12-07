@@ -134,7 +134,7 @@ export interface BatchClosePlan {
   needsConfirm: boolean;
 }
 
-/** 一批 id 里的脏表（table tab 且 dirtyCount > 0），按 tabs 原序 */
+/** 一批 id 中的未提交表格改动与未保存 SQL 文件，按标签原序。 */
 export function dirtyEntriesOf(
   tabs: readonly WorkspaceTab[],
   ids: readonly string[],
@@ -143,15 +143,16 @@ export function dirtyEntriesOf(
   const out: DirtyTabEntry[] = [];
   for (const t of tabs) {
     if (!want.has(t.id)) continue;
-    if (t.kind !== 'table' || t.dirtyCount <= 0) continue;
+    const dirtyCount = t.kind === 'table' ? t.dirtyCount : Number(t.fileDirty === true);
+    if (dirtyCount <= 0) continue;
     out.push({
       id: t.id,
       title: t.title,
       connId: t.connId,
       database: t.database,
-      name: t.tableName,
-      dirtyCount: t.dirtyCount,
-      objectLabel: `${t.database}.${t.tableName}`,
+      name: t.kind === 'table' ? t.tableName : null,
+      dirtyCount,
+      objectLabel: t.kind === 'table' ? `${t.database}.${t.tableName}` : t.title,
     });
   }
   return out;

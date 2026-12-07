@@ -1,3 +1,4 @@
+import type { QueryFocus } from './workspaceFocus';
 /**
  * 多标签工作区状态（P0-4，PRD §三栏布局 + §9.1 快捷键）
  *
@@ -63,6 +64,8 @@ export interface QueryTabState {
   connId: string | null;
   database: string | null;
   initialSql: string;
+  fileDirty?: boolean;
+  focusMode?: QueryFocus;
 }
 
 export type WorkspaceTab = TableTabState | QueryTabState;

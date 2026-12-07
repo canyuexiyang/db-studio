@@ -2111,7 +2111,7 @@ try {
       ok('V8 宽表已打开为独立标签', (await page.locator(widePane).count()) === 1);
 
       const wideCols = await page.locator(`${widePane} .grid-header-cell.gd-header-cell`).count();
-      ok('V8 宽表列数确实宽（≥30 列，够滚）', wideCols >= 30, `${wideCols} 列`);
+      ok('V8 宽表保留可见列，屏外列不全量挂载', wideCols > 0 && wideCols < 40, `DOM ${wideCols} / 逻辑 40 列`);
 
       const wideScroll = await page.evaluate((p) => {
         const vp = document.querySelector(`${p} .grid-viewport`);
@@ -2125,6 +2125,7 @@ try {
         `scrollLeft ${wideScroll?.actual} / max ${wideScroll?.maxScroll}`);
 
       // 冻结前 2 列后横滚 600px：两列都还在原位，且有数据列被盖住
+      await page.locator(`${widePane} .grid-viewport`).evaluate((vp) => { vp.scrollLeft = 0; });
       await page.locator(`${widePane} [data-testid="btn-freeze"]`).click();
       await page.waitForTimeout(300);
       await page.locator(`${widePane} .grid-header-cell.gd-header-cell`).nth(1).click({ button: 'right' });
@@ -2171,12 +2172,19 @@ try {
         return rows.map((r) => {
           const el = r.querySelector('.grid-cell.gd-frozen');
           const cs = getComputedStyle(el);
-          return { alt: r.classList.contains('alt'), bg: cs.backgroundColor };
+          return {
+            alt: r.classList.contains('alt'),
+            bg: cs.backgroundColor,
+            rowNumber: getComputedStyle(r.querySelector('.gd-rowno')).backgroundColor,
+          };
         });
       }, widePane);
       const allOpaque = wideBg.every((x) => x.bg && !/rgba\([^)]*,\s*0\)/.test(x.bg) && x.bg !== 'transparent');
       ok('V8 🔴 宽表冻结列常规行/斑马行底色均不透明（红线 11）',
         allOpaque, wideBg.map((x) => `${x.alt ? '斑马' : '常规'}:${x.bg}`).join(' '));
+      ok('V8 🔴 宽表行号底色不透明，横滚数据不会透出',
+        wideBg.length === 2 && wideBg.every((x) => x.rowNumber.startsWith('rgb(')),
+        wideBg.map((x) => x.rowNumber).join(' / '));
 
       // 收尾：关掉宽表标签，避免影响后续标签数断言
       await page.keyboard.press('Meta+w');
@@ -2214,26 +2222,20 @@ try {
     await page.locator('.env-tag').click();
     await page.waitForTimeout(200);
 
-    // 13a. 脏 tab 关闭拦截：第 3 步留了脏单元格 → confirm → 取消 → 不关。
-    //      Playwright 里 dialog 必须在弹出前挂监听；dismiss 即模拟用户点「取消」。
-    let dialogMsg = null;
-    const onDialog = (d) => {
-      dialogMsg = d.message();
-      void d.dismiss();
-    };
-    page.on('dialog', onDialog);
+    // 13a. 键盘关闭与批量关闭共用未保存清单。
+    const closePrompt = page.getByTestId('tab-dirty-close-modal');
     await page.keyboard.press('Meta+w');
-    await page.waitForTimeout(500);
-    ok('脏 tab ⌘W 弹出关闭确认（拦截生效）', dialogMsg !== null,
-      (dialogMsg ?? '未弹窗').split('\n')[0] ?? '');
+    await closePrompt.waitFor({ state: 'visible', timeout: 5_000 });
+    const closeText = await closePrompt.innerText();
+    ok('脏 tab ⌘W 弹出关闭确认（拦截生效）', /未保存改动/.test(closeText));
+    await closePrompt.getByTestId('tab-dirty-close-cancel').click();
     ok('取消关闭后 tab 保留', (await page.locator('.ws-tab').count()) === tabsBefore,
       `${tabsBefore} → ${await page.locator('.ws-tab').count()}`);
-    page.removeListener('dialog', onDialog);
 
     // 13b. 接受确认 → tab 关闭并激活邻位（查询 tab）
-    page.once('dialog', (d) => void d.accept());
     await page.keyboard.press('Meta+w');
-    await page.waitForTimeout(500);
+    await closePrompt.getByTestId('tab-dirty-close-confirm').click();
+    await closePrompt.waitFor({ state: 'hidden' });
     const tabsAfter = await page.locator('.ws-tab').count();
     ok('⌘W 确认后关闭当前标签', tabsAfter === tabsBefore - 1, `${tabsBefore} → ${tabsAfter}`);
     const activeAfter = await page.locator('.ws-tab.active').first().innerText().catch(() => '');

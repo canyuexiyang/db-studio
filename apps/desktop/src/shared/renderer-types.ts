@@ -17,6 +17,7 @@ export type {
   ConnectResult,
   QueryOutcomeDto,
   OpenTableRequest,
+  CountTableRequest,
   RunQueryRequest,
   MutationApplyRequest,
   MutationApplyResult,

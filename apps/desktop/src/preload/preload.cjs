@@ -81,6 +81,7 @@ contextBridge.exposeInMainWorld('dbStudio', {
   // ---- 查询 ----
   queryRun: (req) => invoke(IPC.QUERY_RUN, req),
   queryOpenTable: (req) => invoke(IPC.QUERY_OPEN_TABLE, req),
+  queryCountTable: (req) => invoke(IPC.QUERY_COUNT_TABLE, req),
   queryCancel: (queryId) => invoke(IPC.QUERY_CANCEL, queryId),
   queryRunning: () => invoke(IPC.QUERY_RUNNING, null),
 
@@ -110,7 +111,7 @@ contextBridge.exposeInMainWorld('dbStudio', {
   scriptPickPath: () => invoke(IPC.SCRIPT_PICK_PATH, null),
 
   // ---- 历史与片段 ----
-  historyList: (connId, limit) => invoke(IPC.HISTORY_LIST, { connId: connId ?? null, limit: limit ?? 200 }),
+  historyList: (connId, limit, options) => invoke(IPC.HISTORY_LIST, { connId: connId ?? null, limit: limit ?? 200, options }),
   historySearch: (keyword, limit) => invoke(IPC.HISTORY_SEARCH, { keyword, limit: limit ?? 100 }),
   historyClear: (connId) => invoke(IPC.HISTORY_CLEAR, { connId: connId ?? null }),
   historyDelete: (id) => invoke(IPC.HISTORY_DELETE, { id }),
@@ -142,7 +143,7 @@ contextBridge.exposeInMainWorld('dbStudio', {
   on: subscribe,
 
   // ---- W 板块：答复主进程的关闭询问（原生红按钮的唯一拦截点）----
-  replyBeforeClose: (ok) => invoke(IPC.APP_BEFORE_CLOSE_REPLY, { ok: !!ok }),
+  replyBeforeClose: (ok, requestId) => invoke(IPC.APP_BEFORE_CLOSE_REPLY, { ok, requestId }),
 
   // ---- V21：手动检查更新 ----
   appCheckUpdate: () => invoke(IPC.APP_CHECK_UPDATE, null),

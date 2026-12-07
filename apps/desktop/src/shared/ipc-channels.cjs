@@ -31,6 +31,7 @@ const IPC = {
 
   QUERY_RUN: 'query:run',
   QUERY_OPEN_TABLE: 'query:openTable',
+  QUERY_COUNT_TABLE: 'query:countTable',
   QUERY_CANCEL: 'query:cancel',
   QUERY_RUNNING: 'query:running',
 

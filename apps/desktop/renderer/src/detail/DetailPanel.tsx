@@ -36,6 +36,8 @@ export interface DetailPanelProps {
    * 不做无意义的请求 —— 拉不到 DDL 不该变成一条错误 toast（这是浏览态，不是操作态）。
    */
   connId?: string | null;
+  floating?: boolean;
+  onToggleFloating?: () => void;
   collapsed: boolean;
   onToggle: () => void;
   /** 可选 toast（复制结果反馈）；宿主未接时静默降级 */
@@ -72,7 +74,7 @@ function describeAge(ms: number): string {
  */
 const DDL_DEBOUNCE_MS = 120;
 
-export function DetailPanel({ table, database, connId, collapsed, onToggle, onToast, rowInspector, schemaLoadedAt }: DetailPanelProps) {
+export function DetailPanel({ table, database, connId, collapsed, floating, onToggleFloating, onToggle, onToast, rowInspector, schemaLoadedAt }: DetailPanelProps) {
   const facts = useMemo(() => (table ? tableFacts(table) : []), [table]);
   const [view, setView] = useState<'table' | 'row'>('table');
 
@@ -163,7 +165,7 @@ export function DetailPanel({ table, database, connId, collapsed, onToggle, onTo
 
   if (collapsed) {
     return (
-      <aside className="detail-panel collapsed">
+      <aside className="detail-panel collapsed" data-workspace-focus="detail" tabIndex={-1}>
         <div className="detail-head">
           <button onClick={onToggle} title="展开详情面板">
             ‹
@@ -174,7 +176,7 @@ export function DetailPanel({ table, database, connId, collapsed, onToggle, onTo
   }
 
   return (
-    <aside className="detail-panel">
+    <aside className={`detail-panel${floating ? ' detail-floating' : ''}`} data-workspace-focus="detail" tabIndex={-1}>
       <div className="detail-head">
         <span>详情</span>
         <div className="detail-view-tabs" role="tablist" aria-label="详情视图">
@@ -202,6 +204,11 @@ export function DetailPanel({ table, database, connId, collapsed, onToggle, onTo
           </button>
         </div>
         <span className="spacer" />
+        {onToggleFloating ? (
+          <button className="detail-toggle" onClick={onToggleFloating} aria-pressed={Boolean(floating)}>
+            {floating ? '停靠' : '浮出'}
+          </button>
+        ) : null}
         <button onClick={onToggle} title="折叠">
           ›
         </button>

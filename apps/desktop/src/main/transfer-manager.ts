@@ -16,22 +16,21 @@
  *  - 导出/导入失败或取消时**必须清理半截文件**（PRD §八验收）
  */
 
-import { utilityProcess, dialog, type BrowserWindow } from 'electron';
+import { utilityProcess, dialog, type BrowserWindow, type WebContents } from 'electron';
 import { randomUUID } from 'node:crypto';
-import { existsSync, unlinkSync } from 'node:fs';
-import { join } from 'node:path';
-import { ExportTask, type ExportJob } from '@dbstudio/core-export';
+import { existsSync, mkdtempSync, realpathSync, renameSync, rmSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import type { ExportJob } from '@dbstudio/core-export';
+import { checkReadOnly } from '@dbstudio/core-sql-guard';
 import type { ConnectionStore } from './connection-store.js';
-import type { SessionRegistry } from './session-registry.js';
+import { readSslMaterial, type SessionRegistry } from './session-registry.js';
+import { buildTunnelConfig } from './tunnel-manager.js';
 
 /** 渲染层订阅的推送通道（与 EVENT_CONN_STATE 同风格） */
 export const EVENT_EXPORT = 'event:export';
 export const EVENT_IMPORT = 'event:import';
 /** 运行 SQL 脚本的进度/摘要推送（scan/progress/done/error） */
 export const EVENT_SCRIPT = 'event:script';
-
-/** JSON 导入的大小护栏（peek 与 import-worker 同值）：JSON.parse 无法流式 */
-const JSON_PEEK_MAX_BYTES = 100 * 1024 * 1024;
 
 export interface ExportRequest {
   connId: string;
@@ -84,15 +83,17 @@ export interface ImportRequest {
   parsers?: (('auto' | 'text' | 'number' | 'date' | 'boolean') | null)[] | null;
 }
 
+type TransferKind = 'export' | 'import' | 'script';
+
+const TRANSFER_CHANNEL = { export: EVENT_EXPORT, import: EVENT_IMPORT, script: EVENT_SCRIPT };
+
 interface TaskEntry {
-  kind: 'export' | 'import' | 'script';
+  kind: TransferKind;
   jobId: string;
-  connId: string;
-  /** 输出/输入路径：取消或失败时要清理半截产物（仅导出侧清理） */
-  outputPath: string;
-  process: import('electron').UtilityProcess | null;
-  cancelled: boolean;
-  startedAt: number;
+  owner?: WebContents;
+  process?: ReturnType<ForkFn>;
+  output?: { directory: string; staging: string; destination: string };
+  detachOwner?: () => void;
 }
 
 /** 测试可注入的 fork 形态（electron 的 UtilityProcess 结构） */
@@ -135,27 +136,97 @@ export class TransferManager {
     return join(here, 'workers', name);
   }
 
-  private push(channel: string, payload: unknown): void {
-    const win = this.deps.getWindow();
-    if (!win || win.isDestroyed()) return;
-    win.webContents.send(channel, payload);
+  private push(entry: TaskEntry, payload: unknown): void {
+    const receiver = entry.owner ?? this.deps.getWindow()?.webContents;
+    if (receiver && !receiver.isDestroyed()) receiver.send(TRANSFER_CHANNEL[entry.kind], payload);
+  }
+
+  private finish(entry: TaskEntry): void {
+    this.tasks.delete(entry.jobId);
+    entry.detachOwner?.();
+    if (entry.output) {
+      try { rmSync(entry.output.directory, { recursive: true, force: true }); } catch { /* 尽力回收本任务的文件 */ }
+    }
+  }
+
+  private launch(entry: TaskEntry, worker: string, job: unknown): { jobId: string } {
+    const { jobId, owner } = entry;
+    const errorMessage = (message: string) => ({ type: 'error', jobId, message, fatal: true });
+    this.tasks.set(jobId, entry);
+    try {
+      const child = this.fork(this.workerPath(worker));
+      entry.process = child;
+      if (owner) {
+        const onDestroyed = () => { this.cancel(entry.kind, jobId, owner); };
+        owner.once('destroyed', onDestroyed);
+        entry.detachOwner = () => owner.removeListener('destroyed', onDestroyed);
+        if (owner.isDestroyed()) throw new Error('发起任务的窗口已关闭');
+      }
+      child.on('message', (message) => {
+        if (this.tasks.get(jobId) !== entry || !message || typeof message !== 'object') return;
+        const msg = message as { jobId?: string; type?: string };
+        if (msg.jobId !== jobId) return;
+        if (msg.type === 'done' || msg.type === 'error') {
+          try {
+            if (msg.type === 'done' && entry.output) {
+              renameSync(entry.output.staging, entry.output.destination);
+            }
+          } catch (error) {
+            this.finish(entry);
+            this.push(entry, errorMessage(error instanceof Error ? error.message : String(error)));
+            return;
+          }
+          this.finish(entry);
+        }
+        this.push(entry, msg);
+      });
+      child.on('exit', () => {
+        if (this.tasks.get(jobId) !== entry) return;
+        this.finish(entry);
+        this.push(entry, errorMessage('传输工作进程提前退出'));
+      });
+      child.postMessage(job);
+    } catch (error) {
+      this.finish(entry);
+      entry.process?.kill();
+      throw error;
+    }
+    return { jobId };
+  }
+
+  private cancel(kind: TransferKind, jobId: string, owner?: WebContents): boolean {
+    const entry = this.tasks.get(jobId);
+    if (entry?.kind !== kind || entry.owner !== owner || !entry.process?.kill()) return false;
+    this.finish(entry);
+    this.push(entry, { type: 'cancelled', jobId, rowsWritten: 0, rowsDone: 0 });
+    return true;
   }
 
   /** 连接参数 + 解密密码（只进 worker 内存）。database 用请求里表实际所在的库 */
   private async connectionFor(connId: string, database?: string | null): Promise<{
     host: string; port: number; user: string; password: string | null; database: string;
+    ssl: Awaited<ReturnType<typeof readSslMaterial>>;
+    ssh: Awaited<ReturnType<typeof buildTunnelConfig>> | null;
   }> {
     const cfg = this.deps.connections.get(connId);
     if (!cfg) throw Object.assign(new Error('连接不存在'), { code: 'NOT_FOUND' });
     if (!this.deps.sessions.isLive(connId)) {
       throw Object.assign(new Error('连接未建立，先连接再导出'), { code: 'NOT_CONNECTED' });
     }
-    const password = await this.deps.connections.passwordFor(connId);
+    const [password, ssl, ssh] = await Promise.all([
+      this.deps.connections.passwordFor(connId),
+      readSslMaterial(cfg.ssl),
+      cfg.ssh?.enabled
+        ? buildTunnelConfig(cfg, { credentials: (config) => this.deps.connections.sshCredentialsFor(config) })
+        : null,
+    ]);
     return {
       host: cfg.host,
       port: cfg.port,
       user: cfg.user,
       password,
+      ssl,
+      ssh,
       // 🔴 请求里带的库（表实际所在的库）优先于连接的默认库 —— 2026-09-26 自测抓到的
       //    缺陷：导出非默认库的表 / 连接未设默认库时，worker 会拿到空库名，
       //    报 "Incorrect database name ''"。表属于哪个库由调用方（UI/树节点）决定。
@@ -165,8 +236,16 @@ export class TransferManager {
 
   // ---------- 导出 ----------
 
-  async exportStart(req: ExportRequest): Promise<{ jobId: string }> {
+  async exportStart(req: ExportRequest, owner?: WebContents): Promise<{ jobId: string }> {
     const snapshotRows = Array.isArray(req.rows) ? req.rows : null;
+    if (!snapshotRows && req.scope !== 'database' && req.sql != null) {
+      const guard = checkReadOnly(req.sql, 'mysql');
+      const resultTypes = ['select', 'show', 'describe', 'desc', 'explain'];
+      if (!guard.allowed || guard.statementTypes?.length !== 1 ||
+          !resultTypes.includes(guard.statementType ?? '')) {
+        throw Object.assign(new Error('导出重查仅支持一条只读结果查询'), { code: 'READ_ONLY' });
+      }
+    }
     /**
      * 快照导出**不建连接**：数据已经在渲染层，worker 只负责编码写盘。
      *
@@ -190,10 +269,18 @@ export class TransferManager {
       columns = (table?.columns ?? []).map((c) => ({ name: c.name, dataType: c.dataType }));
     }
 
+    const requestedPath = resolve(req.outputPath);
+    const parent = realpathSync(dirname(requestedPath));
+    const destination = join(parent, basename(requestedPath));
+    if ([...this.tasks.values()].some((entry) => entry.output?.destination === destination)) {
+      throw Object.assign(new Error('已有任务正在导出到这个文件'), { code: 'BUSY' });
+    }
+    const directory = mkdtempSync(join(parent, '.dbstudio-export-'));
+    const staging = join(directory, 'artifact');
     const job: ExportJob = {
       jobId,
       format: req.format,
-      outputPath: req.outputPath,
+      outputPath: staging,
       tableName: req.table,
       columns: columns ?? [],
       connection,
@@ -206,82 +293,27 @@ export class TransferManager {
       batchSize: 1000,
     };
 
-    const entry: TaskEntry = {
-      kind: 'export',
-      jobId,
-      connId: req.connId,
-      outputPath: req.outputPath,
-      process: null,
-      cancelled: false,
-      startedAt: Date.now(),
-    };
-    this.tasks.set(jobId, entry);
-
-    const child = this.fork(this.workerPath('export-worker.cjs'));
-    entry.process = child as unknown as import('electron').UtilityProcess;
-
-    const task = new ExportTask(jobId, req.outputPath);
-    task.attach(child as never);
-
-    // 转发 worker 消息到渲染层（参数是裸消息，不是 {data} 包装 —— 见 ForkFn 注释）
-    child.on('message', (msg: any) => {
-      if (!msg || msg.jobId !== jobId) return;
-      this.push(EVENT_EXPORT, msg);
-      if (msg.type === 'done' || msg.type === 'error') this.tasks.delete(jobId);
-    });
-
-    child.postMessage(job);
-
-    return { jobId };
+    return this.launch(
+      { kind: 'export', jobId, owner, output: { directory, staging, destination } },
+      'export-worker.cjs',
+      job,
+    );
   }
 
-  async exportCancel(jobId: string): Promise<boolean> {
-    const entry = this.tasks.get(jobId);
-    if (!entry || entry.kind !== 'export') return false;
-    entry.cancelled = true;
-    const killed = entry.process?.kill() ?? false;
-    // 半截文件必须清理（PRD §八：取消不留打不开的 .xlsx）
-    try {
-      if (existsSync(entry.outputPath)) unlinkSync(entry.outputPath);
-    } catch {
-      // 清不掉不挡取消流程（文件可能被杀的 worker 还握着句柄，
-      // macOS 下 unlink 同步删除通常仍成功）
-    }
-    this.push(EVENT_EXPORT, { type: 'cancelled', jobId, rowsWritten: 0 });
-    this.tasks.delete(jobId);
-    return killed;
+  async exportCancel(jobId: string, owner?: WebContents): Promise<boolean> {
+    return this.cancel('export', jobId, owner);
   }
 
   // ---------- 导入 ----------
 
-  async importStart(req: ImportRequest): Promise<{ jobId: string }> {
+  async importStart(req: ImportRequest, owner?: WebContents): Promise<{ jobId: string }> {
     if (!existsSync(req.filePath)) {
       throw Object.assign(new Error('导入文件不存在'), { code: 'NOT_FOUND' });
     }
     const connection = await this.connectionFor(req.connId, req.database);
     const jobId = randomUUID();
 
-    const entry: TaskEntry = {
-      kind: 'import',
-      jobId,
-      connId: req.connId,
-      outputPath: req.filePath,
-      process: null,
-      cancelled: false,
-      startedAt: Date.now(),
-    };
-    this.tasks.set(jobId, entry);
-
-    const child = this.fork(this.workerPath('import-worker.cjs'));
-    entry.process = child as unknown as import('electron').UtilityProcess;
-
-    child.on('message', (msg: any) => {
-      if (!msg || msg.jobId !== jobId) return;
-      this.push(EVENT_IMPORT, msg);
-      if (msg.type === 'done' || msg.type === 'error') this.tasks.delete(jobId);
-    });
-
-    child.postMessage({
+    return this.launch({ kind: 'import', jobId, owner }, 'import-worker.cjs', {
       jobId,
       filePath: req.filePath,
       format: req.format,
@@ -302,18 +334,11 @@ export class TransferManager {
       parsers: req.parsers ?? undefined,
     });
 
-    return { jobId };
   }
 
-  /** 导入中途取消：已插入的行不回滚（D3 语义），仅停止后续批次 */
-  async importCancel(jobId: string): Promise<boolean> {
-    const entry = this.tasks.get(jobId);
-    if (!entry || entry.kind !== 'import') return false;
-    entry.cancelled = true;
-    const killed = entry.process?.kill() ?? false;
-    this.push(EVENT_IMPORT, { type: 'cancelled', jobId, rowsDone: 0 });
-    this.tasks.delete(jobId);
-    return killed;
+  /** 导入中途取消只停止后续批次，已插入的行按既有 D3 语义保留。 */
+  async importCancel(jobId: string, owner?: WebContents): Promise<boolean> {
+    return this.cancel('import', jobId, owner);
   }
 
   // ---------- 运行 SQL 脚本 ----------
@@ -329,34 +354,14 @@ export class TransferManager {
     database: string;
     encoding?: 'utf8' | 'gbk' | null;
     onError?: 'stop' | 'continue' | null;
-  }): Promise<{ jobId: string }> {
+  }, owner?: WebContents): Promise<{ jobId: string }> {
     if (!existsSync(req.filePath)) {
       throw Object.assign(new Error('脚本文件不存在'), { code: 'NOT_FOUND' });
     }
     const connection = await this.connectionFor(req.connId, req.database);
     const jobId = randomUUID();
 
-    const entry: TaskEntry = {
-      kind: 'script',
-      jobId,
-      connId: req.connId,
-      outputPath: req.filePath,
-      process: null,
-      cancelled: false,
-      startedAt: Date.now(),
-    };
-    this.tasks.set(jobId, entry);
-
-    const child = this.fork(this.workerPath('sql-script-worker.cjs'));
-    entry.process = child as unknown as import('electron').UtilityProcess;
-
-    child.on('message', (msg: any) => {
-      if (!msg || msg.jobId !== jobId) return;
-      this.push(EVENT_SCRIPT, msg);
-      if (msg.type === 'done' || msg.type === 'error') this.tasks.delete(jobId);
-    });
-
-    child.postMessage({
+    return this.launch({ kind: 'script', jobId, owner }, 'sql-script-worker.cjs', {
       jobId,
       filePath: req.filePath,
       encoding: req.encoding ?? 'utf8',
@@ -364,26 +369,18 @@ export class TransferManager {
       connection,
     });
 
-    return { jobId };
   }
 
   /** 用户确认扫描摘要后放行 worker 继续执行 */
-  scriptConfirm(jobId: string): boolean {
+  scriptConfirm(jobId: string, owner?: WebContents): boolean {
     const entry = this.tasks.get(jobId);
-    if (!entry || entry.kind !== 'script') return false;
+    if (entry?.kind !== 'script' || entry.owner !== owner) return false;
     entry.process?.postMessage({ type: 'execute' });
     return true;
   }
 
-  /** 取消脚本任务（扫描等待期 / 执行中）：kill worker = 真取消 */
-  scriptCancel(jobId: string): boolean {
-    const entry = this.tasks.get(jobId);
-    if (!entry || entry.kind !== 'script') return false;
-    entry.cancelled = true;
-    const killed = entry.process?.kill() ?? false;
-    this.push(EVENT_SCRIPT, { type: 'cancelled', jobId });
-    this.tasks.delete(jobId);
-    return killed;
+  async scriptCancel(jobId: string, owner?: WebContents): Promise<boolean> {
+    return this.cancel('script', jobId, owner);
   }
 
   // ---------- 文件对话框 ----------
@@ -392,8 +389,8 @@ export class TransferManager {
   async pickExportPath(
     table: string,
     format: string,
+    win: BrowserWindow | null = this.deps.getWindow(),
   ): Promise<string | null> {
-    const win = this.deps.getWindow();
     if (!win || win.isDestroyed()) return null;
     try {
       const ext = format === 'xlsx' ? 'xlsx' : format;
@@ -412,8 +409,7 @@ export class TransferManager {
   }
 
   /** 导入：弹打开框（csv/tsv/xlsx/json）。取消返回 null */
-  async pickImportPath(): Promise<string | null> {
-    const win = this.deps.getWindow();
+  async pickImportPath(win: BrowserWindow | null = this.deps.getWindow()): Promise<string | null> {
     if (!win || win.isDestroyed()) return null;
     try {
       const res = await dialog.showOpenDialog(win, {
@@ -432,8 +428,7 @@ export class TransferManager {
   }
 
   /** 运行 SQL 脚本：弹打开框（.sql）。取消返回 null */
-  async pickScriptPath(): Promise<string | null> {
-    const win = this.deps.getWindow();
+  async pickScriptPath(win: BrowserWindow | null = this.deps.getWindow()): Promise<string | null> {
     if (!win || win.isDestroyed()) return null;
     try {
       const res = await dialog.showOpenDialog(win, {
@@ -451,20 +446,11 @@ export class TransferManager {
     }
   }
 
-  /**
-   * 读取导入文件预览（前 N 行 + 推测分隔符 + 探测编码），用于向导第 1/2 步。
-   *
-   * P1-10：`opts` 允许用户在向导里改编码/分隔符后**重新预览**（改一次就直接
-   * 看到结果，而不是"改完只能硬着头皮导进去看有没有乱码"）。
-   *
-   * JSON（E3）：返回首行 = 键序伪表头，其后 = 前 N 个对象的值序列 ——
-   * 渲染层把首行拆出来当「对象键 → 表列」映射的左列，数据行从 0 重编号，
-   * 因此伪表头不会污染行号口径（worker 对 json 强制按无表头处理）。
-   */
   async peekImportFile(
     filePath: string,
     maxRows = 50,
     opts: { encoding?: 'utf8' | 'gbk' | null; delimiter?: string | null } = {},
+    owner?: WebContents,
   ): Promise<{
     rows: string[][];
     delimiter: string;
@@ -472,102 +458,52 @@ export class TransferManager {
     encoding: 'utf8' | 'gbk';
     bom: boolean;
   }> {
-    if (!existsSync(filePath)) {
-      throw Object.assign(new Error('文件不存在'), { code: 'NOT_FOUND' });
-    }
-    const ext = filePath.toLowerCase().split('.').pop() ?? '';
-    if (ext === 'xlsx' || ext === 'xls') {
-      // xlsx 预览也走 worker 太重：主进程直接读（预览只取前几十行，内存可控）
-      const ExcelJS = (await import('exceljs')).default;
-      const wb = new ExcelJS.Workbook();
-      await wb.xlsx.readFile(filePath);
-      const ws = wb.worksheets[0];
-      // xlsx 里的字符串自带编码，不存在"猜编码"这回事
-      if (!ws) return { rows: [], delimiter: ',', format: 'xlsx', encoding: 'utf8', bom: false };
-      const rows: string[][] = [];
-      let n = 0;
-      ws.eachRow((row) => {
-        if (n++ >= maxRows) return;
-        const vals: string[] = [];
-        row.eachCell({ includeEmpty: true }, (cell) => {
-          vals.push(xlsxCellText(cell.value));
-        });
-        rows.push(vals);
-      });
-      return { rows, delimiter: ',', format: 'xlsx', encoding: 'utf8', bom: false };
-    }
-
-    if (ext === 'json') {
-      // JSON.parse 无法流式，超限会顶爆主进程内存 —— 与 import-worker 的护栏同值
-      const { statSync, readFileSync } = await import('node:fs');
-      if (statSync(filePath).size > JSON_PEEK_MAX_BYTES) {
-        throw Object.assign(new Error('JSON 文件超过 100MB，暂不支持导入（请先拆分文件）'), {
-          code: 'TOO_LARGE',
-        });
-      }
-      const { stripBom, normalizeJsonRows, jsonCellText, sniffEncoding, decodeBytes, utf8BomLength } =
-        await import('@dbstudio/core-import');
-      const bytes = readFileSync(filePath); // Buffer 即 Uint8Array，不再复制一份
-      const encoding = opts.encoding ?? sniffEncoding(bytes);
-      // 带 BOM 的文件 JSON.parse 会直接抛 "Unexpected token"，decodeBytes 已剥
-      const parsed = JSON.parse(stripBom(decodeBytes(bytes, encoding))) as unknown;
-      const { rows: objs, keys } = normalizeJsonRows(parsed);
-      const valueRows = objs.slice(0, maxRows).map((o) => keys.map((k) => jsonCellText(o[k])));
-      return {
-        rows: [keys, ...valueRows],
-        delimiter: ',',
-        format: 'json',
-        encoding,
-        bom: utf8BomLength(bytes) > 0,
+    if (!existsSync(filePath)) throw Object.assign(new Error('文件不存在'), { code: 'NOT_FOUND' });
+    const limit = Number.isFinite(maxRows) ? Math.max(1, Math.min(200, Math.trunc(maxRows))) : 50;
+    const child = this.fork(this.workerPath('import-preview-worker.cjs'));
+    return new Promise((resolvePreview, reject) => {
+      let settled = false;
+      const finish = (error: Error | null, preview?: Awaited<ReturnType<TransferManager['peekImportFile']>>) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        owner?.removeListener('destroyed', onDestroyed);
+        child.kill();
+        if (error) reject(error);
+        else resolvePreview(preview!);
       };
-    }
-
-    const { readFileSync } = await import('node:fs');
-    const { sniffDelimiter, parseDelimited, sniffEncoding, decodeBytes, utf8BomLength } = await import(
-      '@dbstudio/core-import'
-    );
-    const bytes = readFileSync(filePath); // Buffer 即 Uint8Array，不再复制一份
-    // 编码：用户显式选的优先，否则按 BOM / UTF-8 严格解码探测
-    const encoding = opts.encoding ?? sniffEncoding(bytes);
-    const text = decodeBytes(bytes, encoding);
-    // 分隔符：用户显式改过的优先（探测错了要能纠正，这正是 P1-10 的一半）
-    const delimiter = opts.delimiter && opts.delimiter.length > 0 ? opts.delimiter : sniffDelimiter(text);
-    const all = parseDelimited(text, delimiter);
-    return {
-      rows: all.slice(0, maxRows),
-      delimiter,
-      format: ext === 'tsv' ? 'tsv' : 'csv',
-      encoding,
-      bom: utf8BomLength(bytes) > 0,
-    };
+      const timer = setTimeout(() => finish(new Error('读取文件预览超时')), 30_000);
+      const onDestroyed = () => finish(new Error('导入窗口已关闭'));
+      owner?.once('destroyed', onDestroyed);
+      child.on('message', (value) => {
+        const msg = value as { error?: string; preview?: Awaited<ReturnType<TransferManager['peekImportFile']>> };
+        if (msg?.preview) finish(null, msg.preview);
+        else finish(new Error(msg?.error ?? '无法读取文件预览'));
+      });
+      child.on('exit', () => finish(new Error('预览进程提前退出')));
+      if (owner?.isDestroyed()) {
+        onDestroyed();
+        return;
+      }
+      try {
+        child.postMessage({ filePath, maxRows: limit, ...opts });
+      } catch (error) {
+        finish(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
   }
 
   /** 清理（应用退出时）：杀掉所有活着的 worker */
   cancelAll(): void {
     for (const entry of [...this.tasks.values()]) {
+      this.finish(entry);
       try {
         entry.process?.kill();
       } catch {}
     }
-    this.tasks.clear();
   }
 
   get runningCount(): number {
     return this.tasks.size;
   }
-}
-
-/** exceljs 单元格值 → 展示文本（richText / 超链接 / 公式 / 错误值收窄） */
-function xlsxCellText(v: unknown): string {
-  if (v === null || v === undefined) return '';
-  if (v instanceof Date) return v.toISOString().replace('T', ' ').slice(0, 19);
-  if (typeof v !== 'object') return String(v);
-  const o = v as Record<string, unknown>;
-  if (Array.isArray(o.richText)) {
-    return o.richText.map((r) => String((r as { text?: unknown }).text ?? '')).join('');
-  }
-  if (typeof o.text === 'string') return o.text;
-  if ('result' in o) return o.result == null ? '' : String(o.result);
-  if (o.error) return '';
-  return String(o);
 }

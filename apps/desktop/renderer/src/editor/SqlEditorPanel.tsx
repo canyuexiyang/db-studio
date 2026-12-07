@@ -12,7 +12,7 @@
  *  3. **取消靠 queryId**（R6）：发起瞬间就握句柄，不轮询、不猜
  */
 
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { DatabaseMeta } from '@dbstudio/core-schema-cache';
 import {
   isValidSnippetName,
@@ -38,7 +38,7 @@ import {
 import { DataGrid, type GridColumn } from '../grid/DataGrid';
 import type { GridSnapshotSource } from '../grid/exportSnapshot';
 import { useGridDataSource } from '../grid/useGridData';
-import { IconX, IconSave, IconExport, IconBraces, IconStarFilled, IconFolder, IconRun, IconStop, IconInfo, IconAlert, IconPin, IconChevronLeft, IconChevronRight, IconClock } from '../ui/icons';
+import { IconX, IconCheck, IconSave, IconExport, IconBraces, IconStarFilled, IconFolder, IconFileCode, IconRun, IconStop, IconInfo, IconAlert, IconPin, IconChevronLeft, IconChevronRight, IconClock } from '../ui/icons';
 // T33：值查看器**只调用不改**（detail/ 归别的并行任务）
 import { CellValueModal } from '../detail/CellValueModal';
 // T33：结果网格取值的纯逻辑（值与原字节一致 + 回调装配）
@@ -82,6 +82,7 @@ import {
 import { describeRunResult, type RunResultText, type StatementKind } from './resultMessage';
 // 0.7.1：非结果集语句的执行摘要卡（替代空网格）
 import { RunSummaryCard } from './RunSummaryCard';
+import { ResultSnapshots } from './ResultSnapshots';
 import type { ConnectionConfig } from '@dbstudio/core-connection';
 // T28/T29：右键菜单与工具栏执行对象的纯逻辑（不依赖 React/DOM，可单测）
 import {
@@ -110,6 +111,7 @@ import type {
 import type { CompletionForeignKey, SqlEditorHandle } from './SqlEditorCore';
 import { isImeComposing } from '../ui/imeGuard';
 import { useMenuBehavior } from '../ui/useMenuBehavior';
+import { focusWorkspaceTarget, type QueryFocus } from '../workspace/workspaceFocus';
 
 type CoreModule = typeof import('./SqlEditorCore');
 
@@ -124,9 +126,7 @@ function lazyCodemirror(): Promise<CoreModule> {
 export interface RecentSqlItem {
   id: number;
   sql: string;
-  executedAt: number;
   success: boolean;
-  rowCount: number;
 }
 
 export interface SqlEditorPanelProps {
@@ -173,7 +173,7 @@ export interface SqlEditorPanelProps {
    * 把历史 SQL 回填进当前标签，只能走这种登记式命令通道。
    * 卸载时以 null 注销；`injectorKey` 是所属查询标签的 id。
    */
-  registerInjector?: (key: string, fn: ((sql: string) => void) | null) => void;
+  registerInjector?: (key: string, fn: ((sql: string, insert?: boolean) => void) | null) => void;
   injectorKey?: string;
   /**
    * 0.11.0 UX-03：「最近 SQL」下拉的数据源。
@@ -185,6 +185,9 @@ export interface SqlEditorPanelProps {
    * 缺省 = 不渲染该按钮（纯浏览器 demo / 测试里的手写面板都没有历史可拉）。
    */
   onLoadRecentSql?: () => Promise<RecentSqlItem[]>;
+  onOpenHistory?: () => void;
+  focusMode?: QueryFocus;
+  onFocusMode?: (mode: QueryFocus) => void;
   /**
    * T12 / I04：宿主投递的「保存为片段」请求信号（递增计数，0 = 无请求）。
    *
@@ -410,35 +413,43 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
    * 拉取只发生在**点开下拉那一刻**（见 onLoadRecentSql 的 prop 注释）——
    * 列表不常驻 state，避免每次执行都让本面板重渲染。
    */
-  const [recentOpen, setRecentOpen] = useState(false);
+  const recentPopoverId = useId();
+  const recentPopoverRef = useRef<HTMLDivElement>(null);
   const [recentList, setRecentList] = useState<RecentSqlItem[] | null>(null);
   const [recentLoading, setRecentLoading] = useState(false);
+  const [recentError, setRecentError] = useState(false);
+  const recentRequest = useRef(0);
 
-  const toggleRecent = useCallback(async () => {
-    if (recentOpen) {
-      setRecentOpen(false);
-      return;
-    }
-    setRecentOpen(true);
+  const loadRecent = useCallback(async () => {
+    const request = ++recentRequest.current;
     setRecentLoading(true);
+    setRecentError(false);
     try {
       const list = (await propsRef.current.onLoadRecentSql?.()) ?? [];
-      setRecentList(list);
+      if (request === recentRequest.current) setRecentList(list);
     } catch {
-      setRecentList([]);
+      if (request === recentRequest.current) setRecentError(true);
     } finally {
-      setRecentLoading(false);
+      if (request === recentRequest.current) setRecentLoading(false);
     }
-  }, [recentOpen]);
+  }, []);
+  useEffect(() => {
+    recentRequest.current++;
+    recentPopoverRef.current?.hidePopover();
+  }, [connId]);
 
   const pickRecent = useCallback((item: RecentSqlItem) => {
+    recentPopoverRef.current?.hidePopover();
     // 局部插入而非整篇替换 —— 见 SqlEditorHandle.insertAtCursor 的注释
     handleRef.current?.insertAtCursor(item.sql);
-    setRecentOpen(false);
   }, []);
   const queryIdRef = useRef<string | null>(null);
   /** 查询工具栏横向滚动容器（0.9.0：单行 + 左右滑动） */
   const toolbarRef = useRef<HTMLDivElement | null>(null);
+  const fileMenuId = useId();
+  const fileMenuRef = useRef<HTMLDivElement>(null);
+  const [compactToolbar, setCompactToolbar] = useState(false);
+  const lastFocus = useRef<'sql' | 'grid'>('sql');
 
   const [coreLoading, setCoreLoading] = useState(true);
   const [toolbarScroll, setToolbarScroll] = useState({ left: false, right: false });
@@ -619,8 +630,13 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
     const el = toolbarRef.current;
     if (!el) return;
     refreshToolbarScroll();
-    const ro = new ResizeObserver(refreshToolbarScroll);
+    const panel = el.closest('.sql-editor');
+    const ro = new ResizeObserver(() => {
+      setCompactToolbar((panel?.clientWidth ?? Infinity) <= 620);
+      refreshToolbarScroll();
+    });
     ro.observe(el);
+    if (panel) ro.observe(panel);
     return () => ro.disconnect();
   }, [refreshToolbarScroll]);
 
@@ -634,6 +650,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
     fileDirty,
     running,
     props.readOnlyConn,
+    compactToolbar,
     databases.length,
     scope.hint,
     connTarget.name,
@@ -646,30 +663,22 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
   // 定时器与待写内容放 ref：草稿是副作用，不该牵动 React 渲染
   const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const draftPendingRef = useRef<string | null>(null);
-  /**
-   * T41：文件脏标记同步。
-   *
-   * 挂在草稿防抖的 flush 上（400ms）而不是每次按键 —— 脏标记只影响工具栏徽标，
-   * 不值得为它把输入延迟抬高。值不变时 setState 会被 React bail out，零额外渲染。
-   */
-  const syncFileDirty = useCallback((doc: string) => {
-    const next = isFileDirty(fileStateRef.current, doc);
-    setFileDirty((prev) => (prev === next ? prev : next));
+  const flushDraft = useCallback(() => {
+    if (draftTimerRef.current !== null) clearTimeout(draftTimerRef.current);
+    draftTimerRef.current = null;
+    const text = draftPendingRef.current;
+    draftPendingRef.current = null;
+    if (text !== null) writeDraft(draftKeyOf(propsRef.current.injectorKey), text);
   }, []);
   const scheduleDraftSave = useCallback(
     (doc: string) => {
       draftPendingRef.current = doc;
+      // 关闭守卫必须在下一次键盘事件前看到文件的修改状态。
+      if (fileStateRef.current.path) setFileDirty(isFileDirty(fileStateRef.current, doc));
       if (draftTimerRef.current !== null) clearTimeout(draftTimerRef.current);
-      draftTimerRef.current = setTimeout(() => {
-        draftTimerRef.current = null;
-        const text = draftPendingRef.current;
-        draftPendingRef.current = null;
-        // flush 时才读 injectorKey：读最新值，避免闭包拿到过期 props
-        if (text !== null) writeDraft(draftKeyOf(propsRef.current.injectorKey), text);
-        if (text !== null) syncFileDirty(text);
-      }, DRAFT_DEBOUNCE_MS);
+      draftTimerRef.current = setTimeout(flushDraft, DRAFT_DEBOUNCE_MS);
     },
-    [syncFileDirty],
+    [flushDraft],
   );
 
   useEffect(() => {
@@ -714,7 +723,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
         onSelectionChange: (sel) => setSelChars(sel.to - sel.from),
         // 编辑器自己就是 doc 的唯一权威；这里不回写 React state ——
         // 每次按键触发一次全量 setState 会把输入延迟从 <1ms 抬到肉眼可见。
-        // B3：草稿保存只挂在 scheduleDraftSave（内部纯 ref + 定时器），不触发渲染
+        // 未绑定文件的草稿只使用 ref 和定时器。
         onChange: (doc) => scheduleDraftSave(doc),
         onExecute: (mode) => void execute(mode),
         onCancel: () => void cancel(),
@@ -739,8 +748,9 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
       // 下次挂载不会再恢复旧草稿
       propsRef.current.registerInjector?.(
         propsRef.current.injectorKey ?? '',
-        (sql) => {
-          created.setDoc(sql);
+        (sql, insert) => {
+          if (insert) created.insertAtCursor(sql);
+          else created.setDoc(sql);
           created.focus();
         },
       );
@@ -748,22 +758,14 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
       handle.focus();
     })();
 
+    window.addEventListener('pagehide', flushDraft);
     return () => {
       disposed = true;
       handle?.destroy();
       handleRef.current = null;
       propsRef.current.registerInjector?.(propsRef.current.injectorKey ?? '', null);
-      // B3：卸载【不删】草稿 —— 主诉求是崩溃恢复，断电/崩溃时根本走不到这里，
-      // 草稿必须留在盘上等下次挂载认领。这里只把 debounce 里没落盘的尾巴立刻冲掉
-      if (draftTimerRef.current !== null) {
-        clearTimeout(draftTimerRef.current);
-        draftTimerRef.current = null;
-      }
-      const pending = draftPendingRef.current;
-      if (pending !== null) {
-        draftPendingRef.current = null;
-        writeDraft(draftKeyOf(propsRef.current.injectorKey), pending);
-      }
+      window.removeEventListener('pagehide', flushDraft);
+      flushDraft();
     };
     // 只在挂载时建一次；SQL 内容由编辑器和 React 各自持有，不同步
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1438,8 +1440,38 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
 
   const active = tabs.find((t) => t.id === activeTab) ?? tabs[0] ?? null;
 
+  const fileActions = (
+    <>
+      <button onClick={openSqlFile} title={OPEN_BUTTON_TITLE} aria-label="打开 SQL 文件" data-testid="sql-open-file">
+        <IconFolder size={11} />
+        <span className="sql-btn-label">打开文件</span>
+      </button>
+      <button
+        onClick={onSaveClick}
+        title={SAVE_BUTTON_TITLE}
+        aria-label={saveButtonLabel(fileState, fileDirty)}
+        data-testid="sql-save-file"
+      >
+        <IconSave size={11} />
+        <span className="sql-btn-label">{saveButtonLabel(fileState, fileDirty)}</span>
+      </button>
+      <button
+        onClick={() => void saveSqlFile({ saveAs: true })}
+        title={SAVE_AS_BUTTON_TITLE}
+        aria-label="另存为 SQL 文件"
+        data-testid="sql-save-as-file"
+      >
+        <IconFileCode size={11} />
+        <span className="sql-btn-label">另存为</span>
+      </button>
+    </>
+  );
+
   return (
-    <div className="sql-editor">
+    <div className="sql-editor" data-focus-mode={props.focusMode ?? 'split'} onFocusCapture={(event) => {
+      const scope = (event.target as HTMLElement).closest<HTMLElement>('[data-workspace-focus]')?.dataset.workspaceFocus;
+      if ((props.focusMode ?? 'split') === 'split' && (scope === 'sql' || scope === 'grid')) lastFocus.current = scope;
+    }}>
       <div className="sql-toolbar-shell">
         {toolbarHasOverflow ? (
           <button
@@ -1453,163 +1485,183 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
             <IconChevronLeft size={12} />
           </button>
         ) : null}
-        <div
-          className="sql-toolbar"
-          ref={toolbarRef}
-          onScroll={() => refreshToolbarScroll()}
-          onFocusCapture={(e) => {
-            const el = toolbarRef.current;
-            const target = e.target as HTMLElement;
-            if (!el || !el.contains(target)) return;
-            const box = el.getBoundingClientRect();
-            const r = target.getBoundingClientRect();
-            const pad = 8;
-            if (r.left < box.left + pad) el.scrollLeft -= box.left + pad - r.left;
-            else if (r.right > box.right - pad) el.scrollLeft += r.right - (box.right - pad);
-          }}
-          onWheel={(e) => {
-            if (!e.shiftKey) return;
-            const el = toolbarRef.current;
-            if (!el || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
-            e.preventDefault();
-            el.scrollLeft += e.deltaY;
-          }}
-        >
+        <div className="sql-toolbar">
           {/*
            * 0.7.1：按钮内部拆成 图标 / 文案 / 快捷键 三段 span，按容器宽度独立降级。
            * 0.9.0：工具栏恢复单行；空间不足时横向滚动 + 左右箭头，不换行、不压缩徽标。
            * 顺序按使用频率：执行组 → 库/执行目标 → 编辑 → 文件 → 片段。
            */}
-          <button
-            className="primary"
-            onClick={() => void execute('all')}
-            disabled={running || !connId}
-            aria-label={`${scope.runAll}（${displayOf('sql-run-all') ?? '⌘R'}）`}
-            data-testid="sql-run-all"
-            title={`${scope.runAll}（${displayOf('sql-run-all') ?? '⌘R'}）：运行编辑器中的所有语句`}
-          >
-            <span className="sql-btn-icon"><IconRun size={11} /></span>
-            <span className="sql-btn-label">{scope.runAll}</span>
-            <span className="sql-btn-kbd">{displayOf('sql-run-all') ?? '⌘R'}</span>
-          </button>
-          <button
-            onClick={() => void execute('selection')}
-            disabled={running || !connId}
-            aria-label={`${scope.runSelection}（${displayOf('sql-run-selection') ?? '⌘⏎'}）`}
-            title={`${scope.runSelection}（${displayOf('sql-run-selection') ?? '⌘⏎'}）：有选区时执行选中内容，无选区时执行光标所在的那条语句`}
-            data-testid="sql-run-selection"
-          >
-            <span className="sql-btn-icon"><IconRun size={11} /></span>
-            <span className="sql-btn-label">{scope.runSelection}</span>
-            <span className="sql-btn-kbd">{displayOf('sql-run-selection') ?? '⌘⏎'}</span>
-          </button>
-          <button
-            onClick={() => void runExplain()}
-            disabled={running || !connId}
-            aria-label={`${scope.explain}（${displayOf('sql-explain') ?? '⇧⌘X'}）`}
-            title={`${scope.explain}（${displayOf('sql-explain') ?? '⇧⌘X'}）：不真正执行，只看优化器打算怎么跑`}
-            data-testid="sql-run-explain"
-          >
-            <span className="sql-btn-icon"><IconInfo size={11} /></span>
-            <span className="sql-btn-label">{scope.explain}</span>
-            <span className="sql-btn-kbd">{displayOf('sql-explain') ?? '⇧⌘X'}</span>
-          </button>
-          <button
-            onClick={() => void cancel()}
-            disabled={!running}
-            aria-label={`取消查询（${displayOf('sql-cancel') ?? '⌘.'}）`}
-            title={`取消查询（${displayOf('sql-cancel') ?? '⌘.'}）：向服务端发 KILL QUERY`}
-          >
-            <span className="sql-btn-icon"><IconStop size={11} /></span>
-            <span className="sql-btn-label">取消</span>
-            <span className="sql-btn-kbd">{displayOf('sql-cancel') ?? '⌘.'}</span>
-          </button>
-          <span className="sql-toolbar-sep" aria-hidden="true" />
-          {onDatabaseChange && databases.length > 0 ? (
-            <select
-              className="sql-db-select"
-              value={database ?? ''}
-              onChange={(e) => onDatabaseChange(e.target.value || null)}
-              title="查询目标库（左树选中库 / 表标签所在库；未指定库时请用库名限定表名）"
-              data-testid="sql-db-select"
+          <div className="sql-run-group">
+            <button
+              className="primary"
+              onClick={() => void execute('selection')}
+              disabled={running || !connId}
+              aria-label={`${scope.runSelection}（${displayOf('sql-run-selection') ?? '⌘⏎'}）`}
+              title={`${scope.runSelection}（${displayOf('sql-run-selection') ?? '⌘⏎'}）：有选区时执行选中内容，无选区时执行光标所在的那条语句`}
+              data-testid="sql-run-selection"
             >
-              <option value="">（未指定库）</option>
-              {databases.map((d) => (
-                <option key={d.name} value={d.name}>
-                  {d.name}
-                </option>
-              ))}
+              <span className="sql-btn-icon"><IconRun size={11} /></span>
+              <span className="sql-btn-label">{scope.runSelection}</span>
+              <span className="sql-btn-kbd">{displayOf('sql-run-selection') ?? '⌘⏎'}</span>
+            </button>
+            <button
+              onClick={() => void execute('all')}
+              disabled={running || !connId}
+              aria-label={`${scope.runAll}（${displayOf('sql-run-all') ?? '⌘R'}）`}
+              data-testid="sql-run-all"
+              title={`${scope.runAll}（${displayOf('sql-run-all') ?? '⌘R'}）：运行编辑器中的所有语句`}
+            >
+              <span className="sql-btn-icon"><IconRun size={11} /></span>
+              <span className="sql-btn-label">{scope.runAll}</span>
+              <span className="sql-btn-kbd">{displayOf('sql-run-all') ?? '⌘R'}</span>
+            </button>
+            <button
+              onClick={() => void runExplain()}
+              disabled={running || !connId}
+              aria-label={`${scope.explain}（${displayOf('sql-explain') ?? '⇧⌘X'}）`}
+              title={`${scope.explain}（${displayOf('sql-explain') ?? '⇧⌘X'}）：不真正执行，只看优化器打算怎么跑`}
+              data-testid="sql-run-explain"
+            >
+              <span className="sql-btn-icon"><IconInfo size={11} /></span>
+              <span className="sql-btn-label">{scope.explain}</span>
+              <span className="sql-btn-kbd">{displayOf('sql-explain') ?? '⇧⌘X'}</span>
+            </button>
+            <button
+              onClick={() => void cancel()}
+              disabled={!running}
+              aria-label={`取消查询（${displayOf('sql-cancel') ?? '⌘.'}）`}
+              title={`取消查询（${displayOf('sql-cancel') ?? '⌘.'}）：向服务端发 KILL QUERY`}
+            >
+              <span className="sql-btn-icon"><IconStop size={11} /></span>
+              <span className="sql-btn-label">取消</span>
+              <span className="sql-btn-kbd">{displayOf('sql-cancel') ?? '⌘.'}</span>
+            </button>
+          </div>
+          {props.onFocusMode ? (
+            <select className="sql-focus-select" aria-label="查询布局" value={props.focusMode ?? 'split'} onChange={(event) => {
+              const mode = event.target.value as QueryFocus;
+              props.onFocusMode?.(mode);
+              requestAnimationFrame(() => focusWorkspaceTarget(mode === 'split' ? lastFocus.current : mode));
+            }}>
+              <option value="split">分栏</option>
+              <option value="sql">聚焦编辑器</option>
+              <option value="grid" disabled={!active}>聚焦结果</option>
             </select>
           ) : null}
-          <span
-            className="sql-exec-target"
-            data-testid="sql-exec-target"
-            title={`⌘⏎（${displayOf('sql-run-selection') ?? '⌘⏎'}）的执行对象；⌘R 执行全部语句`}
+          <div
+            className="sql-toolbar-scroll"
+            ref={toolbarRef}
+            onScroll={() => refreshToolbarScroll()}
+            onFocusCapture={(e) => {
+              const el = toolbarRef.current;
+              const target = e.target as HTMLElement;
+              if (!el || !el.contains(target)) return;
+              const box = el.getBoundingClientRect();
+              const r = target.getBoundingClientRect();
+              const pad = 8;
+              if (r.left < box.left + pad) el.scrollLeft -= box.left + pad - r.left;
+              else if (r.right > box.right - pad) el.scrollLeft += r.right - (box.right - pad);
+            }}
+            onWheel={(e) => {
+              if (!e.shiftKey) return;
+              const el = toolbarRef.current;
+              if (!el || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+              e.preventDefault();
+              el.scrollLeft += e.deltaY;
+            }}
           >
-            {`执行对象：${scope.hint}`}
-          </span>
-          <span
-            className="sql-conn-target"
-            data-testid="sql-conn-target"
-            data-production={connTarget.production ? '1' : '0'}
-            title={
-              connTarget.known
-                ? `执行目标连接：${connTarget.name}${connTarget.environment ? ` · ${connTarget.environment}` : ''}`
-                : '未能从连接列表匹配到该连接，仅显示连接 id'
-            }
-          >
-            {connTarget.production ? <IconAlert /> : null}
-            {`${connTarget.name}${connTarget.environment ? ` · ${connTarget.environment}` : ''}`}
-          </span>
-          <span className="sql-toolbar-sep" aria-hidden="true" />
-          <button
-            onClick={() => handleRef.current?.format()}
-            title="格式化当前语句或选区（⌘I）"
-            aria-label="格式化（⌘I）"
-            data-testid="sql-format"
-          >
-            <IconBraces size={11} />
-            <span className="sql-btn-label">格式化</span>
-            <span className="sql-btn-kbd">⌘I</span>
-          </button>
-          <span className="sql-toolbar-sep" aria-hidden="true" />
-          <button onClick={openSqlFile} title={OPEN_BUTTON_TITLE} aria-label="打开 SQL 文件" data-testid="sql-open-file">
-            <IconFolder size={11} />
-            <span className="sql-btn-label">打开文件</span>
-          </button>
-          <button
-            onClick={onSaveClick}
-            title={SAVE_BUTTON_TITLE}
-            aria-label={saveButtonLabel(fileState, fileDirty)}
-            data-testid="sql-save-file"
-          >
-            <IconSave size={11} />
-            <span className="sql-btn-label">{saveButtonLabel(fileState, fileDirty)}</span>
-          </button>
-          <button
-            onClick={() => void saveSqlFile({ saveAs: true })}
-            title={SAVE_AS_BUTTON_TITLE}
-            aria-label="另存为 SQL 文件"
-            data-testid="sql-save-as-file"
-          >
-            <span className="sql-btn-label">另存为</span>
-          </button>
-          {props.onLoadRecentSql ? (
-            <span className="sql-recent-wrap">
-              <button
-                onClick={() => void toggleRecent()}
-                title="从历史里挑一条插到光标处（不替换已有内容）"
-                aria-label="最近 SQL"
-                aria-expanded={recentOpen}
-                data-testid="sql-recent"
+            {compactToolbar ? (
+              <>
+                <button aria-label="更多文件操作" popoverTarget={fileMenuId} data-testid="sql-file-more">更多</button>
+                <div
+                  ref={fileMenuRef}
+                  id={fileMenuId}
+                  popover="auto"
+                  className="sql-recent-pop sql-file-menu"
+                  onClick={(event) => {
+                    if ((event.target as HTMLElement).closest('button')) fileMenuRef.current?.hidePopover();
+                  }}
+                >
+                  {fileActions}
+                </div>
+              </>
+            ) : null}
+            <span className="sql-toolbar-sep" aria-hidden="true" />
+            {onDatabaseChange && databases.length > 0 ? (
+              <select
+                className="sql-db-select"
+                value={database ?? ''}
+                onChange={(e) => onDatabaseChange(e.target.value || null)}
+                title="查询目标库（左树选中库 / 表标签所在库；未指定库时请用库名限定表名）"
+                data-testid="sql-db-select"
               >
-                <IconClock size={11} />
-                <span className="sql-btn-label">最近 SQL</span>
-              </button>
-              {recentOpen ? (
-                <div className="sql-recent-pop" data-testid="sql-recent-pop">
+                <option value="">（未指定库）</option>
+                {databases.map((d) => (
+                  <option key={d.name} value={d.name}>
+                    {d.name}
+                  </option>
+                ))}
+              </select>
+            ) : null}
+            <span
+              className="sql-exec-target"
+              data-testid="sql-exec-target"
+              title={`⌘⏎（${displayOf('sql-run-selection') ?? '⌘⏎'}）的执行对象；⌘R 执行全部语句`}
+            >
+              {`执行对象：${scope.hint}`}
+            </span>
+            <span
+              className="sql-conn-target"
+              data-testid="sql-conn-target"
+              data-production={connTarget.production ? '1' : '0'}
+              title={
+                connTarget.known
+                  ? `执行目标连接：${connTarget.name}${connTarget.environment ? ` · ${connTarget.environment}` : ''}`
+                  : '未能从连接列表匹配到该连接，仅显示连接 id'
+              }
+            >
+              {connTarget.production ? <IconAlert /> : null}
+              {`${connTarget.name}${connTarget.environment ? ` · ${connTarget.environment}` : ''}`}
+            </span>
+            <span className="sql-toolbar-sep" aria-hidden="true" />
+            <button
+              onClick={() => handleRef.current?.format()}
+              title="格式化当前语句或选区（⌘I）"
+              aria-label="格式化（⌘I）"
+              data-testid="sql-format"
+            >
+              <IconBraces size={11} />
+              <span className="sql-btn-label">格式化</span>
+              <span className="sql-btn-kbd">⌘I</span>
+            </button>
+            <span className="sql-toolbar-sep" aria-hidden="true" />
+            {!compactToolbar ? fileActions : null}
+            {props.onLoadRecentSql ? (
+              <>
+                <button
+                  title="从历史里挑一条插到光标处（不替换已有内容）"
+                  aria-label="最近 SQL"
+                  popoverTarget={recentPopoverId}
+                  data-testid="sql-recent"
+                >
+                  <IconClock size={11} />
+                  <span className="sql-btn-label">最近 SQL</span>
+                </button>
+                <div
+                  id={recentPopoverId}
+                  ref={recentPopoverRef}
+                  popover="auto"
+                  className="sql-recent-pop"
+                  data-testid="sql-recent-pop"
+                  onBeforeToggle={(event) => {
+                    if (event.newState === 'open') void loadRecent();
+                    else recentRequest.current++;
+                  }}
+                >
                   {recentLoading ? (
                     <div className="sql-recent-empty">正在读取历史…</div>
+                  ) : recentError ? (
+                    <button className="sql-recent-item" onClick={() => void loadRecent()}>历史读取失败，重试</button>
                   ) : !recentList || recentList.length === 0 ? (
                     <div className="sql-recent-empty">还没有执行记录</div>
                   ) : (
@@ -1621,43 +1673,48 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
                         title={it.sql}
                         data-testid="sql-recent-item"
                       >
-                        <span className={it.success ? 'sql-recent-ok' : 'sql-recent-fail'}>
-                          {it.success ? '✓' : '✕'}
+                        <span className={it.success ? 'sql-recent-ok' : 'sql-recent-fail'} role="img" aria-label={it.success ? '成功' : '失败'}>
+                          {it.success ? <IconCheck size={12} /> : <IconX size={12} />}
                         </span>
                         <span className="sql-recent-sql">{it.sql.replace(/\s+/g, ' ').trim()}</span>
                       </button>
                     ))
                   )}
+                  {props.onOpenHistory ? (
+                    <button className="sql-recent-item" onClick={() => { recentPopoverRef.current?.hidePopover(); props.onOpenHistory?.(); }}>
+                      查看查询历史
+                    </button>
+                  ) : null}
                 </div>
-              ) : null}
+              </>
+            ) : null}
+            <span
+              className="sql-file-badge"
+              data-testid="sql-file-badge"
+              data-dirty={fileDirty ? '1' : '0'}
+              data-has-file={fileState.path !== null ? '1' : '0'}
+            >
+              {fileBadgeText(fileState, fileDirty)}
             </span>
-          ) : null}
-          <span
-            className="sql-file-badge"
-            data-testid="sql-file-badge"
-            data-dirty={fileDirty ? '1' : '0'}
-            data-has-file={fileState.path !== null ? '1' : '0'}
-          >
-            {fileBadgeText(fileState, fileDirty)}
-          </span>
-          <button
-            onClick={openSnippetSave}
-            disabled={running}
-            title="把当前编辑器内容存为可复用的 SQL 片段"
-            aria-label="保存片段"
-            data-testid="sql-save-snippet"
-          >
-            <IconSave size={11} />
-            <span className="sql-btn-label">保存片段</span>
-          </button>
-          <span className="spacer" />
-          {running ? (
-            <span className="sql-running">
-              <span className="spinner" />
-              执行中 {(elapsedNow / 1000).toFixed(1)}s
-            </span>
-          ) : null}
-          {props.readOnlyConn ? <span className="tag-readonly">只读连接</span> : null}
+            <button
+              onClick={openSnippetSave}
+              disabled={running}
+              title="把当前编辑器内容存为可复用的 SQL 片段"
+              aria-label="保存片段"
+              data-testid="sql-save-snippet"
+            >
+              <IconSave size={11} />
+              <span className="sql-btn-label">保存片段</span>
+            </button>
+            <span className="spacer" />
+            {running ? (
+              <span className="sql-running">
+                <span className="spinner" />
+                执行中 {(elapsedNow / 1000).toFixed(1)}s
+              </span>
+            ) : null}
+            {props.readOnlyConn ? <span className="tag-readonly">只读连接</span> : null}
+          </div>
         </div>
         {toolbarHasOverflow ? (
           <button
@@ -1683,7 +1740,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
         </div>
       ) : null}
 
-      <div className="sql-host" ref={hostRef}>
+      <div className="sql-host" data-workspace-focus="sql" ref={hostRef}>
         {coreLoading ? <div className="sql-loading">编辑器载入中…</div> : null}
         {/* V17：内联耗时。绝对定位浮在编辑器右下角 —— 不占流内空间，
             也就不会把编辑器高度挤掉（.sql-host 是 flex 0 0 38%） */}
@@ -1710,7 +1767,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
         />
       ) : null}
 
-      <div className="sql-results">
+      <div className="sql-results" data-workspace-focus={active ? 'grid' : undefined} tabIndex={-1}>
         {/*
           P2-18h：多语句中途失败的续跑横幅。
           必须摆在结果区**顶部**（不是某个结果标签里面）：断点属于"这一批执行"，
@@ -1843,6 +1900,10 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
                 </span>
               ) : null}
               {active.truncated ? <span className="dur warn">结果已截断</span> : null}
+              <ResultSnapshots
+                payload={!active.error && !active.explain && active.statementKind === 'select' ? active.payload : null}
+                onToast={onToast}
+              />
               {props.onExportResult && active.payload && !active.error ? (
                 <button
                   className="sql-mini-btn"
@@ -1902,6 +1963,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
                    上下文传给网格 —— INSERT 复制可用；UPDATE 因结果集没有定位列
                    元数据保持禁用。检测不出（JOIN/聚合/非 SELECT）→ 静默降级 */
                 <ResultGrid
+                  showCopyFormats
                   payload={active.payload}
                   database={active.source?.database ?? database ?? undefined}
                   tableName={active.source?.table}
@@ -2111,6 +2173,7 @@ function ResultGrid({
   onInspectCell,
   onRowActivated,
   onSnapshotReady,
+  showCopyFormats,
 }: {
   payload: ColumnarPayload;
   database?: string;
@@ -2124,6 +2187,7 @@ function ResultGrid({
   onRowActivated?: (values: ResultRowValue[]) => void;
   /** P0-1：导出快照取数口（查询结果的「选区 / 当前已加载」范围靠它） */
   onSnapshotReady?: (get: (() => GridSnapshotSource) | null) => void;
+  showCopyFormats?: boolean;
 }) {
   const source = useGridDataSource(payload);
   const columns = useMemo<GridColumn[]>(
@@ -2154,6 +2218,7 @@ function ResultGrid({
     onToast?.('查询结果网格只读，「在表格中打开」后即可编辑/粘贴/删除');
   return (
     <DataGrid
+      showCopyFormats={showCopyFormats}
       source={source}
       columns={columns}
       editable={false}

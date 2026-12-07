@@ -152,6 +152,19 @@ describe('HistoryStore — 列表与清理', () => {
     expect(store.listHistoryAll(100).length).toBe(10);
   });
 
+  it('完整历史按连接、结果和字面 SQL 过滤，最近 SQL 忽略星标优先级', () => {
+    const old = store.addHistory({
+      connectionId: 'conn-A', database: 'bench', sql: 'SELECT a_b', success: false,
+      error: '测试错误', durationMs: 1, rowCount: 0, executedAt: 1,
+    });
+    expect(store.setStarred(old, true)).toBe(true);
+    expect(store.listFiltered('conn-A', 1, {})[0].id).toBe(old);
+    expect(store.listFiltered('conn-A', 1, { chronological: true })[0].sql).toBe('SELECT 8');
+    expect(store.listFiltered('conn-A', 10, { success: false, keyword: 'a_b' }).map((entry) => entry.id)).toEqual([old]);
+    expect(store.listFiltered('conn-B', 10, { success: false, keyword: 'a_b' })).toEqual([]);
+    expect(store.listFiltered('conn-A', 10, { success: false, keyword: '%' })).toEqual([]);
+  });
+
   it('deleteHistory 删单条', () => {
     const first = store.listHistory('conn-A')[0];
     expect(store.deleteHistory(first.id!)).toBe(true);

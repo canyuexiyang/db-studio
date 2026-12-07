@@ -487,7 +487,7 @@ export type SqlThemeName = 'light' | 'dark';
 /**
  * 主题唯一权威是 `document.documentElement` 上的 `data-theme`。
  *
- * 不用 `prefers-color-scheme` / `EditorView.darkTheme`：项目里主题由 JS 显式切换
+ * 不从 `prefers-color-scheme` / `EditorView.darkTheme` 反查：项目主题由 JS 显式切换
  * （`public/theme-boot.js` 首帧同步写入），媒体查询只是兜底，两边必须同解。
  */
 export function readTheme(): SqlThemeName {
@@ -593,11 +593,11 @@ function functionHighlight(theme: SqlThemeName): Extension {
   );
 }
 
-/** 主题切换时整包换掉（高亮 + 函数层），跟着 `data-theme` 实时变 */
+/** 编辑器基础 UI 与 SQL 高亮一起跟随 `data-theme`。 */
 const themeCompartment = new Compartment();
 
 function themeExtensions(theme: SqlThemeName): Extension {
-  return [syntaxHighlighting(sqlHighlightStyle(theme)), functionHighlight(theme)];
+  return [EditorView.darkTheme.of(theme === 'dark'), syntaxHighlighting(sqlHighlightStyle(theme)), functionHighlight(theme)];
 }
 
 /** 监听 `data-theme`。没有 document / MutationObserver（单测）就安静地什么都不做 */

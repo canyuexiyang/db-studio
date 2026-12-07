@@ -9,7 +9,8 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -39,7 +40,7 @@ vi.mock('electron', () => ({
 import { registerIpcHandlers } from './ipc-handlers.js';
 import { ConnectionStore } from './connection-store.js';
 import { SessionRegistry, type DriverLike, type DriverFactory } from './session-registry.js';
-import { TransferManager, type ForkFn } from './transfer-manager.js';
+import { EVENT_EXPORT, TransferManager, type ForkFn } from './transfer-manager.js';
 import { WindowManager } from './window-manager.js';
 import { registerCloseGuardIpc } from './window.js';
 import { IPC, ERROR_CODES } from '../shared/ipc-channels.js';
@@ -149,6 +150,8 @@ class FakeIpcMain {
     return Promise.resolve(h(null, ...args));
   }
 }
+
+let workerJobs: { payload: any; emit: (message: unknown) => void }[];
 
 /**
  * 假窗口 —— 只实现 WindowManager 真正用到的那几个成员。
@@ -264,11 +267,16 @@ beforeEach(async () => {
   });
 
   // 假 fork：worker 永远不会真的跑（这里测的是 handler 契约，不是导出本身）
-  const fakeFork: ForkFn = () => ({
-    kill: () => true,
-    on: () => {},
-    postMessage: () => {},
-  });
+  workerJobs = [];
+  const fakeFork: ForkFn = () => {
+    const job = { payload: null, emit: (_message: unknown) => {} };
+    workerJobs.push(job);
+    return {
+      kill: () => true,
+      on(event, listener) { if (event === 'message') job.emit = listener; },
+      postMessage(payload) { Object.assign(job, { payload }); },
+    };
+  };
   const transfers = new TransferManager({
     connections,
     sessions,
@@ -958,6 +966,68 @@ describe('Schema 与诊断', () => {
     });
     expect(r.ok).toBe(false);
     expect(r.error.code).toBe(ERROR_CODES.NOT_FOUND);
+  });
+
+  it('导出失败、取消保留旧文件，成功后才替换', async () => {
+    const outputPath = join(dir, 'existing.csv');
+    writeFileSync(outputPath, '上一版');
+    const req = { format: 'csv', outputPath, database: 'app_db', table: 'orders',
+      rows: [[1]], columns: [{ name: 'id', dataType: 'int' }] };
+
+    for (const outcome of ['error', 'cancel', 'done']) {
+      const res = await ipc.call(IPC.EXPORT_START, req);
+      expect(res.ok).toBe(true);
+      const { payload, emit } = workerJobs.at(-1)!;
+      expect(payload.outputPath).not.toBe(outputPath);
+      writeFileSync(payload.outputPath, '这一版');
+      expect(readFileSync(outputPath, 'utf8')).toBe('上一版');
+      const duplicate = await ipc.call(IPC.EXPORT_START, req);
+      expect(duplicate.ok).toBe(false);
+      expect(duplicate.error.message).toContain('已有任务正在导出');
+      if (outcome === 'cancel') {
+        await ipc.call(IPC.EXPORT_CANCEL, res.data.jobId);
+      } else {
+        emit({ type: outcome, jobId: res.data.jobId });
+      }
+      expect(readFileSync(outputPath, 'utf8')).toBe(outcome === 'done' ? '这一版' : '上一版');
+      expect(existsSync(payload.outputPath)).toBe(false);
+    }
+  });
+
+  it('导出前拒绝多条查询和连接状态变更', async () => {
+    const req = { format: 'csv', outputPath: join(dir, 'query.csv'), database: 'app_db', table: 'orders' };
+    for (const sql of ['SELECT 1; SELECT 2', 'USE app_db']) {
+      const res = await ipc.call(IPC.EXPORT_START, { ...req, sql });
+      expect(res.ok).toBe(false);
+      expect(res.error.code).toBe(ERROR_CODES.READ_ONLY);
+    }
+    expect(workerJobs).toHaveLength(0);
+  });
+
+  it('任务进度只通知发起窗口，其他窗口无法取消，发起方销毁后清理临时文件', async () => {
+    const sender = () => Object.assign(new EventEmitter(), { isDestroyed: vi.fn(() => false), send: vi.fn() });
+    const owner = sender();
+    const other = sender();
+    const outputPath = join(dir, 'owner.csv');
+    const start = ipc.handlers.get(IPC.EXPORT_START)!;
+    const cancel = ipc.handlers.get(IPC.EXPORT_CANCEL)!;
+    const res = await start({ sender: owner }, { format: 'csv', outputPath, database: 'app_db', table: 'orders',
+      rows: [[1]], columns: [{ name: 'id', dataType: 'int' }] }) as { ok: boolean; data: { jobId: string } };
+    expect(res.ok).toBe(true);
+    const { jobId } = res.data;
+    const worker = workerJobs.at(-1)!;
+    writeFileSync(worker.payload.outputPath, '暂存');
+    worker.emit({ type: 'progress', jobId, rowsWritten: 1 });
+    expect(owner.send).toHaveBeenCalledWith(EVENT_EXPORT, expect.objectContaining({ type: 'progress', jobId }));
+    expect(other.send).not.toHaveBeenCalled();
+    expect(await cancel({ sender: other }, jobId)).toMatchObject({ ok: true, data: false });
+    expect(existsSync(worker.payload.outputPath)).toBe(true);
+    owner.isDestroyed.mockReturnValue(true);
+    owner.emit('destroyed');
+    worker.emit({ type: 'done', jobId });
+    expect(existsSync(worker.payload.outputPath)).toBe(false);
+    expect(existsSync(outputPath)).toBe(false);
+    expect(owner.send).toHaveBeenCalledTimes(1);
   });
 
   it('导入：只读连接在 handler 层被拦（纵深防御，同 mutationApply）', async () => {

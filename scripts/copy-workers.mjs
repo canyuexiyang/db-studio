@@ -12,8 +12,9 @@
  * workerPath() 按这个相对关系定位。
  */
 
-import { copyFileSync, mkdirSync, readdirSync, existsSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readdirSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import ts from 'typescript';
 
 const root = resolve(import.meta.dirname, '..');
 const srcDir = join(root, 'apps/desktop/src/main/workers');
@@ -39,3 +40,13 @@ if (n === 0) {
   process.exit(1);
 }
 console.log(`[copy-workers] 完成：${n} 个 worker`);
+
+// Worker 原样发布为 CJS，直接复用无本地子模块的 TypeScript 实现。
+for (const name of ['sql-ident', 'ssh-tunnel', 'export']) {
+  const source = join(root, 'packages', `core-${name}`, 'src/index.ts');
+  const { outputText } = ts.transpileModule(readFileSync(source, 'utf8'), {
+    fileName: source,
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  });
+  writeFileSync(join(destDir, `${name}-core.cjs`), outputText);
+}

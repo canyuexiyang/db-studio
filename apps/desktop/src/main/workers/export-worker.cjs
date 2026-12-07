@@ -15,11 +15,13 @@
  * 🔴 取消语义：utilityProcess.kill() 是真取消；被 kill 的 worker 发不出
  *    cancelled 消息 —— 「cancelled」状态由主进程侧判定并推送（本文件只管干完）
  *
- * 信任边界（B7 自定义 SQL 导出）：worker 收到的 job.sql 是用户在编辑器里
- * 已确认执行的语句，渲染层的只读守卫/危险确认由 App 的 onRunSql 体系负责；
- * worker 不重复做 SQL 守卫（它也守不住——守卫逻辑在 core-sql-guard，主进程链路）。
+ * 自定义 SQL 由主进程校验。outputPath 是本次任务的临时文件，由主进程在
+ * 收到 done 后原子替换用户选定的目标文件。
  */
 
+const { quoteIdentifier, quoteQualified, joinIdentifiers } = require('./sql-ident-core.cjs');
+const { connectWorker } = require('./worker-connection.cjs');
+const { makeCsvCellWriter, markdownCellText, excelWriterOptions } = require('./export-core.cjs');
 const parentPort = process.parentPort;
 
 function send(msg) {
@@ -30,38 +32,7 @@ function send(msg) {
   }
 }
 
-// ---------- 文本格式小工具 ----------
-// 漂移防线：这里与 core-export 的纯函数（csvRow / toMarkdownTable）保持同一套规则，
-// 项目既有先例就是 worker 内联实现 + core 包钉测试（csvEsc ↔ csvRow）。
-// 改任何一条转义规则，必须同步改 core-export 的对应函数与用例。
-
-/** UTF-8 BOM：Excel 直接打开 UTF-8 CSV 不乱码（E2 utf8-bom） */
 const BOM = '\uFEFF';
-
-/** JSON 导入/解析的大小护栏：JSON.parse 无法流式，超限会顶爆内存 */
-const JSON_MAX_BYTES = 100 * 1024 * 1024;
-
-function escapeRegExp(s) {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-/** CSV 单元格：RFC 4180 引号规则 + 自定义分隔符 + NULL 文本（E2） */
-function makeCsvEsc(delimiter, nullText) {
-  const needsQuote = new RegExp('["\\r\\n' + escapeRegExp(delimiter) + ']');
-  return (v) => {
-    if (v === null || v === undefined) return nullText;
-    if (v instanceof Date) return v.toISOString();
-    const s = String(v);
-    return needsQuote.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
-  };
-}
-
-/** Markdown 表格单元格：竖线转 \| 防破表、换行转 <br>（GitHub 方言约定） */
-function mdCell(v, nullText) {
-  if (v === null || v === undefined) return nullText;
-  if (v instanceof Date) return v.toISOString();
-  return String(v).replace(/\|/g, '\\|').replace(/\r\n|\r|\n/g, '<br>');
-}
 
 /** SQL 字面量转义（与历史行为一致：反斜杠/单引号翻倍） */
 function sqlEsc(v) {
@@ -104,36 +75,15 @@ async function main() {
    * worker 自己建连接：主进程连接要跑 UI 查询，不能被导出长查询占用。
    * 抛出的错误消息与改造前逐字一致（原来在函数开头就建连并就地 send）。
    */
-  let conn = null;
+  let connected = null;
   async function connectDb() {
-    if (conn) return conn;
-    let mysql2;
+    if (connected) return connected.connection;
     try {
-      mysql2 = require('mysql2/promise');
-    } catch (e) {
-      throw new Error('worker 无法加载 mysql2：' + String(e && e.message));
-    }
-    try {
-      conn = await mysql2.createConnection({
-        host: connection.host,
-        port: connection.port,
-        user: connection.user,
-        password: connection.password ?? '',
-        database: connection.database,
-        // R10 参数（与主进程驱动一致，保证数据形态相同）
-        supportBigNumbers: true,
-        bigNumberStrings: true,
-        decimalNumbers: false,
-        dateStrings: true,
-        timezone: 'local',
-        jsonStrings: true,
-        multipleStatements: false,
-        rowsAsArray: true,
-      });
+      connected = await connectWorker(connection);
     } catch (e) {
       throw new Error('导出建连失败：' + String(e && e.message));
     }
-    return conn;
+    return connected.connection;
   }
 
   // 打开的 fd 登记在册：失败/收尾路径统一关闭，不留句柄（半截文件由外层 catch 负责删）
@@ -188,7 +138,7 @@ async function main() {
 
   /** 整库路径用：某张表的列名（rowsAsArray → 每行 [Field, Type, ...]） */
   async function showColumns(db, t) {
-    const rows = await queryRows(`SHOW COLUMNS FROM \`${db}\`.\`${t}\``);
+    const rows = await queryRows(`SHOW COLUMNS FROM ${quoteQualified([db, t])}`);
     return rows.map((r) => String(r[0]));
   }
 
@@ -226,7 +176,7 @@ async function main() {
             tableCount: tables.length,
           });
           const cols = await showColumns(db, t);
-          const createRows = await queryRows(`SHOW CREATE TABLE \`${db}\`.\`${t}\``);
+          const createRows = await queryRows(`SHOW CREATE TABLE ${quoteQualified([db, t])}`);
           const ddl = String(createRows[0][1]);
           fs.writeSync(
             fd,
@@ -237,9 +187,9 @@ async function main() {
           //    库名 —— 若带源库名，恢复时数据会直接写回源库（重复主键/污染在线库），
           //    而 DDL（SHOW CREATE）本来就不带库名，两者必须一致。恢复方先 USE
           //    目标库再执行本文件。
-          const prefix = `INSERT INTO \`${t}\` (${cols.map((c) => `\`${c}\``).join(', ')}) VALUES\n`;
+          const prefix = `INSERT INTO ${quoteIdentifier(t)} (${joinIdentifiers(cols)}) VALUES\n`;
           const buf = [];
-          await streamQuery(`SELECT * FROM \`${db}\`.\`${t}\``, (row) => {
+          await streamQuery(`SELECT * FROM ${quoteQualified([db, t])}`, (row) => {
             buf.push('(' + row.map(sqlEsc).join(', ') + ')');
             if (buf.length >= batch) {
               fs.writeSync(fd, prefix + buf.join(',\n') + ';\n');
@@ -269,11 +219,11 @@ async function main() {
           const cols = await showColumns(db, t);
           fs.writeSync(fd, `## ${t}\n\n`);
           if (includeHeader) {
-            fs.writeSync(fd, '| ' + cols.map((c) => mdCell(c, nullText)).join(' | ') + ' |\n');
+            fs.writeSync(fd, '| ' + cols.map((c) => markdownCellText(c, nullText)).join(' | ') + ' |\n');
             fs.writeSync(fd, '| ' + cols.map(() => '---').join(' | ') + ' |\n');
           }
-          await streamQuery(`SELECT * FROM \`${db}\`.\`${t}\``, (row) => {
-            fs.writeSync(fd, '| ' + row.map((v) => mdCell(v, nullText)).join(' | ') + ' |\n');
+          await streamQuery(`SELECT * FROM ${quoteQualified([db, t])}`, (row) => {
+            fs.writeSync(fd, '| ' + row.map((v) => markdownCellText(v, nullText)).join(' | ') + ' |\n');
           });
           fs.writeSync(fd, '\n');
         }
@@ -281,8 +231,12 @@ async function main() {
       }
     } else {
       // ================= 单表 / 自定义 SQL 导出 =================
-      const q = sql && sql.trim() ? sql : `SELECT * FROM \`${connection.database}\`.\`${tableName}\``;
-      let outCols = columns && columns.length ? columns.slice() : [];
+      const qualifiedTable = () => connection.database
+        ? quoteQualified([connection.database, tableName])
+        : quoteIdentifier(tableName);
+      const q = snapshotRows ? null : sql || `SELECT * FROM ${qualifiedTable()}`;
+      // 自定义查询的表头以本次重查为准，快照和普通整表保留调用方提供的列定义。
+      let outCols = (snapshotRows || !sql) && columns?.length ? columns.slice() : [];
 
       let handle = null;
 
@@ -290,11 +244,7 @@ async function main() {
         // xlsx：忽略 options —— 列名行是 Excel 结构的一部分（不是可选"表头"），
         // 且 exceljs 红线：这条路径一行都不动（日期保真）
         const ExcelJS = require('exceljs');
-        const wb = new ExcelJS.stream.xlsx.WorkbookWriter({
-          filename: outputPath,
-          useSharedStrings: false,
-          useStyles: false,
-        });
+        const wb = new ExcelJS.stream.xlsx.WorkbookWriter(excelWriterOptions(outputPath));
         const ws = wb.addWorksheet('Sheet1');
         handle = {
           header: () => ws.addRow(outCols.map((c) => c.name)).commit(),
@@ -308,7 +258,7 @@ async function main() {
         const fd = openOutFd();
         // E2：BOM 只在文件头写一次、位置在所有内容之前
         if (bom) fs.writeSync(fd, BOM);
-        const csvEsc = makeCsvEsc(delimiter, nullText);
+        const csvEsc = makeCsvCellWriter(delimiter, nullText);
         handle = {
           header: () => {
             if (!includeHeader) return;
@@ -323,10 +273,10 @@ async function main() {
         handle = {
           header: () => {
             if (!includeHeader) return;
-            fs.writeSync(fd, '| ' + outCols.map((c) => mdCell(c.name, nullText)).join(' | ') + ' |\n');
+            fs.writeSync(fd, '| ' + outCols.map((c) => markdownCellText(c.name, nullText)).join(' | ') + ' |\n');
             fs.writeSync(fd, '| ' + outCols.map(() => '---').join(' | ') + ' |\n');
           },
-          row: (vals) => fs.writeSync(fd, '| ' + vals.map((v) => mdCell(v, nullText)).join(' | ') + ' |\n'),
+          row: (vals) => fs.writeSync(fd, '| ' + vals.map((v) => markdownCellText(v, nullText)).join(' | ') + ' |\n'),
           finish: async () => closeAllFds(),
         };
       } else if (format === 'json') {
@@ -336,9 +286,14 @@ async function main() {
         fs.writeSync(fd, '[');
         let first = true;
         handle = {
-          header: () => {},
+          header: () => {
+            const names = outCols.map((column) => column.name);
+            if (new Set(names).size !== names.length) {
+              throw new Error('JSON 导出列名重复，请为同名列指定不同别名，或选择 CSV／Excel');
+            }
+          },
           row: (vals) => {
-            const obj = {};
+            const obj = Object.create(null);
             outCols.forEach((c, i) => {
               const v = vals[i];
               obj[c.name] = v instanceof Date ? v.toISOString() : v ?? null;
@@ -360,8 +315,7 @@ async function main() {
         let insertPrefix = null;
         const getPrefix = () => {
           if (insertPrefix === null) {
-            const qTable = `\`${connection.database}\`.\`${tableName}\``;
-            insertPrefix = `INSERT INTO ${qTable} (${outCols.map((c) => `\`${c.name}\``).join(', ')}) VALUES\n`;
+            insertPrefix = `INSERT INTO ${qualifiedTable()} (${joinIdentifiers(outCols.map((c) => c.name))}) VALUES\n`;
           }
           return insertPrefix;
         };
@@ -413,27 +367,36 @@ async function main() {
         const c = await connectDb();
         await new Promise((resolve, reject) => {
           const stream = c.connection.query(q);
+          let failed = false;
+          const fail = (error) => {
+            failed = true;
+            reject(error);
+            c.destroy();
+          };
           // B7 兜底：渲染层给不出自定义 SQL 的列定义时，从 fields 事件取列名。
           // 🔴 必须归一成 {name, dataType} 对象数组（与 job.columns 同形状）——
           //    各格式表头都按 c.name 取值，直接塞字符串会全部退化成 NULL 文本。
           // 只在 outCols 为空时生效 —— 单表路径的列来自元数据，优先级更高。
           stream.on('fields', (fields) => {
             if (!outCols.length && Array.isArray(fields)) {
-              outCols = fields
-                .map((f) => ({ name: String((f && f.name) || ''), dataType: String((f && f.type) ?? '') }))
-                .filter((c) => c.name);
+              outCols = fields.map((f) => ({ name: String(f?.name ?? ''), dataType: String(f?.type ?? '') }));
               if (!headerDone && outCols.length) {
                 headerDone = true;
-                handle.header();
+                try { handle.header(); } catch (error) { fail(error); }
               }
             }
           });
           stream
             .on('result', (row) => {
-              rowsWritten++;
-              handle.row(row);
-              if (rowsWritten % batch === 0) {
-                send({ type: 'progress', jobId, rowsWritten, elapsedMs: Date.now() - startedAt });
+              if (failed) return;
+              try {
+                handle.row(row);
+                rowsWritten++;
+                if (rowsWritten % batch === 0) {
+                  send({ type: 'progress', jobId, rowsWritten, elapsedMs: Date.now() - startedAt });
+                }
+              } catch (error) {
+                fail(error);
               }
             })
             .on('end', resolve)
@@ -454,12 +417,7 @@ async function main() {
     } catch {}
     send({ type: 'error', jobId, message: String((e && e.message) || e), fatal: true });
   } finally {
-    // 快照路径没建连接（conn = null）—— 不要对 null 调 end()
-    if (conn) {
-      try {
-        await conn.end();
-      } catch {}
-    }
+    await connected?.close();
   }
 }
 

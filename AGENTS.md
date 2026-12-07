@@ -127,10 +127,10 @@ npm run verify:installed # 已安装 .app 的真机验收(22 项,含版本一致
 npm run verify:traffic-lights # 原生交通灯像素级门禁(6 项)
 npm run start            # build + 起真实 Electron 应用
 npm run dist             # 打包 mac arm64(.dmg + .app)
-npm run dist:dir         # 只打 .app + ad-hoc 外层重签 + 签名自检(本机安装用)
+npm run dist:dir         # 只打 .app + 逐层 ad-hoc 重签 + 严格深度校验
 ```
 
-- `npm run verify` 的链条（20 道）：typecheck → **gen:actions --check** → test → check:bundle → e2e(冒烟) → e2e:transfer → e2e:ssh → e2e:grid → **e2e:idle → e2e:keepalive → e2e:idle:ui** → e2e:ui → verify:toolbar-fit → e2e:script:data → e2e:affected → e2e:conflict → **e2e:ddl:real** → e2e:script:ui → e2e:app → e2e:keys。`verify:installed` / `verify:traffic-lights` **不在链里**（前者需要已安装的 .app，后者要像素比对），改对应代码后单独跑。
+- `npm run verify` 的执行顺序由 [scripts/verify.mjs](scripts/verify.mjs) 定义。它从源码构建验收产物，汇总通过、失败、跳过和待运行项。`verify:installed` / `verify:traffic-lights` **不在链里**（前者需要已安装的 .app，后者要像素比对），改对应代码后单独跑。
 - `e2e:ddl:real`（0.8.0 新增）是对象生命周期入口的**真库回放**：复用 `renderer/src/database/ddlTemplates.ts` 的**生产同款构造器**（不另写 SQL），在 fixture 真库执行后回读 `information_schema` 验证结构真变，每个入口带反例断言。**fixture 不在时记 skipped，不算通过**。改任何 DDL 模板/弹窗必跑它——`e2e:ui` 那一层的 demo 后端恒 `committed:true`，**测不出 SQL 拼错**。
 - e2e 脚本(playwright-core)复用本机 Chromium:`~/Library/Caches/ms-playwright/`,缺失时设 `PLAYWRIGHT_CHROMIUM_EXECUTABLE`。
 - e2e:smoke / e2e:app / e2e:idle 需要本地 MySQL fixture;纯 UI 改动跑 `e2e:ui` 即可,数据层改动跑对应专项。

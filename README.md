@@ -9,8 +9,7 @@ MySQL 优先、单机自用、macOS 原生观感 —— 对标 Navicat Premium�
 
 Electron 44 · React 19 · TypeScript strict · CodeMirror 6 · 列式 IPC · 虚拟滚动
 
-[![version](https://img.shields.io/badge/version-0.10.0-blue)](docs/RELEASES.md)
-[![tests](https://img.shields.io/badge/tests-2550_passed-brightgreen)](#验证)
+[![version](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcanyuexiyang%2Fdb-studio%2Fmain%2Fpackage.json&query=%24.version&label=version)](docs/RELEASES.md)
 [![platform](https://img.shields.io/badge/platform-macOS%2026%2B-blue)](#系统与环境限制)
 [![arch](https://img.shields.io/badge/arch-Apple%20Silicon%20%C2%B7%20Intel-orange)](#适配芯片)
 [![license](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
@@ -101,12 +100,13 @@ Spike 阶段用 **1000 万行 fixture**（MySQL 8.0，Docker）在 M5 Pro / 120H
 <summary><b>SQL 编辑器（CodeMirror 6）</b></summary>
 
 - **首屏 0 字节**：编辑器作为 lazy chunk 加载，不拖慢启动
-- 多语句多结果 Tab、执行全部/选中、KILL QUERY 真取消
+- 多语句多结果标签页。`⌘⏎` 执行当前语句或选区，`⌘R` 执行全部，`⌘.` 取消查询（KILL QUERY）
 - **执行计划 2.0（0.10.0）**：树形节点 + 相对成本条 + 估行/过滤比 + `ALL` 全表扫与排序/临时表告警；仍只发 `EXPLAIN FORMAT=JSON`，不执行查询
 - **外键感知 JOIN ON（0.10.0）**：已加载外键参与 `JOIN <table> ` 后的 ON 建议；无外键数据不按列名猜连接
 - 实时错误检测下划线（纯前端静态推断，不打库）、内联显示每条语句耗时
 - 基于 schema 缓存的补全（表名/库名/字段属性）、SQL 专属双主题高亮、自研轻量格式化
 - 草稿自动保存恢复、片段收藏、查询历史（星标/删单条/按连接过滤）
+- 「最近 SQL」可把当前连接的历史语句插到光标处。完整键位见[动作目录](docs/product/ACTION-CATALOG-自动生成.md)，应用内用 `⇧⌘/` 打开快捷键面板
 - **SQL 文件三件套**（打开 / 另存为 / 保存）+ 结果标签固定/重命名
 - **结果集预算**：超过 `200k 行 / 64MiB` 显式截断并告知（不做静默截断）
 - 「打开源表」可带**定位键**跳到对应行；按钮文案明确**不继承** WHERE/ORDER BY/LIMIT
@@ -147,6 +147,7 @@ Spike 阶段用 **1000 万行 fixture**（MySQL 8.0，Docker）在 M5 Pro / 120H
 - macOS 原生菜单栏、原生交通灯、Liquid Glass 玻璃窗、三栏可拖拽布局、多标签、多窗口、会话恢复、三态主题、⌘K 命令面板
 - **命令面板连接 scope（0.10.0）**：输入 `#` 按分组切连接；已连接定位到树，未连接走既有握手
 - **状态栏结果透明度（0.10.0）**：行数 / 是否截断 / 列式字节 / 本次耗时集中显示；工具栏主题与行高下沉到偏好设置（⌘,）
+- **0.12.0 工作区**：SQL 历史支持按连接、结果与文本过滤，选择后可插入或新开查询。查询支持聚焦编辑器／结果、复制为与会话内结果快照，表格支持按需计算筛选后的精确行数。键位和设计取舍见 [0.12.0 迭代清单](docs/product/PLAN-0.12.0-迭代清单.md)。
 - **标签右键 8 项**（关闭 / 固定标签 / 关闭其他 / **关闭左侧** / 关闭右侧 / **关闭全部** / 在树中定位 / 复制完整对象身份）、中间清单右键与 ↑↓ 巡行（单击选中、双击或 Enter 打开）
 
 </details>
@@ -261,12 +262,7 @@ npm run e2e:ui          # 起 vite dev server + 跑 UI 回归
 
 ### 本地 MySQL fixture（跑真库测试需要）
 
-```bash
-# 用 Docker 起一个含 1000 万行的 MySQL（端口 13306）
-docker run -d --name dbstudio-mysql -p 13306:3306 \
-  -e MYSQL_ROOT_PASSWORD=<your-password> -e MYSQL_DATABASE=demo mysql:8.0
-# 种子脚本见 spike/s5-fixture-ipc/seed/seed.mjs
-```
+按 [S5 fixture 指南](spike/s5-fixture-ipc/README.md)启动专用 MySQL 容器并生成 `bench` 种子数据，宿主端口为 `13306`。已有 fixture 可以复用，初始化种子会重建基准表。
 
 ## 打包与构建
 
@@ -309,7 +305,8 @@ node scripts/verify-installed.mjs                              # 22 项安装后
 
 ### 打包关键点（`electron-builder.yml`）
 
-- **签名**：`identity: null` = 仅 **ad-hoc 签名**，自用单机不做 Developer ID / 公证。EB 会跳过签名并残留 Electron 模板旧签名，因此 `pack-dir.mjs` 打包后补一次**外层** ad-hoc 重签（`codesign --force --sign -`）。🔴 **绝不用 `--deep`**（会抹掉内嵌 Helper 的 entitlements，导致网络服务崩溃、渲染层加载不出）。
+- **签名**：`pack-dir.mjs` 逐个重签内嵌框架和 Helper，保留原有标识和 entitlements，最后签外层。只读校验运行 `codesign --verify --deep --strict`。本地包使用 ad-hoc 签名。
+- **隔离验收**：`DB_STUDIO_PACK_DIR` 可指定打包输出目录。验收时用 `DB_STUDIO_INSTALLED_APP` 指向复制后的应用，用 `DB_STUDIO_VERIFY_PROFILE` 隔离主进程数据和 Chromium 存储。
 - **原生模块**：`electron-window-glass` 自带 arm64/x64 预编译 N-API 产物，**无需 rebuild**（`npmRebuild: false`）；`.node` 不能从 asar 加载 → `asarUnpack: **/*.node`。
 - **workspaces 运行时依赖**：EB 只自动收集根 `dependencies` 闭包，对 workspace 提升有缺陷 → `mysql2` / `electron-window-glass` / `node-sql-parser` / `@dbstudio/core-import` 等用 `extraResources` 显式复制到 `Contents/Resources/node_modules/`（asar 外）。**新增运行时依赖要同步维护 `electron-builder.yml` 的 `extraResources`。**
 - **更新通道**：`electron-builder.yml` 的 `publish:`（GitHub provider）**只在打 dmg 时才生成 `app-update.yml`**，`--dir` 产物不会有 → `pack-dir.mjs` 在 **ad-hoc 重签之前**补写 `Contents/Resources/app-update.yml`（重签后写会破坏签名）。`electron-updater` 及其 16 个运行时依赖闭包同样要走 `extraResources`。
@@ -322,10 +319,9 @@ node scripts/verify-installed.mjs                              # 22 项安装后
 | 架构 | 支持 | 说明 |
 |---|---|---|
 | **Apple Silicon（arm64）** | ✅ 主要目标 | 默认打包架构（`electron-builder.yml` target = arm64）；开发与全部性能实测在 **Apple M5 Pro（15 核 / 48GB）** 上完成 |
-| **Intel（x64）** | ✅ 运行时兼容 | `electron-window-glass` 自带 `darwin-x64.node` 预编译产物；但**默认不产出 x64 安装包**，需要时改 `electron-builder.yml` 的 `mac.target.arch` 加 `x64`（或 `universal`）后重新 `npm run dist` |
+| **Intel（x64）** | 未验收 | 原生玻璃依赖包含 `darwin-x64.node`。仓库的 `dist` 和 `dist:dir` 命令固定为 arm64，当前发行仅提供 Apple Silicon 安装包 |
 
 - 架构判断与玻璃降级在 `apps/desktop/src/main/window.ts`；原生模块按 `process.arch` 自动选 `.node`。
-- 未做 x64 专项性能实测 —— x64 上帧率/冷启动数字可能不同，但功能路径一致。
 
 ## 支持的客户端
 
@@ -387,28 +383,7 @@ npm run verify:installed # 已安装 .app 的真机验收（22 项，含版本�
 npm run verify:traffic-lights # 原生交通灯像素级门禁（6 项，渲染层之外验证）
 ```
 
-**当前基线（v0.10.0 · 已打包并本机安装；未跑 verify:installed）**：
-
-| 门禁 | 结果 |
-|---|---|
-| 单元测试 | **2550 passed / 101 文件** |
-| `check:bundle` | 9/9 体积断言通过（首屏 618.5 KB / 预算 1465 KB；编辑器 lazy 140.8 KB / 150 KB gzip；功能弹窗合计 63.1 KB / 64 KB gzip） |
-| e2e:ui（真浏览器 UI 回归） | 484 |
-| e2e:app（Electron 真机） | 72 |
-| e2e:keys（五焦点键盘矩阵） | 47 |
-| e2e:idle / e2e:idle:ui（空闲断开自动重连） | 16 / 4 |
-| e2e:keepalive（心跳保活 + 对照组） | 17 |
-| 真库冒烟（npm run e2e） | 74 |
-| 导入导出（e2e:transfer） | 36 |
-| SSH 真机（e2e:ssh） | 18 |
-| 影响行数三口径（e2e:affected） | 21 |
-| 冲突检测（e2e:conflict） | 17 |
-| **对象生命周期真库回放（e2e:ddl:real）** | **22** |
-| 工具栏四档视口（verify:toolbar-fit） | 22 |
-| 脚本导入数据完整性（e2e:script:data） | 10 |
-| 脚本导入 UI（e2e:script:ui） | 18 |
-| verify:installed（装好的 .app） | 0.10.0 未运行，0.9.0 为 22/22 |
-| verify:traffic-lights（像素） | 未复跑：宿主 `screencapture` 无屏幕录制权限（0.8.0 基线为 6/6；窗口参数未改） |
+各版本的实测结果与发版门禁基线见[版本总览](docs/RELEASES.md#版本总览)。
 
 > 🔴 **不跑 `npm run verify` 不许宣告完成**（AGENTS.md §五）。
 > 🔴 **门禁必须能证伪**（AGENTS.md 红线 14）：改 DDL/对象生命周期必跑 `e2e:ddl:real`——`e2e:ui` 那层的 demo 后端 `mutationApply` 恒返回 `committed:true`，**测不出 SQL 拼错**。

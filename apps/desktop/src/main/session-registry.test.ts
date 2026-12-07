@@ -1540,4 +1540,20 @@ describe('连接数上限（MAX_LIVE_SESSIONS）', () => {
     // 重复连已存在的那条：不应被拒
     await expect(reg.connect(mk('c0'), '')).resolves.toBeTruthy();
   });
+
+  it('并发握手占用名额，关闭的旧槽位也重新检查上限', async () => {
+    const factory = vi.fn(() => new FakeDriver());
+    const reg = new SessionRegistry(new SchemaCache('.tmp/probe-011'), factory);
+    const mk = (id: string) => ({ ...defaultConnectionConfig(), id, name: id, host: 'h', user: 'u' });
+    await reg.connect(mk('old'), '');
+    await reg.disconnect('old');
+
+    const pending = Array.from({ length: MAX_LIVE_SESSIONS }, (_, i) => reg.connect(mk(`live-${i}`), ''));
+    const repeated = reg.connect(mk('live-0'), '');
+    await expect(reg.connect(mk('old'), '')).rejects.toMatchObject({ code: 'TOO_MANY_CONNECTIONS' });
+    await Promise.all([...pending, repeated]);
+    expect(factory).toHaveBeenCalledTimes(MAX_LIVE_SESSIONS + 1);
+    await reg.disconnect('live-0');
+    await expect(reg.connect(mk('old'), '')).resolves.toBeTruthy();
+  });
 });
