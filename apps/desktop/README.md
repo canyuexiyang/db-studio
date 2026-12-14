@@ -1,6 +1,6 @@
 # @dbstudio/desktop
 
-Electron 主进程骨架 / IPC 框架 / 窗口与玻璃。
+桌面端由 Electron 主进程、沙箱预加载脚本和 React 渲染层组成。功能入口见[项目说明](../../README.md)，各版验收见[发布记录](../../docs/RELEASES.md)。
 
 > 依据：`docs/engineering/TECH-REVIEW-v1.0.md` §2.1 / §3.2 + Spike **S1 / S4** 实测结论
 
@@ -19,26 +19,29 @@ webPreferences: {
 
 ## IPC 契约
 
-`src/shared/ipc-channels.ts` 是通道名的**单一来源**，主/渲染/preload 三方共用。
+[类型与通道定义](src/shared/ipc-channels.ts)和 [CommonJS 通道表](src/shared/ipc-channels.cjs)由测试核对一致性。预加载脚本仅暴露已声明的调用和订阅入口。
 
-因为 preload 必须是 CJS，通道表有两份（`.ts` 与 `.cjs`）。**测试里有对比校验** —— 改漏一处测试会红，避免"preload 与主进程对不上"这类静默失败。
+| 路径 | 责任与边界 |
+|---|---|
+| [查询会话](src/main/session-registry.ts) | 主进程检查当前只读权限和目标库。只读 SELECT 按行收集，用户取消、预算截断和断线分别处理 |
+| [IPC 处理](src/main/ipc-handlers.ts) | 预览只发送给发起窗口。查询面板按语句标识筛选，完成后退订 |
+| [传输管理](src/main/transfer-manager.ts) | 快照写入校验所属窗口与批次偏移。worker 应答后再发送下一批。CSV 与 TSV 按块解析 |
+| [窗口结果缓存](renderer/src/workspace/resultMemory.ts) | 以列式载荷的对象身份去重，按最近使用时间回收后台数据。预算和保留规则见[数据流](../../README.md#数据流) |
 
-所有 invoke 都收敛成 `IpcResult<T>` 判别联合，渲染侧不必满屏 try/catch。
+## 窗口配置
 
-## 窗口：方案 A（S1 实测已拍板）
+[创建窗口](src/main/window.ts)时使用原生标题栏按钮和系统圆角，内容区保持不透明。窗口参数的探针对照见[缺陷清理记录](../../docs/product/REQ-v1.3-缺陷清理.md)。
 
 ```ts
 {
-  frame: false,
+  titleBarStyle: 'hidden',
+  trafficLightPosition: { ...TRAFFIC_LIGHT_POSITION },
   transparent: true,
   backgroundColor: '#00000000',
-  roundedCorners: false,
-  vibrancy: undefined,      // ⚠️ 绝不能开：与 transparent 冲突会模糊错乱
-  titleBarStyle: undefined, // 仅 frame:true 可用，与玻璃形态冲突
 }
 ```
 
-**S1 实测**：四组对照 P50 均为 **120.5 FPS、掉帧率 0%**，已贴满 120Hz 上限。透明+玻璃与不透明对照**完全相等** → **B1 冲突不成立** → D4 达成。
+不要设置 `frame: false`、`roundedCorners: false` 或开启 `vibrancy`。前两项会让透明窗口丢失原生按钮，后者与透明玻璃冲突。
 
 ## 玻璃降级路径（强制要求）
 
@@ -55,8 +58,7 @@ webPreferences: {
 
 ## 交通灯
 
-`frame:false` 下用 `setWindowButtonPosition({x,y})` + `setWindowButtonVisibility(true)` —— 这是唯一可用且不抛异常的组合（S1 实测）。
-**不要用 `titleBarStyle`**（仅 `frame:true` 可用）。
+左上角为系统按钮预留 78 px。仅调用 `setWindowButtonVisibility(true)` 无法创建已经缺失的原生按钮。改动窗口参数后运行 `npm run verify:traffic-lights` 检查实际像素。
 
 ## 🔴 Darwin 版本判断（S4 实测更正）
 
@@ -78,7 +80,8 @@ sw_vers → ProductVersion 27.0, BuildVersion 26A428
 ## 测试
 
 ```bash
-npm test   # 21 passed
+npm test              # 包含窗口、IPC、会话、传输和渲染层逻辑
+npm run verify        # 源码验收，包含真库与 Electron 测试
 ```
 
 `window.test.ts` 用 `vi.mock` 拦掉 `electron`（无 GUI 环境无法构造 BrowserWindow），只测纯逻辑：Darwin 版本解析、玻璃支持判定、**四条降级路径不抛异常**、FPS 保护。

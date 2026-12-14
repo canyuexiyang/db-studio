@@ -12,6 +12,17 @@ npm run e2e        # 真库端到端（需 fixture 在 13306）
 npm run e2e:perf   # 真库性能预算（1000 万行表）
 ```
 
+## 当前调用路径
+
+| 任务 | 核心包与桌面端边界 |
+|---|---|
+| 发起和停止查询 | [MySQL 驱动](core-driver-mysql/src/index.ts)提供逐行读取和取消。[会话注册表](../apps/desktop/src/main/session-registry.ts)负责选库、判断只读、限制结果、处理取消和连接释放 |
+| 解码和比对 | [列式协议](core-ipc-codec/src/index.ts)统一列类型和来源。网格按可视区解码，[快照](../apps/desktop/renderer/src/editor/ResultSnapshots.tsx)支持按行序或唯一键比对 |
+| 从数据定位来源 | [结构缓存](core-schema-cache/src/index.ts)提供定位键，[数据导航](../apps/desktop/renderer/src/workspace/dataNavigation.ts)保存浏览位置，避免把结果集写入导航历史 |
+| 写入和传输 | [修改计划](core-mutation/src/index.ts)只更新改过的单元格。[导入](core-import/src/runtime.cjs)和[导出](core-export/src/index.ts)提供解析、映射及格式处理，任务生命周期由桌面端的独立进程管理 |
+
+完整版本边界见[桌面端 IPC 契约](../apps/desktop/README.md#ipc-契约)和[版本总览](../docs/RELEASES.md#版本总览)。下文保留开发时的批次及实测条件。
+
 ## 第一批：6 个不依赖 Spike 的纯逻辑模块（事项 rhhxcK）
 
 | 模块 | 包 | 测试 | 依据 | 状态 |
@@ -35,12 +46,6 @@ npm run e2e:perf   # 真库性能预算（1000 万行表）
 
 真库端到端 `scripts/e2e-smoke.mjs`：36/36 通过。
 真库性能 `scripts/e2e-perf.mjs`：表首屏 P50 **8.3ms**（预算 1000ms）。
-
-## 明确没做（等 S1 结果，现已解除）
-
-网格视觉层、玻璃相关代码、窗口构造参数固化 —— 这三项原本要等 S1。**S1 已于 2026-09-21 出结果（方案 A / D4 达成），限制解除，可以开工。**
-
-`apps/desktop/src/main/window.ts` 已按 S1 结论固化窗口形态与降级路径，可直接作为正式开发起点。
 
 ## 跨模块的四个关键契约
 
@@ -90,8 +95,7 @@ R10 的 `supportBigNumbers + bigNumberStrings` 让 mysql2 把 **LONGLONG 列
 
 1. **`KILL QUERY ?` 会被服务端拒绝** —— KILL 语句不接受占位符参数，
    connection_id 必须内联（整数强转）。这是 e2e 冒烟跑出来的真缺陷。
-2. **被 KILL 的查询是 resolve 不是 reject** —— mysql2 对中断的查询正常返回
-   （SLEEP(5) 在 305ms 返回 `[["1"]]`）。**不要用"抛异常"判定取消成功**，要判"提前返回"。
+2. 早期 SLEEP 实测中，驱动被中断后仍可能正常返回。当前会话按用户取消标记、预算截断和驱动错误区分结果，不能单凭是否抛错或提前返回判断取消成功。
 
 ## 性能实测（1000 万行 fixture，5 次采样）
 
