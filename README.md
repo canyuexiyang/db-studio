@@ -13,6 +13,8 @@ Electron 44 · React 19 · TypeScript strict · CodeMirror 6 · 列式 IPC · �
 [![arch](https://img.shields.io/badge/arch-Apple%20Silicon-orange)](#适配芯片)
 [![license](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
 
+[下载 0.16.0 · Apple Silicon](https://github.com/canyuexiyang/db-studio/releases/download/v0.16.0/DB-Studio-0.16.0-arm64.dmg) · [SHA-256 校验清单](https://github.com/canyuexiyang/db-studio/releases/download/v0.16.0/SHA256SUMS-0.16.0.txt) · [版本说明](https://github.com/canyuexiyang/db-studio/releases/tag/v0.16.0)
+
 </div>
 
 ---

@@ -1,6 +1,6 @@
 # DB Studio 0.16.0 迭代清单
 
-**源码自动化验收通过**　[发布与安装包记录](../RELEASES.md#版本总览)　[上一迭代](PLAN-0.15.0-迭代清单.md) · [动作目录](ACTION-CATALOG-自动生成.md) · [返回索引](../README.md)
+**2026-12-14 发布**　[GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.16.0) · [安装包记录](../RELEASES.md#版本总览)　[上一迭代](PLAN-0.15.0-迭代清单.md) · [动作目录](ACTION-CATALOG-自动生成.md) · [返回索引](../README.md)
 
 本版覆盖 6 组共 51 个检查点。重点是让用户在切换连接、修改数据、批量执行和导入失败时，能确认目标、保留现场，并区分已执行和已提交的内容。
 
@@ -168,4 +168,8 @@ Electron 数字由 `app.getAppMetrics()` 的 `memory.workingSetSize` 相加后�
 | P1 | 自动化不能覆盖全部系统级键盘分派 | 依照[键盘矩阵](../engineering/T13-键盘矩阵验收清单.md)复核原生菜单、真实拼音候选、系统剪贴板与编辑命令优先级、五个焦点区域的全命令组合 |
 | P2 | 功能弹窗距离 68 KiB gzip 预算仅约 0.9 KiB | 继续保持分块门禁。下次扩展前优先合并重复的弹窗说明、状态和格式化逻辑，避免挤入首屏 |
 
-候选包检查与原生交通灯像素检查独立于 `npm run verify`。具体测试对象及分发结果见[发布记录](../RELEASES.md#版本总览)。
+## 安装包与分发
+
+以 [`176dee8`](https://github.com/canyuexiyang/db-studio/commit/176dee821914e5ddb4af7748a818c7a6e40914cb) 构建的 arm64 应用通过严格深度签名校验、隔离应用检查 22/22 项、传输界面回归 43/43 项。上述项目独立于源码验收。打包采用同一签名应用，未覆盖本机安装。
+
+本次未另做 DMG 挂载比对、原生交通灯像素检查。四个发布文件及 DMG 摘要见[发布记录](../RELEASES.md#版本总览)。

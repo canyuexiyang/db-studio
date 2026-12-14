@@ -1,15 +1,14 @@
 # 版本发布记录
 
-DB Studio 的**发布历史与门禁基线**。每次打包发版后在这里追加一条，GitHub Release 的说明从这里摘。
+这里按版本记录功能变化、交付文件和实际验收范围。GitHub Release 的版本说明从各版记录摘取。
 
-- **版本号唯一来源**：根 `package.json` 的 `version`（electron-builder 写入 `Info.plist`，子包版本不参与）。
-  改版本号**只改这一处**，不要动 `apps/desktop/package.json`。
-- 发版流程与陷阱见 [`docs/devlog/DEV-PROGRESS-2026-09-29-v1.3-defects.md`](devlog/DEV-PROGRESS-2026-09-29-v1.3-defects.md) §九。
+版本号读取根 `package.json`，同步根锁文件，无需变更 `apps/desktop/package.json`。参见[构建与打包](../README.md#打包与构建)、[下载与升级](../README.md#下载与升级)和[历次迭代清单](README.md#近期迭代)。
 
 ## 版本总览
 
 | 版本 | 日期 | 主题 | 门禁 | 分发 |
 |---|---|---|---|---|
+| **0.16.0** | 2026-12-14 | 表格查改、SQL 续跑、连接保护和传输回执 | 源码 26/26，隔离应用 22/22，传输 43/43 | [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.16.0) |
 | **0.15.0** | 2026-12-14 | 分段预览、窗口结果缓存、增量导入导出、后台任务与包资源核对 | 源码 25/25，安装包 22/22 | [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.15.0) |
 | **0.14.0** | 2026-12-14 | 反向外键、浏览前进后退、结果来源与按键比对 | 源码 24/24，安装包 22/22 | [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.14.0) |
 | **0.13.0** | 2026-12-14 | 修改中心、跨标签定位、自适应布局，含 0.12.1 的可靠性修复 | 源码 24/24，安装包 22/22 | [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.13.0) |
@@ -37,7 +36,37 @@ DB Studio 的**发布历史与门禁基线**。每次打包发版后在这里追
 
 ---
 
-## 2026-12-14 分发说明
+## v0.16.0 表格查改、SQL 续跑与传输回执
+
+[下载 DMG](https://github.com/canyuexiyang/db-studio/releases/download/v0.16.0/DB-Studio-0.16.0-arm64.dmg) · [校验清单](https://github.com/canyuexiyang/db-studio/releases/download/v0.16.0/SHA256SUMS-0.16.0.txt) · [更新清单](https://github.com/canyuexiyang/db-studio/releases/download/v0.16.0/latest-mac.yml) · [分块映射](https://github.com/canyuexiyang/db-studio/releases/download/v0.16.0/DB-Studio-0.16.0-arm64.dmg.blockmap)
+
+**快速看表，按原定位键核对修改。** 在对象树按空格预览，按 Enter 或开始编辑后保留该表。用 `⇧⌘M` 查看待提交修改，按 `⌘S` 预览 SQL。切换筛选或排序时可以先保存，提交失败会保留原条件。
+
+**逐句追查 SQL。** 执行记录保留每句的状态、耗时和实际数据库。可以定位失败语句，从原批次失败处继续，已成功的语句不会重跑。改写后的文本需要另行执行。查询标签中 `⌘S` 保存文件，`⇧⌘S` 另存为，`⇧⌘E` 导出结果。
+
+**更换连接目标。** 切换主机、账号或 SSH 跳板机前先关闭关联标签，等其他窗口和任务释放连接。认证目标变化后需重新提供对应凭据。表定义过期时，需刷新结构后再提交。
+
+**核对任务结果。** 按 `⌥⌘T` 查看传输进度。导入文件变化后需重新预检，支持导出脱敏错误报告。脚本回执区分已执行、已提交、已回滚和结果未知。取消会保留已提交的批次，结果未知时请先核对目标数据。
+
+**下载与安装。** 适用于 Apple Silicon 和 macOS 26+，采用 ad-hoc 签名，未经 Apple 公证。升级前请保存查询、处理未提交修改并结束后台任务。将 DMG 和 `SHA256SUMS-0.16.0.txt` 放在同一目录，核对后再安装。
+
+```bash
+grep '  DB-Studio-0[.]16[.]0-arm64[.]dmg$' SHA256SUMS-0.16.0.txt | shasum -a 256 -c -
+```
+
+2026-12-14 18:04（北京时间）发布为 Latest。GitHub 返回的四个附件大小及 SHA-256 与本机文件一致，未另行重新下载。
+
+DMG 的 SHA-256 为 `df62eb402a9433785d6e55362036766b1ab3458ea95fb925d8ff991817224b7a`。
+
+**验收范围。** 源码 `npm run verify` 通过 26/26 项，含 2,802 项单测、500 项浏览器界面、88 项 Electron 应用和 53 项自动键盘检查。用于制包的签名应用通过隔离环境 22/22 项检查及 43/43 项传输回归。未另做 DMG 挂载比对和原生交通灯像素检查。
+
+**已知限制。** 源码构建在单个空窗口空闲 5 分钟后，Electron 各进程工作集合计 335.5 MiB，超过 250 MB 目标。原生菜单、真实中文输入法、系统剪贴板与编辑命令优先级、完整焦点矩阵仍待人工复核。
+
+[迭代清单与截图](product/PLAN-0.16.0-迭代清单.md) · [快捷键](product/ACTION-CATALOG-自动生成.md) · [功能提交 `176dee8`](https://github.com/canyuexiyang/db-studio/commit/176dee821914e5ddb4af7748a818c7a6e40914cb)
+
+---
+
+## 0.13.0 至 0.15.0 分发说明
 
 0.13.0、0.14.0 和 0.15.0 分别从对应源码构建。0.12.1 的修复包含在 0.13.0 中，没有独立的安装包。升级到 0.15.0 可直接安装，无需逐版升级。
 
