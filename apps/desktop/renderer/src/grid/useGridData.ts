@@ -49,7 +49,8 @@ export class GridDataSource {
    * 保存预演就会把这一行当成「不存在」（用户点了新增、界面上也看到了，保存后却没了）。
    * 所以「这一行要被插入」必须是**独立事实**，不能从值里反推。
    */
-  private readonly blankRows = new Set<number>();
+  /** 每个显式新增行的已编辑格数。零格时仍有一次 DEFAULT 插入待提交。 */
+  private readonly blankRows = new Map<number, number>();
   private rowOffset = 0;
 
   constructor(payload: ColumnarPayload) {
@@ -110,7 +111,10 @@ export class GridDataSource {
     const cell: DirtyCell = invalid ? { value, invalid } : { value };
     // V10：只在确实是表达式时写 valueKind，字面量保持字段缺省（既有调用方零改动）
     if (valueKind === 'sql-expr') cell.valueKind = 'sql-expr';
-    this.dirty.set(cellKey(row, col), cell);
+    const key = cellKey(row, col);
+    const count = this.blankRows.get(row);
+    if (count !== undefined && !this.dirty.has(key)) this.blankRows.set(row, count + 1);
+    this.dirty.set(key, cell);
   }
 
   /** V10：读取某格的值形态（缺省 literal） */
@@ -119,7 +123,9 @@ export class GridDataSource {
   }
 
   clearCell(row: number, col: number): void {
-    this.dirty.delete(cellKey(row, col));
+    if (!this.dirty.delete(cellKey(row, col))) return;
+    const count = this.blankRows.get(row);
+    if (count !== undefined) this.blankRows.set(row, count - 1);
   }
 
   /**
@@ -141,7 +147,7 @@ export class GridDataSource {
 
   /** T19：把某一行标记为「显式新增的空白行」——保存时必须插入 */
   markBlankRow(row: number): void {
-    this.blankRows.add(row);
+    if (!this.blankRows.has(row)) this.blankRows.set(row, 0);
   }
 
   /** T38：撤销「新增空白行」时把标记一并撤掉（只清脏格会留下空壳行） */
@@ -155,11 +161,13 @@ export class GridDataSource {
 
   /** 升序的空白行行号（保存预演据此补出「一个值都没有」的 INSERT） */
   blankRowList(): number[] {
-    return [...this.blankRows].sort((a, b) => a - b);
+    return [...this.blankRows.keys()].sort((a, b) => a - b);
   }
 
   get dirtyCount(): number {
-    return this.dirty.size;
+    let count = this.dirty.size;
+    for (const edited of this.blankRows.values()) if (!edited) count++;
+    return count;
   }
 
   /** 脏单元格列表，供保存预演与构造 mutation */

@@ -93,6 +93,11 @@ describe('0.7.1 describeRunResult — INSERT / DELETE', () => {
     expect(t.detail).toBe('自增 ID 起始 5,001');
   });
 
+  it('INSERT 大整数起始值显示完整十进制数字', () => {
+    const t = describeRunResult(facts({ statementKind: 'insert', affectedRows: 1, insertId: '9007199254740993' }));
+    expect(t.detail).toBe('自增 ID 起始 9,007,199,254,740,993');
+  });
+
   it('INSERT 无自增（insertId null）不显示空次的「起始 0」', () => {
     const t = describeRunResult(facts({ statementKind: 'insert', affectedRows: 3, insertId: null }));
     expect(t.title).toBe('已插入 3 行');

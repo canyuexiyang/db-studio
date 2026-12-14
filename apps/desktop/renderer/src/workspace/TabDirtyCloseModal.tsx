@@ -46,6 +46,7 @@ export function TabDirtyCloseModal({ plan, onCancel, onConfirm, wholeWindow = fa
   const discardIds = plan.dirty.filter((d) => !kept.has(d.id)).map((d) => d.id);
   const closeIds = [...plan.cleanIds, ...discardIds];
   const dirtyTotal = plan.dirty.reduce((n, d) => n + d.dirtyCount, 0);
+  const hasQueryDraft = plan.dirty.some((item) => !item.name);
 
   return (
     <div className="modal-mask" data-testid="tab-dirty-close-modal" onClick={onCancel}>
@@ -58,9 +59,9 @@ export function TabDirtyCloseModal({ plan, onCancel, onConfirm, wholeWindow = fa
         </header>
         <div className="body">
           <p className="tab-dirty-summary">
-            {wholeWindow
-              ? `关闭窗口会丢弃这 ${dirtyTotal} 处未保存改动。`
-              : `共 ${dirtyTotal} 处未保存改动。取消勾选可保留对应标签。`}
+            {!wholeWindow ? `共 ${dirtyTotal} 处未保存改动。取消勾选可保留对应标签。`
+              : !hasQueryDraft || window.dbStudioInitialTab ? `关闭窗口会丢弃这 ${dirtyTotal} 处未保存改动。`
+                : '关闭窗口会丢弃未提交的表格改动。SQL 草稿可随会话恢复，但不会写入文件，重要内容请先保存。'}
           </p>
           <ul className="tab-dirty-list">
             {plan.dirty.map((d) => (
@@ -87,7 +88,7 @@ export function TabDirtyCloseModal({ plan, onCancel, onConfirm, wholeWindow = fa
                   />}
                   <span className="tab-dirty-name">{d.objectLabel}</span>
                   <span className="tab-dirty-meta">
-                    {d.name ? `${d.dirtyCount} 处未提交改动` : 'SQL 文件未保存'}
+                    {d.name ? `${d.dirtyCount} 处未提交改动` : 'SQL 未保存'}
                     {d.connId ? ` · 连接 ${d.connId}` : ''}
                   </span>
                 </label>
@@ -110,7 +111,7 @@ export function TabDirtyCloseModal({ plan, onCancel, onConfirm, wholeWindow = fa
             }
             data-testid="tab-dirty-close-confirm"
           >
-            {wholeWindow ? '丢弃并关闭窗口' : `丢弃并关闭 ${closeIds.length} 个标签`}
+            {wholeWindow ? '仍然关闭窗口' : `丢弃并关闭 ${closeIds.length} 个标签`}
           </button>
         </footer>
       </div>

@@ -424,9 +424,9 @@ describe('normalizeJsonRows（E3）', () => {
 });
 
 describe('jsonCellText（E3）', () => {
-  it('null/undefined → 空串（走 validateCellText 的 NULL 口径）', () => {
-    expect(jsonCellText(null)).toBe('');
-    expect(jsonCellText(undefined)).toBe('');
+  it('保留原生 null，缺失字段按 null 处理', () => {
+    expect(jsonCellText(null)).toBeNull();
+    expect(jsonCellText(undefined)).toBeNull();
   });
   it('字符串原样、数字/布尔转字符串', () => {
     expect(jsonCellText('hi')).toBe('hi');
@@ -478,9 +478,9 @@ describe('buildInsertBatches 的 retryRows 选项（E5）', () => {
     expect(r.invalidRows[0].fileRow).toBe(3); // 原始行号，不是重跑批次内的位置
   });
 
-  it('空数组/缺省 = 全部行', () => {
-    const all = buildInsertBatches('db', 't', rows, ['id', 'name'], cols, { hasHeader: true, retryRows: [] });
-    expect(all.insertableRows).toBe(2);
+  it('空数组不处理任何行；缺省处理全部行', () => {
+    const none = buildInsertBatches('db', 't', rows, ['id', 'name'], cols, { hasHeader: true, retryRows: [] });
+    expect(none.insertableRows).toBe(0);
     const def = buildInsertBatches('db', 't', rows, ['id', 'name'], cols, { hasHeader: true });
     expect(def.insertableRows).toBe(2);
   });

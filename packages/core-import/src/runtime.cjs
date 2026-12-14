@@ -202,28 +202,27 @@ function charMaxLength(dataType) {
 
 const DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?)?$/;
 
+function isNullLiteral(text) {
+  return text.toUpperCase() === 'NULL' || text === '\\N';
+}
+
 function validateCellText(raw, col, opts) {
-  opts = opts || {};
   const text = raw == null ? '' : raw;
-  const type = baseType(col.dataType);
-
-  const isNullLiteral = text.trim().toUpperCase() === 'NULL' || text.trim() === '\\N';
-
-  if (text === '') {
-    // 0.10.0：空字段语义由用户选。默认仍是 NULL（与 0.7.x 行为一致）；
-    // 选「空串」时，字符串/文本列的空串是合法值，数值/日期/布尔列仍拒绝
-    // —— 把 '' 写进 INT 会被 MySQL 静默转成 0，那是数据损坏不是导入。
-    if (opts.emptyAsString) {
-      if (isNumericType(col.dataType) || isTemporalType(col.dataType) || type === 'bool' || type === 'boolean') {
-        return `列 ${col.name} 是 ${type}，不能填空串（请选择 NULL 或填合法值）`;
-      }
-      return null;
-    }
-    if (isNullLiteral) return null;
+  if (text === '' && !opts?.emptyAsString) {
     return col.nullable ? null : `列 ${col.name} 不允许为 NULL（NOT NULL），但值为空`;
   }
-  if (isNullLiteral) {
-    return col.nullable ? null : `列 ${col.name} 不允许为 NULL（NOT NULL）`;
+  return validateImportValue(isNullLiteral(text.trim()) ? null : text, col);
+}
+
+function validateImportValue(text, col) {
+  if (text === null) return col.nullable ? null : `列 ${col.name} 不允许为 NULL（NOT NULL）`;
+  const type = baseType(col.dataType);
+  if (text === '') {
+    // 数值、日期和布尔列拒绝空串，避免 MySQL 静默转换为 0。
+    if (isNumericType(col.dataType) || isTemporalType(col.dataType) || type === 'bool' || type === 'boolean') {
+      return `列 ${col.name} 是 ${type}，不能填空串（请选择 NULL 或填合法值）`;
+    }
+    return null;
   }
 
   if (isNumericType(col.dataType)) {
@@ -269,7 +268,7 @@ function validateCellText(raw, col, opts) {
 function cellTextToValue(raw) {
   const t = (raw == null ? '' : raw).trim();
   if (t === '') return null; // 空单元格 → NULL（Excel 无法表达 NULL 的现实约定）
-  if (t.toUpperCase() === 'NULL' || t === '\\N') return null;
+  if (isNullLiteral(t)) return null;
   return raw;
 }
 
@@ -280,11 +279,12 @@ function cellTextToValue(raw) {
  * 保证「预览校验通过」与「真正写进去的值」同一口径。默认 auto 不做任何变换，
  * 只处理空字段与 NULL 文本，保持 0.7.x 行为。
  */
-function normalizeImportCell(raw, parseAs, emptyAsNull) {
+function normalizeImportCell(raw, parseAs, emptyAsNull, json) {
+  if (json && raw == null) return null;
   const text = raw == null ? '' : String(raw);
   const trimmed = text.trim();
-  if (trimmed === '') return emptyAsNull === false ? '' : null;
-  if (trimmed.toUpperCase() === 'NULL' || trimmed === '\\N') return null;
+  if (json ? text === '' : trimmed === '') return emptyAsNull === false ? '' : null;
+  if (!json && isNullLiteral(trimmed)) return null;
 
   switch (parseAs) {
     case 'text':
@@ -376,44 +376,10 @@ function sqlLiteral(v) {
 function buildInsertBatches(database, tableName, rows, mapping, columns, opts) {
   opts = opts || {};
   const batchSize = Math.max(1, opts.batchSize || 1000);
-  const hasHeader = opts.hasHeader !== false;
-  const dataRows = hasHeader ? rows.slice(1) : rows;
   const cols = usableColumns(mapping, columns);
   const colList = cols.map((c) => quoteIdentifier(c.col.name)).join(', ');
   const qualified = quoteQualified([database, tableName]);
-
-  // E5 失败行重跑：只处理指定的 0 基数据行。空数组/缺省 = 全部行（调用方约定）。
-  // fileRow 仍按【原始行位置】计算 —— 重跑报告的行号必须和首次导入对得上，
-  // 否则用户对着文件找不到错在哪行。
-  const retrySet =
-    Array.isArray(opts.retryRows) && opts.retryRows.length > 0 ? new Set(opts.retryRows) : null;
-
-  const invalidRows = [];
-  const validValues = [];
-  const emptyAsNull = opts.emptyAsNull !== false;
-  const parsers = Array.isArray(opts.parsers) ? opts.parsers : [];
-  const parseAsOf = (fileIdx) => parsers[fileIdx] ?? 'auto';
-
-  dataRows.forEach((row, ri) => {
-    if (retrySet && !retrySet.has(ri)) return;
-    const fileRow = (hasHeader ? 1 : 0) + ri + 1;
-    let rowValid = true;
-    const normalized = [];
-
-    for (const c of cols) {
-      const raw = row[c.fileIdx] == null ? '' : row[c.fileIdx];
-      const value = normalizeImportCell(raw, parseAsOf(c.fileIdx), emptyAsNull);
-      normalized.push(value);
-      const reason = validateCellText(value, c.col, { emptyAsString: emptyAsNull === false });
-      if (reason) {
-        // 报错里回原文，用户才能对着文件找
-        invalidRows.push({ fileRow, column: c.col.name, raw, reason });
-        rowValid = false;
-      }
-    }
-    if (!rowValid) return;
-    validValues.push(normalized);
-  });
+  const { validValues, invalidRows, invalidRowCount, totalRows } = prepareRows(rows, cols, opts);
 
   const statements = [];
   for (let start = 0; start < validValues.length; start += batchSize) {
@@ -441,7 +407,8 @@ function buildInsertBatches(database, tableName, rows, mapping, columns, opts) {
   return {
     statements,
     invalidRows,
-    totalRows: dataRows.length,
+    invalidRowCount,
+    totalRows,
     insertableRows: validValues.length,
   };
 }
@@ -449,25 +416,38 @@ function buildInsertBatches(database, tableName, rows, mapping, columns, opts) {
 // ---------- 预览校验 ----------
 
 function validatePreview(rows, mapping, columns, hasHeader, opts) {
-  opts = opts || {};
-  const cols = usableColumns(mapping, columns);
-  const dataRows = hasHeader ? rows.slice(1) : rows;
-  const issues = [];
-  const emptyAsNull = opts.emptyAsNull !== false;
+  const { invalidRows, invalidRowCount } = prepareRows(rows, usableColumns(mapping, columns), { ...opts, hasHeader });
+  return { issues: invalidRows, invalidRowCount };
+}
+
+function prepareRows(rows, cols, opts) {
+  const offset = opts.hasHeader === false ? 0 : 1;
+  const totalRows = Math.max(0, rows.length - offset);
+  // 重试范围可以为空；只有缺省表示全部行。错误仍报告原始文件行号。
+  const retry = opts.retryRows == null ? null : new Set(filterRetryRows(totalRows, opts.retryRows));
+  const invalidRows = [];
+  let invalidRowCount = 0;
+  const validValues = [];
+  const emptyAsNull = opts.emptyAsNull ?? !opts.json;
   const parsers = Array.isArray(opts.parsers) ? opts.parsers : [];
-  const parseAsOf = (fileIdx) => parsers[fileIdx] ?? 'auto';
 
-  dataRows.forEach((row, ri) => {
-    const fileRow = (hasHeader ? 1 : 0) + ri + 1;
+  for (let index = offset; index < rows.length; index++) {
+    if (retry && !retry.has(index - offset)) continue;
+    const row = rows[index];
+    const normalized = [];
+    const issueCount = invalidRows.length;
     for (const c of cols) {
-      const raw = row[c.fileIdx] == null ? '' : row[c.fileIdx];
-      const value = normalizeImportCell(raw, parseAsOf(c.fileIdx), emptyAsNull);
-      const reason = validateCellText(value, c.col, { emptyAsString: emptyAsNull === false });
-      if (reason) issues.push({ fileRow, column: c.col.name, raw, reason });
+      const raw = row[c.fileIdx];
+      const value = normalizeImportCell(raw, parsers[c.fileIdx], emptyAsNull, opts.json);
+      normalized.push(value);
+      const reason = validateImportValue(value, c.col);
+      if (reason) invalidRows.push({ fileRow: index + 1, column: c.col.name, raw: raw ?? '', reason });
     }
-  });
+    if (invalidRows.length === issueCount) validValues.push(normalized);
+    else invalidRowCount++;
+  }
 
-  return { issues };
+  return { validValues, invalidRows, invalidRowCount, totalRows };
 }
 
 // ---------- 错误行 CSV ----------
@@ -484,7 +464,7 @@ function issuesToCsv(issues) {
 // ---------- E3 JSON 行规范化 ----------
 
 function isPlainObject(v) {
-  return typeof v === 'object' && v !== null && !Array.isArray(v);
+  return typeof v === 'object' && v !== null && !Array.isArray(v) && !JSON.isRawJSON(v);
 }
 
 /**
@@ -529,9 +509,9 @@ function normalizeJsonRows(parsed) {
   return { rows: arr, keys };
 }
 
-/** JSON 值 → 表格文本（对齐 validateCellText 的字符串入参口径） */
+/** JSON 对象与数组存为 JSON 文本；原生 null 与空字符串分别保留。 */
 function jsonCellText(v) {
-  if (v === null || v === undefined) return '';
+  if (v === null || v === undefined) return null;
   const t = typeof v;
   if (t === 'string') return v;
   if (t === 'number' || t === 'boolean') return String(v);

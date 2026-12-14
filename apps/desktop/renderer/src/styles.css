@@ -2841,8 +2841,7 @@ pre.detail-ddl {
 
 /* ---------- 导出/导入（§6.6 / D3） ---------- */
 
-.export-modal,
-.import-modal {
+.export-modal {
   width: 560px;
 }
 
@@ -2978,7 +2977,18 @@ pre.detail-ddl {
 
 /* 导入向导 */
 
-.import-modal { width: 680px; }
+.modal.import-modal > header {
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+}
+
+.import-title {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 .wizard-steps {
   display: flex;
@@ -2989,8 +2999,7 @@ pre.detail-ddl {
 }
 
 .wizard-step { color: var(--text-dim); }
-.wizard-step.active { color: var(--accent); font-weight: 600; }
-.wizard-step.done { color: var(--ok-text); }
+.wizard-step[aria-current="step"] { color: var(--text); font-weight: 600; }
 
 .import-file-info {
   display: flex;
@@ -4676,11 +4685,8 @@ pre.dt-hex {
 
 /* ---------- E5 失败行重试 ---------- */
 
-.xf-retry {
-  margin-top: 10px;
-  /* 按钮基础形态跟随 styles.css 的全局 button 规则，这里只补语义色 */
-  border-color: var(--border-strong);
-}
+.xf-retry { margin-top: 10px; }
+.xf-retry .ic, .import-modal .bad .ic { color: currentColor; }
 
 /* ─────── 树（C1 图标 / C5 收藏星标） ─────── */
 /**
@@ -7557,7 +7563,9 @@ pre.detail-ddl {
   background: var(--bg-elevated);
 }
 
-.modal footer button {
+.modal footer button,
+.import-modal .xf-retry,
+.import-step1 button.primary {
   height: 28px;
   padding: 0 10px;
   border: var(--hairline) solid var(--border);
@@ -7568,10 +7576,12 @@ pre.detail-ddl {
   font-weight: 500;
 }
 
-.modal footer button:hover:not(:disabled) {
+.modal footer button:hover:not(:disabled),
+.import-modal .xf-retry:hover:not(:disabled) {
   background: var(--row-hover);
 }
 
+.import-step1 button.primary,
 .modal footer button.primary {
   border-color: transparent;
   background: var(--primary-fill);
@@ -8054,7 +8064,6 @@ button.es-card:hover {
 .modal.filter-modal { width: min(680px, calc(100vw - 48px)); }
 .modal.password-modal { width: 420px; }
 .modal.export-modal { width: 560px; }
-.modal.import-modal { width: 680px; }
 .modal.script-modal { width: 560px; }
 .modal.designer-modal { width: min(880px, calc(100vw - 48px)); max-height: 82vh; }
 .modal.danger-modal { width: 560px; }

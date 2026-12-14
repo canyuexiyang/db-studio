@@ -114,12 +114,16 @@ export function ExportModal({
   onClose,
   onToast,
 }: ExportModalProps) {
-  const [format, setFormat] = useState<ExportFormat>('xlsx');
+  const hasSql = Boolean(sql?.trim());
+  const dbOnly = !table && !hasSql;
+  const queryDatabaseMissing = hasSql && !database;
+  const [format, setFormat] = useState<ExportFormat>(dbOnly ? 'sql' : 'xlsx');
   // 默认「全部匹配」= 改造前的「当前表」口径（重查），老用户的操作路径不变。
-  // 0.7.3（P1-24）：库级入口（有库无表、无 SQL）的**唯一**可用范围是整库 ——
-  // 默认落在已经被禁用的一项上，用户会以为弹窗坏了。
-  // ⚠️ 这里直接看 props（table/sql），不能引用下面的 hasSql —— 那行还没执行到（TDZ）。
-  const [scope, setScope] = useState<ExportScopeId>(() => (table || (sql && sql.trim()) ? 'matched' : 'database'));
+  const [scope, setScope] = useState<ExportScopeId>(() => {
+    if (dbOnly) return 'database';
+    if (queryDatabaseMissing) return snapshot && !snapshot.loadedRowCount && snapshot.selectedRowCount ? 'selection' : 'loaded';
+    return 'matched';
+  });
   const [onlyVisibleColumns, setOnlyVisibleColumns] = useState(false);
   const [advOpen, setAdvOpen] = useState(false);
   const [delimiter, setDelimiter] = useState<string>(',');
@@ -135,28 +139,29 @@ export function ExportModal({
   const jobIdRef = useRef<string | null>(null);
   const unsubRef = useRef<(() => void) | null>(null);
 
-  const hasSql = Boolean(sql && sql.trim());
   const dbScope = scope === 'database';
   const isTextFormat = format === 'csv' || format === 'markdown';
 
   // 生效的 WHERE：只有「当前表 tab + 有筛选」才重建（树右键导出未打开的表没有筛选上下文）
-  const where = table && filter ? toOpenTableFilter(filter)?.where ?? '' : '';
+  const exportFilter = table && filter ? toOpenTableFilter(filter) : null;
   const resultColumns = hasSql ? columns ?? [] : table?.columns ?? [];
 
   // T40：范围选项的可用性完全由宿主能力决定 —— 缺什么就禁用并说清原因
   const visibleColumns = snapshot?.visibleColumns ?? null;
   const facts: ScopeFacts = {
     hasSql,
+    queryDatabaseMissing,
     hasTable: Boolean(table),
     // 0.7.3（P1-24）：库级入口 = 有库、没表、没 SQL ——「整库」才该可用
-    hasDatabase: !table && !hasSql,
-    filterActive: Boolean(where),
+    hasDatabase: dbOnly,
+    filterActive: Boolean(exportFilter),
     selectionRowCount: snapshot ? snapshot.selectedRowCount : null,
     loadedRowCount: snapshot ? snapshot.loadedRowCount : null,
     visibleColumnCount: visibleColumns ? visibleColumns.length : null,
     columnCount: resultColumns.length,
   };
   const scopeOptions = describeScopeOptions(facts);
+  const selectedScope = scopeOptions.find((opt) => opt.id === scope);
   const columnScope = describeColumnScope(facts, scope);
   // 开关不可用时，之前残留的勾选不作数（切到整库 / 自定义 SQL 时不能假装在裁列）
   const onlyVisible = onlyVisibleColumns && columnScope.enabled;
@@ -216,7 +221,7 @@ export function ExportModal({
         scope,
         database,
         tableName: table?.name ?? null,
-        where,
+        filter: exportFilter,
         querySql: hasSql ? sql : null,
         rows: snapshotRows,
         columns: resultColumns,
@@ -250,6 +255,7 @@ export function ExportModal({
         database,
         table: dbScope ? '*' : table?.name ?? '查询结果',
         sql: resolved.sql,
+        params: resolved.params,
         /**
          * 列集合 = 计划里的输出列（仅可见列时已被裁过）。
          * 自定义 SQL 重查时交给 worker 的 fields 兜底（列名要执行了才知道）。
@@ -269,7 +275,7 @@ export function ExportModal({
       setError(e instanceof Error ? e.message : String(e));
       setPhase('error');
     }
-  }, [backend, connId, database, format, table, sql, columns, hasSql, dbScope, delimiter, encoding, nullText, includeHeader, scope, where, resultColumns, snapshot, visibleColumns, onlyVisible, onToast]);
+  }, [backend, connId, database, format, table, sql, columns, hasSql, dbScope, delimiter, encoding, nullText, includeHeader, scope, exportFilter, resultColumns, snapshot, visibleColumns, onlyVisible, onToast]);
 
   const cancel = useCallback(async () => {
     if (jobIdRef.current) await backend.exportCancel(jobIdRef.current);
@@ -281,19 +287,12 @@ export function ExportModal({
   const fmtBytes = (n: number) => (n > 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n > 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`);
 
   // 标题里的导出对象（B7：自定义 SQL 时隐藏表名语义）
-  const targetLabel = hasSql ? '查询结果（自定义 SQL）' : dbScope ? `${database}（整库）` : `${database}.${table?.name ?? ''}`;
+  const targetLabel = hasSql ? `查询结果（${database || '未指定库'}）` : dbScope ? `${database}（整库）` : `${database}.${table?.name ?? ''}`;
 
   // 范围一句话总结：把「快照 / 重查」再落到当前选择上（选项说明之外的第二道明示）
-  const scopeSummary =
-    scope === 'selection'
-      ? `只导出选中的 ${(facts.selectionRowCount ?? 0).toLocaleString()} 行（快照，不再查库）。`
-      : scope === 'loaded'
-        ? `只导出网格当前已加载的 ${(facts.loadedRowCount ?? 0).toLocaleString()} 行（快照，不再查库）。`
-        : dbScope
-          ? '整库备份：SQL 格式逐表写出建表语句 + 数据，Markdown 每表一个分节（重查，不是快照）。'
-          : hasSql
-            ? '将重新执行上面这条 SQL 导出全部结果行（重查，不是屏幕上这份结果的快照）。'
-            : `将${where ? '按当前筛选条件' : ''}重新查询整表导出全部命中行（重查，不是只导当前已加载的一页）。`;
+  const scopeSummary = dbScope
+    ? 'SQL 包含建表语句与数据，Markdown 为每张基础表生成一个分节。'
+    : selectedScope?.disabledReason ?? selectedScope?.hint;
 
   return (
     <div className="modal-mask" onClick={phase === 'running' ? undefined : onClose}>
@@ -378,7 +377,7 @@ export function ExportModal({
                 })}
               </div>
               <p className="export-hint" data-testid="export-scope-summary">
-                {scopeSummary} 大表导出在后台进程执行，不阻塞界面；可随时取消。
+                {scopeSummary} 导出在后台执行，可随时取消。
               </p>
               {isTextFormat ? (
                 <div className="xf-adv">
@@ -489,7 +488,7 @@ export function ExportModal({
           {phase === 'pick' ? (
             <>
               <button onClick={onClose}>取消</button>
-              <button className="primary" onClick={() => void start()} data-testid="export-start">
+              <button className="primary" disabled={!selectedScope?.enabled} onClick={() => void start()} data-testid="export-start">
                 选择位置并导出
               </button>
             </>

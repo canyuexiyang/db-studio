@@ -26,23 +26,23 @@ interface ImportRuntime {
   buildInsertBatches(
     database: string,
     tableName: string,
-    rows: string[][],
+    rows: ImportCell[][],
     mapping: (string | null)[],
     columns: ColumnMeta[],
     opts: ImportNormalizeOptions & { hasHeader?: boolean; batchSize?: number; retryRows?: number[]; withPreview?: boolean },
   ): BatchPlan;
   validatePreview(
-    rows: string[][],
+    rows: ImportCell[][],
     mapping: (string | null)[],
     columns: ColumnMeta[],
     hasHeader: boolean,
     opts?: ImportNormalizeOptions,
-  ): { issues: ImportRowIssue[] };
-  issuesToCsv(issues: ImportRowIssue[]): string;
+  ): { issues: ImportRowIssue[]; invalidRowCount: number };
+  issuesToCsv(issues: (Omit<ImportRowIssue, 'raw'> & { raw?: string })[]): string;
   validateCellText(raw: string, col: ColumnMeta, opts?: { emptyAsString?: boolean }): string | null;
   normalizeImportCell(raw: string, parseAs: ImportParseAs | null | undefined, emptyAsNull: boolean): string | null;
   normalizeJsonRows(parsed: unknown): JsonRowsResult;
-  jsonCellText(v: unknown): string;
+  jsonCellText(v: unknown): ImportCell;
   filterRetryRows(totalRows: number, retryRows: unknown): number[];
   createStatementSplitter(
     onStatement: (sql: string, line: number) => void,
@@ -98,9 +98,13 @@ export interface MappingSuggestion {
  */
 export type ImportParseAs = 'auto' | 'text' | 'number' | 'date' | 'boolean';
 
+export type ImportCell = string | null;
+
 export interface ImportNormalizeOptions {
-  /** false = 空字段写空串；缺省/true = 写 NULL（0.7.x 行为） */
+  /** true = 空字段写 NULL；缺省时 JSON 保留空字符串，其他格式写 NULL */
   emptyAsNull?: boolean;
+  /** 保留 JSON 的原生 null 和字符串，包括写成 NULL 的文本 */
+  json?: boolean;
   /** 按文件列下标给解析方式；缺省 auto */
   parsers?: (ImportParseAs | null)[];
 }
@@ -118,6 +122,8 @@ export interface BatchPlan {
   statements: { sql: string; params: unknown[]; rowCount: number; previewSql?: string }[];
   /** 校验失败的行（这些行不进 INSERT） */
   invalidRows: ImportRowIssue[];
+  /** 校验失败的不同数据行数 */
+  invalidRowCount: number;
   /** 文件总数据行数（重跑模式下仍是全量文件行数，便于进度对照） */
   totalRows: number;
   /** 实际会插入的行数 */

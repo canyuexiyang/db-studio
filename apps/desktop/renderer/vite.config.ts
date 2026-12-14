@@ -94,6 +94,8 @@ export default defineConfig({
    */
   base: './',
   plugins: [react(), stripCrossorigin(), renderCsp()],
+  // 导入核心与原生 worker 共用 runtime.cjs。开发时也要把入口的 require 转为浏览器模块。
+  optimizeDeps: { include: ['@dbstudio/core-import'] },
   resolve: {
     /**
      * ⚠️ 用【数组】而不是对象：Vite/rolldown 的 alias 是【前缀匹配】的，

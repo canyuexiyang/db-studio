@@ -33,7 +33,8 @@ import {
   parseConnectionBundle,
   planConnectionImport,
 } from './connection/connectionBundle';
-import { useWorkspaceTabs, type TableTabState } from './workspace/useWorkspaceTabs';
+import { useWorkspaceTabs, type TableTabState, type WorkspaceTab } from './workspace/useWorkspaceTabs';
+import { dirtyEntriesOf } from './workspace/tabContextMenuModel';
 // 0.8.0（#46）：表数据拉取的并发闸门（同一 tab 只有最新请求的结果能写入）
 import { RequestGate } from './workspace/requestGate';
 // 0.8.0（#68）：SQL 执行前置流程期间的可中止闸门
@@ -1806,8 +1807,8 @@ export function App() {
   // query 标签带 SQL 原文直接重建；table 标签只存三元组，走 openTableTabInner 重拉
   //（内部自带握手与静默失败 —— 快照里的表可能已被删）。
   const restoredRef = useRef(false);
-  /** P2-18e：恢复中的「目标标签下标 + 各标签新 id」，全部就绪后激活一次 */
-  const restoreActivateRef = useRef<{ idx: number; ids: (string | null)[] } | null>(null);
+  // 阻止定时落盘和 pagehide 用尚未恢复完整的标签覆盖上一份快照。
+  const [sessionReady, setSessionReady] = useState(false);
   useEffect(() => {
     if (restoredRef.current || booting) return;
     restoredRef.current = true;
@@ -1839,13 +1840,16 @@ export function App() {
      */
     const alive = (connId: string) => connections.some((c) => c.id === connId);
     const snapshot = loadSessionSnapshot(alive);
-    if (!snapshot) return;
+    if (!snapshot) {
+      setSessionReady(true);
+      return;
+    }
     /**
      * P2-18e：恢复后要落回**关闭前正在看**的那个标签。
      *
      * 存的是下标（tab id 每次启动都重新生成）。这里把"恢复顺序 → 新 tab id"
-     * 收集起来，table 标签是异步建的（要拉 schema），所以由下面的 effect
-     * 等到全部就绪后统一激活一次 —— 期间 table 标签不抢焦点（activate:false）。
+     * 收集起来，table 标签是异步建的（要拉 schema），所以在循环结束后
+     * 统一激活一次，期间 table 标签不抢焦点（activate:false）。
      *
      * 🔴 必须**串行**重建（`for` + `await`），不能 forEach 里 `void` 并发：
      *    table 标签要等 schemaGetTable 回来才真正 `ws.openTable`，而 query 标签
@@ -1856,12 +1860,12 @@ export function App() {
      *    本地 schema 往返（≤20 个标签），换来顺序与快照严格一致。
      */
     const restoredIds: (string | null)[] = new Array(snapshot.tabs.length).fill(null);
-    restoreActivateRef.current = { idx: snapshot.activeIndex, ids: restoredIds };
     void (async () => {
       for (let i = 0; i < snapshot.tabs.length; i++) {
         const t = snapshot.tabs[i];
         if (t.kind === 'query') {
-          restoredIds[i] = ws.newQuery(t.connId ?? connections[0]?.id ?? null, t.database, t.initialSql);
+          restoredIds[i] = ws.newQuery(t.connId ?? connections[0]?.id ?? null, t.database, t.initialSql, t.draftDirty);
+          if (t.sqlOmitted) setToast('有查询文本超出会话恢复容量，未能恢复');
         } else {
           await openTableTabInner(t.connId, t.database, t.tableName, undefined, {
             onCreated: (id) => {
@@ -1870,25 +1874,12 @@ export function App() {
           });
         }
       }
+      const target = restoredIds[snapshot.activeIndex] ?? restoredIds.find(Boolean);
+      if (target) ws.activate(target);
+      setSessionReady(true);
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [booting]);
-
-  /**
-   * P2-18e：恢复的标签全部建好后，把焦点还给「关闭前那个」。
-   *
-   * 只做一次（做完清 ref）—— 否则用户点别的标签会被它反复拽回去。
-   * 目标标签若建失败（表被删 / 拉 schema 报错）就停在当前页，不再强扭。
-   */
-  useEffect(() => {
-    const pending = restoreActivateRef.current;
-    if (!pending) return;
-    if (pending.ids.some((id) => id === null)) return; // 还有 table 标签在建
-    restoreActivateRef.current = null;
-    const target = pending.ids[pending.idx] ?? pending.ids.find((x): x is string => x !== null) ?? null;
-    if (target) ws.activate(target);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ws.tabs]);
 
   // tabs 变化 debounce 落盘；全部关干净时清快照（避免下次恢复出陈旧标签）
   //
@@ -1896,16 +1887,21 @@ export function App() {
   //    写下去会把用户真正的工作区快照覆盖成"这一张表"。多窗口共用同一份
   //    userData，快照只有一份，所以写入权必须留给主窗口。
   useEffect(() => {
-    if (window.dbStudioInitialTab) return;
-    const timer = setTimeout(() => {
+    if (!sessionReady) return;
+    const persist = () => {
       if (ws.tabs.length === 0) {
         clearSessionSnapshot();
         return;
       }
-      saveSessionSnapshot(serializeSession(ws.tabs, ws.activeId));
-    }, 800);
-    return () => clearTimeout(timer);
-  }, [ws.tabs, ws.activeId]);
+      saveSessionSnapshot(serializeSession(ws.tabs, ws.activeId, ws.getQueryDraft));
+    };
+    const timer = setTimeout(persist, 800);
+    window.addEventListener('pagehide', persist);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('pagehide', persist);
+    };
+  }, [sessionReady, ws.tabs, ws.activeId, ws.getQueryDraft, ws.draftRevision]);
 
   /**
    * P1-16：浏览对象视图开关。
@@ -2072,6 +2068,15 @@ export function App() {
 
   const { requestCloseTab, requestCloseTabs, workspaceCloseDialog } = useWorkspaceClose(ws);
 
+  // 删除或改名成功后原对象已不存在，此时再问是否丢弃改动就太晚了。
+  const blockDirtyDdl = useCallback((targets: WorkspaceTab[]) => {
+    const dirty = dirtyEntriesOf(targets, targets.map((t) => t.id));
+    if (!dirty.length) return false;
+    ws.activate(dirty[0].id);
+    setToast(`「${dirty[0].objectLabel}」有未保存改动，请先保存或撤销后重试`);
+    return true;
+  }, [ws, setToast]);
+
   // ---- 排序（服务端执行）：改目标 tab 的 sorts 后重拉该 tab ----
   // direction 由列头右键菜单给（A21）：'ASC'/'DESC' = 显式单列，null = 清空全部；
   // 不传 = 列头左键的三态循环（既有语义）。
@@ -2157,7 +2162,7 @@ export function App() {
     if (!tab) return;
     const table = tab.table;
     const dirty = source.dirtyCells();
-    if (dirty.length === 0) {
+    if (source.dirtyCount === 0) {
       setToast('没有待保存的改动');
       return;
     }
@@ -2279,6 +2284,7 @@ export function App() {
    * 声明在 requestSaveActive 之前，两条入口共用。
    */
   const savingRef = useRef(false);
+  const [submitting, setSubmitting] = useState(false);
 
   /**
    * T12 / I04：「保存」这一刻的分流（原生菜单 ⌘S 与页面 keydown 共用同一口径）。
@@ -2310,7 +2316,7 @@ export function App() {
 
   /** 预演确认 → 真写库 */
   const onConfirmSave = useCallback(async () => {
-    if (!preview) return;
+    if (!preview || preview.rejected.length || !preview.statements.length) return;
     if (savingRef.current) {
       setToast('上一次保存正在进行，请稍候…');
       return;
@@ -2318,7 +2324,8 @@ export function App() {
     const { tabId, source, statements } = preview;
     const tab = ws.getTable(tabId);
     if (!tab) return;
-    setPreview(null);
+    // 提交和回读期间保持遮罩，避免新输入被上一轮保存的 clearAll 清掉。
+    setSubmitting(true);
     savingRef.current = true;
     try {
       const r = await backend.mutationApply({
@@ -2329,7 +2336,7 @@ export function App() {
 
       // T08/T09/R15：冲突/定位异常 → 整批已回滚。**绝不清草稿**，改为弹冲突处理弹窗。
       // 旧实现在这里无条件 clearAll()，用户被告知「影响 N 行」而其中一条根本没落库。
-      if (r.outcome !== 'ok') {
+      if (r.outcome !== 'ok' || !r.committed) {
         dirtyGuardRollbackRef.current = null;
         setSaveConflict({
           tabId,
@@ -2337,7 +2344,7 @@ export function App() {
           database: tab.database,
           source,
           totalStatements: statements.length,
-          pendingCount: source.dirtyCells().length,
+          pendingCount: source.dirtyCount,
           conflicts: r.conflicts.map((c) => {
             const st = statements[c.index];
             return {
@@ -2379,6 +2386,8 @@ export function App() {
     } finally {
       // 三条出口（冲突 return / 成功 / catch）都要复位，否则冲突返回后永久卡「保存中」
       savingRef.current = false;
+      setSubmitting(false);
+      setPreview(null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [preview, ws, loadTable]);
@@ -2590,6 +2599,11 @@ export function App() {
         return;
       }
       // 只删已加载行：追加脏行（row >= rowCount）尚未落库，没有定位键，直接跳过
+      // DELETE 是独立预演，提交后要重载，不能带着尚未预演的 UPDATE / INSERT 重载。
+      if (source.dirtyCount > 0) {
+        setToast('请先保存或撤销当前表的改动，再删除行');
+        return;
+      }
       const targets = rows.filter((r) => r >= 0 && r < source.rowCount);
       if (targets.length === 0) {
         setToast('没有可删除的已加载行（追加行尚未保存）');
@@ -2875,12 +2889,12 @@ export function App() {
   /** 回放一组状态到 source（撤销与重做共用，方向由调用方给） */
   const applyEntry = useCallback(
     (source: GridDataSource, entry: EditEntry, direction: 'undo' | 'redo') => {
+      // 重做新增时先恢复空白行标记，后续填值才会计入该行。
+      applyMetaTo(entry, direction, source);
       for (const c of clearsFor(entry, direction)) source.clearCell(c.row, c.col);
       for (const st of statesFor(entry, direction)) {
         source.setDirty(st.row, st.col, st.value, undefined, st.valueKind);
       }
-      // 行级副作用（新增行 / 空白行标记）必须一起回放，否则「撤销新增行」留下空壳行
-      applyMetaTo(entry, direction, source);
     },
     [],
   );
@@ -3458,7 +3472,9 @@ export function App() {
         return;
       }
       const isProduction = connections.find((c) => c.id === connId)?.colorTag === 'red';
-      const tabsInDb = ws.tabs.filter((t) => t.connId === connId && t.database === database).length;
+      const affected = ws.tabs.filter((t) => t.connId === connId && t.database === database);
+      if (blockDirtyDdl(affected)) return;
+      const tabsInDb = affected.length;
       const confirmed = await confirmDanger(connId, {
         title: isProduction ? '生产环境危险操作' : '删除数据库',
         statements: [sql],
@@ -3482,9 +3498,7 @@ export function App() {
         const refreshed = await onRefreshConnSchema(connId);
         setToast(withRefreshNote(`已删除数据库 ${database}`, refreshed));
         // 该库上的标签全部关闭 —— 它们指向的对象已经不存在，留着只会每点必报错
-        for (const t of ws.tabs) {
-          if (t.connId === connId && t.database === database) ws.closeTab(t.id);
-        }
+        requestCloseTabs(affected.map((t) => t.id));
         // 选中项指向已消失的库时清掉，避免详情面板/工具条拿着死 key
         setActiveKey((prev) => (prev?.startsWith(`db:${connId}:${database}`) || prev?.startsWith(`kind:${connId}:${database}:`) || prev?.startsWith(`obj:${connId}:${database}:`) ? null : prev));
         setObScopeKey((prev) => (prev === `db:${connId}:${database}` || prev?.startsWith(`kind:${connId}:${database}:`) ? null : prev));
@@ -3492,7 +3506,7 @@ export function App() {
         setToast(`删除数据库失败：${e instanceof Error ? e.message : String(e)}`);
       }
     },
-    [connections, confirmDanger, ws, onRefreshConnSchema],
+    [connections, confirmDanger, ws, onRefreshConnSchema, blockDirtyDdl, requestCloseTabs],
   );
 
   // ---- 0.7.3 P1-22：重命名表（RENAME TABLE） ----
@@ -3521,6 +3535,12 @@ export function App() {
         setToast('表名未变化');
         return;
       }
+      const affected = ws.tabs.filter((t) =>
+        t.kind === 'table' && t.connId === connId && t.database === database && t.tableName === table.name);
+      if (blockDirtyDdl(affected)) {
+        setRenameTable(null);
+        return;
+      }
       let sql: string;
       try {
         sql = buildRenameTableSql(database, table.name, newName);
@@ -3535,17 +3555,13 @@ export function App() {
         pendingRevealRef.current = `obj:${connId}:${database}:${newName}`;
         const refreshed = await onRefreshConnSchema(connId);
         setToast(withRefreshNote(`已把 ${database}.${table.name} 重命名为 ${newName}`, refreshed));
-        for (const t of ws.tabs) {
-          if (t.kind === 'table' && t.connId === connId && t.database === database && t.tableName === table.name) {
-            ws.closeTab(t.id);
-          }
-        }
+        requestCloseTabs(affected.map((t) => t.id));
       } catch (e) {
         // 失败保留对话框：用户改的名字不该丢，服务端原文（如「已存在」）由 toast 报出
         setToast(`重命名失败：${e instanceof Error ? e.message : String(e)}`);
       }
     },
-    [renameTable, connections, ws, onRefreshConnSchema],
+    [renameTable, connections, ws, onRefreshConnSchema, blockDirtyDdl, requestCloseTabs],
   );
 
   /**
@@ -3758,6 +3774,9 @@ export function App() {
         setToast('该连接已标记为只读，不允许执行 DDL（写语句会被主进程 AST 守卫拦截）');
         return;
       }
+      const affected = ws.tabs.filter((t): t is TableTabState =>
+        t.kind === 'table' && t.connId === connId && t.database === database && t.tableName === table.name);
+      if (blockDirtyDdl(affected)) return;
       const qualified = quoteQualified([database, table.name]);
       const sql = action === 'truncate' ? `TRUNCATE TABLE ${qualified}` : `DROP TABLE ${qualified}`;
       const isProduction = connections.find((c) => c.id === connId)?.colorTag === 'red';
@@ -3787,17 +3806,15 @@ export function App() {
             refreshed,
           ),
         );
-        for (const t of ws.tabs) {
-          if (t.kind === 'table' && t.connId === connId && t.database === database && t.tableName === table.name) {
-            if (action === 'drop') ws.closeTab(t.id);
-            else void loadTable(t.id, { connId, database, tableName: table.name, table: t.table });
-          }
+        if (action === 'drop') requestCloseTabs(affected.map((t) => t.id));
+        else for (const t of affected) {
+          void loadTable(t.id, { connId, database, tableName: table.name, table: t.table });
         }
       } catch (e) {
         setToast(`${action === 'drop' ? '删除表' : '清空表'}失败：${e instanceof Error ? e.message : String(e)}`);
       }
     },
-    [connections, confirmDanger, ws, loadTable, onRefreshConnSchema],
+    [connections, confirmDanger, ws, loadTable, onRefreshConnSchema, blockDirtyDdl, requestCloseTabs],
   );
 
   /** 复制文本到剪贴板 + toast（树右键「复制库名/表名」） */
@@ -3926,6 +3943,10 @@ export function App() {
      else groups.set(k, { connId: t.connId, database: t.database, tables: [t.table] });
       }
 
+      const affected = ws.tabs.filter((t): t is TableTabState =>
+        t.kind === 'table' && targets.some((x) =>
+          x.connId === t.connId && x.database === t.database && x.table.name === t.tableName));
+      if (blockDirtyDdl(affected)) return;
       const statements = targets.map(
      (t) => `DROP TABLE ${quoteQualified([t.database, t.table.name])}`,
       );
@@ -4001,13 +4022,11 @@ export function App() {
       setToast(withRefreshNote(receipt, allRefreshed));
 
       // 只关闭「确认已删除」的标签 —— 失败的标签必须留着（重试入口 / 排查现场）
-      for (const t of ws.tabs) {
-        if (t.kind === 'table' && deleted.has(`${t.connId}\u0000${t.database}\u0000${t.tableName}`)) {
-          ws.closeTab(t.id);
-        }
-      }
+      requestCloseTabs(affected
+        .filter((t) => deleted.has(`${t.connId}\u0000${t.database}\u0000${t.tableName}`))
+        .map((t) => t.id));
     },
-    [connections, confirmDanger, ws, onRefreshConnSchema],
+    [connections, confirmDanger, ws, onRefreshConnSchema, blockDirtyDdl, requestCloseTabs],
   );
 
   /**
@@ -5924,6 +5943,8 @@ if (table.kind === 'table') {
                     .map(({ connId: _connId, ...fk }) => fk)}
                   onDatabaseChange={(db) => ws.patchQuery(t.id, { database: db })}
                   initialSql={t.initialSql}
+                  initialDraftDirty={t.initialDraftDirty}
+                  onDraftChange={(sql, dirty) => ws.recordQueryDraft(t.id, sql, dirty)}
                   onRun={onRunSql}
                   onCancel={onCancelSql}
                   onToast={setToast}
@@ -5949,14 +5970,13 @@ if (table.kind === 'table') {
                   snippetSaveSignal={snippetReq?.tabId === t.id ? snippetReq.n : 0}
                   // B7：查询结果一键导出（sql/columns 由编辑器面板回传）
                   onExportResult={(req) => {
-                    const cid = t.connId ?? sqlConnId;
-                    if (!cid) {
-                      setToast('找不到导出所需的连接上下文');
+                    if (!connections.some((c) => c.id === req.connId)) {
+                      setToast('原查询连接已不存在，无法导出');
                       return;
                     }
                     setExportTarget({
-                      connId: cid,
-                      database: req.database ?? t.database ?? openTab?.database ?? '',
+                      connId: req.connId,
+                      database: req.database ?? '',
                       table: null,
                       sql: req.sql,
                       columns: req.columns,
@@ -5967,6 +5987,10 @@ if (table.kind === 'table') {
                   // A12/T39：单表 SELECT 结果 → 打开**源表**（文案不再暗示继承查询条件）；
                   // 带上结果行的主键/唯一键值做安全定位，无键则如实说明不猜行身份
                   onOpenEditableResult={(req) => {
+                    if (!connections.some((c) => c.id === req.connId)) {
+                      setToast('原查询连接已不存在，无法打开源表');
+                      return;
+                    }
                     openTableTab(req.connId, req.database, req.table, req.locate);
                   }}
                 />
@@ -6260,11 +6284,14 @@ if (table.kind === 'table') {
           statements={preview.statements}
           rejected={preview.rejected}
           requireText={previewGateText}
+          submitting={submitting}
           onCancel={() => {
+            if (savingRef.current) return;
             // T01：预演被取消 = 保存没发生，把守卫登记的回滚补上（列头/筛选退回原样）
             dirtyGuardRollbackRef.current?.run();
             dirtyGuardRollbackRef.current = null;
             setPreview(null);
+            focusWorkspaceTarget('grid');
           }}
           onConfirm={() => void onConfirmSave()}
         />

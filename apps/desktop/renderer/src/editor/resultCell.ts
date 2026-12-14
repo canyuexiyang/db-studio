@@ -138,7 +138,7 @@ export function resultDisplayTable(source: ResultSourceTable | null | undefined)
   };
 }
 
-/** 值查看器的 `database` 参数：单表结果用来源库，否则用当前查询库 */
+/** 值查看器的 `database` 参数：单表结果优先用来源库，其次用生成结果时的执行库。 */
 export function resultDisplayDatabase(
   source: ResultSourceTable | null | undefined,
   fallback: string | null | undefined,

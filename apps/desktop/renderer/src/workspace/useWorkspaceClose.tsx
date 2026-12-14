@@ -7,6 +7,15 @@ import type { WorkspaceTabsApi } from './useWorkspaceTabs';
 
 /** 标签关闭和窗口关闭统一走同一套未保存清单。 */
 export function useWorkspaceClose(ws: WorkspaceTabsApi) {
+  // DDL 回执可能晚于下一次编辑。关闭时必须用最新清单。
+  const latestTabs = useRef(ws.tabs);
+  latestTabs.current = ws.tabs;
+  // 编辑后立即 ⌘W 可能早于面板的 fileDirty effect，优先读取编辑事务同步记录。
+  const currentTabs = useCallback(() => latestTabs.current.map((tab) => {
+    if (tab.kind !== 'query') return tab;
+    const draft = ws.getQueryDraft(tab.id);
+    return draft ? { ...tab, fileDirty: draft.dirty } : tab;
+  }), [ws.getQueryDraft]);
   const closeGate = useRef(new SingleModalGate<string[] | null>());
   const [pendingClose, setPendingClose] = useState<{ plan: BatchClosePlan; wholeWindow: boolean } | null>(null);
 
@@ -25,10 +34,10 @@ export function useWorkspaceClose(ws: WorkspaceTabsApi) {
   }, []);
 
   const requestCloseTabs = useCallback((ids: string[]) => {
-    void confirmClose(planBatchClose(ws.tabs, ids)).then((confirmed) => {
+    void confirmClose(planBatchClose(currentTabs(), ids)).then((confirmed) => {
       for (const id of confirmed ?? []) ws.closeTab(id);
     });
-  }, [confirmClose, ws]);
+  }, [confirmClose, currentTabs, ws]);
 
   const requestCloseTab = useCallback((id: string) => requestCloseTabs([id]), [requestCloseTabs]);
 
@@ -39,12 +48,13 @@ export function useWorkspaceClose(ws: WorkspaceTabsApi) {
       const { requestId } = payload as { requestId: number };
       void window.dbStudio.replyBeforeClose('pending', requestId).then(async (reply) => {
         if (!reply.ok) return;
-        const plan = planBatchClose(ws.tabs, ws.tabs.map((tab) => tab.id));
+        const tabs = currentTabs();
+        const plan = planBatchClose(tabs, tabs.map((tab) => tab.id));
         const ids = await confirmClose(plan, true);
         await window.dbStudio.replyBeforeClose(ids !== null, requestId);
       }).catch(() => undefined);
     });
-  }, [ws.tabs, confirmClose]);
+  }, [currentTabs, confirmClose]);
 
   const workspaceCloseDialog = pendingClose ? (
     <TabDirtyCloseModal

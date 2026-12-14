@@ -477,6 +477,14 @@ describe('查询与历史', () => {
     expect(list[0].error).toContain('SQL syntax');
   });
 
+  it('驱动正常返回的已取消查询不能记为执行成功', async () => {
+    const queryId = 'cancel-before-return';
+    const pending = ipc.call(IPC.QUERY_RUN, { connId: 'c1', sql: 'SELECT SLEEP(10)', queryId });
+    expect(await ipc.call(IPC.QUERY_CANCEL, queryId)).toMatchObject({ ok: true, data: true });
+    expect(await pending).toMatchObject({ ok: true, data: { cancelled: true } });
+    expect(history.listHistory('c1', 1)[0]).toMatchObject({ success: false, error: '已取消' });
+  });
+
   it('成功的查询进历史并记录行数与耗时', async () => {
     driver.handler = () => ({
       rows: [['1']],
@@ -548,6 +556,22 @@ describe('查询与历史', () => {
     const r = await ipc.call(IPC.QUERY_RUN, { connId: 'c1', sql: 'DELETE FROM `order`' });
     expect(r.ok).toBe(false);
     expect(r.error.code).toBe(ERROR_CODES.READ_ONLY);
+  });
+
+  it('在线切换只读立即作用于同一会话的 SQL 与网格，不需要重连', async () => {
+    const update = (readOnly: boolean) =>
+      ipc.call(IPC.CONN_UPDATE, { config: cfg({ readOnly }) });
+    const sql = 'UPDATE `order` SET title = ? WHERE id = ?';
+    const write = () => ipc.call(IPC.QUERY_RUN, { connId: 'c1', sql: "UPDATE `order` SET title = 'a' WHERE id = 1" });
+    expect((await update(true)).ok).toBe(true);
+    expect((await ipc.call(IPC.QUERY_RUN, { connId: 'c1', sql: 'SELECT 1' })).ok).toBe(true);
+    expect(await write()).toMatchObject({ ok: false, error: { code: ERROR_CODES.READ_ONLY } });
+    await expect(sessions.applyMutation('c1', 'app_db', [{ sql, params: ['a', 1] }]))
+      .rejects.toMatchObject({ code: ERROR_CODES.READ_ONLY });
+    expect(driver.calls.some((c) => c.sql.startsWith('UPDATE'))).toBe(false);
+    expect((await update(false)).ok).toBe(true);
+    expect((await write()).ok).toBe(true);
+    expect(driver.calls.filter((c) => c.sql.startsWith('UPDATE'))).toHaveLength(1);
   });
 
   it('historySearch 能搜到执行过的语句', async () => {

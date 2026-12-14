@@ -137,6 +137,9 @@ export interface SqlEditorPanelProps {
   /** 0.10.0 P1-07：JOIN 后按外键补 ON；缺省 = 不补（不猜列名） */
   foreignKeys?: CompletionForeignKey[];
   initialSql?: string;
+  initialDraftDirty?: boolean;
+  /** 工作区会话快照读取的最新正文；编辑时不需要重渲染工作区。 */
+  onDraftChange?: (sql: string, dirty: boolean) => void;
   onRun: (req: { connId: string; sql: string; database?: string | null; queryId?: string }) => Promise<{
     payload: ColumnarPayload;
     elapsedMs: number;
@@ -151,7 +154,7 @@ export interface SqlEditorPanelProps {
      * 退回旧文案，不让类型升级变成破坏性变更。
      */
     affectedRows?: number;
-    insertId?: number | null;
+    insertId?: number | string | null;
     statementKind?: StatementKind;
     info?: string | null;
     warnings?: number;
@@ -203,6 +206,7 @@ export interface SqlEditorPanelProps {
    * （typeCode 已映射为可读类型名）。宿主未接时按钮整体隐藏，不许崩。
    */
   onExportResult?: (req: {
+    connId: string;
     sql: string;
     database: string | null;
     columns: { name: string; dataType: string }[];
@@ -244,7 +248,7 @@ export interface SqlEditorPanelProps {
     single?: RunResultText | null;
   } | null;
   /**
-   * T41：SQL 文件的脏状态上报（**宿主可选**）。
+   * SQL 文档未保存状态上报。未绑定文件时 path 为 null。
    *
    * 🔴 为什么要有这条通道：关闭标签 / 退出应用由 App 统一拦截，而这个面板
    *    够不到那两个入口。宿主接上它才能把「文件有未保存改动」纳入
@@ -311,39 +315,6 @@ const TYPE_NAMES: Record<number, string> = {
   5: 'BIN',
 };
 
-// ---------- B3 查询草稿（localStorage） ----------
-
-const DRAFT_KEY_PREFIX = 'dbstudio.draft.v1:';
-/** 超过 200KB 不落草稿：localStorage 写大值会卡 UI，这种体量多半也是粘错了东西 */
-const DRAFT_MAX_CHARS = 200 * 1024;
-/** 输入停顿 400ms 才写盘 —— 敲每个字符都同步写 localStorage 会把输入打糊 */
-const DRAFT_DEBOUNCE_MS = 400;
-
-function draftKeyOf(injectorKey?: string): string {
-  return DRAFT_KEY_PREFIX + (injectorKey ?? 'default');
-}
-
-function readDraft(key: string): string | null {
-  try {
-    const raw = localStorage.getItem(key);
-    if (!raw) return null;
-    const d = JSON.parse(raw) as { sql?: unknown };
-    return typeof d.sql === 'string' ? d.sql : null;
-  } catch {
-    // 草稿坏了就当没有 —— 草稿是锦上添花，绝不能阻塞编辑器
-    return null;
-  }
-}
-
-function writeDraft(key: string, sql: string): void {
-  if (sql.length > DRAFT_MAX_CHARS) return;
-  try {
-    localStorage.setItem(key, JSON.stringify({ sql, savedAt: Date.now() }));
-  } catch {
-    // 配额满 / 隐私模式：静默放弃，不影响编辑
-  }
-}
-
 // ---------- B4 EXPLAIN 视图模式（per panel 记忆） ----------
 
 type ExplainViewMode = 'table' | 'tree';
@@ -402,7 +373,7 @@ function statementOffsets(
 }
 
 export function SqlEditorPanel(props: SqlEditorPanelProps) {
-  const { connId, database, databases, onRun, onCancel, onToast, onDatabaseChange } = props;
+  const { connId, database, databases, onToast, onDatabaseChange } = props;
 
   const hostRef = useRef<HTMLDivElement | null>(null);
   const handleRef = useRef<SqlEditorHandle | null>(null);
@@ -461,13 +432,12 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
   const [timeoutPrompt, setTimeoutPrompt] = useState(false);
   const [snippetOpen, setSnippetOpen] = useState(false);
   /**
-   * T41：当前挂载的 SQL 文件状态（path 为 null = 草稿，没有文件目标）。
-   *
-   * 脏判定走 `isFileDirty(state, doc)`，基线是**最近一次读盘/存盘写进文件的文本**，
-   * 不是 React state 里的文档镜像（文档归 CodeMirror，镜像一份会拖慢输入）。
+   * 已绑定的 SQL 文件按最近读盘/存盘的正文判脏，草稿则按新建时的初始正文判脏。
    */
   const [fileState, setFileState] = useState<SqlFileState>(NO_SQL_FILE);
-  const [fileDirty, setFileDirty] = useState(false);
+  const [fileDirty, setFileDirty] = useState(props.initialDraftDirty ?? false);
+  /** null 表示恢复的是未保存草稿，没有可撤销回去的原始基线。 */
+  const untitledBaselineRef = useRef<string | null>(null);
   /** T41：未保存保护弹窗（prompt + 用户确认后要继续的那个动作） */
   const [unsavedAsk, setUnsavedAsk] = useState<{ prompt: UnsavedPrompt; go: () => void } | null>(null);
   /** T41：保存时发现文件被外部改过 —— 先摆出来让用户选，绝不直接覆盖 */
@@ -568,7 +538,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
   databasesRef.current = databases;
   const propsRef = useRef(props);
   propsRef.current = props;
-  /** T41：fileState 的 ref 镜像 —— 防抖回调（deps 为空）里要读最新值 */
+  /** 编辑更新回调要读当前的文件绑定与落盘基线。 */
   const fileStateRef = useRef(fileState);
   fileStateRef.current = fileState;
   /**
@@ -659,27 +629,12 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
 
   const toolbarHasOverflow = toolbarScroll.left || toolbarScroll.right;
 
-  // ---------- B3 草稿自动保存（debounce 后写 localStorage） ----------
-  // 定时器与待写内容放 ref：草稿是副作用，不该牵动 React 渲染
-  const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const draftPendingRef = useRef<string | null>(null);
-  const flushDraft = useCallback(() => {
-    if (draftTimerRef.current !== null) clearTimeout(draftTimerRef.current);
-    draftTimerRef.current = null;
-    const text = draftPendingRef.current;
-    draftPendingRef.current = null;
-    if (text !== null) writeDraft(draftKeyOf(propsRef.current.injectorKey), text);
+  const recordDraft = useCallback((doc: string) => {
+    const state = fileStateRef.current;
+    const dirty = state.path !== null ? isFileDirty(state, doc) : doc !== untitledBaselineRef.current;
+    setFileDirty(dirty);
+    propsRef.current.onDraftChange?.(doc, dirty);
   }, []);
-  const scheduleDraftSave = useCallback(
-    (doc: string) => {
-      draftPendingRef.current = doc;
-      // 关闭守卫必须在下一次键盘事件前看到文件的修改状态。
-      if (fileStateRef.current.path) setFileDirty(isFileDirty(fileStateRef.current, doc));
-      if (draftTimerRef.current !== null) clearTimeout(draftTimerRef.current);
-      draftTimerRef.current = setTimeout(flushDraft, DRAFT_DEBOUNCE_MS);
-    },
-    [flushDraft],
-  );
 
   useEffect(() => {
     let disposed = false;
@@ -723,8 +678,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
         onSelectionChange: (sel) => setSelChars(sel.to - sel.from),
         // 编辑器自己就是 doc 的唯一权威；这里不回写 React state ——
         // 每次按键触发一次全量 setState 会把输入延迟从 <1ms 抬到肉眼可见。
-        // 未绑定文件的草稿只使用 ref 和定时器。
-        onChange: (doc) => scheduleDraftSave(doc),
+        onChange: recordDraft,
         onExecute: (mode) => void execute(mode),
         onCancel: () => void cancel(),
         onExplain: () => void runExplain(),
@@ -732,20 +686,9 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
       });
       handle = created;
       handleRef.current = created;
-
-      // B3 草稿恢复：仅当面板没有任何「有意写入」的内容（无 initialSql）才恢复。
-      // initialSql 是 App 明确塞进来的内容，草稿必须让位；默认占位文本不算内容。
-      if (!propsRef.current.initialSql?.trim()) {
-        const draftSql = readDraft(draftKeyOf(propsRef.current.injectorKey));
-        if (draftSql && draftSql.trim()) {
-          created.setDoc(draftSql);
-          propsRef.current.onToast?.('已恢复上次未保存的草稿');
-        }
-      }
+      untitledBaselineRef.current = propsRef.current.initialDraftDirty ? null : created.getDoc();
 
       // 登记注入句柄（历史回填/片段插入），卸载时注销。
-      // B3：注入视为有意写入 —— setDoc 触发 docChanged → 草稿被注入内容覆盖，
-      // 下次挂载不会再恢复旧草稿
       propsRef.current.registerInjector?.(
         propsRef.current.injectorKey ?? '',
         (sql, insert) => {
@@ -758,14 +701,11 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
       handle.focus();
     })();
 
-    window.addEventListener('pagehide', flushDraft);
     return () => {
       disposed = true;
       handle?.destroy();
       handleRef.current = null;
       propsRef.current.registerInjector?.(propsRef.current.injectorKey ?? '', null);
-      window.removeEventListener('pagehide', flushDraft);
-      flushDraft();
     };
     // 只在挂载时建一次；SQL 内容由编辑器和 React 各自持有，不同步
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -801,6 +741,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
       queryId: string;
     }): Promise<{ produced: ResultTab[]; failedIndex: number | null }> => {
       const produced: ResultTab[] = [];
+      const { onRun } = propsRef.current;
       for (let i = arg.startIndex; i < arg.spans.length; i++) {
         const st = arg.spans[i].text;
         try {
@@ -842,6 +783,8 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
             message: text.headline,
             source: r.source ?? null,
           });
+          // 用户取消执行或放弃前置确认，剩余语句不得再发往服务器。
+          if (r.cancelled) break;
         } catch (e) {
           // Q5/C3：失败语句也要留在结果区 —— 用户得看清是哪条炸的
           produced.push({
@@ -872,16 +815,17 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
       }
       return { produced, failedIndex: null };
     },
-    [onRun],
+    [],
   );
 
   const execute = useCallback(
     async (mode: 'all' | 'selection'): Promise<void> => {
+      const { connId, database, onToast } = propsRef.current;
       if (!connId) {
         onToast?.('未选中连接');
         return;
       }
-      if (running) {
+      if (queryIdRef.current !== null) {
         onToast?.('已有查询在执行');
         return;
       }
@@ -970,7 +914,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
         setInterrupted({ spans, from: failedIndex, connId, database, producedAt });
       }
     },
-    [connId, database, onToast, running, runSpans],
+    [runSpans],
   );
 
   /**
@@ -982,7 +926,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
    */
   const resumeBatch = useCallback(async () => {
     const p = interrupted;
-    if (!p || running) return;
+    if (!p || queryIdRef.current !== null) return;
     const queryId = `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     queryIdRef.current = queryId;
     setRunning(true);
@@ -1015,7 +959,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
     // 又失败了 → 起点前移（或原地），横幅继续挂着；跑完 → 收起横幅
     if (failedIndex !== null) setInterrupted({ ...p, from: failedIndex });
     else setInterrupted(null);
-  }, [interrupted, running, runSpans]);
+  }, [interrupted, runSpans]);
 
   /** P2-18h：「全部停止」—— 明确放弃剩余语句，并说清还剩几条 */
   const stopRemaining = useCallback(() => {
@@ -1028,6 +972,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
   }, [interrupted, onToast]);
 
   const cancel = useCallback(async () => {
+    const { onCancel, onToast } = propsRef.current;
     const id = queryIdRef.current;
     if (!id) {
       onToast?.('当前没有正在执行的查询');
@@ -1050,7 +995,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
       return;
     }
     onToast?.('已发送取消（KILL QUERY）');
-  }, [onCancel, onToast]);
+  }, []);
 
   /** 关闭单个结果页签（Navicat 式）：关掉激活页签时激活邻位（优先右） */
   const closeResultTab = useCallback((id: string) => {
@@ -1070,12 +1015,12 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
   // T41：SQL 文件闭环（打开不执行 / 保存不执行 / 未保存保护 / 外部覆盖冲突）
   // =========================================================================
 
-  /** 把文件状态落进 state + ref（ref 供防抖回调与防抖外的同步路径读最新值） */
+  /** 文件状态先更新基线，再按编辑器的当前正文重新计算是否有未保存改动。 */
   const applyFileState = useCallback((next: SqlFileState, doc: string) => {
     fileStateRef.current = next;
     setFileState(next);
-    setFileDirty(isFileDirty(next, doc));
-  }, []);
+    recordDraft(doc);
+  }, [recordDraft]);
 
   /**
    * T41：宿主通道。
@@ -1113,9 +1058,10 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
      *    （「运行 SQL 脚本」是另一条链路：SCRIPT_* + 确认摘要，与本按钮无关。）
      */
     h.setDoc(read.text);
+    const doc = h.getText();
     applyFileState(
-      { path: read.path, savedText: read.text, encoding: read.encoding, stamp: read.stamp },
-      read.text,
+      { path: read.path, savedText: doc, encoding: read.encoding, stamp: read.stamp },
+      doc,
     );
     propsRef.current.onToast?.(`已打开 ${fileDisplayName(read.path)}（内容已载入，未执行）`);
     // 回退解码必须说出来 —— 静默按别的编码解出来等于给用户一份可能不对的文件
@@ -1172,7 +1118,9 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
         setSaveConflict({ path: res.path, current: res.current });
         return false;
       }
-      applyFileState({ path: res.path, savedText: content, encoding: 'utf-8', stamp: res.stamp }, content);
+      if (handleRef.current === h) {
+        applyFileState({ path: res.path, savedText: content, encoding: 'utf-8', stamp: res.stamp }, h.getText());
+      }
       propsRef.current.onToast?.(`已保存到 ${fileDisplayName(res.path)}（只写文件，未执行）`);
       return true;
     },
@@ -1254,6 +1202,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
   }, []);
 
   const runExplain = useCallback(async () => {
+    const { connId, database, onRun, onToast } = propsRef.current;
     if (!connId) {
       onToast?.('未选中连接');
       return;
@@ -1265,7 +1214,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
      * runExplain 漏了：执行中连点 EXPLAIN 会同时改 queryIdRef（后点覆盖先点，
      * 取消时只能取消到后者）。
      */
-    if (running) {
+    if (queryIdRef.current !== null) {
       onToast?.('已有查询在执行');
       return;
     }
@@ -1335,8 +1284,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
       setRunStartedAt(null);
       queryIdRef.current = null;
     }
-    // 0.8.0（#48）：依赖必须含 running —— 守卫读它，漏了会捕获陈旧值使守卫失效
-  }, [connId, database, onRun, onToast, running]);
+  }, []);
 
   /**
    * V17 文案：取消与正常返回要说不同的话（"耗时 xx ms · N 行" 对取消没有意义）。
@@ -1427,11 +1375,16 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
   /** B7：把结果页签的语句原文 + 列元数据交给宿主的导出流程 */
   const exportResult = useCallback((tab: ResultTab) => {
     if (!tab.payload) return;
+    if (!tab.connId) {
+      propsRef.current.onToast?.('找不到导出所需的原连接');
+      return;
+    }
     // 列式载荷只带 typeCode —— 映射成可读类型名；精确的 MySQL 列类型
     // 在 schema 层，结果集载荷刻意不携带（见 core-ipc-codec 的设计）
     propsRef.current.onExportResult?.({
+      connId: tab.connId,
       sql: tab.sql,
-      database: propsRef.current.database ?? null,
+      database: tab.database,
       columns: tab.payload.columns.map((c) => ({ name: c.name, dataType: TYPE_NAMES[c.typeCode] ?? '' })),
       // P0-1：快照在**点击这一刻**读（结果网格里的选区/已加载行只在此刻准）
       snapshot: resultSnapshotRef.current?.() ?? null,
@@ -1439,6 +1392,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
   }, []);
 
   const active = tabs.find((t) => t.id === activeTab) ?? tabs[0] ?? null;
+  const sourceDatabase = resultDisplayDatabase(active?.source, active?.database);
 
   const fileActions = (
     <>
@@ -1914,7 +1868,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
                   <IconExport size={11} /> 导出
                 </button>
               ) : null}
-              {props.onOpenEditableResult && active.source && connId ? (
+              {props.onOpenEditableResult && active.source ? (
                 <button
                   className="sql-mini-btn"
                   title={
@@ -1922,15 +1876,19 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
                     '先在结果里点一行，再点这里可定位到那一行（按主键/唯一键等值筛选）。'
                   }
                   data-testid="sql-open-editable"
-                  onClick={() =>
+                  onClick={() => {
+                    if (!active.connId || !sourceDatabase || !active.source) {
+                      onToast?.('找不到打开源表所需的原连接或数据库');
+                      return;
+                    }
                     props.onOpenEditableResult?.({
-                      connId,
-                      database: active.source!.database ?? database ?? '',
-                      table: active.source!.table,
+                      connId: active.connId,
+                      database: sourceDatabase,
+                      table: active.source.table,
                       // 没点过行 = 不传 locate（宿主据此不做定位，而不是猜第一行）
                       locate: lastRowRef.current[active.id],
-                    })
-                  }
+                    });
+                  }}
                 >
                   打开源表
                 </button>
@@ -1965,7 +1923,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
                 <ResultGrid
                   showCopyFormats
                   payload={active.payload}
-                  database={active.source?.database ?? database ?? undefined}
+                  database={sourceDatabase ?? undefined}
                   tableName={active.source?.table}
                   sortable={false}
                   onToast={onToast}
@@ -2077,7 +2035,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
           cell={{ row: cellModal.row, col: cellModal.col, column: cellModal.column, value: cellModal.value }}
           // 🔴 结果网格没有表结构：columns 传空（见 resultCell.resultDisplayTable 的红线注释）
           table={resultDisplayTable(active?.source ?? null)}
-          database={resultDisplayDatabase(active?.source ?? null, database)}
+          database={sourceDatabase}
           onClose={() => setCellModal(null)}
           onToast={onToast}
           // T31/T32：结果网格只读 —— pending 不传（弹窗如实说「未提供待提交值」），

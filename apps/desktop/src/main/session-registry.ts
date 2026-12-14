@@ -111,7 +111,7 @@ export interface QueryOutcome {
    */
   affectedRows: number;
   /** 0.7.1：INSERT 的自增值；无自增 / 非 INSERT 为 null */
-  insertId: number | null;
+  insertId: number | string | null;
   /** 0.7.1：语句分类，决定 UI 用哪套文案（见 core-sql-guard statementKindOf） */
   statementKind: StatementKind;
   /** 0.7.1：OkPacket.info 原文（含 Rows matched / Changed），无则 null */
@@ -390,6 +390,13 @@ export class SessionRegistry {
     this.passwordProvider = provider;
   }
 
+  /** 自动重连和已建会话都可能保留旧配置，写入权限必须在执行时读取。 */
+  private readOnlyProvider?: (connId: string) => boolean;
+
+  setReadOnlyProvider(provider: (connId: string) => boolean): void {
+    this.readOnlyProvider = provider;
+  }
+
   /** 推送某连接的当前状态。回调异常绝不影响会话本身（推送是旁路，不是链路） */
   private emitState(connId: string): void {
     const cb = this.onStateChangeCb;
@@ -501,9 +508,6 @@ export class SessionRegistry {
     try {
       const password = this.passwordProvider ? await this.passwordProvider(connId) : null;
       await this.connect(s.cfg, password);
-      // 新驱动 = 会话的 USE 上下文清零，回到连接配置的默认库
-      const st = this.sessions.get(connId);
-      if (st) st.currentDb = st.cfg.defaultDatabase || null;
     } catch (e) {
       const st = this.sessions.get(connId);
       const msg = e instanceof Error ? e.message : String(e);
@@ -803,6 +807,8 @@ export class SessionRegistry {
           throw new SessionError('CONNECT_ABORTED', '建连已被取消（会话已断开或重新连接）');
         }
         s.driver = driver;
+        // 首连、手动重连和自动重连都从新驱动的默认库开始。
+        s.currentDb = cfg.defaultDatabase || null;
         s.runtime.onConnected();
         // 0.7.1：有活连接了才启动保活扫描器（懒启动，幂等）
         this.armKeepAlive();
@@ -1183,7 +1189,7 @@ export class SessionRegistry {
     if (!s) throw new SessionError('NOT_CONNECTED', '连接未建立');
     if (!s.driver) throw new SessionError('NOT_CONNECTED', '连接未建立');
 
-    if (s.cfg.readOnly) {
+    if (this.readOnlyProvider?.(connId) ?? s.cfg.readOnly) {
       const guard = checkReadOnly(sql, 'mysql');
       if (!guard.allowed) {
         throw new SessionError('READ_ONLY', `只读连接：${guard.message}`);
@@ -1219,6 +1225,15 @@ export class SessionRegistry {
       // beginQuery 已把该连接上的查询串行化，USE + 查询不会与其他语句交错。
       if (opts.database && opts.database !== s.currentDb) {
         await s.driver.query('USE ' + quoteDb(opts.database));
+        // 取消可能只中断了 USE，不能再把目标语句交给同一连接执行。
+        if (cancelled) {
+          s.currentDb = null;
+          return {
+            payload: encodeColumnar([], []), elapsedMs: Date.now() - startedAt,
+            rowCount: 0, affectedRows: 0, insertId: null, statementKind: statementKindOf(sql, 'mysql'),
+            info: null, warnings: 0, cancelled: true, truncated: false, queryId,
+          };
+        }
         s.currentDb = opts.database;
       }
       const res = await s.driver.query(sql, params);
@@ -1230,7 +1245,7 @@ export class SessionRegistry {
       //    database 的查询会误判「库没变」而**跳过补 USE**，语句在错误库里执行。
       //    只跳过普通块注释与行注释，不解析可执行注释（`/*!`）—— 那种语句由守卫层判。
       const useMatch = /^(?:\s|\/\*[\s\S]*?\*\/|--[^\n]*\n)*USE\s+`?([^`;\s]+)`?/i.exec(sql);
-      if (useMatch) s.currentDb = useMatch[1];
+      if (useMatch) s.currentDb = cancelled ? null : useMatch[1];
       const elapsedMs = Date.now() - startedAt;
       // V15：这里刻意传列描述符而不是列名数组 —— 描述符能带上 sourceTable，
       // JOIN 结果的列头才能告诉用户「这一列来自哪张表」。
@@ -1334,7 +1349,7 @@ export class SessionRegistry {
     if (!s) throw new SessionError('NOT_CONNECTED', '连接未建立');
     if (!s.driver) throw new SessionError('NOT_CONNECTED', '连接未建立');
 
-    if (s.cfg.readOnly) {
+    if (this.readOnlyProvider?.(connId) ?? s.cfg.readOnly) {
       throw new SessionError('READ_ONLY', '只读连接不允许写操作');
     }
 
@@ -1369,7 +1384,7 @@ export class SessionRegistry {
     }
 
     const startedAt = Date.now();
-    const insertIds: (number | null)[] = [];
+    const insertIds: (number | string | null)[] = [];
     let affected = 0;
 
     try {

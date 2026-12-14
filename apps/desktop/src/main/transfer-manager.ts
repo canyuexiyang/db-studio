@@ -25,6 +25,7 @@ import { checkReadOnly } from '@dbstudio/core-sql-guard';
 import type { ConnectionStore } from './connection-store.js';
 import { readSslMaterial, type SessionRegistry } from './session-registry.js';
 import { buildTunnelConfig } from './tunnel-manager.js';
+import type { ImportPeekResult } from '../shared/ipc-channels.js';
 
 /** 渲染层订阅的推送通道（与 EVENT_CONN_STATE 同风格） */
 export const EVENT_EXPORT = 'event:export';
@@ -40,6 +41,8 @@ export interface ExportRequest {
   table: string;
   /** 不传 = SELECT * FROM table */
   sql?: string | null;
+  /** 参数化筛选的占位值，顺序与 SQL 中的 ? 一致 */
+  params?: readonly unknown[] | null;
   /** 不传 = 从表元数据取（渲染层负责传，worker 不查 schema） */
   columns?: { name: string; dataType: string }[] | null;
   /**
@@ -49,7 +52,7 @@ export interface ExportRequest {
    *    屏幕上那 20 行，实际拿到的是全表 —— 而且「成功」完成，没有任何迹象。
    */
   rows?: readonly (readonly unknown[])[] | null;
-  /** 'table'（默认）= 单表；'database' = 整库全部表（E4 轻量备份，仅 sql/markdown） */
+  /** 'table'（默认）= 单表；'database' = 整库基础表（E4 轻量备份，仅 sql/markdown） */
   scope?: 'table' | 'database' | 'snapshot' | null;
   /** 导出细化配置（E2） */
   options?: {
@@ -76,9 +79,9 @@ export interface ImportRequest {
   mapping: (string | null)[];
   columns: { name: string; dataType: string; nullable: boolean; autoIncrement: boolean }[];
   batchSize?: number;
-  /** E5 失败行重跑：只导这些文件行号（0 基，不含表头）。缺省 = 全部行 */
+  /** E5 失败行重跑：只导这些 0 基数据行。缺省 = 全部行，空数组 = 不导入 */
   retryRows?: number[] | null;
-  /** 0.10.0 P0-03：空字段语义与逐列解析；缺省保持 0.7.x（空→NULL、auto） */
+  /** 缺省时 JSON 保留空字符串，其他格式将空字段写为 NULL */
   emptyAsNull?: boolean;
   parsers?: (('auto' | 'text' | 'number' | 'date' | 'boolean') | null)[] | null;
 }
@@ -245,6 +248,8 @@ export class TransferManager {
           !resultTypes.includes(guard.statementType ?? '')) {
         throw Object.assign(new Error('导出重查仅支持一条只读结果查询'), { code: 'READ_ONLY' });
       }
+      // 查询也可能在未选库时成功。重查不能走 connectionFor 的默认库兜底。
+      if (!req.database) throw new Error('无法确定查询使用的数据库，可导出已加载结果');
     }
     /**
      * 快照导出**不建连接**：数据已经在渲染层，worker 只负责编码写盘。
@@ -285,6 +290,7 @@ export class TransferManager {
       columns: columns ?? [],
       connection,
       sql: req.sql || undefined,
+      params: req.params ?? undefined,
       // P0-1：快照行走独立字段，不走 sql（见 ExportRequest.rows 注释）
       rows: snapshotRows,
       // E2 细化选项 / E4 范围：原样透传，worker 按格式自行取舍
@@ -327,10 +333,10 @@ export class TransferManager {
       connection,
       database: req.database,
       tableName: req.table,
-      // E5 失败行重跑：0 基数据行号，worker 侧 filterRetryRows 再规整一遍
+      // 空数组必须原样下发，不能回退为全量导入。
       retryRows: req.retryRows ?? undefined,
       // 0.10.0 P0-03：空字段语义 / 逐列解析必须一路带到 worker，否则预览与落库两套口径
-      emptyAsNull: req.emptyAsNull !== false,
+      emptyAsNull: req.emptyAsNull,
       parsers: req.parsers ?? undefined,
     });
 
@@ -451,13 +457,7 @@ export class TransferManager {
     maxRows = 50,
     opts: { encoding?: 'utf8' | 'gbk' | null; delimiter?: string | null } = {},
     owner?: WebContents,
-  ): Promise<{
-    rows: string[][];
-    delimiter: string;
-    format: string;
-    encoding: 'utf8' | 'gbk';
-    bom: boolean;
-  }> {
+  ): Promise<ImportPeekResult> {
     if (!existsSync(filePath)) throw Object.assign(new Error('文件不存在'), { code: 'NOT_FOUND' });
     const limit = Number.isFinite(maxRows) ? Math.max(1, Math.min(200, Math.trunc(maxRows))) : 50;
     const child = this.fork(this.workerPath('import-preview-worker.cjs'));

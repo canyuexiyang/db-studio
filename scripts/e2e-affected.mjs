@@ -193,6 +193,10 @@ try {
   check('D1 CREATE TEMPORARY：ddl 且文案「执行成功」（绝不出现 0 行）',
     tmp.statementKind === 'ddl' && textOf(tmp).title === '执行成功', `kind=${tmp.statementKind}`);
 
+  await reg.runQuery(cfg.id, `CREATE TABLE \`${DB}\`.big_id (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY) AUTO_INCREMENT=9007199254740993`);
+  const large = await reg.runQuery(cfg.id, `INSERT INTO \`${DB}\`.big_id () VALUES ()`);
+  check('超出安全整数的自增 ID 从服务端原样返回', large.insertId === '9007199254740993', String(large.insertId));
+
   const setStmt = await reg.runQuery(cfg.id, "SET @x = 1");
   check('D2 SET：落 other（中文案「执行完成」），不冒充结果集',
     setStmt.statementKind === 'other' && textOf(setStmt).title === '执行完成', `kind=${setStmt.statementKind}`);

@@ -32,6 +32,7 @@ export interface SavePreviewModalProps {
    * （纯函数，单测钉住），本弹窗只负责「不匹配就不让点」。
    */
   requireText?: string | null;
+  submitting?: boolean;
   onCancel: () => void;
   onConfirm: () => void;
 }
@@ -46,6 +47,7 @@ export function SavePreviewModal({
   statements,
   rejected,
   requireText = null,
+  submitting = false,
   onCancel,
   onConfirm,
 }: SavePreviewModalProps) {
@@ -57,6 +59,7 @@ export function SavePreviewModal({
     () => !needsGate || gateInput.trim() === requireText,
     [needsGate, gateInput, requireText],
   );
+  const canSubmit = !submitting && gateMatched && statements.length > 0 && rejected.length === 0;
   const shown = expandAll ? statements : statements.slice(0, 3);
   /**
    * V10：含 SQL 表达式的语句条数。
@@ -82,7 +85,7 @@ export function SavePreviewModal({
     <div className="modal-mask" onMouseDown={onCancel}>
       <div className="modal" onMouseDown={(e) => e.stopPropagation()}>
         <header>
-          即将执行 {statements.length} 条语句
+          {rejected.length ? '暂缓执行' : '即将执行'} {statements.length} 条语句
           {rejected.length > 0 ? `（${rejected.length} 处被拒绝）` : ''}
         </header>
         <div className="body">
@@ -103,7 +106,7 @@ export function SavePreviewModal({
 
           {rejected.length > 0 ? (
             <div className="banner warn">
-              以下改动不会提交：
+              本批改动不会提交，请先修正以下问题。
               <ul>
                 {rejected.map((r, i) => (
                   <li key={i}>
@@ -228,18 +231,18 @@ export function SavePreviewModal({
               autoFocus
               onChange={(e) => setGateInput(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && gateMatched && statements.length > 0) onConfirm();
+                if (e.key === 'Enter' && canSubmit) onConfirm();
               }}
             />
           ) : null}
-          <button onClick={onCancel}>取消</button>
+          <button onClick={onCancel} disabled={submitting}>取消</button>
           <button
             className={needsGate ? 'primary danger-primary' : 'primary'}
             onClick={onConfirm}
-            disabled={statements.length === 0 || !gateMatched}
+            disabled={!canSubmit}
             data-testid="preview-confirm"
           >
-            {needsGate ? '确认执行（不可恢复）' : '确认执行'}
+            {submitting ? '正在提交…' : rejected.length ? '请先修正改动' : needsGate ? '确认执行（不可恢复）' : '确认执行'}
           </button>
         </footer>
       </div>

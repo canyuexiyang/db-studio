@@ -114,6 +114,7 @@ function wrap<T>(fn: () => Promise<T> | T): Promise<IpcResult<T>> {
 
 export function registerIpcHandlers(deps: HandlerDeps): void {
   const { ipcMain, connections, sessions, history, secrets, transfers, getWindow } = deps;
+  sessions.setReadOnlyProvider((id) => connections.get(id)?.readOnly ?? true);
 
   const push = (channel: string, payload: unknown): void => {
     const win = getWindow();
@@ -371,8 +372,8 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
             connectionId: req.connId,
             database: req.database ?? null,
             sql: req.sql,
-            success: !failure,
-            error: failure,
+            success: !failure && !outcome?.cancelled,
+            error: outcome?.cancelled ? '已取消' : failure,
             durationMs: outcome?.elapsedMs ?? Date.now() - startedAt,
             /**
              * 0.7.1：历史里的「行数」对写操作必须是影响行数。

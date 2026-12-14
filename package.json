@@ -1,6 +1,6 @@
 {
   "name": "db-studio",
-  "version": "0.12.0",
+  "version": "0.12.1",
   "private": true,
   "description": "DB Studio - 反应最快的 macOS 数据库查看器",
   "repository": {
@@ -40,6 +40,7 @@
     "e2e:keepalive": "tsx scripts/e2e-keepalive.mjs",
     "e2e:idle:ui": "npm run build && tsx scripts/e2e-idle-ui.mjs",
     "e2e:ui": "node scripts/e2e-ui.mjs",
+    "e2e:query": "node scripts/e2e-query-workspace.mjs",
     "e2e:app": "npm run build && tsx scripts/e2e-app.mjs",
     "e2e:transfer:ui": "tsx scripts/e2e-transfer-ui.mjs",
     "e2e:script:ui": "tsx scripts/e2e-script-ui.mjs",

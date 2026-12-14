@@ -6,7 +6,7 @@
  *    localStorage 既超配额又慢 —— 恢复时重拉数据才是正确语义；
  *  - table 元数据（TableMeta）可能过期，恢复时经 schemaGetTable 重新拿。
  *
- * 因此 query tab 只存 {connId, database, initialSql(截断 100KB)}，
+ * 因此 query tab 只存连接、库和最新编辑器正文，
  * table tab 只存 {connId, database, tableName}。上限 20 个标签，
  * 超出时保留【前面的】（打开顺序即用户心智顺序，截尾可预期）。
  *
@@ -14,13 +14,15 @@
  * 会话恢复是"锦上添花"，宁可少恢复也不让启动被脏数据搞崩。
  */
 
-import type { WorkspaceTab } from './useWorkspaceTabs';
+import type { QueryDraft, WorkspaceTab } from './useWorkspaceTabs';
 
 export const SESSION_STORAGE_KEY = 'dbstudio.session.v1';
 /** 最多记忆 20 个标签（localStorage 单键 5MB 配额下足够安全） */
 export const SESSION_MAX_TABS = 20;
-/** initialSql 截断阈值（100KB 字符）——查询草稿可能很大，但恢复 100KB 内的上下文够了 */
-export const SESSION_MAX_SQL_CHARS = 100 * 1024;
+/** 延续单份草稿的 200 Ki 字符上限。超限时不保存残缺 SQL。 */
+export const SESSION_MAX_SQL_CHARS = 200 * 1024;
+/** 为 localStorage 常见的 5 MiB 配额和同源设置预留空间，包含 JSON 转义开销。 */
+const SESSION_MAX_ENCODED_SQL_CHARS = 2 * 1024 * 1024;
 
 export interface RestoredQueryTab {
   kind: 'query';
@@ -28,6 +30,8 @@ export interface RestoredQueryTab {
   connId: string | null;
   database: string | null;
   initialSql: string;
+  draftDirty?: true;
+  sqlOmitted?: true;
 }
 
 export interface RestoredTableTab {
@@ -60,21 +64,35 @@ export interface SessionSnapshot {
  * @param activeId 用于算出 `activeIndex`（恢复时按它激活）。
  *                 存的是【下标】：tab id 每次启动都重新生成，存 id 没有意义。
  */
-export function serializeSession(tabs: WorkspaceTab[], activeId: string | null): SessionSnapshot {
+export function serializeSession(
+  tabs: WorkspaceTab[],
+  activeId: string | null,
+  getQueryDraft?: (id: string) => QueryDraft | undefined,
+): SessionSnapshot {
   const kept = tabs.slice(0, SESSION_MAX_TABS);
   const at = activeId ? kept.findIndex((t) => t.id === activeId) : -1;
   const out: RestoredTab[] = [];
+  let remaining = SESSION_MAX_ENCODED_SQL_CHARS;
   for (const t of kept) {
     if (t.kind === 'query') {
-      out.push({
+      const draft = getQueryDraft?.(t.id);
+      const sql = draft?.sql ?? t.initialSql;
+      const dirty = draft?.dirty ?? t.initialDraftDirty;
+      const encodedLength = sql.length <= SESSION_MAX_SQL_CHARS ? JSON.stringify(sql).length : Infinity;
+      const tab: RestoredQueryTab = {
         kind: 'query',
         connId: t.connId,
         database: t.database,
-        // 截断而非丢弃：超大草稿也要保住开头（用户通常在顶部写）
-        initialSql: t.initialSql.length > SESSION_MAX_SQL_CHARS
-          ? t.initialSql.slice(0, SESSION_MAX_SQL_CHARS)
-          : t.initialSql,
-      });
+        initialSql: '',
+      };
+      if (encodedLength <= remaining) {
+        tab.initialSql = sql;
+        if (dirty) tab.draftDirty = true;
+        remaining -= encodedLength;
+      } else {
+        tab.sqlOmitted = true;
+      }
+      out.push(tab);
     } else {
       // table tab：只记"去哪重开"，payload/table 一概不存（恢复时重拉）
       out.push({ kind: 'table', connId: t.connId, database: t.database, tableName: t.tableName });
@@ -92,13 +110,13 @@ function parseTab(raw: unknown): RestoredTab | null {
     const connIdOk = typeof r.connId === 'string' || r.connId === null;
     const dbOk = typeof r.database === 'string' || r.database === null;
     if (!connIdOk || !dbOk || typeof r.initialSql !== 'string') return null;
+    const omitted = r.sqlOmitted === true || r.initialSql.length > SESSION_MAX_SQL_CHARS;
     return {
       kind: 'query',
       connId: r.connId as string | null,
       database: r.database as string | null,
-      initialSql: r.initialSql.length > SESSION_MAX_SQL_CHARS
-        ? r.initialSql.slice(0, SESSION_MAX_SQL_CHARS)
-        : r.initialSql,
+      initialSql: omitted ? '' : r.initialSql,
+      ...(omitted ? { sqlOmitted: true } : r.draftDirty === true ? { draftDirty: true } : {}),
     };
   }
   if (r.kind === 'table') {

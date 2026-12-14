@@ -526,19 +526,11 @@ try {
       (await cellEditor()) === 0,
       `editor=${await cellEditor()} 脏格=${await dirtyCells()}`);
 
-    // 收尾：放弃这次脏改动（⌥0 幂等清除不适用文本改动，走「本格撤销」菜单太绕 ——
-    // 直接用 Esc 后的右键「撤销本格改动」入口，或重新载入并放弃）
-    await page.keyboard.press('Escape').catch(() => {});
-    const clearBtn = page.locator('.gd-ctx-item', { hasText: '撤销本格改动' }).first();
+    // K6 的删除确认只会在表内没有待提交改动时出现，不能按过时的菜单文案静默跳过撤销。
+    await page.keyboard.press('Escape');
     await firstCell.click({ button: 'right' });
-    await page.waitForTimeout(300);
-    if ((await clearBtn.count()) > 0) {
-      await clearBtn.click();
-      await page.waitForTimeout(300);
-    } else {
-      await page.keyboard.press('Escape');
-    }
-    await page.waitForTimeout(200);
+    await page.getByTestId('ce-ctx-discard-cell').click({ timeout: 5_000 });
+    ok('K3.8 撤销本格后没有待提交改动', (await dirtyCells()) === 0);
   }
 
   // ---------- K4：焦点在「SQL 编辑器」 ----------

@@ -168,7 +168,7 @@ export interface QueryResult {
    * 结果集时等于 rows.length（保持既有行为，不是 0）。
    */
   affectedRows: number;
-  insertId: number | null;
+  insertId: number | string | null;
   /**
    * 0.7.1：OkPacket 的原文信息，形如
    * `Rows matched: 5  Changed: 2  Warnings: 0`。
@@ -487,6 +487,8 @@ export class MySqlDriver {
     // mysql2 对 INSERT/UPDATE/DELETE 返回 OkPacket（对象，非数组）
     const resultSet = rowsRaw as any;
     const isResultSet = Array.isArray(resultSet);
+    // mysql2 用有符号 64 位解读 OK 包，超大 UNSIGNED 自增值可能返回负数字符串。
+    const id = isResultSet ? null : resultSet?.insertId;
 
     return {
       rows: isResultSet ? (resultSet as unknown[][]) : [],
@@ -495,10 +497,8 @@ export class MySqlDriver {
       // 0.7.1：`insertId = 0` 归一成 null —— MySQL 的自增从 1 开始，0 只表示
       // 「这条语句没有自增值」（UPDATE/DELETE/DDL 都是 0）。留着 0 会让 UI
       // 显示「自增 ID 起始 0」这种没有意义的字。
-      insertId:
-        !isResultSet && resultSet?.insertId != null && Number(resultSet.insertId) > 0
-          ? Number(resultSet.insertId)
-          : null,
+      insertId: !id || id === '0' ? null
+        : typeof id === 'string' ? BigInt.asUintN(64, BigInt(id)).toString() : id,
       // 0.7.1：OkPacket.info 只在非结果集时有意义。空串/非字符串一律归一成 null
       //（渲染层只判 null，不用判 ''）。
       info: !isResultSet && typeof resultSet?.info === 'string' && resultSet.info !== '' ? resultSet.info : null,

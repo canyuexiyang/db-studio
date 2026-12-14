@@ -1387,6 +1387,18 @@ describe('0.7.1 影响行数口径（OkPacket → QueryResult）', () => {
     await d.close();
   });
 
+  it('自增 ID 超过安全整数时保留 mysql2 的十进制原文', async () => {
+    const d = await connectedDriver(() => okPacket({ affectedRows: 1, insertId: '9007199254740993' }));
+    expect((await d.query('INSERT INTO t VALUES ()')).insertId).toBe('9007199254740993');
+    await d.close();
+  });
+
+  it('按无符号整数还原 mysql2 有符号解码的大自增 ID', async () => {
+    const d = await connectedDriver(() => okPacket({ affectedRows: 1, insertId: '-2' }));
+    expect((await d.query('INSERT INTO t VALUES ()')).insertId).toBe('18446744073709551614');
+    await d.close();
+  });
+
   it('warningStatus 非 0 时透出告警数（INSERT 忽略/截断要能让用户看见）', async () => {
     const d = await connectedDriver(() =>
       okPacket({ affectedRows: 1, insertId: 7, warningStatus: 2, info: 'Records: 1  Duplicates: 0' }),

@@ -192,6 +192,22 @@ describe('V15 matchColumnDescriptor', () => {
   });
 });
 
+it('只有默认值的新行也待提交，填值不重复计数，撤销后恢复保护', () => {
+  const source = new GridDataSource(encodeColumnar([], [{ name: 'v', typeCode: 3 }]));
+  source.setExtraRows(2);
+  source.markBlankRow(0);
+  source.markBlankRow(1);
+  expect(source.dirtyCount).toBe(2);
+  source.setDirty(1, 0, 'a');
+  expect(source.dirtyCount).toBe(2);
+  source.clearCell(1, 0);
+  expect(source.dirtyCount).toBe(2);
+  source.unmarkBlankRow(1);
+  expect(source.dirtyCount).toBe(1);
+  source.clearAll();
+  expect(source.dirtyCount).toBe(0);
+});
+
 describe('V19 columnValues（分组条纹的取值）', () => {
   function makeSource(): GridDataSource {
     const payload = encodeColumnar(

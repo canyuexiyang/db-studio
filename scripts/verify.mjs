@@ -14,6 +14,7 @@ const stages = [
   ['e2e:keepalive'],
   ['e2e:idle:ui'],
   ['e2e:ui'],
+  ['e2e:query'],
   ['verify:toolbar-fit'],
   ['e2e:script:data'],
   ['e2e:affected'],

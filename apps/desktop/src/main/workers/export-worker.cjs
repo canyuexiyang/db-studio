@@ -38,6 +38,7 @@ const BOM = '\uFEFF';
 function sqlEsc(v) {
   if (v === null || v === undefined) return 'NULL';
   if (typeof v === 'number') return String(v);
+  if (v instanceof Uint8Array) return `X'${Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('hex')}'`;
   if (v instanceof Date) return `'${v.toISOString()}'`;
   const s = String(v);
   return `'${s.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
@@ -47,8 +48,8 @@ async function main() {
   const job = await new Promise((resolve) => {
     parentPort.once('message', (e) => resolve(e.data));
   });
-  const { jobId, format, outputPath, columns, connection, sql, tableName, batchSize } = job;
-  // E4：'database' = 整库全部表（仅 sql/markdown）；其余一律按单表处理
+  const { jobId, format, outputPath, columns, connection, sql, params, tableName, batchSize } = job;
+  // E4：'database' = 整库基础表（仅 sql/markdown）；其余一律按单表处理
   const scope = job.scope === 'database' ? 'database' : 'table';
   /**
    * P0-1：快照行（选区 / 当前已加载）。有它就是**纯编码任务**：
@@ -129,7 +130,7 @@ async function main() {
     );
   }
 
-  /** 非流式查询（SHOW TABLES / SHOW COLUMNS / SHOW CREATE，结果集小） */
+  /** 非流式查询（SHOW FULL TABLES / SHOW COLUMNS / SHOW CREATE，结果集小） */
   async function queryRows(q) {
     const c = await connectDb();
     const [rows] = await c.query(q);
@@ -150,9 +151,9 @@ async function main() {
       if (format !== 'sql' && format !== 'markdown') {
         throw new Error('整库导出仅支持 SQL / Markdown 格式');
       }
-      const tableRows = await queryRows('SHOW TABLES');
+      const tableRows = await queryRows("SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'");
       const tables = tableRows.map((r) => String(r[0]));
-      if (tables.length === 0) throw new Error(`数据库 ${connection.database} 里没有可导出的表`);
+      if (tables.length === 0) throw new Error(`数据库 ${connection.database} 里没有可导出的基础表`);
       const db = connection.database;
 
       if (format === 'sql') {
@@ -366,7 +367,8 @@ async function main() {
         // 重查路径才需要连接（懒建：快照路径上面已经写完了）
         const c = await connectDb();
         await new Promise((resolve, reject) => {
-          const stream = c.connection.query(q);
+          // 原生 execute 同样推送 fields/result/end，由 MySQL 识别并绑定占位符。
+          const stream = params?.length ? c.connection.execute(q, params) : c.connection.query(q);
           let failed = false;
           const fail = (error) => {
             failed = true;

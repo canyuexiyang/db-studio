@@ -12,7 +12,7 @@ import type { QueryFocus } from './workspaceFocus';
  * confirmDanger / window.confirm），本 hook 只提供数据，不做 UI。
  */
 
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ColumnarPayload } from '@dbstudio/core-ipc-codec';
 import type { SortSpec } from '@dbstudio/core-grid-view';
 import type { FilterModel } from '@dbstudio/core-filter';
@@ -64,11 +64,17 @@ export interface QueryTabState {
   connId: string | null;
   database: string | null;
   initialSql: string;
+  initialDraftDirty?: boolean;
   fileDirty?: boolean;
   focusMode?: QueryFocus;
 }
 
 export type WorkspaceTab = TableTabState | QueryTabState;
+
+export interface QueryDraft {
+  sql: string;
+  dirty: boolean;
+}
 
 let tabSeq = 0;
 function nextTabId(kind: 'table' | 'query'): string {
@@ -80,6 +86,9 @@ export interface WorkspaceTabsApi {
   tabs: WorkspaceTab[];
   activeId: string | null;
   active: WorkspaceTab | null;
+  draftRevision: number;
+  recordQueryDraft(id: string, sql: string, dirty: boolean): void;
+  getQueryDraft(id: string): QueryDraft | undefined;
   /**
    * 同库同名表已开 → 复用（聚焦），否则新开。
    * `opts.activate === false` = 只建不抢焦点（P2-18e 会话恢复用）。
@@ -90,7 +99,7 @@ export interface WorkspaceTabsApi {
     table: TableMeta,
     opts?: { activate?: boolean },
   ): { id: string; needsLoad: boolean };
-  newQuery(connId: string | null, database: string | null, initialSql?: string): string;
+  newQuery(connId: string | null, database: string | null, initialSql?: string, initialDraftDirty?: boolean): string;
   closeTab(id: string): void;
   activate(id: string): void;
   /** 切换到左/右邻 tab（⌘Shift+[ / ]） */
@@ -111,8 +120,20 @@ export interface WorkspaceTabsApi {
 export function useWorkspaceTabs(): WorkspaceTabsApi {
   const [tabs, setTabs] = useState<WorkspaceTab[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
+  const [draftRevision, setDraftRevision] = useState(0);
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
+  const queryDrafts = useRef(new Map<string, QueryDraft>());
+  const draftTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  // 编辑热路径只写引用。快照可在 pagehide 直接读取最后一次编辑，无需等 React 渲染。
+  const recordQueryDraft = useCallback((id: string, sql: string, dirty: boolean) => {
+    queryDrafts.current.set(id, { sql, dirty });
+    clearTimeout(draftTimer.current);
+    draftTimer.current = setTimeout(() => setDraftRevision((previous) => previous + 1), 400);
+  }, []);
+  const getQueryDraft = useCallback((id: string) => queryDrafts.current.get(id), []);
+  useEffect(() => () => clearTimeout(draftTimer.current), []);
 
   const activate = useCallback((id: string) => {
     setActiveId(id);
@@ -177,9 +198,17 @@ export function useWorkspaceTabs(): WorkspaceTabsApi {
   );
 
   const newQuery = useCallback(
-    (connId: string | null, database: string | null, initialSql = 'SELECT * FROM '): string => {
+    (
+      connId: string | null,
+      database: string | null,
+      initialSql = 'SELECT * FROM ',
+      initialDraftDirty?: boolean,
+    ): string => {
       const id = nextTabId('query');
-      const tab: QueryTabState = { id, kind: 'query', title: `查询 ${tabSeq}`, connId, database, initialSql };
+      const tab: QueryTabState = {
+        id, kind: 'query', title: `查询 ${tabSeq}`, connId, database, initialSql,
+        initialDraftDirty, fileDirty: initialDraftDirty,
+      };
       setTabs((ts) => [...ts, tab]);
       setActiveId(id);
       return id;
@@ -188,6 +217,7 @@ export function useWorkspaceTabs(): WorkspaceTabsApi {
   );
 
   const closeTab = useCallback((id: string) => {
+    queryDrafts.current.delete(id);
     setTabs((ts) => {
       const idx = ts.findIndex((t) => t.id === id);
       if (idx < 0) return ts;
@@ -256,6 +286,9 @@ export function useWorkspaceTabs(): WorkspaceTabsApi {
     tabs,
     activeId,
     active,
+    draftRevision,
+    recordQueryDraft,
+    getQueryDraft,
     openTable,
     newQuery,
     closeTab,

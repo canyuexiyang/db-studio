@@ -16,6 +16,7 @@ import type { ConnectionConfig, ConnectionState } from '@dbstudio/core-connectio
 import type { DatabaseMeta, TableMeta } from '@dbstudio/core-schema-cache';
 import type { FilterModel } from '@dbstudio/core-filter';
 import type { HistoryEntry, HistoryListOptions, Snippet } from '@dbstudio/core-history';
+import type { ImportCell } from '@dbstudio/core-import';
 
 /** 通道名常量 —— 避免字符串散落各处 */
 export const IPC = {
@@ -255,7 +256,7 @@ export interface QueryOutcomeDto {
    */
   affectedRows: number;
   /** 0.7.1：INSERT 自增值；无自增为 null */
-  insertId: number | null;
+  insertId: number | string | null;
   /** 0.7.1：语句分类，决定 UI 文案（'select' → 返回 N 行 / 'update' → 已修改 N 行 …） */
   statementKind: 'select' | 'insert' | 'update' | 'delete' | 'ddl' | 'other';
   /** 0.7.1：OkPacket.info 原文（`Rows matched: N  Changed: M`），无则 null */
@@ -350,7 +351,7 @@ export interface MutationConflict {
 export interface MutationApplyResult {
   affected: number;
   elapsedMs: number;
-  insertIds: (number | null)[];
+  insertIds: (number | string | null)[];
   /**
    * T08：整批结果的判定。`'conflict'` / `'ambiguous'` 时**整批已回滚**，
    * `affected === 0`、`committed === false`，草稿必须保留。
@@ -597,6 +598,8 @@ export interface ExportStartRequest {
   table: string;
   /** 非空时按 SQL 导出（B7 查询结果导出），忽略 table 的行数据语义 */
   sql?: string | null;
+  /** 参数化筛选的占位值，顺序与 SQL 中的 ? 一致 */
+  params?: readonly unknown[] | null;
   columns?: { name: string; dataType: string }[] | null;
   /**
    * P0-1 快照通道：非空 = 直接写出这些行，worker **不建连接、不查库**。
@@ -606,22 +609,21 @@ export interface ExportStartRequest {
    * 若改成重新执行 SQL，NOW()/RAND() 与期间的数据变化都会进文件（X03/X04）。
    */
   rows?: readonly (readonly unknown[])[] | null;
-  /** 'table'（默认）= 单表；'database' = 整库全部表（仅 sql/markdown）；'snapshot' = 写 rows */
+  /** 'table'（默认）= 单表；'database' = 整库基础表（仅 sql/markdown）；'snapshot' = 写 rows */
   scope?: 'table' | 'database' | 'snapshot' | null;
   options?: ExportOptions | null;
 }
 
-export interface ImportPeekResult {
-  /** 文件前 N 行（含表头） */
-  rows: string[][];
+export type ImportPeekResult = {
   delimiter: string;
-  /** json 也存在（首行是键序伪表头），别只看 csv/tsv/xlsx */
-  format: 'csv' | 'tsv' | 'xlsx' | 'json';
   /** P1-10：实际用来解码的编码（探测结果或用户改过的值），向导下拉框据此预选 */
   encoding?: 'utf8' | 'gbk';
   /** 文件是否带 UTF-8 BOM（提示用：BOM 会让表头多一个看不见的字符） */
   bom?: boolean;
-}
+} & (
+  | { format: 'json'; rows: [string[], ...ImportCell[][]] }
+  | { format: 'csv' | 'tsv' | 'xlsx'; rows: string[][] }
+);
 
 export interface ImportPeekOptions {
   /** 用户显式改过的编码；缺省 = 自动探测 */
@@ -648,11 +650,11 @@ export interface ImportStartRequest {
   /** 表列元数据（worker 校验用） */
   columns: { name: string; dataType: string; nullable: boolean; autoIncrement: boolean }[];
   batchSize?: number;
-  /** E5 失败行重跑：只导这些文件行号（0 基，不含表头）。缺省 = 全部行 */
+  /** E5 失败行重跑：只导这些 0 基数据行。缺省 = 全部行，空数组 = 不导入 */
   retryRows?: number[] | null;
   /**
-   * 0.10.0 P0-03：空字段语义。缺省/true = NULL（0.7.x 行为）；
-   * false = 空串。数值/日期/布尔列的空串仍会被校验拒绝，避免 MySQL 静默转 0。
+   * true 将空字段写为 NULL。缺省时 JSON 保留空字符串，其他格式写 NULL。
+   * 数值、日期和布尔列的空字符串会在校验阶段被拒绝。
    */
   emptyAsNull?: boolean;
   /** 按文件列下标的「解析为」；缺省 auto。工作进程与预览必须同一份数组。 */
@@ -671,6 +673,7 @@ export interface ImportDoneResult {
   batches: number;
   invalidRows: number;
   invalidDetail: ImportDoneDetail[];
+  invalidDetailsTruncated: boolean;
   totalRows: number;
 }
 

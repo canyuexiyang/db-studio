@@ -311,6 +311,14 @@ describe('查询的库上下文（2026-09-26 真机修复）', () => {
     expect(useCount('app_db')).toBe(1);
   });
 
+  it('手动重连后复位已选库缓存，不能沿用上个会话的 USE', async () => {
+    await registry.runQuery('c1', 'SELECT 1', [], { database: 'other_db' });
+    await registry.disconnect('c1');
+    await registry.connect(cfg({ defaultDatabase: 'app_db' }), 'pwd');
+    await registry.runQuery('c1', 'SELECT 2', [], { database: 'other_db' });
+    expect(useCount('other_db')).toBe(2);
+  });
+
   it('换库时补新的 USE', async () => {
     await registry.runQuery('c1', 'SELECT 1', [], { database: 'app_db' });
     await registry.runQuery('c1', 'SELECT 2', [], { database: 'other_db' });
@@ -538,6 +546,15 @@ describe('查询', () => {
     // 关键：取消的查询【正常返回】，不是抛异常。判定只能看 cancelled。
     expect(out.cancelled).toBe(true);
     expect(registry.listRunning()).toHaveLength(0);
+  });
+
+  it('切库期间收到取消，不得继续发送尚未执行的目标语句', async () => {
+    const sql = "UPDATE t SET v = 'x' WHERE id = 7";
+    const pending = registry.runQuery('c1', sql, [], { database: 'other_db', queryId: 'use-then-write' });
+    expect(driver.calls.at(-1)?.sql).toBe('USE `other_db`');
+    expect(await registry.cancelQuery('use-then-write')).toBe(true);
+    expect((await pending).cancelled).toBe(true);
+    expect(driver.calls.some((c) => c.sql === sql)).toBe(false);
   });
 
   it('取消不存在的 queryId 返回 false，不算错误', async () => {

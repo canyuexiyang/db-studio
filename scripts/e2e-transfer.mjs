@@ -215,6 +215,63 @@ async function main() {
     }
     const [cnt] = await admin.query('SELECT COUNT(*) AS n FROM replay');
     check('sql 导出可重放（4 行进 replay 表）', Number(cnt[0].n) === 4, 'n=' + cnt[0].n);
+    const [equal] = await admin.query('SELECT COUNT(*) AS n FROM src s JOIN replay r ON s.id = r.id ' +
+      'WHERE s.name = r.name AND s.amount = r.amount AND s.note <=> r.note AND s.ts <=> r.ts AND s.big_no = r.big_no');
+    check('重放逐列一致，含微秒、特殊字符、NULL 与大整数', Number(equal[0].n) === 4);
+  }
+
+  // 筛选绑定要实际经过 mysql2 的二进制协议，不能只断言 job 携带了 params。
+  {
+    const out = join(workDir, 'bound.json');
+    const msg = await runWorker(join(workersDir, 'export-worker.cjs'), {
+      jobId: 'bound', format: 'json', outputPath: out, connection: connInfo, columns,
+      sql: 'SELECT * FROM src WHERE name = ? AND ? = ? AND big_no = ?',
+      params: ['alpha', "a?'b", "a?'b", '9007199254740993'],
+    });
+    const rows = msg.type === 'done' ? JSON.parse(readFileSync(out, 'utf8')) : [];
+    check('筛选重查只导出匹配行，保留 BIGINT 和 DATETIME(6)',
+      rows.length === 1 && rows[0].name === 'alpha' && rows[0].big_no === '9007199254740993' &&
+      rows[0].ts === '2026-09-20 15:04:05.123456', msg.message);
+  }
+
+  {
+    await admin.query('CREATE TABLE binary_data (v BLOB)');
+    await admin.query("INSERT INTO binary_data VALUES (X'00FF80'), (X''), (NULL)");
+    await admin.query('CREATE VIEW preview_view AS SELECT v FROM binary_data');
+    const dump = join(workDir, 'base-only.sql');
+    const tables = await runWorker(join(workersDir, 'export-worker.cjs'), {
+      jobId: 'db', format: 'sql', outputPath: dump, connection: connInfo, scope: 'database', columns: [],
+    });
+    const sql = tables.type === 'done' ? readFileSync(dump, 'utf8') : '';
+    check('整库 SQL 只含基础表，视图不会被当作数据表', sql.includes('binary_data') &&
+      sql.includes('00ff80') && !sql.includes('preview_view'), tables.message);
+    const out = join(workDir, 'binary.sql');
+    const msg = await runWorker(join(workersDir, 'export-worker.cjs'), {
+      jobId: 'blob', format: 'sql', outputPath: out, tableName: 'binary_data',
+      columns: [{ name: 'v', dataType: 'blob' }], connection: connInfo,
+    });
+    if (msg.type === 'done') await admin.query(readFileSync(out, 'utf8'));
+    const [rows] = await admin.query('SELECT HEX(v) AS hex FROM binary_data ORDER BY HEX(v)');
+    check('SQL 重新写入后原始字节、零长度和 NULL 各两份',
+      JSON.stringify(rows.map((r) => r.hex)) === JSON.stringify([null, null, '', '', '00FF80', '00FF80']), msg.message);
+  }
+
+  {
+    await admin.query('CREATE TABLE json_in (id BIGINT, v VARCHAR(12))');
+    const filePath = join(workDir, 'source.json');
+    writeFileSync(filePath, '[{"id":9007199254740993,"v":null},{"id":9007199254740994,"v":""},{"id":9007199254740995,"v":"NULL"}]');
+    const job = {
+      jobId: 'import-json', filePath, format: 'json', hasHeader: false, batchSize: 100,
+      mapping: ['id', 'v'], columns: [{ name: 'id', dataType: 'bigint' }, { name: 'v', dataType: 'varchar(12)', nullable: true }],
+      connection: connInfo, database: db, tableName: 'json_in',
+    };
+    const msg = await runWorker(join(workersDir, 'import-worker.cjs'), job);
+    const [rows] = await admin.query('SELECT id, v FROM json_in ORDER BY id');
+    check('JSON 数字原文与三种空值在真库回读一致', msg.rowsDone === 3 && rows[0].id === '9007199254740993' &&
+      rows[0].v === null && rows[1].v === '' && rows[2].v === 'NULL', msg.message);
+    await runWorker(join(workersDir, 'import-worker.cjs'), { ...job, jobId: 'out-of-range', retryRows: [99] });
+    const [count] = await admin.query('SELECT COUNT(*) AS n FROM json_in');
+    check('越界重试没有重复导入', Number(count[0].n) === 3);
   }
 
   // 5. 导入闭环

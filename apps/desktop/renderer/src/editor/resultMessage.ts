@@ -38,7 +38,7 @@ export interface RunResultFacts {
    *    INSERT/DELETE 不受影响（就是插入/删除的行数）。
    */
   affectedRows: number;
-  insertId: number | null;
+  insertId: number | string | null;
   /** OkPacket.info 原文（`Rows matched: 5  Changed: 2  Warnings: 0`） */
   info: string | null;
   warnings: number;
@@ -138,7 +138,7 @@ export function describeRunResult(f: RunResultFacts): RunResultText {
       title = `已插入 ${formatCount(f.affectedRows)} 行`;
       // insertId = 0 / null 都表示「这条语句没有自增值」（驱动侧已归一成 null）
       detail = joinDetail([
-        f.insertId !== null && f.insertId > 0 ? `自增 ID 起始 ${formatCount(f.insertId)}` : null,
+        f.insertId && f.insertId !== '0' ? `自增 ID 起始 ${BigInt(f.insertId).toLocaleString('en-US')}` : null,
         warn,
       ]);
       break;

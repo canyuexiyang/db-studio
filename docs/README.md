@@ -36,6 +36,7 @@ docs/
 | [`product/PLAN-0.10.0-迭代清单.md`](product/PLAN-0.10.0-迭代清单.md) | **0.10.0 唯一范围依据**：DBDelve 借鉴轮 P0/P1/P2 共 11 项（行检查器 / 计划可视化 2.0 / 导入 SQL+空值 / 结构页 / 连接面板 / 状态栏 / FK 补全 / URL 欢迎页 / 拖拽 / 表体积 / 工具栏减负）+ 边界、验收与门禁 | ✅ 已发布，verify 全链通过，未运行 verify:installed |
 | [`product/PLAN-0.11.0-迭代清单.md`](product/PLAN-0.11.0-迭代清单.md) | **0.11.0 规划与实际交付**：表头列选择和整列复制、快捷键面板、最近 SQL、窄窗口状态栏及门禁修订。完成项和挂账见 §8 | ✅ 已发布 |
 | [`product/PLAN-0.12.0-迭代清单.md`](product/PLAN-0.12.0-迭代清单.md) | **0.12.0 迭代纪要**：查询工具栏、历史与快照、关闭保护、传输完整性、宽表性能及 macOS 验收 | 已实现，发布见版本记录 |
+| [`product/PLAN-0.12.1-迭代清单.md`](product/PLAN-0.12.1-迭代清单.md) | **0.12.1 可靠性修复**，覆盖查询上下文、取消、在线只读、草稿保护、导入重试与导出保真 | 源码验收 23/23，未发布 |
 | [`product/ACTION-CATALOG-自动生成.md`](product/ACTION-CATALOG-自动生成.md) | **动作目录（自动生成，勿手改）**：由 `npm run gen:actions` 从 `action-catalog.ts` 生成，`verify` 里有 `--check` 漂移门禁 | 🤖 自动生成 |
 
 ## 发布记录

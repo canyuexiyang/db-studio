@@ -33,6 +33,8 @@ export interface ExportColumn {
 export interface ScopeFacts {
   /** 自定义 SQL 结果集（B7）：没有表上下文，只有原 SQL */
   hasSql: boolean;
+  /** 结果没有明确的查询库上下文，只能导出快照 */
+  queryDatabaseMissing?: boolean;
   /** 有表上下文（表 tab / 树右键的表） */
   hasTable: boolean;
   /**
@@ -83,6 +85,9 @@ export interface ColumnScopeOption {
  */
 export function describeScopeOptions(facts: ScopeFacts): ScopeOption[] {
   const { hasSql, hasTable, filterActive, selectionRowCount, loadedRowCount } = facts;
+  const matchedDisabledReason = facts.queryDatabaseMissing
+    ? '无法确定查询使用的数据库'
+    : hasSql || hasTable ? null : '没有表或查询结果，无法按全部匹配导出';
 
   const selectionHint =
     selectionRowCount != null && selectionRowCount > 0
@@ -133,13 +138,13 @@ export function describeScopeOptions(facts: ScopeFacts): ScopeOption[] {
       label: '全部匹配',
       hint: matchedHint,
       source: 'requery',
-      enabled: hasSql || hasTable,
-      disabledReason: hasSql || hasTable ? null : '没有表或查询结果，无法按全部匹配导出',
+      enabled: matchedDisabledReason === null,
+      disabledReason: matchedDisabledReason,
     },
     {
       id: 'database',
       label: '整库',
-      hint: '重查：逐表重新查询并导出结构与数据 —— 不是快照，导出期间的数据变化会进文件。',
+      hint: '重查：逐表查询基础表，不含视图。',
       source: 'requery',
       // 0.7.3：库级入口（有库无表）也应能用 —— 那正是「整库」这个范围存在的理由
       enabled: !hasSql && (hasTable || facts.hasDatabase === true),
@@ -185,8 +190,8 @@ export interface ResolveExportInput {
   scope: ExportScopeId;
   database: string;
   tableName?: string | null;
-  /** 已生效的 WHERE 子句（不含关键字；空串 = 无筛选） */
-  where?: string;
+  /** 已生效的 WHERE 子句及其占位参数 */
+  filter?: { where: string; params: readonly unknown[] } | null;
   /** 自定义查询的原始 SQL（B7）；非空即走重查，绝不改写 */
   querySql?: string | null;
   /** 快照行（scope=selection/loaded 必传），数组对齐 columns */
@@ -205,6 +210,8 @@ export interface ResolvedExport {
   source: ExportSource;
   /** 重查：交给 worker 的 SQL；null = worker 用 `SELECT * FROM db.table` */
   sql: string | null;
+  /** 重查筛选结果时，与 SQL 占位符一一对应的参数 */
+  params?: readonly unknown[];
   /** 快照：要写出的行（已按可见列裁好） */
   rows: readonly (readonly unknown[])[] | null;
   /** 输出列（顺序 = 网格列顺序的可见子序列） */
@@ -255,13 +262,14 @@ export function resolveExport(input: ResolveExportInput): ResolvedExport {
 
   // ---- 全部匹配：服务端重查 ----
   if (querySql) {
+    if (!database) throw new Error('无法确定查询使用的数据库');
     if (onlyVisible) throw new Error('重查自定义 SQL 时列由该语句决定，不能只导出可见列');
     return { scope, source: 'requery', sql: querySql, rows: null, columns: allColumns, rowCount: null };
   }
 
   const tableName = input.tableName ?? '';
   if (!tableName) throw new Error('没有表上下文，无法按全部匹配导出');
-  const where = input.where?.trim() ?? '';
+  const where = input.filter?.where ?? '';
   const picked = pickColumns(allColumns, input.visibleColumns, onlyVisible);
   return {
     scope,
@@ -270,6 +278,7 @@ export function resolveExport(input: ResolveExportInput): ResolvedExport {
     sql: onlyVisible
       ? buildColumnScopedExportSql(database, tableName, where, picked.columns.map((c) => c.name))
       : buildFilteredExportSql(database, tableName, where),
+    params: input.filter?.params,
     rows: null,
     columns: picked.columns,
     rowCount: null,

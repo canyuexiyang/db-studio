@@ -1,0 +1,412 @@
+/**
+ * 查询工作区回归。运行真实 App 和 CodeMirror，在 demo 后端边界记录查询、
+ * 表格提交、导入导出、文件读写和元数据请求，不需要 MySQL。
+ * 用法：node scripts/e2e-query-workspace.mjs
+ */
+import assert from 'node:assert/strict';
+import { existsSync, readdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright-core';
+import { createServer } from 'vite';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const cache = join(homedir(), 'Library/Caches/ms-playwright');
+const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
+  ?? (existsSync(cache) ? readdirSync(cache).filter((name) => name.startsWith('chromium-')).sort().reverse()
+    .map((name) => join(cache, name, 'chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'))
+    .find(existsSync) : undefined);
+if (!executablePath) {
+  console.log('⏭️ 跳过查询工作区验证：未找到 Chromium，可设置 PLAYWRIGHT_CHROMIUM_EXECUTABLE');
+  process.exit(0);
+}
+const server = await createServer({
+  configFile: join(root, 'apps/desktop/renderer/vite.config.ts'),
+  cacheDir: join(root, '.tmp/e2e-query-workspace/vite'),
+  server: { host: '127.0.0.1', port: 0, hmr: false, watch: null },
+});
+const outcomeHarness = `
+  import { pickBackend } from '/src/backend.ts';
+  import { buildDemoPayload } from '/src/demoData.ts';
+  const backend = pickBackend();
+  const trace = window.queryTrace = { runs: [], cancels: [], opens: [], exports: [], saves: [], mutations: [] };
+  const pending = new Map();
+  const schemaGetTable = backend.schemaGetTable;
+  backend.queryRun = async (req) => {
+    trace.runs.push(req);
+    if (req.sql.includes('314159')) {
+      await new Promise((resolve) => pending.set(req.queryId, resolve));
+      pending.delete(req.queryId);
+      return { cancelled: true, elapsedMs: 10, rowCount: 0, payload: buildDemoPayload(0), truncated: false };
+    }
+    return {
+      cancelled: false, elapsedMs: 2, rowCount: 1, payload: buildDemoPayload(1), truncated: false,
+      source: /FROM/i.test(req.sql)
+        ? { database: req.sql.includes('log_db.') ? 'log_db' : null, table: 'user' } : null,
+    };
+  };
+  backend.queryCancel = async (id) => {
+    trace.cancels.push(id);
+    const resolve = pending.get(id);
+    resolve?.();
+    return Boolean(resolve);
+  };
+  backend.schemaGetTable = async (connId, database, table) => {
+    trace.opens.push({ connId, database, table });
+    if (window.pauseQuerySchema) {
+      await new Promise((resolve) => { window.releaseQuerySchema = resolve; });
+    }
+    const result = await schemaGetTable(connId, database, table);
+    if (table === 'blank_pure') {
+      result.table.columns = result.table.columns.map((column) => ({ ...column, defaultValue: '1' }));
+    }
+    return result;
+  };
+  const open = backend.queryOpenTable;
+  backend.queryOpenTable = (req) => req.table === 'blank_pure'
+    ? Promise.resolve({ payload: buildDemoPayload(0), rowCount: 0, elapsedMs: 1, truncated: false })
+    : open(req);
+  backend.mutationApply = async (req) => {
+    trace.mutations.push(req);
+    await new Promise((resolve) => { window.finishMutation = resolve; });
+    throw new Error('模拟写入失败');
+  };
+  backend.exportPickPath = async () => '/unused-test-output.csv';
+  backend.exportStart = async (req) => {
+    trace.exports.push(req);
+    throw new Error('测试接缝：未写入文件');
+  };
+  backend.sqlFilePick = async () => '/unused-test-input.sql';
+  backend.sqlFileRead = async (path) => ({ path, text: 'SELECT 409;', encoding: 'utf-8', stamp: null });
+  backend.sqlFileSave = async (req) => {
+    trace.saves.push(req);
+    return { path: '/unused-test-saved.sql', stamp: null, conflict: false };
+  };
+  await import('/src/main.tsx?app');
+`;
+
+let browser;
+let failed = 0;
+const sessionKey = 'dbstudio.session.v1';
+const sqlPane = (page) => page.locator('.ws-tab-pane:not(.hidden) .sql-editor');
+const editor = (page) => sqlPane(page).locator('.cm-content');
+const runAll = (page) => sqlPane(page).getByTestId('sql-run-all');
+const withSql = (initialSql, database = 'order_db') => ({ kind: 'query', connId: 'c1', database, initialSql });
+
+async function setupPage(context, { tabs, activeIndex = 0, mainWindow = true, pauseSchema = false } = {}) {
+  const page = await context.newPage();
+  if (pauseSchema) {
+    await page.addInitScript(() => { window.pauseQuerySchema = true; });
+  }
+  if (!mainWindow) {
+    await page.addInitScript(() => {
+      window.dbStudioInitialTab = { connId: 'c1', database: 'order_db', table: 'user' };
+    });
+  }
+  if (tabs) {
+    await page.addInitScript(({ key, tabs, activeIndex }) => {
+      if (sessionStorage.getItem('seeded')) return;
+      sessionStorage.setItem('seeded', 'yes');
+      localStorage.setItem(key, JSON.stringify({ version: 1, savedAt: Date.now(), tabs, activeIndex }));
+    }, { key: sessionKey, tabs, activeIndex });
+  }
+  await page.goto(server.resolvedUrls.local[0]);
+  await page.locator('.tree-row').first().waitFor();
+  if (tabs?.[activeIndex]?.kind === 'query' && !pauseSchema) await editor(page).waitFor();
+  return page;
+}
+
+async function enterSql(page, sql) {
+  await editor(page).click();
+  await page.keyboard.press('Meta+a');
+  if (sql === '') await page.keyboard.press('Backspace');
+  else await page.keyboard.insertText(sql);
+  await page.waitForFunction((value) =>
+    document.querySelector('.ws-tab-pane:not(.hidden) .cm-content')?.textContent === value, sql);
+}
+
+async function readTrace(page, key, count) {
+  await page.waitForFunction(({ key, count }) => window.queryTrace[key].length >= count, { key, count });
+  return page.evaluate((key) => window.queryTrace[key], key);
+}
+
+async function verify(label, test) {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  context.setDefaultTimeout(12_000);
+  await context.route((url) => url.pathname === '/src/main.tsx' && !url.search, (route) =>
+    route.fulfill({ contentType: 'text/javascript', body: outcomeHarness }));
+  try {
+    await test(context);
+    console.log(`通过 ${label}`);
+  } catch (error) {
+    failed++;
+    console.error(`失败 ${label}: ${error.message}`);
+  } finally {
+    await context.close();
+  }
+}
+
+try {
+  await server.listen();
+  browser = await chromium.launch({ executablePath, headless: true });
+  await verify('导入向导可打开，JSON 预演保真，失败行号缺失时禁止重试', async (context) => {
+    const table = { kind: 'table', connId: 'c1', database: 'order_db', tableName: 'order' };
+    const page = await setupPage(context, { tabs: [table] });
+    await page.evaluate(async () => {
+      const { pickBackend } = await import('/src/backend.ts');
+      const backend = pickBackend();
+      backend.importPickPath = async () => '/unused-test-input.json';
+      backend.importPeek = async () => ({
+        format: 'json', delimiter: null,
+        rows: [['user_id', 'remark'], ['9007199254740993', null], ['177', ''], ['178', 'NULL'], ['179', '\\N']],
+      });
+      const subscribe = backend.onTransferEvent;
+      backend.onTransferEvent = (type, listener) => {
+        if (type !== 'import') return subscribe(type, listener);
+        window.importResult = listener;
+        return () => { delete window.importResult; };
+      };
+      backend.importStart = async (request) => {
+        window.importRequest = request;
+        return { jobId: 'test-import' };
+      };
+    });
+    await page.getByTestId('btn-import').click();
+    await page.getByTestId('import-pick-file').click();
+    await page.getByTestId('import-next-3').click();
+    await page.getByTestId('import-preview-sql').click();
+    const title = await page.locator('.import-title').boundingBox();
+    const steps = page.getByTestId('wizard-steps');
+    assert.ok((await steps.boundingBox()).y > title.y + title.height, '步骤须与库表名分行显示');
+    assert.match(await steps.locator('[aria-current="step"]').innerText(), /预览校验/);
+    const sql = await page.getByTestId('import-sql-preview').innerText();
+    assert.ok(sql.includes("('9007199254740993', NULL), ('177', ''), ('178', 'NULL'), ('179', '\\\\N')"), sql);
+    await page.getByTestId('import-next-4').click();
+    await page.getByTestId('import-confirm').click();
+    await page.waitForFunction(() => window.importRequest);
+    assert.equal(await page.evaluate(() => window.importRequest.emptyAsNull), false);
+    await page.evaluate(() => window.importResult({
+      jobId: 'test-import', type: 'done', rowsDone: 4, totalRows: 1008,
+      invalidRows: 1004, invalidDetailsTruncated: true,
+      invalidDetail: Array.from({ length: 1000 }, (_, i) => ({ fileRow: i + 5, column: 'user_id', reason: '需要整数' })),
+    }));
+    const done = await page.getByTestId('import-done').innerText();
+    assert.match(done, /1004 行校验未通过/);
+    assert.match(done, /失败明细仅保留前 1000 项/);
+    assert.equal(await page.getByTestId('import-retry').count(), 0);
+  });
+  await verify('全默认值空行可预演，提交中防止重入，失败后保留草稿', async (context) => {
+    const table = { kind: 'table', connId: 'c1', database: 'order_db', tableName: 'blank_pure' };
+    const page = await setupPage(context, { tabs: [table] });
+    await page.getByTestId('grid-state-add-blank-row').click();
+    const count = () => page.locator('.statusbar').getAttribute('data-dirty-count');
+    assert.equal(await count(), '1');
+    await page.keyboard.press('Meta+w');
+    await page.getByTestId('tab-dirty-close-cancel').click();
+    await page.keyboard.press('Meta+s');
+    const confirm = page.getByTestId('preview-confirm');
+    const preview = await page.getByTestId('preview-sql').textContent();
+    assert.match(preview, /INSERT INTO .*blank_pure.*\(\) VALUES \(\)/);
+    await confirm.click();
+    const [job] = await readTrace(page, 'mutations', 1);
+    assert.equal(job.statements.length, 1);
+    assert.equal(job.statements[0].sql, 'INSERT INTO `order_db`.`blank_pure` () VALUES ()');
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Meta+s');
+    assert.equal(await confirm.isDisabled(), true);
+    assert.equal(await page.evaluate(() => window.queryTrace.mutations.length), 1);
+    await page.evaluate(() => window.finishMutation());
+    await confirm.waitFor({ state: 'hidden' });
+    assert.equal(await count(), '1');
+  });
+  await verify('切库后工具栏和编辑器快捷键使用同一执行上下文', async (context) => {
+    const page = await setupPage(context, { tabs: [withSql('SELECT 123;')] });
+    await sqlPane(page).getByTestId('sql-db-select').selectOption('log_db');
+    await runAll(page).click();
+    await readTrace(page, 'runs', 1);
+    const shortcuts = ['Meta+r', 'Meta+Enter', 'Meta+Shift+x'];
+    for (const [index, shortcut] of shortcuts.entries()) {
+      await runAll(page).waitFor();
+      await editor(page).click();
+      await page.keyboard.press(shortcut);
+      await readTrace(page, 'runs', index + 2);
+    }
+    const runs = await readTrace(page, 'runs', 4);
+    assert.deepEqual(runs.map(({ connId, database }) => [connId, database]), Array(4).fill(['c1', 'log_db']));
+    assert.match(runs[3].sql, /^EXPLAIN FORMAT=JSON/i);
+  });
+
+  await verify('运行中快捷键不重入，取消后不执行后续语句', async (context) => {
+    const page = await setupPage(context, { tabs: [withSql('SELECT 314159; SELECT 271828;')] });
+    await runAll(page).click();
+    const [{ queryId }] = await readTrace(page, 'runs', 1);
+    await editor(page).click();
+    await page.keyboard.press('Meta+r');
+    await page.keyboard.press('Meta+Shift+x');
+    await page.keyboard.press('Meta+.');
+    assert.deepEqual(await readTrace(page, 'cancels', 1), [queryId]);
+    await page.waitForFunction(() =>
+      !document.querySelector('.ws-tab-pane:not(.hidden) [data-testid="sql-run-all"]')?.disabled);
+    assert.deepEqual((await readTrace(page, 'runs', 1)).map(({ sql }) => sql.replace(/;$/, '')), ['SELECT 314159']);
+    assert.equal(await sqlPane(page).getByText('从失败处继续', { exact: true }).count(), 0);
+  });
+
+  await verify('多语句收到已取消返回值便停止', async (context) => {
+    const page = await setupPage(context, { tabs: [withSql('SELECT 314159; SELECT 271828;')] });
+    await runAll(page).click();
+    await readTrace(page, 'runs', 1);
+    await sqlPane(page).getByRole('button', { name: /取消查询/ }).click();
+    await page.waitForFunction(() =>
+      !document.querySelector('.ws-tab-pane:not(.hidden) [data-testid="sql-run-all"]')?.disabled);
+    assert.deepEqual((await readTrace(page, 'runs', 1)).map(({ sql }) => sql.replace(/;$/, '')), ['SELECT 314159']);
+  });
+
+  await verify('放弃危险语句确认后整批停下', async (context) => {
+    const page = await setupPage(context, { tabs: [withSql('DELETE FROM user; SELECT 271828;')] });
+    await runAll(page).click();
+    await page.getByTestId('danger-confirm').getByRole('button', { name: '取消', exact: true }).click();
+    await page.waitForFunction(() =>
+      !document.querySelector('.ws-tab-pane:not(.hidden) [data-testid="sql-run-all"]')?.disabled);
+    assert.deepEqual(await page.evaluate(() => window.queryTrace.runs), []);
+  });
+
+  await verify('切库后旧结果导出与打开源表仍使用执行时的库', async (context) => {
+    const page = await setupPage(context, { tabs: [withSql('SELECT id FROM user;')] });
+    await runAll(page).click();
+    await sqlPane(page).getByTestId('sql-open-editable').waitFor();
+    await sqlPane(page).getByTestId('sql-db-select').selectOption('log_db');
+    await sqlPane(page).locator('[data-testid^="sql-export-result-"]').click();
+    await page.getByTestId('export-start').click();
+    const [request] = await readTrace(page, 'exports', 1);
+    await page.keyboard.press('Escape');
+    await sqlPane(page).getByTestId('sql-open-editable').click();
+    const [source] = await readTrace(page, 'opens', 1);
+    assert.deepEqual([request.connId, request.database, source], [
+      'c1', 'order_db', { connId: 'c1', database: 'order_db', table: 'user' },
+    ]);
+  });
+
+  await verify('已产生的结果缺库时只导出快照，定位源表明确提示', async (context) => {
+    const page = await setupPage(context, { tabs: [withSql('SELECT id FROM user;', null)] });
+    await runAll(page).click();
+    const [run] = await readTrace(page, 'runs', 1);
+    assert.equal(run.database, null);
+    await sqlPane(page).getByTestId('sql-db-select').selectOption('log_db');
+    await sqlPane(page).getByTestId('sql-open-editable').click();
+    await page.getByText('找不到打开源表所需的原连接或数据库', { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.queryTrace.opens), []);
+    await sqlPane(page).locator('[data-testid^="sql-export-result-"]').click();
+    assert.equal(await page.getByTestId('export-scope-matched').isDisabled(), true);
+    await page.getByTestId('export-scope-loaded').check();
+    await page.getByTestId('export-start').click();
+    const [request] = await readTrace(page, 'exports', 1);
+    assert.equal(request.scope, 'snapshot');
+    assert.equal(request.connId, 'c1');
+    assert.equal(request.sql, null);
+    assert.equal(request.rows.length, 1);
+  });
+
+  await verify('显式限定的源表使用 SQL 源库', async (context) => {
+    const page = await setupPage(context, { tabs: [withSql('SELECT id FROM log_db.user;')] });
+    await runAll(page).click();
+    await sqlPane(page).getByTestId('sql-open-editable').click();
+    const [source] = await readTrace(page, 'opens', 1);
+    assert.deepEqual(source, { connId: 'c1', database: 'log_db', table: 'user' });
+  });
+
+  await verify('写入后立即切走并刷新，按标签恢复草稿（含已清空）', async (context) => {
+    const page = await setupPage(context, { tabs: [withSql('SELECT * FROM '), withSql('SELECT 702;')] });
+    const tabs = page.locator('.ws-tab[data-tab-id^="q"]');
+    await enterSql(page, 'SELECT 701;');
+    await tabs.nth(1).click();
+    await enterSql(page, '');
+    await page.reload();
+    await editor(page).waitFor();
+    assert.equal(await editor(page).textContent(), '');
+    await tabs.nth(0).click();
+    assert.equal(await editor(page).textContent(), 'SELECT 701;');
+  });
+
+  await verify('旧会话仍在恢复时，定时保存和刷新都保留完整快照', async (context) => {
+    const tabs = [
+      { kind: 'table', connId: 'c1', database: 'order_db', tableName: 'user' },
+      { ...withSql('SELECT 106;'), draftDirty: true },
+    ];
+    const readSnapshot = (page) => page.evaluate((key) => JSON.parse(localStorage.getItem(key)), sessionKey);
+    const slow = await setupPage(context, { tabs, activeIndex: 1, pauseSchema: true });
+    await readTrace(slow, 'opens', 1);
+    // 必须跨过 800ms 的会话落盘窗口，测试的是挂起时的行为。
+    await slow.waitForTimeout(1000);
+    const afterTimer = await readSnapshot(slow);
+    const refreshed = await setupPage(context, { tabs, activeIndex: 1, pauseSchema: true });
+    await readTrace(refreshed, 'opens', 1);
+    await refreshed.reload();
+    await refreshed.locator('.tree-row').first().waitFor();
+    const afterRefresh = await readSnapshot(refreshed);
+    assert.deepEqual([afterTimer?.tabs ?? null, afterRefresh?.tabs ?? null], [tabs, tabs]);
+    await readTrace(refreshed, 'opens', 1);
+    await refreshed.evaluate(() => window.releaseQuerySchema());
+    await editor(refreshed).waitFor();
+    assert.equal(await editor(refreshed).textContent(), 'SELECT 106;');
+  });
+
+  await verify('草稿关闭守卫区分默认初始文本与用户输入，丢弃后不串到新查询', async (context) => {
+    const page = await setupPage(context, { tabs: [withSql('SELECT * FROM ')] });
+    await page.keyboard.press('Meta+w');
+    await sqlPane(page).waitFor({ state: 'hidden' });
+    await page.keyboard.press('Meta+t');
+    await editor(page).waitFor();
+    await enterSql(page, 'SELECT 811;');
+    await page.keyboard.press('Meta+w');
+    const modal = page.getByTestId('tab-dirty-close-modal');
+    await modal.waitFor({ timeout: 2500 });
+    await page.getByTestId('tab-dirty-close-cancel').click();
+    assert.equal(await editor(page).textContent(), 'SELECT 811;');
+    await page.keyboard.press('Meta+w');
+    await page.getByTestId('tab-dirty-close-confirm').click();
+    await sqlPane(page).waitFor({ state: 'hidden' });
+    await page.keyboard.press('Meta+t');
+    await editor(page).waitFor();
+    assert.equal((await editor(page).textContent()).trim(), 'SELECT * FROM');
+  });
+
+  await verify('任务窗口与主窗口复用标签编号时各自保留编辑内容', async (context) => {
+    const table = { kind: 'table', connId: 'c1', database: 'order_db', tableName: 'user' };
+    const main = await setupPage(context, { tabs: [table, withSql('SELECT * FROM ')], activeIndex: 1 });
+    const task = await setupPage(context, { mainWindow: false });
+    await task.getByTestId('ws-tab-user').waitFor();
+    await task.keyboard.press('Meta+t');
+    await editor(task).waitFor();
+    const id = (page) => page.locator('.ws-tab.active').getAttribute('data-tab-id');
+    assert.equal(await id(task), await id(main));
+    await enterSql(main, 'SELECT 901;');
+    await enterSql(task, 'SELECT 902;');
+    await task.close({ runBeforeUnload: true });
+    await main.reload();
+    await editor(main).waitFor();
+    assert.equal(await editor(main).textContent(), 'SELECT 901;');
+  });
+
+  await verify('打开与保存 SQL 文件保持正文和文件绑定，全程不执行', async (context) => {
+    const page = await setupPage(context, { tabs: [withSql('SELECT * FROM ')] });
+    await sqlPane(page).getByTestId('sql-open-file').click();
+    await page.waitForFunction(() => document.querySelector('.cm-content')?.textContent === 'SELECT 409;');
+    await enterSql(page, 'SELECT 410;');
+    await page.keyboard.press('Meta+w');
+    await page.getByTestId('tab-dirty-close-cancel').click();
+    await sqlPane(page).getByTestId('sql-save-file').click();
+    const [save] = await readTrace(page, 'saves', 1);
+    assert.equal(save.path, '/unused-test-input.sql');
+    assert.equal(save.content, 'SELECT 410;');
+    await page.waitForFunction(() =>
+      !document.querySelector('[data-testid="sql-save-file"]')?.getAttribute('aria-label')?.endsWith('*'));
+    await page.keyboard.press('Meta+w');
+    await sqlPane(page).waitFor({ state: 'hidden' });
+    assert.deepEqual(await page.evaluate(() => window.queryTrace.runs), []);
+  });
+} finally {
+  await browser?.close();
+  await server.close();
+}
+process.exitCode = failed ? 1 : 0;

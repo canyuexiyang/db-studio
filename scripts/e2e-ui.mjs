@@ -410,6 +410,38 @@ try {
   await page.locator('button', { hasText: '取消' }).first().click().catch(() => {});
   await page.waitForTimeout(300);
 
+  // 0.12.1：DDL 和单独删除不能让未提交的单元格随重载消失。
+  {
+    const row = page.locator('.tree-row[data-node-key="obj:c1:order_db:order"]');
+    const firstDirty = page.locator('.grid-cell.dirty').first();
+    const before = await firstDirty.textContent();
+    await row.click();
+    await page.keyboard.press('F2');
+    await page.getByTestId('rename-table-modal-input').fill('order_guard');
+    await page.getByTestId('rename-table-modal-ok').click();
+    await page.getByTestId('rename-table-modal').waitFor({ state: 'hidden' });
+    ok('未提交的表不能被重命名，输入和原表仍在', await row.count() === 1 &&
+      await firstDirty.textContent() === before && (await page.locator('.app').innerText()).includes('有未保存改动'));
+    await page.locator('.grid-row').nth(2).locator('.gd-rowno').click();
+    await page.keyboard.press('Meta+Backspace');
+    ok('删除其他行前必须先处理现有草稿', await page.getByTestId('preview-confirm').count() === 0 &&
+      await firstDirty.textContent() === before && (await page.locator('.app').innerText()).includes('再删除行'));
+    await page.locator('.grid-row').nth(2).locator('.grid-cell[data-col]').first().dblclick();
+    await page.locator('.grid-cell-editor').fill('100003');
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Meta+s');
+    const modal = page.locator('.modal');
+    await modal.waitFor();
+    const mixed = await modal.innerText();
+    ok('有效修改与被拒主键同时存在时整批不可提交', mixed.includes('UPDATE') && mixed.includes('被拒绝') &&
+      await modal.getByTestId('preview-confirm').isDisabled());
+    await modal.getByText('取消', { exact: true }).click();
+    await page.keyboard.press('Meta+z');
+    await page.waitForTimeout(200);
+    ok('撤销无效改动后有效修改仍保留', await page.locator('.grid-cell.dirty').count() === 1 &&
+      await firstDirty.textContent() === before);
+  }
+
   /**
    * 4.5 T01 / R01 回归：重载前未提交改动守卫。
    *
@@ -1482,6 +1514,7 @@ try {
     ok('V1 粘贴给出写入计划摘要', /将写入 1 行/.test(await page.locator('.app').innerText()));
 
     // ---- V2：⌘⌫ 删除选中行 → 保存预演逐条 DELETE（此前传空函数）----
+    await clearDirtyByReload(page);
     await page.locator('.grid-row').nth(2).locator('.gd-rowno').click();
     await page.waitForTimeout(200);
     await page.keyboard.press('Meta+Backspace');
@@ -2245,6 +2278,10 @@ try {
       if ((await page.locator('.ws-tab').count()) === 0) break;
       await page.keyboard.press('Meta+w');
       await page.waitForTimeout(400);
+      if (await closePrompt.isVisible()) {
+        await closePrompt.getByTestId('tab-dirty-close-confirm').click();
+        await closePrompt.waitFor({ state: 'hidden' });
+      }
     }
     /**
      * v0.6.0：空态形态变了 —— 有连接时中间面板改为显示**对象清单**（跟随左侧树），
@@ -3170,6 +3207,7 @@ try {
     await page.waitForTimeout(250);
     // 关掉这个查询 tab，别影响后面章节的 tab 计数
     await page.keyboard.press('Meta+w');
+    await page.getByTestId('tab-dirty-close-confirm').click();
     await page.waitForTimeout(400);
   }
 

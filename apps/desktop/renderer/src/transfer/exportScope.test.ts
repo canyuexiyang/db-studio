@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { toOpenTableFilter } from '@dbstudio/core-filter';
 import {
   describeColumnScope,
   describeScopeOptions,
@@ -192,14 +193,36 @@ describe('resolveExport · 三种范围 + 仅可见列', () => {
   });
 
   it('全部匹配（有筛选）：重建带 WHERE 的 SELECT，来源标记为重查', () => {
-    const r = resolveExport({ scope: 'matched', database: 'order_db', tableName: 'orders', where: '`id` > 10' });
+    const r = resolveExport({
+      scope: 'matched', database: 'order_db', tableName: 'orders', filter: { where: '`id` > 10', params: [] },
+    });
     expect(r.source).toBe('requery');
     expect(r.sql).toBe('SELECT * FROM `order_db`.`orders` WHERE `id` > 10');
     expect(r.rows).toBeNull();
   });
 
+  it.each([false, true])('全部匹配传递筛选值及占位顺序（仅可见列 = %s）', (onlyVisibleColumns) => {
+    const filter = toOpenTableFilter({ groups: [{ id: 'test', logic: 'AND', conditions: [
+      { id: 'amount', column: 'id', operator: 'between', value: '9007199254740993', value2: '9007199254740995' },
+      { id: 'name', column: 'name', operator: 'eq', value: "a'?中" },
+    ] }] });
+    const input = {
+      scope: 'matched' as const,
+      database: 'd',
+      tableName: 't',
+      filter,
+      columns: COLUMNS,
+      visibleColumns: ['id'],
+      onlyVisibleColumns,
+    };
+    expect(resolveExport(input)).toMatchObject({
+      sql: `SELECT ${onlyVisibleColumns ? '`id`' : '*'} FROM \`d\`.\`t\` WHERE (\`id\` BETWEEN ? AND ? AND \`name\` = ?)`,
+      params: ['9007199254740993', '9007199254740995', "a'?中"],
+    });
+  });
+
   it('全部匹配（无筛选）：sql 为 null = worker 的 SELECT * 兜底，但来源仍是重查', () => {
-    const r = resolveExport({ scope: 'matched', database: 'd', tableName: 't', where: '   ' });
+    const r = resolveExport({ scope: 'matched', database: 'd', tableName: 't', filter: { where: '   ', params: [] } });
     expect(r.sql).toBeNull();
     expect(r.source).toBe('requery');
   });
@@ -209,7 +232,7 @@ describe('resolveExport · 三种范围 + 仅可见列', () => {
       scope: 'matched',
       database: 'd',
       tableName: 't',
-      where: '`id` > 5',
+      filter: { where: '`id` > 5', params: [] },
       columns: COLUMNS,
       visibleColumns: ['id', 'flag'],
       onlyVisibleColumns: true,

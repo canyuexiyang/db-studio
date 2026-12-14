@@ -458,6 +458,17 @@ try {
   );
   ok('只读连接的 SELECT 放行', roSel.ok === true);
 
+  const toggled = await page.evaluate(async (config) => {
+    const setMode = (readOnly) => window.dbStudio.connUpdate({ config: { ...config, readOnly } });
+    const write = () => window.dbStudio.queryRun({ connId: config.id, sql: 'UPDATE blank_pure SET n = 1 WHERE id = -1' });
+    const enabled = await setMode(true);
+    const refused = await write();
+    const disabled = await setMode(false);
+    const accepted = await write();
+    return enabled.ok && refused.error?.code === 'READ_ONLY' && disabled.ok && accepted.ok;
+  }, createRes.data);
+  ok('已连接会话切换只读即时生效，解除后可写，无需重新连接', toggled);
+
   // ---------- 6. 写操作（真写库）----------
   console.log('\n【6】写操作真写库');
   const mutRes = await page.evaluate((t) =>
@@ -1077,7 +1088,29 @@ try {
   // ---------- 10. 控制台干净 ----------
   console.log('\n【10】控制台');
   ok('无控制台错误', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' ; '));
+
+  // 上面的补全测试在未绑定文件的查询里输入了 SQL，原生关窗必须先等待用户决定。
+  const requestWindowClose = () => electronApp.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
+  const closeDialog = page.getByTestId('tab-dirty-close-modal');
+  await requestWindowClose();
+  await closeDialog.waitFor({ timeout: 5_000 });
+  ok('原生关窗列出未保存的查询草稿', /SQL 未保存/.test(await closeDialog.innerText()));
+  await closeDialog.getByTestId('tab-dirty-close-cancel').click();
+  await closeDialog.waitFor({ state: 'hidden', timeout: 5_000 });
+  ok('取消关窗后仍保留输入的 SQL', (await page.locator('.cm-content').allTextContents()).some((s) => s.includes('SELECT * FROM ord')));
+  await requestWindowClose();
+  await Promise.all([
+    page.waitForEvent('close', { timeout: 5_000 }),
+    closeDialog.getByTestId('tab-dirty-close-confirm').click({ timeout: 5_000 }),
+  ]);
+  ok('确认后原生窗口关闭', page.isClosed());
 } finally {
+  // 测试异常中断时，未处理的关闭确认会让 electronApp.close() 一直等待。
+  if (!page.isClosed()) {
+    await electronApp.evaluate(({ BrowserWindow }) => {
+      for (const win of BrowserWindow.getAllWindows()) win.destroy();
+    }).catch(() => {});
+  }
   await electronApp.close().catch(() => {});
   // 清理临时库与 userData
   try {

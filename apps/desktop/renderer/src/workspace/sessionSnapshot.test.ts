@@ -80,11 +80,33 @@ describe('serializeSession：只存轻量元数据', () => {
     expect(snap.tabs).toHaveLength(20);
   });
 
-  it('initialSql 超过 100KB 被截断（保留开头）', () => {
+  it('超出上限的 SQL 恢复空编辑器，避免执行被截掉尾部的语句', () => {
     const big = 'A'.repeat(SESSION_MAX_SQL_CHARS + 100);
     const snap = serializeSession([queryTab({ initialSql: big })], null);
-    expect(snap.tabs[0]).toMatchObject({ kind: 'query' });
-    expect((snap.tabs[0] as { initialSql: string }).initialSql.length).toBe(SESSION_MAX_SQL_CHARS);
+    expect(restorePlan(snap)[0]).toMatchObject({ kind: 'query', initialSql: '', sqlOmitted: true });
+  });
+
+  it('会话快照读取实时草稿，包括被清空的正文和未保存状态', () => {
+    const tabs = [queryTab(), queryTab({ id: 'q2', initialSql: 'SELECT 2' })];
+    const readDraft = (id: string) => ({ sql: id === 'q1' ? '' : 'SELECT 21', dirty: true });
+    const snap = serializeSession(tabs, 'q2', readDraft);
+    expect(snap.activeIndex).toBe(1);
+    expect(restorePlan(snap)).toEqual([
+      { kind: 'query', connId: 'conn-1', database: 'shop', initialSql: '', draftDirty: true },
+      { kind: 'query', connId: 'conn-1', database: 'shop', initialSql: 'SELECT 21', draftDirty: true },
+    ]);
+  });
+
+  it('整份快照按 JSON 转义后的长度控制体积，超限项仍保留标签', () => {
+    const sql = '\\'.repeat(SESSION_MAX_SQL_CHARS);
+    const tabs = Array.from({ length: SESSION_MAX_TABS }, (_, i) =>
+      queryTab({ id: `q${i}`, initialSql: sql }),
+    );
+    const snap = serializeSession(tabs, null);
+    expect(snap.tabs).toHaveLength(SESSION_MAX_TABS);
+    expect(snap.tabs[0]).toHaveProperty('initialSql', sql);
+    expect(snap.tabs.at(-1)).toMatchObject({ initialSql: '', sqlOmitted: true });
+    expect(JSON.stringify(snap).length).toBeLessThan(2 * 1024 * 1024);
   });
 
   it('activeId 不进快照（不跨会话恢复）', () => {
