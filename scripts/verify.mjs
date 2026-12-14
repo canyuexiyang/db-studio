@@ -6,6 +6,7 @@ const stages = [
   ['test'],
   ['check:bundle'],
   ['build:runtime'],
+  ['check:resources'],
   ['e2e'],
   ['e2e:transfer'],
   ['e2e:ssh'],

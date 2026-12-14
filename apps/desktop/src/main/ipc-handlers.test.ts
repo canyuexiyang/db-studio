@@ -43,13 +43,13 @@ import { SessionRegistry, type DriverLike, type DriverFactory } from './session-
 import { EVENT_EXPORT, TransferManager, type ForkFn } from './transfer-manager.js';
 import { WindowManager } from './window-manager.js';
 import { registerCloseGuardIpc } from './window.js';
-import { IPC, ERROR_CODES } from '../shared/ipc-channels.js';
+import { IPC, ERROR_CODES, EVENT_QUERY_PROGRESS } from '../shared/ipc-channels.js';
 import { SchemaCache } from '@dbstudio/core-schema-cache';
 import { HistoryStore } from '@dbstudio/core-history';
 import { SecretStore, type SafeStorageLike } from '@dbstudio/core-secret';
 import { defaultConnectionConfig, type ConnectionConfig } from '@dbstudio/core-connection';
 import type { DatabaseMeta, TableMeta } from '@dbstudio/core-schema-cache';
-import type { QueryResult, ForeignKeyMeta, ReferencedValueQuery, ReferencedValueLookup } from '@dbstudio/core-driver-mysql';
+import type { QueryResult, QueryRowObserver, ForeignKeyMeta, ReferencedValueQuery, ReferencedValueLookup } from '@dbstudio/core-driver-mysql';
 
 // ---------- 替身 ----------
 
@@ -468,6 +468,33 @@ describe('查询与历史', () => {
     expect(r.ok).toBe(true);
     expect(r.data.payload.rowCount).toBe(2);
     expect(r.data.rowCount).toBe(2);
+  });
+
+  it('查询预览只发送到原请求窗口，且早于执行完成', async () => {
+    let finish!: () => void;
+    const end = new Promise<void>((resolve) => { finish = resolve; });
+    Object.assign(driver, {
+      queryRows: async (_sql: string, _params: unknown[], stream: QueryRowObserver) => {
+        stream.onFields([{ name: 'id', type: 8 }]);
+        for (let row = 0; row < 135; row++) stream.onRow([row]);
+        await end;
+      },
+    });
+    const send = vi.fn();
+    const pending = ipc.handlers.get(IPC.QUERY_RUN)!({ sender: { isDestroyed: () => false, send } }, {
+      connId: 'c1', sql: 'SELECT id FROM `order`', queryId: 'query', progressId: 'statement',
+    });
+    try {
+      expect(send).toHaveBeenCalledExactlyOnceWith(EVENT_QUERY_PROGRESS, expect.objectContaining({
+        queryId: 'query', progressId: 'statement', loadedRows: 128, payload: expect.objectContaining({ rowCount: 128 }),
+      }));
+      expect(pushed.some((event) => event.channel === EVENT_QUERY_PROGRESS)).toBe(false);
+      expect(history.listHistory('c1', 10)).toHaveLength(0);
+    } finally {
+      finish();
+    }
+    expect(await pending).toMatchObject({ ok: true, data: { rowCount: 135 } });
+    expect(history.listHistory('c1', 10)).toHaveLength(1);
   });
 
   it('🔴 查询失败也要进历史（Q5：失败的才是最需要复用的）', async () => {

@@ -27,19 +27,19 @@ if (!existsSync(srcDir)) {
 
 mkdirSync(destDir, { recursive: true });
 
-let n = 0;
+const workers = [];
 for (const f of readdirSync(srcDir)) {
   if (!f.endsWith('.cjs')) continue;
   copyFileSync(join(srcDir, f), join(destDir, f));
-  n++;
+  workers.push(f);
   console.log(`[copy-workers] ${f} → dist/main/workers/`);
 }
 
-if (n === 0) {
+if (workers.length === 0) {
   console.error('[copy-workers] 没有 .cjs 文件可拷贝（src/main/workers/ 为空？）');
   process.exit(1);
 }
-console.log(`[copy-workers] 完成：${n} 个 worker`);
+console.log(`[copy-workers] 完成：${workers.length} 个 worker`);
 
 // Worker 原样发布为 CJS，直接复用无本地子模块的 TypeScript 实现。
 for (const name of ['sql-ident', 'ssh-tunnel', 'export']) {
@@ -48,5 +48,10 @@ for (const name of ['sql-ident', 'ssh-tunnel', 'export']) {
     fileName: source,
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   });
+  workers.push(`${name}-core.cjs`);
   writeFileSync(join(destDir, `${name}-core.cjs`), outputText);
 }
+
+const manifestDir = join(destDir, '..', '.vite');
+mkdirSync(manifestDir, { recursive: true });
+writeFileSync(join(manifestDir, 'workers.json'), JSON.stringify(workers));

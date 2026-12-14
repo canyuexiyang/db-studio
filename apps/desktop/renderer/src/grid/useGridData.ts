@@ -95,6 +95,15 @@ export class GridDataSource {
     return this.raw(row, col);
   }
 
+  /** 只固定稀疏的草稿覆盖；读取仍按需解原始列式数据。 */
+  snapshotValueAt(): (row: number, col: number) => CellValue {
+    const dirty = new Map(this.dirty);
+    return (row, col) => {
+      const cell = dirty.size ? dirty.get(cellKey(row, col)) : undefined;
+      return cell ? cell.value : this.raw(row, col);
+    };
+  }
+
   dirtyCellAt(row: number, col: number): Readonly<DirtyCell> | undefined {
     return this.dirty.size ? this.dirty.get(cellKey(row, col)) : undefined;
   }

@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,10 +12,12 @@ describe('导出任务派发', () => {
   let directory: string;
   let transfers: TransferManager;
   const postMessage = vi.fn<(job: unknown) => void>();
+  let worker: EventEmitter;
 
   beforeEach(() => {
     directory = mkdtempSync(join(tmpdir(), 'dbstudio-export-test-'));
     postMessage.mockClear();
+    worker = new EventEmitter();
     transfers = new TransferManager({
       connections: {
         get: () => defaultConnectionConfig({ defaultDatabase: 'connection_default' }),
@@ -22,7 +25,7 @@ describe('导出任务派发', () => {
       },
       sessions: { isLive: () => true },
       getWindow: () => null,
-      fork: () => ({ on: () => undefined, kill: () => true, postMessage }),
+      fork: () => Object.assign(worker, { kill: () => true, postMessage }),
     } as unknown as TransferManagerDeps);
   });
 
@@ -72,5 +75,28 @@ describe('导出任务派发', () => {
       rows,
       connection: expect.objectContaining({ database: '' }),
     }));
+  });
+
+  it('快照逐批确认，拒绝所有者不符与同时发送，取消释放在途批次且保留原文件', async () => {
+    const req = { ...request('', ''), sql: null, scope: 'snapshot' as const, snapshotRowCount: 2,
+      columns: [{ name: 'id', dataType: 'int' }] };
+    writeFileSync(req.outputPath, '原文件');
+    const { jobId } = await transfers.exportStart(req);
+    const batch = { jobId, offset: 0, rows: [[1]] };
+    await expect(transfers.exportSnapshotWrite(batch, {} as never)).rejects.toThrow('任务不存在');
+    const first = transfers.exportSnapshotWrite(batch);
+    const receipt = vi.fn();
+    void first.then(receipt);
+    await expect(transfers.exportSnapshotWrite(batch)).rejects.toThrow('尚未写入');
+    expect(receipt).not.toHaveBeenCalled();
+    worker.emit('message', { type: 'snapshot-ack', jobId, offset: 1 });
+    await first;
+    expect(receipt).toHaveBeenCalledOnce();
+    await expect(transfers.exportSnapshotWrite(batch)).rejects.toThrow('批次');
+    const second = transfers.exportSnapshotWrite({ ...batch, offset: 1, rows: [[2]] });
+    const failed = expect(second).rejects.toThrow('已取消');
+    expect(await transfers.exportCancel(jobId)).toBe(true);
+    await failed;
+    expect(readFileSync(req.outputPath, 'utf8')).toBe('原文件');
   });
 });

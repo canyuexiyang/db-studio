@@ -17,7 +17,7 @@
  */
 
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
-const { IPC } = require('../shared/ipc-channels.cjs');
+const { IPC, EVENT_QUERY_PROGRESS } = require('../shared/ipc-channels.cjs');
 
 /** 统一的 invoke 包装：把异常收敛成 IpcResult，渲染侧无需满屏 try/catch */
 async function invoke(channel, payload) {
@@ -81,6 +81,7 @@ contextBridge.exposeInMainWorld('dbStudio', {
 
   // ---- 查询 ----
   queryRun: (req) => invoke(IPC.QUERY_RUN, req),
+  onQueryProgress: (cb) => subscribe(EVENT_QUERY_PROGRESS, cb),
   queryOpenTable: (req) => invoke(IPC.QUERY_OPEN_TABLE, req),
   queryCountTable: (req) => invoke(IPC.QUERY_COUNT_TABLE, req),
   queryCancel: (queryId) => invoke(IPC.QUERY_CANCEL, queryId),
@@ -91,6 +92,7 @@ contextBridge.exposeInMainWorld('dbStudio', {
 
   // ---- 导出/导入（D3 + §6.6） ----
   exportStart: (req) => invoke(IPC.EXPORT_START, req),
+  exportSnapshotWrite: (batch) => invoke(IPC.EXPORT_SNAPSHOT_WRITE, batch),
   exportCancel: (jobId) => invoke(IPC.EXPORT_CANCEL, jobId),
   exportPickPath: (table, format) => invoke(IPC.EXPORT_PICK_PATH, { table, format }),
   importStart: (req) => invoke(IPC.IMPORT_START, req),

@@ -44,7 +44,7 @@ describe('导出 worker', () => {
     rmSync(directory, { recursive: true, force: true });
   });
 
-  async function runWorker(job: object): Promise<string> {
+  async function runWorker(job: object, chunks?: readonly unknown[][][]): Promise<string> {
     const parentPort = new EventEmitter();
     const run = runInThisContext(`(function(require, process) {\n${source}\n})`);
     const modules = new Map<string, unknown>([
@@ -66,6 +66,16 @@ describe('导出 worker', () => {
     parentPort.emit('message', { data: {
       jobId: 'test', outputPath, connection: { database: 'db' }, tableName: 'base', ...job,
     } });
+    if (chunks) {
+      let offset = 0;
+      for (const rows of chunks) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const ack = new Promise((resolve) => parentPort.once('output', resolve));
+        parentPort.emit('message', { data: { type: 'snapshot-batch', offset, rows } });
+        offset += rows.length;
+        expect(await ack).toMatchObject({ type: 'snapshot-ack', offset });
+      }
+    }
     expect(await done).toMatchObject({ type: 'done' });
     return readFileSync(outputPath, 'utf8');
   }
@@ -95,5 +105,18 @@ describe('导出 worker', () => {
     expect(nativeQuery).toHaveBeenCalledExactlyOnceWith('SELECT * FROM `db`.`base`');
     expect(sql).not.toContain('visible_view');
     expect(sql).toContain("(X'c0ff00');");
+  });
+
+  it('按批消费并确认，快照不查库且保留大整数、微秒与二进制原值', async () => {
+    const sql = await runWorker({
+      format: 'sql', snapshotRowCount: 2,
+      columns: ['id', 'stamp', 'blob', 'text'].map((name) => ({ name, dataType: '' })),
+    }, [
+      [['9007199254740993', '2020-10-10 00:00:00.123456', Uint8Array.of(39, 128), null]],
+      [['9', '2020-10-10 00:00:00.000001', new Uint8Array(), '']],
+    ]);
+    expect(sql).toContain("('9007199254740993', '2020-10-10 00:00:00.123456', X'2780', NULL)");
+    expect(sql).toContain("('9', '2020-10-10 00:00:00.000001', X'', '')");
+    expect(nativeQuery).not.toHaveBeenCalled();
   });
 });

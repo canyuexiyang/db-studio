@@ -3,7 +3,7 @@
 #
 # 复现：
 #   npm run dist                    # build + dmg + dir（arm64）
-#   npx electron-builder --mac --arm64 --dir   # 只打 .app 目录（本机验证用）
+#   npm run dist:dir                # 只打 .app 目录（本机验证用）
 #
 # 依据 spike/s4-package-sign/RESULTS.md 的关键集成约束：
 #   - electron-window-glass 自带 arm64/x64 预编译 N-API .node，无需 rebuild
@@ -44,6 +44,7 @@ directories:
 asar: true
 compression: normal
 
+# 上述两个 npm 命令均经 scripts/package-resources.mjs，按当次构建清单替换下方默认范围并核对 app.asar。
 files:
   # EB 会自动改写 app 内 package.json 的 main（见 extraMetadata）
   - package.json

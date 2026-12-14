@@ -188,9 +188,36 @@ export interface QueryResult {
 }
 
 /** 最小连接契约 —— 真驱动与测试替身都实现它 */
+interface NativeQueryConnection {
+  query(sql: string, values: unknown[]): { stream(options: { highWaterMark: number }): import('node:stream').Readable };
+  on(event: 'error', listener: (error: Error) => void): void;
+  once(event: 'error', listener: (error: Error) => void): void;
+  off(event: 'error', listener: (error: Error) => void): void;
+  stream: { destroy(): void };
+}
+
 export interface DriverConn {
   query(sql: string, values?: unknown[]): Promise<[unknown, unknown]>;
   end(): Promise<void>;
+  /** mysql2/promise 暴露原生连接，读取事件时不能传收集整批数据的 callback。 */
+  connection?: NativeQueryConnection;
+}
+
+export interface QueryRowObserver {
+  onFields(fields: FieldMeta[]): void;
+  onRow(row: unknown[]): void;
+}
+
+function readFields(fields: unknown): FieldMeta[] {
+  if (!Array.isArray(fields)) return [];
+  return (fields as Partial<import('mysql2').FieldPacket>[]).map((f) => ({
+    name: String(f?.name ?? ''),
+    type: Number(f?.type ?? f?.columnType ?? 0),
+    // 物理来源只认 orgTable、schema、orgName。计算列为空时不能回退到显示别名。
+    sourceTable: f?.orgTable || null,
+    sourceDatabase: f?.schema || null,
+    sourceColumn: f?.orgName || null,
+  }));
 }
 
 export interface MySqlModuleLike {
@@ -485,17 +512,7 @@ export class MySqlDriver {
       throw normalizeError(e);
     }
 
-    // V15：顺手带上列的来源表名。mysql2 的字段包里 `table` 是别名、
-    // `orgTable` 才是物理表名。普通表达式没有物理来源，不回退到显示别名。
-    const fields: FieldMeta[] = Array.isArray(fieldsRaw)
-      ? (fieldsRaw as any[]).map((f) => ({
-          name: String(f?.name ?? ''),
-          type: Number(f?.type ?? 0),
-          sourceTable: f?.orgTable || null,
-          sourceDatabase: f?.schema || null,
-          sourceColumn: f?.orgName || null,
-        }))
-      : [];
+    const fields = readFields(fieldsRaw);
 
     // mysql2 对 INSERT/UPDATE/DELETE 返回 OkPacket（对象，非数组）
     const resultSet = rowsRaw as any;
@@ -518,6 +535,45 @@ export class MySqlDriver {
       warnings: !isResultSet && Number.isFinite(Number(resultSet?.warningStatus)) ? Number(resultSet.warningStatus) : 0,
       elapsedMs: this.now() - started,
     };
+  }
+
+  async queryRows(sql: string, values: unknown[], observer: QueryRowObserver): Promise<void> {
+    const raw = this.conn?.connection;
+    if (!raw) throw new DriverError('当前连接无法流式读取结果');
+    this._runningQuerySerial++;
+    let stream: import('node:stream').Readable | undefined;
+    let connectionError: Error | undefined;
+    const onConnectionError = (error: Error) => {
+      connectionError = error;
+      stream?.destroy(error);
+    };
+    // 无 callback 的命令在网络断开时由连接发 error，命令本身不一定收到终止。
+    raw.on('error', onConnectionError);
+    try {
+      stream = raw.query(sql, values).stream({ highWaterMark: 32 });
+      if (connectionError) stream.destroy(connectionError);
+      stream.on('fields', (fields: unknown) => observer.onFields(readFields(fields)));
+      for await (const row of stream) {
+        if (Array.isArray(row)) observer.onRow(row);
+      }
+    } catch (error) {
+      throw normalizeError(error);
+    } finally {
+      raw.off('error', onConnectionError);
+    }
+  }
+
+  /** KILL 命令或原查询无法收尾时，关闭业务和管理连接的底层传输。 */
+  abortQuery(): void {
+    const connections = [this.conn?.connection, this.admin?.connection];
+    this.conn = null;
+    this.admin = null;
+    this._connectionId = null;
+    for (const connection of connections) {
+      if (!connection) continue;
+      connection.once('error', () => {});
+      connection.stream.destroy();
+    }
   }
 
   /**

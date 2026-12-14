@@ -60,6 +60,17 @@ describe('exportSelectionRowIndexes', () => {
 });
 
 describe('buildGridSnapshotSource', () => {
+  it('按输出原始列下标读取选区分批，跳过同名隐藏列和未输出字段', () => {
+    const reads: [number, number][] = [];
+    const src = buildGridSnapshotSource({
+      ...base(), visibleColumnIndexes: [3],
+      valueAt: (r, c) => { reads.push([r, c]); return c === 3 ? new Uint8Array([r, c]) : null; },
+    });
+    expect(src.visibleColumnIndexes).toEqual([3]);
+    expect(src.readBatch('selection', 0, [3], 1)).toEqual([[new Uint8Array([1, 3])]]);
+    expect(src.readBatch('selection', 1, [3], 1)).toEqual([[new Uint8Array([2, 3])]]);
+    expect(reads).toEqual([[1, 3], [2, 3]]);
+  });
   /** 3 行 × 4 列，值 = `r{r}c{c}`；可见列只留 b、d（原始下标 1、3） */
   const base = (): BuildGridSnapshotInput => ({
     rowCount: 3,
@@ -94,19 +105,18 @@ describe('buildGridSnapshotSource', () => {
 
   it('已加载 = 全量行，列数 = 网格列数（不是可见列数）', () => {
     const src = buildGridSnapshotSource(base());
-    expect(src.readRows('loaded')).toEqual([
+    expect(src.readBatch('loaded', 0, [0, 1, 2, 3])).toEqual([
       ['r0c0', 'r0c1', 'r0c2', 'r0c3'],
       ['r1c0', 'r1c1', 'r1c2', 'r1c3'],
       ['r2c0', 'r2c1', 'r2c2', 'r2c3'],
     ]);
-    // 🔴 整行导出：只给可见列会让表头与数据错位（列裁剪在 exportScope 做）
     expect(src.visibleColumns).toEqual(['b', 'd']);
     expect(src.columns.map((c) => c.name)).toEqual(['a', 'b', 'c', 'd']);
   });
 
   it('选区行是整行快照，与已加载行同列序', () => {
     const src = buildGridSnapshotSource(base());
-    expect(src.readRows('selection')).toEqual([
+    expect(src.readBatch('selection', 0, [0, 1, 2, 3])).toEqual([
       ['r1c0', 'r1c1', 'r1c2', 'r1c3'],
       ['r2c0', 'r2c1', 'r2c2', 'r2c3'],
     ]);
@@ -115,8 +125,8 @@ describe('buildGridSnapshotSource', () => {
   it('没有显式选区时选区块为空，但已加载照常可读', () => {
     const src = buildGridSnapshotSource({ ...base(), ranges: [rng(0, 0, 0, 0)], selectedRows: [] });
     expect(src.selectedRowCount).toBe(0);
-    expect(src.readRows('selection')).toEqual([]);
-    expect(src.readRows('loaded')).toHaveLength(3);
+    expect(src.readBatch('selection', 0, [0, 1, 2, 3])).toEqual([]);
+    expect(src.readBatch('loaded', 0, [0, 1, 2, 3])).toHaveLength(3);
   });
 
   it('可见列是拷贝，外部改动不影响已产出的快照源', () => {
@@ -134,8 +144,8 @@ describe('buildGridSnapshotSource', () => {
       ranges: [],
       selectedRows: [],
     });
-    expect(src.readRows('loaded')).toEqual([]);
-    expect(src.readRows('selection')).toEqual([]);
+    expect(src.readBatch('loaded', 0, [])).toEqual([]);
+    expect(src.readBatch('selection', 0, [])).toEqual([]);
     expect(src.selectedRowCount).toBe(0);
   });
 });

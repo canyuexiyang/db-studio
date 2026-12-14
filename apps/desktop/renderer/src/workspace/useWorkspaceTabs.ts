@@ -37,6 +37,7 @@ export interface TableTabState {
   table: TableMeta;
   // ---- 数据状态（切换保留） ----
   payload: ColumnarPayload | null;
+  released?: boolean;
   sorts: SortSpec[];
   filter: FilterModel | null;
   truncated: boolean;

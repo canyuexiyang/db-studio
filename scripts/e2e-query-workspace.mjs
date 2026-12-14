@@ -31,7 +31,7 @@ const outcomeHarness = `
   import { buildDemoPayload } from '/src/demoData.ts';
   import { encodeColumnar } from ${JSON.stringify(`/@fs${join(root, 'packages/core-ipc-codec/src/index.ts')}`)};
   const backend = pickBackend();
-  const trace = window.queryTrace = { runs: [], cancels: [], opens: [], exports: [], saves: [], mutations: [] };
+  const trace = window.queryTrace = { runs: [], cancels: [], opens: [], exports: [], exportBatches: [], saves: [], mutations: [] };
   const pending = new Map();
   const historyList = backend.historyList;
   backend.historyList = async (connId, limit, options) => window.queryHistoryFixture
@@ -43,8 +43,33 @@ const outcomeHarness = `
     ).slice(0, limit)
     : historyList(connId, limit, options);
   const schemaGetTable = backend.schemaGetTable;
+  const listeners = window.progressListeners = new Set();
+  backend.onQueryProgress = cb => {
+    listeners.add(cb);
+    return () => listeners.delete(cb);
+  };
   backend.queryRun = async (req) => {
     trace.runs.push(req);
+    if (req.sql.includes('151515')) {
+      const payload = encodeColumnar([[12.5, true, new Uint8Array([1]), new Date(0)]], ['amount', 'enabled', 'raw', 'at']);
+      return { cancelled: false, elapsedMs: 1, rowCount: 1, payload, truncated: false };
+    }
+    if (req.sql.includes('150256')) {
+      // 最后一行放大 BLOB，前 99 行仍可正常渲染。测试只需列式载荷，不创建等大的行数组。
+      const payload = encodeColumnar(Array.from({ length: 100 }, () => [new Uint8Array([1])]), ['blob']);
+      payload.buffers[2] = new ArrayBuffer(54 * 1024 * 1024);
+      new Uint32Array(payload.buffers[1])[100] = payload.buffers[2].byteLength;
+      return { cancelled: false, elapsedMs: 1, rowCount: 100, payload, truncated: false };
+    }
+    if (req.sql.includes('152048')) {
+      const { queryId, progressId } = req;
+      for (const next of listeners) {
+        next({ queryId, progressId, loadedRows: 128, payload: buildDemoPayload(128) });
+        next({ queryId, progressId: 'other', loadedRows: 512, payload: buildDemoPayload(512) });
+      }
+      await new Promise(resolve => { window.finishStream = resolve; });
+      return { cancelled: false, elapsedMs: 10, rowCount: 513, payload: buildDemoPayload(513), truncated: false };
+    }
     if (req.sql.includes('314159')) {
       await new Promise((resolve) => pending.set(req.queryId, resolve));
       pending.delete(req.queryId);
@@ -104,8 +129,10 @@ const outcomeHarness = `
   backend.exportPickPath = async () => '/unused-test-output.csv';
   backend.exportStart = async (req) => {
     trace.exports.push(req);
+    if (req.scope === 'snapshot' && req.snapshotRowCount > 0) return { jobId: 'query-snapshot-fixture' };
     throw new Error('测试接缝：未写入文件');
   };
+  backend.exportSnapshotWrite = async (batch) => { trace.exportBatches.push(batch); };
   backend.sqlFilePick = async () => '/unused-test-input.sql';
   backend.sqlFileRead = async (path) => ({ path, text: 'SELECT 409;', encoding: 'utf-8', stamp: null });
   backend.sqlFileSave = async (req) => {
@@ -264,6 +291,50 @@ try {
     const runs = await readTrace(page, 'runs', 4);
     assert.deepEqual(runs.map(({ connId, database }) => [connId, database]), Array(4).fill(['c1', 'log_db']));
     assert.match(runs[3].sql, /^EXPLAIN FORMAT=JSON/i);
+  });
+
+  await verify('结果列类型提示与列式协议一致', async context => {
+    const page = await setupPage(context, { tabs: [withSql('SELECT 151515;')] });
+    await runAll(page).click();
+    const headers = sqlPane(page).locator('.grid-header-cell[data-col]');
+    await headers.first().waitFor();
+    assert.deepEqual(await headers.evaluateAll(cells => cells.map(c => c.title.split('\n')[0])),
+      ['amount · F64', 'enabled · BOOL', 'raw · BIN', 'at · DATE']);
+  });
+
+  await verify('窗口超出 256 MiB 时保护前台并释放最旧结果，返回不自动重跑', async context => {
+    const page = await setupPage(context, { tabs: Array.from({ length: 5 }, (_, i) => withSql('SELECT 150256, ' + i + ';')) });
+    const tabs = page.locator('.ws-tab[data-tab-id^="q"]');
+    for (let i = 0; i < 5; i++) {
+      await tabs.nth(i).click();
+      await runAll(page).click();
+      await sqlPane(page).locator('.grid-row').first().waitFor({ timeout: 4000 });
+    }
+    await tabs.first().click();
+    await sqlPane(page).getByTestId('query-released').waitFor({ timeout: 4000 });
+    assert.match(await editor(page).textContent(), /SELECT 150256, 0/);
+    assert.match(await page.getByTestId('result-memory').innerText(), /217 \/ 256 MiB/);
+    assert.equal((await readTrace(page, 'runs', 5)).length, 5);
+  });
+
+  await verify('首批结果在完成前展示，忽略其他请求且结束后退订', async context => {
+    const page = await setupPage(context, { tabs: [withSql('SELECT 152048;')] });
+    await runAll(page).click();
+    const [{ progressId }] = await readTrace(page, 'runs', 1);
+    assert.ok(progressId, '发起执行时须注册独立分段标识');
+    const preview = page.getByTestId('query-progress');
+    await preview.locator('.grid-row').first().waitFor({ timeout: 4000 });
+    assert.match(await preview.innerText(), /128/);
+    assert.ok(await runAll(page).isDisabled());
+    assert.equal(await sqlPane(page).locator('[data-testid^="sql-export-result-"]:visible').count(), 0);
+    if (process.env.DB_STUDIO_SCREENSHOT_DIR) {
+      await page.screenshot({ animations: 'disabled', path: join(process.env.DB_STUDIO_SCREENSHOT_DIR, 'stream15.png') });
+    }
+    await page.evaluate(() => window.finishStream());
+    await preview.waitFor({ state: 'hidden' });
+    await page.getByTestId('sql-result-tabs').waitFor();
+    assert.equal(await page.evaluate(() => window.progressListeners.size), 0);
+    assert.equal((await readTrace(page, 'runs', 1)).length, 1);
   });
 
   await verify('运行中快捷键不重入，取消后不执行后续语句', async (context) => {
@@ -467,7 +538,13 @@ try {
     assert.equal(request.scope, 'snapshot');
     assert.equal(request.connId, 'c1');
     assert.equal(request.sql, null);
-    assert.equal(request.rows.length, 1);
+    assert.equal(request.snapshotRowCount, 1);
+    assert.equal(request.rows, undefined);
+    const [batch] = await readTrace(page, 'exportBatches', 1);
+    assert.equal(batch.jobId, 'query-snapshot-fixture');
+    assert.equal(batch.offset, 0);
+    assert.equal(batch.rows.length, 1);
+    assert.equal(batch.rows[0].length, request.columns.length);
   });
 
   await verify('显式限定的源表使用 SQL 源库', async (context) => {

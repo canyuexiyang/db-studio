@@ -56,6 +56,7 @@ export const IPC = {
 
   // 导出/导入
   EXPORT_START: 'export:start',
+  EXPORT_SNAPSHOT_WRITE: 'export:snapshotWrite',
   EXPORT_CANCEL: 'export:cancel',
   EXPORT_PICK_PATH: 'export:pickPath',
   IMPORT_START: 'import:start',
@@ -132,6 +133,7 @@ export type IpcChannel = (typeof IPC)[keyof typeof IPC];
 
 /** 连接状态变化推送 —— ipc-handlers.ts 里的 EVENT_CONN_STATE 与这里必须同值 */
 export const EVENT_CONN_STATE_CHANNEL = 'event:connState';
+export const EVENT_QUERY_PROGRESS = 'event:queryProgress';
 /**
  * v0.6.0：schema 后台刷新推送（快照 → 真库回源完成后）。
  *
@@ -298,6 +300,15 @@ export interface RunQueryRequest {
    * 就握有取消句柄，不必等返回、不必轮询。
    */
   queryId?: string | null;
+  /** 每条语句单独生成，用于接收该次调用的前缀预览。 */
+  progressId?: string;
+}
+
+export interface QueryProgressDto {
+  queryId: string;
+  progressId: string;
+  loadedRows: number;
+  payload: ColumnarPayload;
 }
 
 export interface MutationApplyRequest {
@@ -622,9 +633,17 @@ export interface ExportStartRequest {
    * 若改成重新执行 SQL，NOW()/RAND() 与期间的数据变化都会进文件（X03/X04）。
    */
   rows?: readonly (readonly unknown[])[] | null;
+  /** 非空表示由渲染层分批提交快照，worker ACK 后才读下一批。 */
+  snapshotRowCount?: number;
   /** 'table'（默认）= 单表；'database' = 整库基础表（仅 sql/markdown）；'snapshot' = 写 rows */
   scope?: 'table' | 'database' | 'snapshot' | null;
   options?: ExportOptions | null;
+}
+
+export interface ExportSnapshotBatch {
+  jobId: string;
+  offset: number;
+  rows: readonly (readonly unknown[])[];
 }
 
 export type ImportPeekResult = {
@@ -780,6 +799,7 @@ export interface DbStudioApi {
 
   // ---- 查询 ----
   queryRun(req: RunQueryRequest): Promise<IpcResult<QueryOutcomeDto>>;
+  onQueryProgress(cb: (progress: QueryProgressDto) => void): () => void;
   queryOpenTable(req: OpenTableRequest): Promise<IpcResult<QueryOutcomeDto>>;
   queryCountTable(req: CountTableRequest): Promise<IpcResult<string | null>>;
   queryCancel(queryId: string): Promise<IpcResult<boolean>>;
@@ -790,6 +810,7 @@ export interface DbStudioApi {
 
   // ---- 导出/导入 ----
   exportStart(req: ExportStartRequest): Promise<IpcResult<{ jobId: string }>>;
+  exportSnapshotWrite(batch: ExportSnapshotBatch): Promise<IpcResult<void>>;
   exportCancel(jobId: string): Promise<IpcResult<boolean>>;
   /** 弹保存框，返回绝对路径（取消返回 null） */
   exportPickPath(table: string, format: string): Promise<IpcResult<string | null>>;

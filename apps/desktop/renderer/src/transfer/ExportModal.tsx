@@ -36,6 +36,7 @@ import {
   type ScopeFacts,
 } from './exportScope';
 import type { GridSnapshotSource } from '../grid/exportSnapshot';
+import type { TransferTasks } from './transferTasks';
 import { IconCheck, IconGear, IconX } from '../ui/icons';
 import { useEscapeClose } from '../ui/useEscapeClose';
 
@@ -98,6 +99,7 @@ export interface ExportModalProps {
    *    范围才物化 —— 否则打开导出弹窗就要解 5 万行（一卡一卡的白屏）。
    */
   snapshot?: GridSnapshotSource | null;
+  tasks?: TransferTasks;
   onClose: () => void;
   onToast: (msg: string) => void;
 }
@@ -111,6 +113,7 @@ export function ExportModal({
   sql,
   columns,
   snapshot,
+  tasks,
   onClose,
   onToast,
 }: ExportModalProps) {
@@ -137,7 +140,8 @@ export function ExportModal({
   const [tableProgress, setTableProgress] = useState<{ name: string; index: number; count: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const jobIdRef = useRef<string | null>(null);
-  const unsubRef = useRef<(() => void) | null>(null);
+  const [jobReady, setJobReady] = useState(false);
+  const startingRef = useRef(false);
 
   const dbScope = scope === 'database';
   const isTextFormat = format === 'csv' || format === 'markdown';
@@ -167,9 +171,7 @@ export function ExportModal({
   const onlyVisible = onlyVisibleColumns && columnScope.enabled;
 
   // 订阅进度推送（挂载一次）
-  useEffect(() => {
-    const unsub = backend.onTransferEvent('export', (payload) => {
-      const msg = payload as ExportMsg;
+  const receiveEvent = useCallback((msg: ExportMsg) => {
       if (!jobIdRef.current || msg.jobId !== jobIdRef.current) return;
       if (msg.type === 'progress') {
         setRows(msg.rowsWritten ?? 0);
@@ -187,10 +189,8 @@ export function ExportModal({
         setError('已取消');
         setPhase('error');
       }
-    });
-    unsubRef.current = unsub;
-    return () => unsub();
-  }, [backend]);
+  }, []);
+  useEffect(() => backend.onTransferEvent('export', (payload) => receiveEvent(payload as ExportMsg)), [backend, receiveEvent]);
 
   /** E4：整库只允许 sql/markdown，其余格式禁用；从整库切回单表时恢复 */
   const pickScope = useCallback(
@@ -210,28 +210,27 @@ export function ExportModal({
   );
 
   const start = useCallback(async () => {
+    if (startingRef.current) return;
+    startingRef.current = true;
+    let jobId: string | null = null;
     try {
-      // 0. 快照行只在**这一刻**物化（范围确实是快照才读，重查不读）
       const snapshotScope = scope === 'selection' || scope === 'loaded' ? scope : null;
-      const snapshotRows = snapshot && snapshotScope ? snapshot.readRows(snapshotScope) : null;
-
-      // 1. 先解析范围（行从哪来、导哪些列），再弹保存框 ——
-      //    否则用户选完路径才被告知「这个范围导不了」。
-      const resolved = resolveExport({
+      if (snapshotScope && !snapshot) throw new Error('当前视图没有快照');
+      const rowCount = snapshotScope === 'selection' ? snapshot?.selectedRowCount : snapshot?.loadedRowCount;
+      const indexes = snapshot && snapshotScope
+        ? onlyVisible ? snapshot.visibleColumnIndexes : snapshot.columns.map((_, index) => index)
+        : [];
+      if (snapshotScope && (!rowCount || !indexes.length)) throw new Error('快照缺少可导出的行或列');
+      const resolved = snapshotScope ? null : resolveExport({
         scope,
         database,
         tableName: table?.name ?? null,
         filter: exportFilter,
         querySql: hasSql ? sql : null,
-        rows: snapshotRows,
         columns: resultColumns,
         visibleColumns,
         onlyVisibleColumns: onlyVisible,
       });
-
-      // 🔴 快照不能走 SQL：worker 只认 SQL 的话，会把「快照」偷偷变成重查。
-      //    P0-1 起快照走 `rows` 通道（数据已在渲染层，worker 不建连、不查库）。
-      const isSnapshot = resolved.source === 'snapshot';
 
       // 2. 主进程弹保存框（demo 模式返回 null → 直接提示）。
       //    整库用库名做默认文件名；自定义 SQL 结果集用「查询结果」。
@@ -254,32 +253,51 @@ export function ExportModal({
         outputPath: path,
         database,
         table: dbScope ? '*' : table?.name ?? '查询结果',
-        sql: resolved.sql,
-        params: resolved.params,
-        /**
-         * 列集合 = 计划里的输出列（仅可见列时已被裁过）。
-         * 自定义 SQL 重查时交给 worker 的 fields 兜底（列名要执行了才知道）。
-         */
-        columns: isSnapshot
-          ? resolved.columns.map((c) => ({ name: c.name, dataType: c.dataType ?? '' }))
+        sql: resolved?.sql ?? null,
+        params: resolved?.params,
+        columns: snapshotScope && snapshot
+          ? indexes.map((index) => {
+            const column = snapshot.columns[index];
+            return { name: column.name, dataType: column.dataType ?? '' };
+          })
           : hasSql
             ? columns ?? null
-            : resolved.columns.map((c) => ({ name: c.name, dataType: c.dataType ?? '' })),
-        // P0-1：快照行（已按可见列裁好，与 columns 严格对齐）
-        rows: isSnapshot ? resolved.rows : null,
-        scope: isSnapshot ? 'snapshot' : dbScope ? 'database' : 'table',
+            : resolved?.columns.map((c) => ({ name: c.name, dataType: c.dataType ?? '' })),
+        snapshotRowCount: snapshotScope ? rowCount : undefined,
+        scope: snapshotScope ? 'snapshot' : dbScope ? 'database' : 'table',
         options: { delimiter, encoding, nullText, includeHeader },
       });
-      jobIdRef.current = r.jobId;
+      jobId = jobIdRef.current = r.jobId;
+      setJobReady(true);
+      const early = tasks?.register({ jobId, kind: 'export', title: targetName });
+      if (early) receiveEvent(early as ExportMsg);
+      if (snapshotScope && snapshot && rowCount) {
+        for (let offset = 0; offset < rowCount;) {
+          const batch = snapshot.readBatch(snapshotScope, offset, indexes);
+          if (!batch.length) throw new Error('快照行数与导出计划不匹配');
+          await backend.exportSnapshotWrite({ jobId, offset, rows: batch });
+          offset += batch.length;
+        }
+      }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      const error = e instanceof Error ? e.message : String(e);
+      if (jobId && (tasks?.stopping(jobId) || error === '传输任务已取消')) return;
+      if (jobId) {
+        tasks?.fail(jobId, error);
+        void backend.exportCancel(jobId).catch(() => undefined);
+      }
+      setError(error);
       setPhase('error');
+    } finally {
+      startingRef.current = false;
     }
-  }, [backend, connId, database, format, table, sql, columns, hasSql, dbScope, delimiter, encoding, nullText, includeHeader, scope, exportFilter, resultColumns, snapshot, visibleColumns, onlyVisible, onToast]);
+  }, [backend, connId, database, format, table, sql, columns, hasSql, dbScope, delimiter, encoding, nullText, includeHeader, scope, exportFilter, resultColumns, snapshot, visibleColumns, onlyVisible, onToast, tasks, receiveEvent]);
 
   const cancel = useCallback(async () => {
-    if (jobIdRef.current) await backend.exportCancel(jobIdRef.current);
-  }, [backend]);
+    if (!jobIdRef.current) return;
+    if (tasks) await tasks.cancel(jobIdRef.current);
+    else await backend.exportCancel(jobIdRef.current);
+  }, [backend, tasks]);
 
   // Esc 关闭退路：与遮罩点击 /「取消」按钮共用 onClose；running 阶段遮罩都不关，Esc 同样不绕过。
   useEscapeClose(onClose, phase !== 'running');
@@ -496,9 +514,10 @@ export function ExportModal({
               </button>
             </>
           ) : phase === 'running' ? (
-            <button onClick={() => void cancel()} data-testid="export-cancel">
-              取消导出
-            </button>
+            <>
+              {tasks ? <button type="button" disabled={!jobReady} onClick={onClose}>转到后台</button> : null}
+              <button disabled={!jobReady} onClick={() => void cancel()} data-testid="export-cancel">取消导出</button>
+            </>
           ) : (
             <button className="primary" onClick={onClose}>
               关闭

@@ -22,6 +22,7 @@ import type { TableMeta, ColumnMeta } from '@dbstudio/core-schema-cache';
 import { buildInsertBatches, filterRetryRows, guessMapping, issuesToCsv, validatePreview, type ImportCell, type ImportParseAs } from '@dbstudio/core-import/preview';
 import { IconAlert, IconCheck, IconExport, IconX } from '../ui/icons';
 import { useEscapeClose } from '../ui/useEscapeClose';
+import type { TransferTasks } from './transferTasks';
 
 
 export interface ImportWizardProps {
@@ -35,18 +36,23 @@ export interface ImportWizardProps {
   onToast: (msg: string) => void;
   /** 导入完成后刷新网格（重新拉表数据） */
   onImported: () => void;
+  tasks?: TransferTasks;
 }
 
 interface ImportMsg extends Partial<ImportDoneResult> {
   type: 'progress' | 'done' | 'error' | 'cancelled';
   jobId: string;
   rowsRead?: number;
+  bytesRead?: number;
+  totalBytes?: number;
   message?: string;
 }
 
+type ImportProgress = Pick<ImportMsg, 'bytesRead' | 'totalBytes'> & { rowsDone: number; rowsRead: number; elapsedMs: number };
+
 type ImportFileFormat = 'csv' | 'tsv' | 'xlsx' | 'json';
 
-export function ImportWizard({ backend, connId, database, table, initialFilePath, onClose, onToast, onImported }: ImportWizardProps) {
+export function ImportWizard({ backend, connId, database, table, initialFilePath, onClose, onToast, onImported, tasks }: ImportWizardProps) {
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [filePath, setFilePath] = useState<string | null>(null);
   const [fileFormat, setFileFormat] = useState<ImportFileFormat>('csv');
@@ -79,18 +85,18 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
   const [previewMode, setPreviewMode] = useState<'rows' | 'sql'>('rows');
   const [notes, setNotes] = useState<string[]>([]);
   const [phase, setPhase] = useState<'idle' | 'running' | 'done' | 'error'>('idle');
-  const [progress, setProgress] = useState({ rowsDone: 0, rowsRead: 0, elapsedMs: 0 });
+  const [progress, setProgress] = useState<ImportProgress>({ rowsDone: 0, rowsRead: 0, elapsedMs: 0 });
   const [result, setResult] = useState<Omit<ImportDoneResult, 'batches'> | null>(null);
   const [error, setError] = useState<string | null>(null);
   const jobIdRef = useRef<string | null>(null);
+  const [jobReady, setJobReady] = useState(false);
 
   // 订阅导入进度
-  useEffect(() => {
-    const unsub = backend.onTransferEvent('import', (payload) => {
-      const msg = payload as ImportMsg;
+  const receiveEvent = useCallback((msg: ImportMsg) => {
       if (!jobIdRef.current || msg.jobId !== jobIdRef.current) return;
       if (msg.type === 'progress') {
-        setProgress({ rowsDone: msg.rowsDone ?? 0, rowsRead: msg.rowsRead ?? 0, elapsedMs: msg.elapsedMs ?? 0 });
+        setProgress({ rowsDone: msg.rowsDone ?? 0, rowsRead: msg.rowsRead ?? 0, elapsedMs: msg.elapsedMs ?? 0,
+          bytesRead: msg.bytesRead, totalBytes: msg.totalBytes });
       } else if (msg.type === 'done') {
         setResult({
           rowsDone: msg.rowsDone ?? 0,
@@ -101,17 +107,18 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
           elapsedMs: msg.elapsedMs ?? 0,
         });
         setPhase('done');
-        onImported();
+        if (!tasks) onImported();
       } else if (msg.type === 'error') {
+        setProgress((prev) => ({ ...prev, rowsDone: Math.max(prev.rowsDone, msg.rowsDone ?? 0) }));
         setError(msg.message ?? '导入失败');
         setPhase('error');
       } else if (msg.type === 'cancelled') {
+        setProgress((prev) => ({ ...prev, rowsDone: Math.max(prev.rowsDone, msg.rowsDone ?? 0) }));
         setError('已取消');
         setPhase('error');
       }
-    });
-    return unsub;
-  }, [backend, onImported]);
+  }, [tasks, onImported]);
+  useEffect(() => backend.onTransferEvent('import', (payload) => receiveEvent(payload as ImportMsg)), [backend, receiveEvent]);
 
   // ---------- Step 1：选文件 ----------
   /** 0.10.0 P2-09：把「选路径」与「读路径」拆开，拖入文件复用同一段解析 */
@@ -174,11 +181,11 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
       if (!filePath) return;
       const enc = next.encoding ?? encoding;
       const delim = next.delimiter ?? delimiter;
-      setEncoding(enc);
-      setDelimiter(delim);
       setReparsing(true);
       try {
         const peek = await backend.importPeek(filePath, 50, { encoding: enc, delimiter: delim || null });
+        setEncoding(peek.encoding ?? enc);
+        setDelimiter(peek.delimiter);
         if (peek.format === 'json') {
           // json 首行仍是键序伪表头：换编码后要跟着刷新，否则映射左列还是旧的
           setJsonKeys(peek.rows[0]);
@@ -186,7 +193,6 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
         } else {
           setPreviewRows(peek.rows);
         }
-        setDetectedEncoding(peek.encoding ?? null);
         setBom(peek.bom ?? false);
       } catch (e) {
         onToast(`重新解析失败：${e instanceof Error ? e.message : String(e)}`);
@@ -275,6 +281,8 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
     async (retryRows?: number[]) => {
       if (!filePath) return;
       try {
+        setJobReady(false);
+        jobIdRef.current = null;
         setPhase('running');
         setError(null);
         setProgress({ rowsDone: 0, rowsRead: 0, elapsedMs: 0 });
@@ -282,7 +290,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
           connId,
           filePath,
           format: fileFormat,
-          delimiter: fileFormat === 'csv' ? delimiter : null,
+          delimiter: fileFormat === 'csv' || fileFormat === 'tsv' ? delimiter : null,
           // P1-10：worker 必须用**用户看到并确认过**的编码解码，不能再按 utf8 硬读
           encoding: fileFormat === 'xlsx' ? null : encoding,
           // json 强制无表头（worker 侧同口径兜底，这里传值只为请求类型完整）
@@ -302,17 +310,27 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
           parsers,
         });
         jobIdRef.current = r.jobId;
+        setJobReady(true);
+        const early = tasks?.register({
+          jobId: r.jobId, kind: 'import', title: `${database}.${table.name}`,
+          onTerminal: (event) => {
+            if (event.type === 'done' || (event.rowsDone ?? 0) > 0) onImported();
+          },
+        });
+        if (early) receiveEvent(early as ImportMsg);
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
         setPhase('error');
       }
     },
-    [backend, connId, database, delimiter, encoding, fileFormat, filePath, previewHeader, mapping, table, emptyAsNull, parsers],
+    [backend, connId, database, delimiter, encoding, fileFormat, filePath, previewHeader, mapping, table, emptyAsNull, parsers, tasks, onImported, receiveEvent],
   );
 
   const cancelImport = useCallback(async () => {
-    if (jobIdRef.current) await backend.importCancel(jobIdRef.current);
-  }, [backend]);
+    if (!jobIdRef.current) return;
+    if (tasks) await tasks.cancel(jobIdRef.current);
+    else await backend.importCancel(jobIdRef.current);
+  }, [backend, tasks]);
 
   // Esc 关闭退路：与遮罩点击 /「取消」按钮共用 onClose；running 阶段遮罩都不关，Esc 同样不绕过。
   useEscapeClose(onClose, phase !== 'running');
@@ -357,6 +375,9 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
   // ---------- 渲染 ----------
   const steps = ['选择文件', '列映射', '预览校验', '执行'];
   const mappingLeftLabel = fileFormat === 'json' ? '对象键' : '文件列';
+  const streaming = fileFormat === 'csv' || fileFormat === 'tsv';
+  const progressRatio = streaming ? (progress.totalBytes ? (progress.bytesRead ?? 0) / progress.totalBytes : 0)
+    : (progress.rowsRead ? progress.rowsDone / progress.rowsRead : 0);
 
   return (
     <div className="modal-mask" onClick={phase === 'running' ? undefined : onClose}>
@@ -446,7 +467,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
               {detectedEncoding || bom ? (
                 <ul className="import-notes" data-testid="import-encoding-hint">
                   <li>
-                    自动探测：{detectedEncoding === 'gbk' ? 'GBK' : 'UTF-8'}
+                    {streaming ? '样本探测' : '自动探测'}：{detectedEncoding === 'gbk' ? 'GBK' : 'UTF-8'}
                     {bom ? '（文件带 BOM，已自动去掉）' : ''}
                     {encoding !== detectedEncoding ? ` —— 已按你选择的 ${encoding === 'gbk' ? 'GBK' : 'UTF-8'} 重新解析` : ''}
                   </li>
@@ -609,17 +630,13 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
                 <div className="export-progress" data-testid="import-progress">
                   <div className="export-stat">
                     已插入 {progress.rowsDone.toLocaleString()} 行
-                    {progress.rowsRead > 0 ? ` / 共 ${progress.rowsRead.toLocaleString()} 行` : ''} ·{' '}
+                    {progress.rowsRead > 0 ? ` · ${streaming ? '已读取' : '共'} ${progress.rowsRead.toLocaleString()} 行` : ''} ·{' '}
                     {(progress.elapsedMs / 1000).toFixed(1)}s
                   </div>
                   <div className="export-bar">
                     <div
                       className="export-bar-fill"
-                      style={
-                        progress.rowsRead > 0
-                          ? { width: `${Math.min(100, (progress.rowsDone / progress.rowsRead) * 100)}%` }
-                          : undefined
-                      }
+                      style={{ width: `${Math.min(streaming ? 99 : 100, progressRatio * 100)}%` }}
                     />
                   </div>
                 </div>
@@ -665,6 +682,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
               ) : (
                 <div className="export-error" data-testid="import-error">
                   <p><IconX /> {error}</p>
+                  {progress.rowsDone > 0 ? <p>已确认写入 {progress.rowsDone.toLocaleString()} 行，已写入的数据会保留。</p> : null}
                 </div>
               )}
             </div>
@@ -676,7 +694,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
           {step === 2 ? (
             <>
               <button onClick={onClose}>取消</button>
-              <button className="primary" disabled={mappedCount === 0} onClick={() => setStep(3)} data-testid="import-next-3">
+              <button className="primary" disabled={reparsing || mappedCount === 0} onClick={() => setStep(3)} data-testid="import-next-3">
                 下一步
               </button>
             </>
@@ -696,9 +714,10 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
           ) : null}
           {step === 4 ? (
             phase === 'running' ? (
-              <button onClick={() => void cancelImport()} data-testid="import-cancel">
-                取消导入
-              </button>
+              <>
+                {tasks ? <button type="button" disabled={!jobReady} onClick={onClose}>转到后台</button> : null}
+                <button disabled={!jobReady} onClick={() => void cancelImport()} data-testid="import-cancel">取消导入</button>
+              </>
             ) : phase === 'idle' ? (
               <>
                 <button onClick={() => setStep(3)}>上一步</button>

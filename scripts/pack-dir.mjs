@@ -59,6 +59,8 @@ run('electron-builder --mac --arm64 --dir', 'npx', [
   '--mac',
   '--arm64',
   '--dir',
+  '--config',
+  'scripts/package-resources.mjs',
   `--config.directories.output=${outputDirectory}`,
   '--publish',
   'never',

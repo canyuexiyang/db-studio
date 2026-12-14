@@ -171,6 +171,14 @@ try {
   await by('data-back').click();
   await table.waitFor();
   console.log('通过 表结构字段搜索与空态、反向外键筛选和回退');
+  await by('open-transfer-tasks').click();
+  const tasks = page.getByRole('dialog', { name: '传输任务' });
+  await tasks.waitFor();
+  assert.match(await tasks.innerText(), /暂无传输任务/);
+  await key('Escape');
+  await tasks.waitFor({ state: 'hidden' });
+  assert.match(await by('result-memory').innerText(), /结果缓存 [1-9][0-9]* \/ 256 MiB/);
+  console.log('通过 传输任务空态与窗口缓存计量');
   assert.deepEqual(errors, []);
 } finally {
   await browser?.close();

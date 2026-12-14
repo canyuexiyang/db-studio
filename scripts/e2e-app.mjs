@@ -73,6 +73,7 @@ if (!(await fixtureAlive())) {
 
 // ---------- 先用真驱动准备临时库（写操作隔离）----------
 const { MySqlDriver } = await import('../packages/core-driver-mysql/src/index.ts');
+const { ColumnarReader } = await import('../packages/core-ipc-codec/src/index.ts');
 /**
  * T19：计划器要拿真 meta 走一遍。
  *
@@ -506,6 +507,112 @@ try {
     provenance.aliased.data.source?.database === dbName && provenance.aliased.data.source?.table === 'order');
   ok('真查询的集合运算没有单表定位来源',
     provenance.union.ok === true && provenance.union.data.rowCount === 2 && provenance.union.data.source === null);
+
+  // 首段包含足量列值让 MySQL 真正发送网络包，随后由 SLEEP 把查询尾部拉开。
+  const streamed = await page.evaluate(async (database) => {
+    function sample(payload) {
+      const bufferCounts = payload.bufferCounts.slice(0, 4);
+      return {
+        columns: payload.columns.slice(0, 4),
+        rowCount: payload.rowCount,
+        bufferCounts,
+        buffers: payload.buffers.slice(0, bufferCounts.reduce((a, b) => a + b, 0)).map((buffer) => [...new Uint8Array(buffer)]),
+      };
+    }
+    const api = window.dbStudio;
+    const progressId = 'stream-e2e-incremental';
+    const queryId = 'stream-e2e-once';
+    const started = performance.now();
+    const previews = [];
+    let prefix;
+    let completed = false;
+    const off = api.onQueryProgress((event) => {
+      if (event.progressId !== progressId || event.queryId !== queryId) return;
+      previews.push({ rows: event.loadedRows, elapsed: performance.now() - started, completed });
+      if (!prefix) prefix = sample(event.payload);
+    });
+    try {
+      const result = await api.queryRun({ connId: 'e2e-conn', database, queryId, progressId, sql:
+        "SELECT o.id, o.big_no, o.ts, IF(o.id % 7 = 1, NULL, '') AS empty_probe, " +
+        "RPAD('p',128,'p') AS padding, IF(o.id > 768, SLEEP(0.001), 0) AS stream_probe_015 " +
+        'FROM `order` AS o WHERE o.id <= 2400 ORDER BY o.id' });
+      completed = true;
+      const elapsed = performance.now() - started;
+      const history = await api.historyList('e2e-conn', 10, { keyword: 'AS stream_probe_015' });
+      return { previews, prefix, final: result.ok ? sample(result.data.payload) : null, elapsed, historyCount: history.data?.length };
+    } finally {
+      off();
+    }
+  }, dbName);
+  ok('真查询三个固定前缀均早于完成且历史仅记录一次',
+    streamed.previews.map((part) => part.rows).join(',') === '128,512,2048' &&
+    streamed.previews.every((part) => !part.completed) && streamed.elapsed - streamed.previews[0].elapsed > 200 &&
+    streamed.final?.rowCount === 2400 && streamed.historyCount === 1,
+    `预览 ${streamed.previews.map((part) => `${part.rows}@${Math.round(part.elapsed)}ms`).join(', ')}，完成 ${Math.round(streamed.elapsed)}ms`);
+  if (streamed.prefix && streamed.final) {
+    const reader = (sample) => new ColumnarReader({ ...sample, buffers: sample.buffers.map((data) => Uint8Array.from(data).buffer) });
+    const prefix = reader(streamed.prefix);
+    const final = reader(streamed.final);
+    const big = prefix.decodeCell(127, 1);
+    ok('预览和最终列式结果保留大整数、微秒、NULL、空串与原始列来源',
+      typeof big === 'string' && BigInt(big) > BigInt(Number.MAX_SAFE_INTEGER) && big === final.decodeCell(127, 1) &&
+      prefix.decodeCell(1, 2) === '2026-09-20 15:04:05.123456' &&
+      prefix.decodeCell(0, 3) === null && prefix.decodeCell(1, 3) === '' &&
+      streamed.prefix.columns[1].sourceColumn === 'big_no' && streamed.prefix.columns[1].sourceDatabase === dbName &&
+      JSON.stringify(prefix.decodeRowRange(0, 128)) === JSON.stringify(final.decodeRowRange(0, 128)));
+  } else {
+    ok('预览和最终列式结果均到达', false);
+  }
+
+  const stop = await page.evaluate(async (database) => {
+    const api = window.dbStudio;
+    const connId = 'e2e-conn';
+    const common = { connId, database };
+    const connectionId = async () => {
+      const result = await api.queryRun({ ...common, sql: 'SELECT CAST(CONNECTION_ID() AS CHAR) AS id' });
+      return result.ok ? new TextDecoder().decode(result.data.payload.buffers.at(-1)) : null;
+    };
+    const before = await connectionId();
+    const queryId = 'e2e-stream-cancel';
+    let cancel;
+    const off = api.onQueryProgress((event) => {
+      if (event.queryId === queryId && !cancel) cancel = api.queryCancel(queryId);
+    });
+    const started = performance.now();
+    try {
+      const result = await api.queryRun({ ...common, queryId, progressId: queryId, sql:
+        "SELECT id, RPAD('q',512,'q'), IF(id > 400, SLEEP(0.004), 0) FROM `order` WHERE id <= 2000 ORDER BY id" });
+      const elapsed = performance.now() - started;
+      const ack = await cancel;
+      return { cancelled: result.ok && result.data.cancelled, rows: result.data?.rowCount, ack: ack?.data, elapsed, before, after: await connectionId() };
+    } finally {
+      off();
+    }
+  }, dbName);
+  ok('预览到达后可真正取消，原连接继续可查',
+    stop.ack === true && stop.cancelled && stop.rows >= 128 && stop.rows < 2000 &&
+    /^[1-9]\d*$/.test(stop.before ?? '') && stop.before === stop.after && stop.elapsed < 4000,
+    `返回 ${stop.rows} 行，${Math.round(stop.elapsed)}ms`);
+
+  const budget = await page.evaluate(async (database) => {
+    const run = async (sql) => {
+      const result = await window.dbStudio.queryRun({ connId: 'e2e-conn', database, sql });
+      return result.ok ? {
+        rows: result.data.rowCount,
+        truncated: result.data.truncated,
+        cancelled: result.data.cancelled,
+        bytes: result.data.payload.buffers.reduce((sum, buffer) => sum + buffer.byteLength, 0),
+      } : { error: result.error?.message };
+    };
+    return [
+      await run('SELECT a.id FROM `order` a CROSS JOIN `order` b LIMIT 200001'),
+      await run("SELECT RPAD('汉',65536,'汉') AS wide FROM `order` WHERE id <= 450"),
+    ];
+  }, dbName);
+  ok('真查询只保留行预算内的前缀', budget[0].truncated && !budget[0].cancelled && budget[0].rows === 200000, JSON.stringify(budget[0]));
+  ok('真查询按 UTF-8 字节停止，不误报用户取消',
+    budget[1].truncated && !budget[1].cancelled && budget[1].rows > 128 && budget[1].rows < 450 && budget[1].bytes <= 64 * 1024 * 1024,
+    JSON.stringify(budget[1]));
 
   // ---------- 6.5 T19 新增空白行（真 meta + 真 SQL 被真库接受）----------
   /**

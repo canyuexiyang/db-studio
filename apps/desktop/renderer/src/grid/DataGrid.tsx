@@ -719,13 +719,14 @@ export function DataGrid(props: DataGridProps) {
         columnCount: columns.length,
         columns,
         visibleColumns: visibleColumns.map((v) => v.col.name),
+        visibleColumnIndexes,
         ranges: selection.ranges,
         selectedRows: selection.selectedRows,
-        valueAt: (r, c) => source.value(r, c),
+        valueAt: source.snapshotValueAt(),
       }),
     );
     return () => register(null);
-  }, [rowCount, columns, visibleColumns, selection, source]);
+  }, [rowCount, columns, visibleColumns, visibleColumnIndexes, selection, source]);
 
   /** 生效列宽：用户拖拽/自适应覆盖值优先，否则用代码默认宽 */
   const widthOf = useCallback((c: GridColumn) => widths[c.name] ?? c.width, [widths]);

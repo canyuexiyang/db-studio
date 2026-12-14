@@ -11,8 +11,8 @@
  *      按 UTF-8 硬读 GBK 文件不会报错，只会把乱码写进库。
  *
  * 阶段：
- *   parse   —— 读文件 → 二维表格（完整导入加载工作簿，预览另走流式 worker）
- *   insert  —— buildInsertBatches 分批执行（每批一个事务语义：MySQL 默认每句独立提交）
+ *   CSV / TSV 根据解析进度分批写入；Excel / JSON 保留原有完整读取逻辑。
+ *   每批一个 INSERT，MySQL 默认每句独立提交。
  *   错误行  —— 逐行校验失败的行不进 INSERT，汇总在 done 消息的 invalidRows 字段
  *
  * E5 失败行重跑（retryRows）：只处理指定的 0 基数据行号（不含表头）；缺省 = 全部行。
@@ -28,13 +28,92 @@
 
 const { connectWorker } = require('./worker-connection.cjs');
 const { JSON_MAX_BYTES, readJsonRows, readXlsxWorkbookRows } = require('./import-file.cjs');
-const { parseDelimited, decodeBytes, buildInsertBatches } = require('@dbstudio/core-import');
+const { decodeBytes, buildInsertBatches, createImportBatchBuilder, filterRetryRows } = require('@dbstudio/core-import');
+const { openDelimitedReader } = require('./import-delimited.cjs');
 const parentPort = process.parentPort;
+const MAX_BATCH_CHARS = 4 * 1024 * 1024;
+const MAX_INVALID_DETAILS = 1000;
 
 function send(msg) {
   try {
     parentPort.postMessage(msg);
   } catch {}
+}
+
+async function importDelimited(job, startedAt) {
+  const { jobId, filePath, format, delimiter, encoding, database, tableName, mapping, columns, connection } = job;
+  const batchSize = Math.max(1, Math.trunc(job.batchSize || 1000));
+  // 只需事先筛掉无效整数。超过 EOF 的下标自然不会被读到，无须为此预扫描文件。
+  const retry = job.retryRows == null ? null : new Set(filterRetryRows(Infinity, job.retryRows));
+  const hasHeader = job.hasHeader !== false;
+  let input;
+  let connected;
+  let rowsRead = 0;
+  let fileRow = 0;
+  let rowsDone = 0;
+  let batches = 0;
+  let invalidRows = 0;
+  let issueCount = 0;
+  let batch = [];
+  let batchChars = 0;
+  const invalidDetail = [];
+  const collectIssue = ({ fileRow, column, reason }) => {
+    issueCount++;
+    if (invalidDetail.length < MAX_INVALID_DETAILS) invalidDetail.push({ fileRow, column, reason });
+  };
+  const progress = () => send({ type: 'progress', jobId, rowsRead, rowsDone, bytesRead: input.bytesRead,
+    totalBytes: input.totalBytes, elapsedMs: Date.now() - startedAt });
+  const flush = async (buildStatement) => {
+    if (!batch.length) return;
+    if (!connected) {
+      try {
+        connected = await connectWorker(connection);
+      } catch (error) {
+        throw new Error(`导入建连失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    const statement = buildStatement(batch);
+    try {
+      await connected.connection.query(statement.sql, statement.params);
+    } catch (error) {
+      throw new Error(`已确认写入 ${rowsDone} 行，下一批插入失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+    rowsDone += batch.length;
+    batches++;
+    batch = [];
+    batchChars = 0;
+    progress();
+  };
+
+  try {
+    const { prepareRow, buildStatement } = createImportBatchBuilder(database, tableName, mapping, columns, job);
+    input = await openDelimitedReader(filePath, { encoding: encoding ?? 'utf8', delimiter: delimiter || (format === 'tsv' ? '\t' : ',') });
+    for await (const row of input.rows) {
+      fileRow++;
+      if (hasHeader && fileRow === 1) continue;
+      const index = rowsRead++;
+      if (rowsRead % 1000 === 0) progress();
+      if (retry && !retry.has(index)) continue;
+      const values = prepareRow(row, fileRow, collectIssue);
+      if (!values) {
+        invalidRows++;
+        continue;
+      }
+      const chars = values.reduce((sum, value) => sum + (value?.length ?? 0), 0);
+      if (batchChars + chars > MAX_BATCH_CHARS) await flush(buildStatement);
+      batch.push(values);
+      batchChars += chars;
+      if (batch.length >= batchSize || batchChars >= MAX_BATCH_CHARS) await flush(buildStatement);
+    }
+    if (fileRow === 0) throw new Error('文件为空或没有可导入的行');
+    await flush(buildStatement);
+    send({ type: 'done', jobId, rowsDone, batches, totalRows: rowsRead, invalidRows, invalidDetail,
+      invalidDetailsTruncated: issueCount > invalidDetail.length, elapsedMs: Date.now() - startedAt });
+  } catch (error) {
+    send({ type: 'error', jobId, rowsDone, rowsRead, message: error instanceof Error ? error.message : String(error) });
+  } finally {
+    if (connected) await connected.close();
+  }
 }
 
 async function main() {
@@ -45,7 +124,6 @@ async function main() {
     jobId,
     filePath,
     format,
-    delimiter,
     encoding,
     hasHeader,
     batchSize,
@@ -60,6 +138,10 @@ async function main() {
   } = job;
 
   const startedAt = Date.now();
+  if (format === 'csv' || format === 'tsv') {
+    await importDelimited(job, startedAt);
+    return;
+  }
   const fs = require('node:fs');
 
   // ---- 1. 读文件 ----
@@ -76,12 +158,6 @@ async function main() {
       // P1-10：编码由用户定（默认 utf8）；decodeBytes 已剥掉 UTF-8 BOM，
       // 否则 JSON.parse 会抛 "Unexpected token"（旧系统导出的 JSON 常带 BOM）
       rows = readJsonRows(decodeBytes(fs.readFileSync(filePath), encoding)).values;
-    } else {
-      // P1-10：以前这里是硬编码 'utf8' —— GBK 文件进来就是满屏乱码，且不报错
-      const text = decodeBytes(fs.readFileSync(filePath), encoding);
-      const delim = delimiter || (format === 'tsv' ? '\t' : ',');
-      // 纯逻辑在 core-import，worker 不重复实现 —— 从编译后的包加载
-      rows = parseDelimited(text, delim);
     }
   } catch (e) {
     send({ type: 'error', jobId, message: '读取文件失败：' + String((e && e.message) || e) });

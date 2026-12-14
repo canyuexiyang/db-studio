@@ -15,9 +15,10 @@ import type { ColumnMeta } from '@dbstudio/core-schema-cache';
 /** runtime.cjs 的类型化形状（与实现一一对应） */
 interface ImportRuntime {
   parseDelimited(text: string, delimiter: string, maxRows?: number): string[][];
+  createDelimitedParser(delimiter: string): { push(text: string): IterableIterator<string[]>; finish(): string[] | null };
   stripBom(s: string): string;
   utf8BomLength(bytes: Uint8Array): number;
-  sniffEncoding(bytes: Uint8Array): ImportEncoding;
+  sniffEncoding(bytes: Uint8Array, partial?: boolean): ImportEncoding;
   decodeBytes(bytes: Uint8Array, encoding: ImportEncoding | string): string;
   normalizeEncoding(encoding: string | null | undefined): ImportEncoding;
   sniffDelimiter(sample: string): '\t' | ',' | ';';
@@ -54,6 +55,7 @@ interface ImportRuntime {
 const runtime = require('./runtime.cjs') as ImportRuntime;
 
 export const parseDelimited: ImportRuntime['parseDelimited'] = runtime.parseDelimited;
+export const createDelimitedParser: ImportRuntime['createDelimitedParser'] = runtime.createDelimitedParser;
 export const stripBom: ImportRuntime['stripBom'] = runtime.stripBom;
 export const utf8BomLength: ImportRuntime['utf8BomLength'] = runtime.utf8BomLength;
 export const sniffEncoding: ImportRuntime['sniffEncoding'] = runtime.sniffEncoding;

@@ -21,6 +21,7 @@ import type { Backend } from '../backend';
 import type { ScriptScanStats, ScriptErrorDetail } from '@dbstudio/shared-ipc';
 import { IconAlert, IconCheck, IconX } from '../ui/icons';
 import { useEscapeClose } from '../ui/useEscapeClose';
+import type { TransferTasks } from './transferTasks';
 import type { DangerConfirmRequest } from '../danger/DangerConfirmModal';
 
 export interface SqlScriptModalProps {
@@ -34,6 +35,7 @@ export interface SqlScriptModalProps {
   onToast: (msg: string) => void;
   /** 完成（或中止）后刷新 schema —— 树要跟上脚本建出来的新表 */
   onFinished: () => void;
+  tasks?: TransferTasks;
   confirmDanger: (req: DangerConfirmRequest) => Promise<boolean>;
 }
 
@@ -75,6 +77,7 @@ export function SqlScriptModal({
   onClose,
   onToast,
   onFinished,
+  tasks,
   confirmDanger,
 }: SqlScriptModalProps) {
   const [stage, setStage] = useState<Stage>('pick');
@@ -93,13 +96,12 @@ export function SqlScriptModal({
   const [result, setResult] = useState<{ executed: number; failed: number; affectedRows?: number; elapsedMs: number; errors: ScriptErrorDetail[]; aborted: boolean; lastError: string | null } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const jobIdRef = useRef<string | null>(null);
+  const closedRef = useRef(false);
   /** done 时是否已经触发过 onFinished（刷新只做一次） */
   const finishedRef = useRef(false);
 
   // 订阅脚本事件（scan/progress/done/error）
-  useEffect(() => {
-    const unsub = backend.onTransferEvent('script', (payload) => {
-      const msg = payload as ScriptMsg;
+  const receiveEvent = useCallback((msg: ScriptMsg) => {
       if (!jobIdRef.current || msg.jobId !== jobIdRef.current) return;
       if (msg.type === 'scan') {
         setStats(msg.stats ?? null);
@@ -128,7 +130,7 @@ export function SqlScriptModal({
          * 全条失败时库结构**也可能**已被改动（如 DROP 成功、后续 INSERT 全失败），
          * 那种情况恰恰最需要刷新让用户看到真实状态。
          */
-        if (!finishedRef.current && (msg.executed ?? 0) + (msg.failed ?? 0) > 0) {
+        if (!tasks && !finishedRef.current && (msg.executed ?? 0) + (msg.failed ?? 0) > 0) {
           finishedRef.current = true;
           onFinished();
         }
@@ -139,25 +141,24 @@ export function SqlScriptModal({
         setError('已取消');
         setStage('error');
       }
-    });
-    return unsub;
-    // onFinished 进依赖：done 时要触发它，闭包捕获旧引用会拿到上一次渲染的回调
-  }, [backend, onFinished]);
+  }, [tasks, onFinished]);
+  useEffect(() => backend.onTransferEvent('script', (payload) => receiveEvent(payload as ScriptMsg)), [backend, receiveEvent]);
 
   /** 关闭：未完结的任务必须清掉 worker（scanning/confirm 阶段它还在等确认） */
   const requestClose = useCallback(() => {
+    closedRef.current = true;
     const jobId = jobIdRef.current;
     if (jobId && (stage === 'scanning' || stage === 'confirm' || stage === 'running')) {
       void backend.scriptCancel(jobId);
     }
     //兜底：done 事件已触发过刷新时 finishedRef 为 true，这里不会重复触发
-    if ((stage === 'done' || stage === 'error') && !finishedRef.current && result
+    if (!tasks && (stage === 'done' || stage === 'error') && !finishedRef.current && result
       && result.executed + result.failed > 0) {
       finishedRef.current = true;
       onFinished();
     }
     onClose();
-  }, [backend, stage, result, onFinished, onClose]);
+  }, [backend, stage, result, onFinished, onClose, tasks]);
 
   // ---------- 选文件并开始扫描 ----------
   const pickAndStart = useCallback(async () => {
@@ -173,12 +174,23 @@ export function SqlScriptModal({
     setStage('scanning');
     try {
       const r = await backend.scriptStart({ connId, filePath: path, database, encoding, onError });
+      if (closedRef.current) {
+        await backend.scriptCancel(r.jobId);
+        return;
+      }
       jobIdRef.current = r.jobId;
+      const early = tasks?.register({
+        jobId: r.jobId, kind: 'script', title: path.split('/').at(-1) ?? database,
+        onTerminal: (event) => {
+          if ((event.executed ?? 0) + (event.failed ?? 0) > 0) onFinished();
+        },
+      });
+      if (early) receiveEvent(early as ScriptMsg);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setStage('error');
     }
-  }, [backend, connId, database, encoding, onError, onToast]);
+  }, [backend, connId, database, encoding, onError, onToast, tasks, onFinished, receiveEvent]);
 
   // ---------- 摘要确认 → 放行执行 ----------
   const confirmExecute = useCallback(async () => {
@@ -204,17 +216,26 @@ export function SqlScriptModal({
     }
     setProgress({ executed: 0, total: stats.statements, elapsedMs: 0 });
     setStage('running');
-    await backend.scriptConfirm(jobIdRef.current);
-  }, [backend, stats, isProduction, confirmDanger, database, onToast]);
+    const jobId = jobIdRef.current;
+    try {
+      if (!await backend.scriptConfirm(jobId)) throw new Error('脚本任务未能开始执行');
+      tasks?.running(jobId);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      tasks?.fail(jobId, message);
+      setError(message);
+      setStage('error');
+    }
+  }, [backend, stats, isProduction, confirmDanger, database, onToast, tasks]);
 
   /** 完成/中止后的收尾：刷新 schema（只触发一次） */
   const finishAndClose = useCallback(() => {
-    if (!finishedRef.current) {
+    if (!tasks && !finishedRef.current) {
       finishedRef.current = true;
       onFinished();
     }
     onClose();
-  }, [onFinished, onClose]);
+  }, [onFinished, onClose, tasks]);
 
   // Esc 关闭退路：与遮罩点击 /「取消」按钮共用 requestClose（含清 worker + 刷新 schema 守卫）；
   // running 阶段遮罩都不关，Esc 同样不绕过。
@@ -398,9 +419,13 @@ export function SqlScriptModal({
             </>
           ) : null}
           {stage === 'running' ? (
-            <button onClick={() => void backend.scriptCancel(jobIdRef.current!)} data-testid="script-cancel">
-              取消执行
-            </button>
+            <>
+              {tasks ? <button type="button" onClick={onClose}>转到后台</button> : null}
+              <button onClick={() => {
+                const id = jobIdRef.current;
+                if (id) void (tasks ? tasks.cancel(id) : backend.scriptCancel(id));
+              }} data-testid="script-cancel">取消执行</button>
+            </>
           ) : null}
           {stage === 'done' || stage === 'error' ? (
             <button className="primary" onClick={finishAndClose} data-testid="script-finish">

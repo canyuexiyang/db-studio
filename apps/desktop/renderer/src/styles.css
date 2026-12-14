@@ -601,6 +601,29 @@ body.resizing { cursor: col-resize; user-select: none; -webkit-user-select: none
 
 /* ---------- 保存预演弹窗 ---------- */
 
+.modal.transfer-task-center { width: min(560px, 100%); }
+.transfer-task-list { min-height: 96px; overflow-y: auto; padding: var(--sp-3) var(--sp-4); }
+.transfer-task-list > p { color: var(--text-dim); }
+.transfer-task-row { padding: var(--sp-3) 0; border-bottom: var(--hairline) solid var(--border-subtle); }
+.transfer-task-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); }
+.transfer-task-head > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--sp-2); min-width: 0; }
+.transfer-task-head strong { overflow-wrap: anywhere; color: var(--text); }
+.transfer-task-head span,
+.transfer-task-row p { color: var(--text-dim); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.transfer-task-row p { margin: var(--sp-1) 0 0; }
+.transfer-task-head button {
+  flex: none;
+  min-height: 26px;
+  padding: 0 var(--sp-2);
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-size: var(--fs-base);
+}
+.transfer-task-head button:hover:not(:disabled) { background: var(--row-hover); }
+.transfer-task-head button:disabled { color: var(--text-dim); }
+
 .modal-mask {
   position: fixed;
   inset: 0;
@@ -1641,6 +1664,7 @@ body.resizing { cursor: col-resize; user-select: none; -webkit-user-select: none
   color: var(--text-dim);
 }
 
+.sql-results[hidden] { display: none; }
 .sql-results {
   display: flex;
   flex-direction: column;
@@ -6927,8 +6951,11 @@ button.es-card:hover {
   text-overflow: ellipsis;
 }
 .tb-identity .tb-id-env { max-width: 32cqw; flex-shrink: 0; }
+@container (width < 545px) {
+  .workspace-controls [data-testid='quick-objects'] { display: none; }
+}
 @container (width < 440px) {
-  .tb-id-object, .tb-id-sep:has(+ .tb-id-object), .workspace-controls [data-testid='quick-objects'] { display: none; }
+  .tb-id-object, .tb-id-sep:has(+ .tb-id-object) { display: none; }
   .workspace-controls button { padding-inline: 3px; }
   .workspace-context .tb-identity { gap: 3px; }
 }

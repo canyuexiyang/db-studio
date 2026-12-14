@@ -22,7 +22,7 @@ describe('查询结果本地筛选', () => {
       visibleColumns: ['id', 'value'], ranges: [], selectedRows: [], valueAt: (row, col) => filtered.raw(row, col),
     });
     expect(exported.loadedRowCount).toBe(2);
-    expect(exported.readRows('loaded')).toEqual([['1', 'alpha'], ['3', 'ALPHA']]);
+    expect(exported.readBatch('loaded', 0, [0, 1])).toEqual([['1', 'alpha'], ['3', 'ALPHA']]);
     expect(source.rowCount).toBe(4);
     expect(source.raw(1, 1)).toBe('bravo');
   });

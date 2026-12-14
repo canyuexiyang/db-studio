@@ -56,6 +56,7 @@ async function main() {
    * 不建连接、不查库、不受连接状态影响。行数组由渲染层按输出列裁好。
    */
   const snapshotRows = Array.isArray(job.rows) ? job.rows : null;
+  const streamedSnapshot = Number.isSafeInteger(job.snapshotRowCount) && job.snapshotRowCount > 0;
   // E2 细化选项：缺省回各格式历史默认值。xlsx/json/sql 刻意忽略 options（见各分支注释）
   const options = job.options || {};
   const delimiter =
@@ -147,7 +148,7 @@ async function main() {
     if (scope === 'database') {
       // ================= E4 整库导出（mysqldump 语义的轻量版） =================
       // 🔴 快照没有库范围：整库是「逐表重查」，两者语义冲突（宁可报错也不猜）
-      if (snapshotRows) throw new Error('快照导出不支持整库范围');
+      if (snapshotRows || streamedSnapshot) throw new Error('快照导出不支持整库范围');
       if (format !== 'sql' && format !== 'markdown') {
         throw new Error('整库导出仅支持 SQL / Markdown 格式');
       }
@@ -235,9 +236,9 @@ async function main() {
       const qualifiedTable = () => connection.database
         ? quoteQualified([connection.database, tableName])
         : quoteIdentifier(tableName);
-      const q = snapshotRows ? null : sql || `SELECT * FROM ${qualifiedTable()}`;
+      const q = snapshotRows || streamedSnapshot ? null : sql || `SELECT * FROM ${qualifiedTable()}`;
       // 自定义查询的表头以本次重查为准，快照和普通整表保留调用方提供的列定义。
-      let outCols = (snapshotRows || !sql) && columns?.length ? columns.slice() : [];
+      let outCols = (snapshotRows || streamedSnapshot || !sql) && columns?.length ? columns.slice() : [];
 
       let handle = null;
 
@@ -341,7 +342,7 @@ async function main() {
       let headerDone = outCols.length > 0;
       if (headerDone) handle.header();
 
-      if (snapshotRows) {
+      if (snapshotRows || streamedSnapshot) {
         /**
          * P0-1：快照路径 —— 行已经在渲染层手上，这里只编码写盘。
          *
@@ -350,7 +351,7 @@ async function main() {
          * 列数不符就报错 —— 悄悄少写几列会得到一个能打开但错位的文件。
          */
         if (!outCols.length) throw new Error('快照导出缺少列定义，无法确定表头');
-        for (const row of snapshotRows) {
+        function writeSnapshotRow(row) {
           if (!Array.isArray(row) || row.length !== outCols.length) {
             throw new Error(
               `快照列数不一致：第 ${rowsWritten + 1} 行有 ${Array.isArray(row) ? row.length : '?'} 列，` +
@@ -361,6 +362,22 @@ async function main() {
           handle.row(row);
           if (rowsWritten % batch === 0) {
             send({ type: 'progress', jobId, rowsWritten, elapsedMs: Date.now() - startedAt });
+          }
+        }
+        if (snapshotRows) {
+          for (const row of snapshotRows) writeSnapshotRow(row);
+        } else {
+          while (rowsWritten < job.snapshotRowCount) {
+            const chunk = await new Promise((resolve) => parentPort.once('message', (event) => resolve(event.data)));
+            if (chunk?.type !== 'snapshot-batch' || chunk.offset !== rowsWritten ||
+                !Array.isArray(chunk.rows) || chunk.rows.length === 0 || rowsWritten + chunk.rows.length > job.snapshotRowCount) {
+              throw new Error('快照批次与导出计划不匹配');
+            }
+            for (const row of chunk.rows) writeSnapshotRow(row);
+            send({ type: 'snapshot-ack', jobId, offset: rowsWritten });
+            if (rowsWritten % batch !== 0) {
+              send({ type: 'progress', jobId, rowsWritten, elapsedMs: Date.now() - startedAt });
+            }
           }
         }
       } else {

@@ -320,14 +320,25 @@ try {
       `已选 ${await page.locator('.grid-header-cell.gd-col-selected').count()} 列`);
 
     // ⌘C 走整列语义：行数 = 全部行（不是可视区），列数 = 选中列数
-    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']).catch(() => {});
-    await page.locator('.grid-canvas').click({ position: { x: 5, y: 5 } }).catch(() => {});
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    const loadedText = await page.getByTestId('status-row-count').innerText();
+    const loaded = Number(/已加载\s*([\d,]+)/.exec(loadedText)?.[1].replaceAll(',', ''));
+    await page.locator('.grid-viewport').focus();
+    // 系统剪贴板大文本写入异步完成。先置标记，避免误读上一次复制的内容。
+    await page.evaluate(() => navigator.clipboard.writeText('dbstudio-copy-pending'));
     await page.keyboard.press('Meta+c');
-    await page.waitForTimeout(500);
-    const clip = await page.evaluate(() => navigator.clipboard.readText().catch(() => ''));
-    const clipLines = clip.split('\n').filter(Boolean);
+    const clip = await page.evaluate(async () => {
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        const value = await navigator.clipboard.readText();
+        if (value !== 'dbstudio-copy-pending') return value;
+        await new Promise(resolve => setTimeout(resolve, 80));
+      }
+      throw new Error('整列复制未写入系统剪贴板');
+    });
+    const clipLines = clip.trimEnd().split('\n');
     ok('0.11.0 整列复制：行数 = 全部行 × 列数 = 选中列数',
-      clipLines.length > 100 && clipLines[0]?.split('\t').length === 2,
+      loaded > 100 && clipLines.length === loaded && clipLines.every(line => line.split('\t').length === 2),
       `${clipLines.length} 行 × ${clipLines[0]?.split('\t').length ?? 0} 列`);
 
     // Esc 清空
@@ -1310,8 +1321,10 @@ try {
     await page.waitForSelector('.cm-editor', { timeout: 15_000 });
     await page.locator('.cm-content').click();
     await page.keyboard.press('Meta+a');
-    await page.keyboard.type('DELETE FROM `order`;');
-    await page.waitForTimeout(300);
+    const dangerSql = 'DELETE FROM `order`;';
+    await page.keyboard.insertText(dangerSql);
+    await page.waitForFunction(sql => document.querySelector('.cm-content')?.textContent?.trim() === sql,
+      dangerSql, { timeout: 3000 });
 
     // 定位「执行全部」按钮（用 testid，不绑可见文案）
     const runBtn = page.locator('.sql-toolbar [data-testid="sql-run-all"]');

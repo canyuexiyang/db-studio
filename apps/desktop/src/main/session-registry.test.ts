@@ -26,7 +26,7 @@ import { TypeCode } from '@dbstudio/core-ipc-codec';
 import { SchemaCache } from '@dbstudio/core-schema-cache';
 import { defaultConnectionConfig, type ConnectionConfig, type ConnectionState } from '@dbstudio/core-connection';
 import type { DatabaseMeta, ObjectKind, TableMeta } from '@dbstudio/core-schema-cache';
-import type { MySqlCredentials, QueryResult, TunnelHandle, TableInfo, ForeignKeyMeta, ReferencedValueQuery, ReferencedValueLookup } from '@dbstudio/core-driver-mysql';
+import type { MySqlCredentials, QueryResult, QueryRowObserver, TunnelHandle, TableInfo, ForeignKeyMeta, ReferencedValueQuery, ReferencedValueLookup } from '@dbstudio/core-driver-mysql';
 
 /** 可编程的替身驱动：想让它怎么返回就怎么返回 */
 class FakeDriver implements DriverLike {
@@ -428,6 +428,100 @@ describe('🔴 只读拦截（唯一安全层）', () => {
 describe('查询', () => {
   beforeEach(async () => {
     await registry.connect(cfg(), 'pwd');
+  });
+
+  it('流式查询在完成之前发出真实前缀，不执行整批查询', async () => {
+    let finish!: () => void;
+    const end = new Promise<void>((resolve) => { finish = resolve; });
+    const streamed = vi.fn(async (_sql: string, _params: unknown[], stream: QueryRowObserver) => {
+      stream.onFields([{ name: 'id', type: 8, sourceColumn: 'physical_id' }]);
+      for (let row = 0; row < 2060; row++) stream.onRow([row]);
+      await end;
+    });
+    Object.assign(driver, { queryRows: streamed });
+    const progress = vi.fn();
+    const pending = registry.runQuery('c1', 'SELECT id FROM t', [], { onProgress: progress });
+    try {
+      expect(progress.mock.calls.map(([payload]) => payload.rowCount)).toEqual([128, 512, 2048]);
+      const [prefix] = progress.mock.calls[0];
+      expect(prefix.rowCount).toBe(128);
+      expect(prefix.columns[0].sourceColumn).toBe('physical_id');
+      expect(registry.listRunning()).toHaveLength(1);
+    } finally {
+      finish();
+    }
+    expect(await pending).toMatchObject({ rowCount: 2060, truncated: false });
+    expect(streamed).toHaveBeenCalledOnce();
+    expect(driver.calls.some(({ sql }) => sql === 'SELECT id FROM t')).toBe(false);
+  });
+
+  it('只在多来一行时停止，等待管理连接之后才允许下一条查询', async () => {
+    let confirmKill!: (result: boolean) => void;
+    const kill = new Promise<boolean>((resolve) => { confirmKill = resolve; });
+    const cancel = vi.spyOn(driver, 'cancel').mockReturnValue(kill);
+    let overflow = false;
+    Object.assign(driver, {
+      queryRows: async (_sql: string, _params: unknown[], stream: QueryRowObserver) => {
+        stream.onFields([{ name: 'id', type: 8 }]);
+        const total = overflow ? 200_005 : 200_000;
+        for (let row = 0; row < total; row++) stream.onRow([row]);
+        if (overflow) throw Object.assign(new Error('Query execution was interrupted'), { code: 'ER_QUERY_INTERRUPTED' });
+      },
+    });
+    expect(await registry.runQuery('c1', 'SELECT id FROM t')).toMatchObject({ rowCount: 200_000, truncated: false });
+    expect(cancel).not.toHaveBeenCalled();
+    overflow = true;
+    const pending = registry.runQuery('c1', 'SELECT id FROM t');
+    expect(cancel).toHaveBeenCalledOnce();
+    await expect(registry.runQuery('c1', 'SELECT id FROM t')).rejects.toMatchObject({ code: 'BUSY' });
+    confirmKill(true);
+    expect(await pending).toMatchObject({ rowCount: 200_000, truncated: true, cancelled: false });
+    expect(registry.listRunning()).toHaveLength(0);
+  });
+
+  it('流式用户取消返回已取消，丢弃停止请求后的行', async () => {
+    let finish!: () => void;
+    const end = new Promise<void>((resolve) => { finish = resolve; });
+    vi.spyOn(driver, 'cancel').mockImplementation(async () => { finish(); return true; });
+    Object.assign(driver, {
+      queryRows: async (_sql: string, _params: unknown[], stream: QueryRowObserver) => {
+        stream.onFields([{ name: 'id', type: 8 }]);
+        stream.onRow([1]);
+        await end;
+        stream.onRow([2]);
+        throw Object.assign(new Error('Query execution was interrupted'), { errno: 1317 });
+      },
+    });
+    const pending = registry.runQuery('c1', 'SELECT id FROM t', [], { queryId: 'stream-cancel' });
+    expect(await registry.cancelQuery('stream-cancel')).toBe(true);
+    expect(await pending).toMatchObject({ rowCount: 1, truncated: false, cancelled: true });
+  });
+
+  it('管理连接未能收尾时终止传输、释放原驱动并报告断线错误', async () => {
+    vi.useFakeTimers();
+    try {
+      let finishKill!: (result: boolean) => void;
+      let failQuery!: (error: Error) => void;
+      const stop = new Promise<boolean>((resolve) => { finishKill = resolve; });
+      const reading = new Promise<void>((_, reject) => { failQuery = reject; });
+      const abortQuery = vi.fn(() => {
+        finishKill(false);
+        failQuery(Object.assign(new Error('断开底层传输'), { code: 'PROTOCOL_CONNECTION_LOST' }));
+      });
+      const close = vi.spyOn(driver, 'close');
+      vi.spyOn(driver, 'cancel').mockReturnValue(stop);
+      Object.assign(driver, { queryRows: () => reading, abortQuery });
+      const pending = registry.runQuery('c1', 'SELECT id FROM t', [], { queryId: 'hung-kill' }).catch((error: unknown) => error);
+      const cancelled = registry.cancelQuery('hung-kill');
+      await vi.advanceTimersByTimeAsync(3001);
+      expect(await cancelled).toBe(false);
+      expect(await pending).toMatchObject({ code: 'PROTOCOL_CONNECTION_LOST' });
+      expect(abortQuery).toHaveBeenCalled();
+      expect(close).toHaveBeenCalledOnce();
+      expect(registry.listRunning()).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('结果编码成列式载荷，列名与行数正确', async () => {

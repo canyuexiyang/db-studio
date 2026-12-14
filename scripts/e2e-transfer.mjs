@@ -347,6 +347,93 @@ async function main() {
     );
   }
 
+  // 5.6 大 CSV：真 utilityProcess 与真库回读，验证首批提交时尚未读到 EOF。
+  {
+    const { openSync, writeSync, closeSync } = require('node:fs');
+    const { execFileSync } = require('node:child_process');
+    const total = 50000;
+    const invalid = 23701;
+    const names = ['id', ...Array.from({ length: 11 }, (_, i) => 'c' + (i + 1))];
+    const csvPath = join(workDir, 'streaming.csv');
+    const createFixture = (repair) => {
+      const fd = openSync(csvPath, 'w');
+      try {
+        writeSync(fd, '\\ufeff' + names.join(',') + '\\r\\n');
+        for (let start = 1; start <= total; start += 1000) {
+          const lines = [];
+          for (let id = start; id < Math.min(total + 1, start + 1000); id++) {
+            const key = id === invalid && !repair ? '非法整数' : id;
+            const note = id === 173 ? '"中文😀,""引号""\\r\\n下一行"' : '宽字段'.repeat(14);
+            lines.push([key, note, ...Array(10).fill('汉字'.repeat(10))].join(',') + '\\r\\n');
+          }
+          writeSync(fd, lines.join(''));
+        }
+      } finally {
+        closeSync(fd);
+      }
+    };
+    await admin.query('CREATE TABLE csv_stream (id INT PRIMARY KEY, ' + names.slice(1).map(n => n + ' TEXT').join(', ') + ')');
+    await admin.query('CREATE TABLE csv_cancel LIKE csv_stream');
+    const job = { jobId: 'csv-stream', filePath: csvPath, format: 'csv', delimiter: ',', encoding: 'utf8', hasHeader: true,
+      batchSize: 1000, mapping: names, columns: names.map((name, i) => ({ name, dataType: i ? 'text' : 'int', nullable: !!i })),
+      connection: connInfo, database: db, tableName: 'csv_stream' };
+    function observeImport(input, stopAfterFirstBatch = false) {
+      return new Promise((resolve, reject) => {
+        const child = utilityProcess.fork(join(workersDir, 'import-worker.cjs'), undefined, { stdio: 'pipe' });
+        let first;
+        let peakRssKiB = 0;
+        let killing = false;
+        const timer = setTimeout(() => { child.kill(); reject(new Error('CSV 流式专项超时')); }, 60000);
+        child.on('message', msg => {
+          if (msg.type === 'progress' && msg.rowsDone > 0 && !first) {
+            first = msg;
+            if (stopAfterFirstBatch) {
+              killing = true;
+              if (!child.kill()) { clearTimeout(timer); reject(new Error('工作进程取消失败')); }
+            }
+          }
+          if (msg.type === 'progress' && !killing && msg.rowsDone % 5000 === 0 && child.pid) {
+            try {
+              peakRssKiB = Math.max(peakRssKiB, Number(execFileSync('ps', ['-o', 'rss=', '-p', String(child.pid)], { encoding: 'utf8' }).trim()));
+            } catch { /* 工作进程在采样前已经终止，前面的样本仍有效。 */ }
+          }
+          if (msg.type === 'done' || msg.type === 'error') {
+            clearTimeout(timer);
+            resolve({ result: msg, first, peakRssKiB });
+          }
+        });
+        child.on('exit', () => {
+          clearTimeout(timer);
+          if (killing) resolve({ first, cancelled: true });
+          else reject(new Error('CSV 工作进程未返回终态'));
+        });
+        child.postMessage(input);
+      });
+    }
+
+    createFixture(false);
+    const preview = await runWorker(join(workersDir, 'import-preview-worker.cjs'), { filePath: csvPath, maxRows: 2 });
+    check('大 CSV 预览只返回完整样本并识别 BOM', preview.preview?.bom === true && preview.preview.rows.length === 2 && preview.preview.rows[0].join(',') === names.join(','));
+    const { result, first, peakRssKiB } = await observeImport(job);
+    check('大 CSV 在 EOF 前确认首批提交', first?.rowsDone === 1000 && first.bytesRead < first.totalBytes && first.rowsRead < total);
+    check('大 CSV 完成数、失败行原始记录号和耗时符合验收', result.type === 'done' && result.rowsDone === total - 1 &&
+      result.totalRows === total && result.invalidRows === 1 && result.invalidDetail[0]?.fileRow === invalid + 1 && result.elapsedMs <= 60000,
+      JSON.stringify(result).slice(0, 280));
+    check('大 CSV 运行中采样 RSS 不超过 600 MiB', peakRssKiB > 0 && peakRssKiB <= 600 * 1024, Math.round(peakRssKiB / 1024) + ' MiB');
+    const [[sentinel]] = await admin.query('SELECT c1 FROM csv_stream WHERE id=173');
+    check('大 CSV 库内原样保留引号、CRLF 与多字节', sentinel?.c1 === '中文😀,"引号"\\r\\n下一行');
+    createFixture(true);
+    const retry = await runWorker(join(workersDir, 'import-worker.cjs'), { ...job, jobId: 'csv-retry', retryRows: [invalid - 1, invalid - 1, total + 10] });
+    const [[count]] = await admin.query('SELECT COUNT(*) AS n FROM csv_stream');
+    check('大 CSV 重试只写一次失败记录', retry.rowsDone === 1 && Number(count.n) === total);
+    const cancelled = await observeImport({ ...job, jobId: 'csv-cancel', tableName: 'csv_cancel' }, true);
+    const [[partial]] = await admin.query('SELECT COUNT(*) AS n FROM csv_cancel');
+    await new Promise(resolve => setTimeout(resolve, 150));
+    const [[settled]] = await admin.query('SELECT COUNT(*) AS n FROM csv_cancel');
+    check('取消大 CSV 保留确认过的写入并停在文件结尾之前', cancelled.cancelled &&
+      Number(settled.n) >= cancelled.first.rowsDone && Number(settled.n) < total && Number(settled.n) === Number(partial.n), JSON.stringify(settled));
+  }
+
   // 6. 导出失败 → 半截文件清理
   {
     const out = join(workDir, 'bad.csv');

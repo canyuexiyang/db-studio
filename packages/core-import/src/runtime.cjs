@@ -45,10 +45,10 @@ function normalizeEncoding(encoding) {
  * 那就永远"成功"，探测等于没做。反过来，真 UTF-8 文本几乎不可能恰好
  * 构成合法 GBK —— 单向误判概率远低于双向猜。
  */
-function sniffEncoding(bytes) {
+function sniffEncoding(bytes, partial = false) {
   if (utf8BomLength(bytes) > 0) return 'utf8';
   try {
-    new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    new TextDecoder('utf-8', { fatal: true }).decode(bytes, { stream: partial });
     return 'utf8';
   } catch {
     return 'gbk';
@@ -71,85 +71,101 @@ function decodeBytes(bytes, encoding) {
   }
 }
 
-function parseDelimited(text, delimiter, maxRows = Infinity) {
-  if (maxRows <= 0) return [];
-  const rows = [];
+function createDelimitedParser(delimiter) {
   let row = [];
   let field = '';
+  let atStart = true;
   let inQuotes = false;
-  let i = 0;
-  const s = stripBom(text || '');
+  let quotePending = false;
+  let skipLF = false;
+  let quotedField = false;
 
-  while (i < s.length) {
-    const c = s[i];
-    if (inQuotes) {
-      if (c === '"') {
-        if (s[i + 1] === '"') {
-          field += '"';
-          i += 2;
+  return {
+    *push(text) {
+      for (const c of text) {
+        if (atStart) {
+          atStart = false;
+          if (c === '\ufeff') continue;
+        }
+        if (skipLF) {
+          skipLF = false;
+          if (c === '\n') continue;
+        }
+        // 块末尾的双引号可能是结束符，也可能与下一块首字符组成转义双引号。
+        if (quotePending) {
+          quotePending = false;
+          if (c === '"') {
+            field += c;
+            continue;
+          }
+          inQuotes = false;
+        }
+        if (inQuotes) {
+          if (c === '"') quotePending = true;
+          else field += c;
           continue;
         }
-        inQuotes = false;
-        i++;
-        continue;
+        if (c === '"' && field === '') {
+          inQuotes = true;
+          quotedField = true;
+        } else if (c === delimiter) {
+          row.push(field);
+          field = '';
+          quotedField = false;
+        } else if (c === '\n' || c === '\r') {
+          row.push(field);
+          const complete = row;
+          row = [];
+          field = '';
+          quotedField = false;
+          skipLF = c === '\r';
+          yield complete;
+        } else {
+          field += c;
+        }
       }
-      field += c;
-      i++;
-      continue;
-    }
-    if (c === '"' && field === '') {
-      inQuotes = true;
-      i++;
-      continue;
-    }
-    if (c === delimiter) {
+    },
+    finish() {
+      if (field === '' && !quotedField && row.length === 0) return null;
       row.push(field);
-      field = '';
-      i++;
-      continue;
-    }
-    if (c === '\n') {
-      row.push(field);
-      rows.push(row);
-      if (rows.length >= maxRows) return rows;
-      row = [];
-      field = '';
-      i++;
-      continue;
-    }
-    if (c === '\r') {
-      row.push(field);
-      rows.push(row);
-      if (rows.length >= maxRows) return rows;
-      row = [];
-      field = '';
-      i++;
-      if (s[i] === '\n') i++;
-      continue;
-    }
-    field += c;
-    i++;
-  }
-  if (field !== '' || row.length > 0) {
-    row.push(field);
+      return row;
+    },
+  };
+}
+
+function parseDelimited(text, delimiter, maxRows = Infinity) {
+  if (maxRows <= 0) return [];
+  const parser = createDelimitedParser(delimiter);
+  const rows = [];
+  for (const row of parser.push(text || '')) {
     rows.push(row);
+    if (rows.length >= maxRows) return rows;
   }
+  const final = parser.finish();
+  if (final) rows.push(final);
   return rows;
 }
 
-function countChar(s, ch) {
-  let n = 0;
-  for (const c of s) if (c === ch) n++;
-  return n;
-}
-
 function sniffDelimiter(sample) {
-  const firstLine = (sample || '').split(/\r?\n/, 1)[0] || '';
-  const counts = [
-    ['\t', countChar(firstLine, '\t')],
-    [',', countChar(firstLine, ',')],
-    [';', countChar(firstLine, ';')],
-  ];
+  const text = stripBom(sample || '');
+  const counts = [['\t', 0], [',', 0], [';', 0]];
+  let inQuotes = false;
+  let atFieldStart = true;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"' && text[i + 1] === '"') i++;
+      else if (ch === '"') inQuotes = false;
+    } else if (atFieldStart && ch === '"') {
+      inQuotes = true;
+      atFieldStart = false;
+    } else if (ch === '\r' || ch === '\n') break;
+    else {
+      const count = counts.find(([delimiter]) => delimiter === ch);
+      if (count) count[1]++;
+      atFieldStart = count !== undefined;
+    }
+  }
   counts.sort((a, b) => b[1] - a[1]);
   return counts[0][0];
 }
@@ -806,6 +822,7 @@ const MERGED_INSERT_MAX_ROWS = 500;
 
 module.exports = {
   parseDelimited,
+  createDelimitedParser,
   stripBom,
   utf8BomLength,
   sniffEncoding,

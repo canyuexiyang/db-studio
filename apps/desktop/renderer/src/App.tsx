@@ -13,9 +13,11 @@
  *  4. 每个 tab 有独立的数据源（GridDataSource），切 tab 不销毁 —— P0-4 的核心
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState, lazy, Suspense, memo } from 'react';
+import { useCallback, useLayoutEffect, useEffect, useMemo, useRef, useState, lazy, Suspense, memo } from 'react';
 import { ReferencingRowsModal } from './workspace/ReferencingRowsModal';
 import { referencingRowOptions, type ReferencingRowOption } from './workspace/referencingRowsModel';
+import { ResultMemory } from './workspace/resultMemory';
+import { ResultMemoryUsage } from './workspace/ResultMemoryUsage';
 import { DataNavigation } from './workspace/dataNavigation';
 import { useDataNavigation } from './workspace/useDataNavigation';
 import { IconChevronLeft, IconChevronRight } from './ui/icons';
@@ -61,6 +63,7 @@ import {
   adjacentPendingChange, collectPendingChanges, revertPendingChange, type PendingChangeTarget,
 } from './workspace/pendingChangesModel';
 // V7 目标库选择：组件很小，静态引入（避免弹窗加载间隙布局塌陷，不进 lazy）
+import { useTransferTasks, TransferTaskButton, TransferTaskCenter } from './transfer/TransferTaskCenter';
 import { ScriptDbPicker } from './transfer/ScriptDbPicker';
 // 模态统一 Esc 退路（AGENTS §八）
 import { useEscapeClose } from './ui/useEscapeClose';
@@ -620,6 +623,10 @@ export function App() {
     if (viewport) visit.viewport = viewport;
   }, [visits]);
   const ws = useWorkspaceTabs(capturePosition);
+  const tabsRef = useRef(ws.tabs);
+  tabsRef.current = ws.tabs;
+  const transferTasks = useTransferTasks(backend);
+  const [transferTasksOpen, setTransferTasksOpen] = useState(false);
   const [focusedWorkspace, setFocusedWorkspace] = useState<WorkspaceTarget | null>(null);
   /** 当前激活的 table tab（激活的是 query tab 时为 null） */
   const openTab: TableTabState | null = ws.active?.kind === 'table' ? ws.active : null;
@@ -647,13 +654,28 @@ export function App() {
       }
     }
     // 清理已关闭 tab 的引用（payload 随之可回收 —— R8 内存有界）
-    const live = new Set(ws.tabs.map((t) => t.id));
+    const live = new Set(next.keys());
     for (const id of [...sourcesRef.current.keys()]) {
       if (!live.has(id)) sourcesRef.current.delete(id);
     }
     return next;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ws.tabs]);
+
+  const [memory] = useState(() => new ResultMemory());
+  useLayoutEffect(() => {
+    memory.report('tables', ws.tabs.flatMap(tab => tab.kind === 'table' && tab.payload ? [{
+      payload: tab.payload,
+      protected: tab.id === ws.activeId || !!tab.pinned || tab.loading || tab.dirtyCount > 0 || !!sources.get(tab.id)?.dirtyCount,
+      release: () => {
+        const current = ws.getTable(tab.id);
+        if (!current || current.payload !== tab.payload || sourcesRef.current.get(tab.id)?.source.dirtyCount) return;
+        editHistoryRef.current.delete(tab.id);
+        ws.patchTable(tab.id, { payload: null, released: true });
+      },
+    }] : []));
+    return () => memory.report('tables', []);
+  }, [memory, ws.tabs, ws.activeId, sources, ws.getTable, ws.patchTable]);
 
   const [rowHeightMode, setRowHeightMode] = useState<RowHeightMode>(() => loadPreferences().rowHeight);
   const [preview, setPreview] = useState<{
@@ -1462,6 +1484,7 @@ export function App() {
         ws.patchTable(tabId, {
           table: ctx.table,
           payload: out.payload,
+          released: false,
           queryMs: out.elapsedMs,
           truncated: out.truncated,
           sorts: sortsForQuery,
@@ -4695,7 +4718,7 @@ if (table.kind === 'table') {
 
   // ---- 编辑器执行 SQL：危险语句先过确认（P0-3） ----
   const onRunSql = useCallback(
-    async (req: { connId: string; sql: string; database?: string | null; queryId?: string }) => {
+    async (req: { connId: string; sql: string; database?: string | null; queryId?: string; progressId?: string }) => {
       /**
        * 0.8.0（#68）：登记进入「前置流程」。从这里到 backend.queryRun 之间
        * （ensureConnection 建隧道 / 动态 import / 危险确认）主进程还没有该
@@ -4887,6 +4910,7 @@ if (table.kind === 'table') {
 
   const runWorkspaceAction = useCallback((action: WorkspaceAction) => {
     switch (action) {
+      case 'transfer-tasks': setTransferTasksOpen(true); break;
       case 'data-back':
       case 'data-forward': {
         const back = action === 'data-back';
@@ -5877,6 +5901,7 @@ if (table.kind === 'table') {
             </span>
           )}
           <div className="workspace-controls">
+            <TransferTaskButton tasks={transferTasks} onClick={() => setTransferTasksOpen(true)} />
             <button data-testid="quick-objects" title="快速打开对象和最近访问（⌘P）" onClick={() => runWorkspaceAction('open-object')}>最近</button>
             <button data-testid="pending-changes" title="待提交修改（F4 下一处，⇧F4 上一处）"
               onClick={() => setChangesOpen(true)}>修改 {pendingCount}</button>
@@ -6114,6 +6139,8 @@ if (table.kind === 'table') {
             >
               <Suspense fallback={<div className="sql-loading">编辑器载入中…</div>}>
                 <SqlEditorPanel
+                  memory={memory}
+                  panelActive={ws.activeId === t.id}
                   gridRef={!browseMode && ws.activeId === t.id ? gridRef : undefined}
                   fileRef={!browseMode && ws.activeId === t.id ? fileRef : undefined}
                   connName={connNameById[t.connId ?? sqlConnId ?? '']}
@@ -6278,6 +6305,7 @@ if (table.kind === 'table') {
           data-dirty-cells={(statusSource?.dirtyCells() ?? []).map((c) => `${c.row}:${c.col}`).join(',')}
         >
           <span>标签：{ws.tabs.length}</span>
+          <ResultMemoryUsage memory={memory} />
           <span>脏单元格：{statusSource?.dirtyCount ?? 0}</span>
           {/* T14：两项分开 —— 有定位键 ≠ 当前可写 */}
           <span title={statusLocatable ? '有主键/唯一键，可安全定位到行' : '该表没有主键/唯一键，无法安全定位行'}>
@@ -6597,6 +6625,7 @@ if (table.kind === 'table') {
       {exportTarget ? (
         <Suspense fallback={<div className="sql-loading">导出面板载入中…</div>}>
           <ExportModal
+            tasks={transferTasks}
             backend={backend}
             connId={exportTarget.connId}
             database={exportTarget.database}
@@ -6625,6 +6654,7 @@ if (table.kind === 'table') {
       {importTarget ? (
         <Suspense fallback={<div className="sql-loading">导入向导载入中…</div>}>
           <ImportWizard
+            tasks={transferTasks}
             backend={backend}
             connId={importTarget.connId}
             database={importTarget.database}
@@ -6633,8 +6663,8 @@ if (table.kind === 'table') {
             onClose={() => setImportTarget(null)}
             onToast={setToast}
             onImported={() => {
-              // 该表已有打开的 tab → 重拉数据；否则只更新 schema（树计数）
-              const t = ws.tabs.find(
+              // 后台任务完成时按最新标签和筛选重载，避免复用启动任务那一刻的视图。
+              const t = tabsRef.current.find(
                 (x): x is TableTabState =>
                   x.kind === 'table' &&
                   x.connId === importTarget.connId &&
@@ -6642,7 +6672,7 @@ if (table.kind === 'table') {
                   x.tableName === importTarget.table.name,
               );
               if (t) {
-                void loadTable(
+                void loadTableRef.current?.(
                   t.id,
                   { connId: t.connId, database: t.database, tableName: t.tableName, table: t.table },
                   { keepSort: true, sorts: t.sorts, filter: t.filter },
@@ -6669,6 +6699,7 @@ if (table.kind === 'table') {
       {scriptTarget ? (
         <Suspense fallback={<div className="sql-loading">脚本面板载入中…</div>}>
           <SqlScriptModal
+            tasks={transferTasks}
             backend={backend}
             connId={scriptTarget.connId}
             database={scriptTarget.database}
@@ -6836,6 +6867,9 @@ if (table.kind === 'table') {
           onRetry={() => void onFindReferencingRows(references.tabId, references.source, references.row)}
           onOpen={option => void openReferencingRows(option)}
         />
+      )}
+      {transferTasksOpen && (
+        <TransferTaskCenter tasks={transferTasks} onClose={() => setTransferTasksOpen(false)} />
       )}
       {changesOpen && (
         <PendingChangesModal

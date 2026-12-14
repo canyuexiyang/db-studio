@@ -22,7 +22,11 @@ import {
   type IpcResult,
   type ConnListResult,
   type QueryOutcomeDto,
+  EVENT_QUERY_PROGRESS,
+  type QueryProgressDto,
+  type RunQueryRequest,
   type ExportStartRequest,
+  type ExportSnapshotBatch,
   type ImportStartRequest,
   type ObjectDdlRequest,
   type TableInfoRequest,
@@ -356,18 +360,29 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
 
   // ---------- 查询 ----------
 
-  ipcMain.handle(IPC.QUERY_RUN, (_e, req: { connId: string; sql: string; database?: string | null; queryId?: string | null }) =>
+  ipcMain.handle(IPC.QUERY_RUN, (e, req: RunQueryRequest) =>
     wrap<QueryOutcomeDto>(async () => {
       const startedAt = Date.now();
       let outcome: QueryOutcome | null = null;
       let failure: string | null = null;
 
       try {
+        const progressId = req.progressId;
+        const sender = e?.sender;
         // 查询标签所属的库必须传下去：未设默认库的连接上，不带库前缀的
         // 语句靠它在执行前 USE（2026-09-26 真机修复 "No database selected"）
         outcome = await sessions.runQuery(req.connId, req.sql, [], {
           queryId: req.queryId ?? null,
           database: req.database ?? null,
+          onProgress: typeof progressId === 'string' && progressId !== '' && sender ? (payload, queryId) => {
+            if (sender.isDestroyed()) return;
+            const progress: QueryProgressDto = { queryId, progressId, loadedRows: payload.rowCount, payload };
+            try {
+              sender.send(EVENT_QUERY_PROGRESS, progress);
+            } catch {
+              // 窗口已关闭或导航过程中，丢弃预览，原查询正常收尾。
+            }
+          } : undefined,
         });
       } catch (e: any) {
         failure = String(e?.message ?? e);
@@ -873,6 +888,9 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
 
   ipcMain.handle(IPC.EXPORT_START, (_e, req: ExportStartRequest) =>
     wrap(async () => transfers.exportStart(req, _e?.sender)),
+  );
+  ipcMain.handle(IPC.EXPORT_SNAPSHOT_WRITE, (_e, batch: ExportSnapshotBatch) =>
+    wrap(async () => transfers.exportSnapshotWrite(batch, _e?.sender)),
   );
   ipcMain.handle(IPC.EXPORT_CANCEL, (_e, jobId: string) =>
     wrap(async () => transfers.exportCancel(jobId, _e?.sender)),

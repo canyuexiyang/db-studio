@@ -92,6 +92,7 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist/main',
+    manifest: true,
     /**
      * 🔴 关掉自动清空 outDir —— 与 renderer/vite.config.ts 同一原因。
      *

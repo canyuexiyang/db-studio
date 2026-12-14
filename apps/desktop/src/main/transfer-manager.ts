@@ -25,7 +25,7 @@ import { checkReadOnly } from '@dbstudio/core-sql-guard';
 import type { ConnectionStore } from './connection-store.js';
 import { readSslMaterial, type SessionRegistry } from './session-registry.js';
 import { buildTunnelConfig } from './tunnel-manager.js';
-import type { ImportPeekResult } from '../shared/ipc-channels.js';
+import type { ExportSnapshotBatch, ImportPeekResult } from '../shared/ipc-channels.js';
 
 /** 渲染层订阅的推送通道（与 EVENT_CONN_STATE 同风格） */
 export const EVENT_EXPORT = 'event:export';
@@ -52,6 +52,7 @@ export interface ExportRequest {
    *    屏幕上那 20 行，实际拿到的是全表 —— 而且「成功」完成，没有任何迹象。
    */
   rows?: readonly (readonly unknown[])[] | null;
+  snapshotRowCount?: number;
   /** 'table'（默认）= 单表；'database' = 整库基础表（E4 轻量备份，仅 sql/markdown） */
   scope?: 'table' | 'database' | 'snapshot' | null;
   /** 导出细化配置（E2） */
@@ -97,6 +98,12 @@ interface TaskEntry {
   process?: ReturnType<ForkFn>;
   output?: { directory: string; staging: string; destination: string };
   detachOwner?: () => void;
+  snapshot?: {
+    rowCount: number;
+    columnCount: number;
+    offset: number;
+    pending?: { nextOffset: number; resolve: () => void; reject: (error: Error) => void };
+  };
 }
 
 /** 测试可注入的 fork 形态（electron 的 UtilityProcess 结构） */
@@ -144,8 +151,9 @@ export class TransferManager {
     if (receiver && !receiver.isDestroyed()) receiver.send(TRANSFER_CHANNEL[entry.kind], payload);
   }
 
-  private finish(entry: TaskEntry): void {
+  private finish(entry: TaskEntry, reason = '传输任务已结束'): void {
     this.tasks.delete(entry.jobId);
+    entry.snapshot?.pending?.reject(new Error(reason));
     entry.detachOwner?.();
     if (entry.output) {
       try { rmSync(entry.output.directory, { recursive: true, force: true }); } catch { /* 尽力回收本任务的文件 */ }
@@ -167,10 +175,27 @@ export class TransferManager {
       }
       child.on('message', (message) => {
         if (this.tasks.get(jobId) !== entry || !message || typeof message !== 'object') return;
-        const msg = message as { jobId?: string; type?: string };
+        const msg = message as { jobId?: string; type?: string; offset?: number; message?: string };
         if (msg.jobId !== jobId) return;
+        if (msg.type === 'snapshot-ack') {
+          const snapshot = entry.snapshot;
+          const pending = snapshot?.pending;
+          if (snapshot && pending && msg.offset === pending.nextOffset) {
+            snapshot.pending = undefined;
+            snapshot.offset = pending.nextOffset;
+            pending.resolve();
+          } else {
+            this.finish(entry, '快照批次响应不一致');
+            child.kill();
+            this.push(entry, errorMessage('快照批次响应不一致'));
+          }
+          return;
+        }
         if (msg.type === 'done' || msg.type === 'error') {
           try {
+            if (msg.type === 'done' && entry.snapshot && entry.snapshot.offset !== entry.snapshot.rowCount) {
+              throw new Error('快照尚有未写入的行');
+            }
             if (msg.type === 'done' && entry.output) {
               renameSync(entry.output.staging, entry.output.destination);
             }
@@ -179,7 +204,7 @@ export class TransferManager {
             this.push(entry, errorMessage(error instanceof Error ? error.message : String(error)));
             return;
           }
-          this.finish(entry);
+          this.finish(entry, msg.message);
         }
         this.push(entry, msg);
       });
@@ -200,7 +225,7 @@ export class TransferManager {
   private cancel(kind: TransferKind, jobId: string, owner?: WebContents): boolean {
     const entry = this.tasks.get(jobId);
     if (entry?.kind !== kind || entry.owner !== owner || !entry.process?.kill()) return false;
-    this.finish(entry);
+    this.finish(entry, '传输任务已取消');
     this.push(entry, { type: 'cancelled', jobId, rowsWritten: 0, rowsDone: 0 });
     return true;
   }
@@ -241,7 +266,13 @@ export class TransferManager {
 
   async exportStart(req: ExportRequest, owner?: WebContents): Promise<{ jobId: string }> {
     const snapshotRows = Array.isArray(req.rows) ? req.rows : null;
-    if (!snapshotRows && req.scope !== 'database' && req.sql != null) {
+    const streamed = req.snapshotRowCount !== undefined;
+    const snapshotRowCount = req.snapshotRowCount ?? 0;
+    if (streamed && (req.scope !== 'snapshot' || snapshotRows || req.sql || !req.columns?.length ||
+      !Number.isSafeInteger(snapshotRowCount) || snapshotRowCount < 1)) {
+      throw new Error('快照导出范围无效');
+    }
+    if (!streamed && !snapshotRows && req.scope !== 'database' && req.sql != null) {
       const guard = checkReadOnly(req.sql, 'mysql');
       const resultTypes = ['select', 'show', 'describe', 'desc', 'explain'];
       if (!guard.allowed || guard.statementTypes?.length !== 1 ||
@@ -259,7 +290,7 @@ export class TransferManager {
      * 与库连不连没有关系，报那个错是纯粹的阻碍。
      * 表名/库名仍要传：SQL 格式的 INSERT 前缀需要限定名。
      */
-    const connection = snapshotRows
+    const connection = snapshotRows || streamed
       ? { host: '', port: 0, user: '', password: null, database: req.database }
       : await this.connectionFor(req.connId, req.database);
     const jobId = randomUUID();
@@ -269,7 +300,7 @@ export class TransferManager {
     //  - 整库（E4）：逐表 SHOW COLUMNS，单表元数据没有意义
     //  - 快照（P0-1）：列由渲染层随行走，缺列就是渲染层的 bug，不能在这里猜
     let columns = req.columns && req.columns.length > 0 ? req.columns : null;
-    if (!columns && !req.sql && !snapshotRows && req.scope !== 'database') {
+    if (!columns && !req.sql && !snapshotRows && !streamed && req.scope !== 'database') {
       const table = await this.deps.sessions.getTable(req.connId, req.database, req.table);
       columns = (table?.columns ?? []).map((c) => ({ name: c.name, dataType: c.dataType }));
     }
@@ -293,6 +324,7 @@ export class TransferManager {
       params: req.params ?? undefined,
       // P0-1：快照行走独立字段，不走 sql（见 ExportRequest.rows 注释）
       rows: snapshotRows,
+      snapshotRowCount: req.snapshotRowCount,
       // E2 细化选项 / E4 范围：原样透传，worker 按格式自行取舍
       options: req.options ?? undefined,
       scope: req.scope ?? undefined,
@@ -300,10 +332,37 @@ export class TransferManager {
     };
 
     return this.launch(
-      { kind: 'export', jobId, owner, output: { directory, staging, destination } },
+      {
+        kind: 'export', jobId, owner, output: { directory, staging, destination },
+        snapshot: streamed ? { rowCount: snapshotRowCount, columnCount: columns?.length ?? 0, offset: 0 } : undefined,
+      },
       'export-worker.cjs',
       job,
     );
+  }
+
+  async exportSnapshotWrite(batch: ExportSnapshotBatch, owner?: WebContents): Promise<void> {
+    const entry = this.tasks.get(batch.jobId);
+    const snapshot = entry?.snapshot;
+    if (entry?.kind !== 'export' || entry.owner !== owner || !snapshot || !entry.process) {
+      throw new Error('快照导出任务不存在');
+    }
+    const process = entry.process;
+    if (snapshot.pending) throw new Error('上一个快照批次尚未写入');
+    if (!Array.isArray(batch.rows) || batch.rows.length === 0 || batch.rows.length > 1000 ||
+      batch.offset !== snapshot.offset || batch.offset + batch.rows.length > snapshot.rowCount ||
+      batch.rows.some((row) => !Array.isArray(row) || row.length !== snapshot.columnCount)) {
+      throw new Error('快照批次与导出计划不匹配');
+    }
+    await new Promise<void>((resolve, reject) => {
+      snapshot.pending = { nextOffset: batch.offset + batch.rows.length, resolve, reject };
+      try {
+        process.postMessage({ type: 'snapshot-batch', offset: batch.offset, rows: batch.rows });
+      } catch (error) {
+        snapshot.pending = undefined;
+        reject(error);
+      }
+    });
   }
 
   async exportCancel(jobId: string, owner?: WebContents): Promise<boolean> {

@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { createRequire } from 'node:module';
 import {
   parseDelimited,
+  createDelimitedParser,
   sniffDelimiter,
   stripBom,
   sniffEncoding,
@@ -38,6 +39,15 @@ const C = (over: Partial<ColumnMeta> = {}): ColumnMeta => ({
 });
 
 describe('parseDelimited', () => {
+  it('所有首尾切点都保持转义引号、引号内换行、跨块 CRLF 和最后一个空字段', () => {
+    const csv = '\ufeffa;b\r\n1;"双""引号\r\n下一行"\r\n2;""';
+    const expected = [['a', 'b'], ['1', '双"引号\r\n下一行'], ['2', '']];
+    for (let i = 0; i <= csv.length; i++) {
+      const parser = createDelimitedParser(';');
+      expect([...parser.push(csv.slice(0, i)), ...parser.push(csv.slice(i)), parser.finish()]).toEqual(expected);
+    }
+    expect(parseDelimited('""', ',')).toEqual([['']]);
+  });
   it('基础 CSV 解析', () => {
     expect(parseDelimited('a,b,c\n1,2,3', ',')).toEqual([
       ['a', 'b', 'c'],
@@ -80,6 +90,9 @@ describe('parseDelimited', () => {
 });
 
 describe('sniffDelimiter', () => {
+  it('只数第一条逻辑记录引号外的分隔符', () => {
+    expect(sniffDelimiter('"引号内,逗号,逗号\n还有,逗号";实际分号\n1;2')).toBe(';');
+  });
   it('制表符优先', () => {
     expect(sniffDelimiter('a\tb\tc\n1\t2\t3')).toBe('\t');
   });
@@ -282,6 +295,10 @@ describe('issuesToCsv', () => {
  *  · BOM 必须剥掉，否则首列表头带 `\ufeff`，自动映射认不出来。
  */
 describe('编码探测与解码（UTF-8 / GBK）', () => {
+  it('样本截断在多字节字符中间时不会误判为 GBK', () => {
+    expect(sniffEncoding(new Uint8Array([0x61, 0xe4, 0xb8]), true)).toBe('utf8');
+    expect(sniffEncoding(new Uint8Array([0x61, 0xe4, 0xb8]))).toBe('gbk');
+  });
   /** 「中文」的 GBK 字节（硬编码：这就是旧系统导出文件里真实出现的东西） */
   const GBK_ZHONGWEN = new Uint8Array([0xd6, 0xd0, 0xce, 0xc4]);
   const UTF8_BOM = new Uint8Array([0xef, 0xbb, 0xbf]);

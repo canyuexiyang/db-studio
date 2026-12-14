@@ -29,6 +29,7 @@ import type {
   ConnListResult,
   ConnectResult,
   QueryOutcomeDto,
+  QueryProgressDto,
   OpenTableRequest,
   CountTableRequest,
   RunQueryRequest,
@@ -40,6 +41,7 @@ import type {
   SecretStateDto,
   SaveConnectionRequest,
   ExportStartRequest,
+  ExportSnapshotBatch,
   ImportStartRequest,
   ImportPeekResult,
   ImportPeekOptions,
@@ -152,6 +154,7 @@ export interface Backend {
   schemaGetReferencedValues(req: ReferencedValuesRequest): Promise<ReferencedValuesDto>;
 
   queryRun(req: RunQueryRequest): Promise<QueryOutcomeDto>;
+  onQueryProgress?(cb: (progress: QueryProgressDto) => void): () => void;
   queryOpenTable(req: OpenTableRequest): Promise<QueryOutcomeDto>;
   queryCountTable(req: CountTableRequest): Promise<string | null>;
   queryCancel(queryId: string): Promise<boolean>;
@@ -160,6 +163,7 @@ export interface Backend {
 
   // ---- 导出/导入（D3 + §6.6） ----
   exportStart(req: ExportStartRequest): Promise<{ jobId: string }>;
+  exportSnapshotWrite(batch: ExportSnapshotBatch): Promise<void>;
   exportCancel(jobId: string): Promise<boolean>;
   exportPickPath(table: string, format: string): Promise<string | null>;
   importStart(req: ImportStartRequest): Promise<{ jobId: string }>;
@@ -273,6 +277,7 @@ export const ipcBackend: Backend = {
   schemaGetReferencedValues: (req) => unwrap(api().schemaGetReferencedValues(req)),
 
   queryRun: (req) => unwrap(api().queryRun(req)),
+  onQueryProgress: (cb) => api().onQueryProgress(cb),
   queryOpenTable: (req) => unwrap(api().queryOpenTable(req)),
   queryCountTable: (req) => unwrap(api().queryCountTable(req)),
   queryCancel: (queryId) => unwrap(api().queryCancel(queryId)),
@@ -280,6 +285,7 @@ export const ipcBackend: Backend = {
   mutationApply: (req) => unwrap(api().mutationApply(req)),
 
   exportStart: (req) => unwrap(api().exportStart(req)),
+  exportSnapshotWrite: (batch) => unwrap(api().exportSnapshotWrite(batch)),
   exportCancel: (jobId) => unwrap(api().exportCancel(jobId)),
   exportPickPath: (table, format) => unwrap(api().exportPickPath(table, format)),
   importStart: (req) => unwrap(api().importStart(req)),
@@ -774,6 +780,7 @@ const demoBackend: Backend = {
 
   // demo：导出/导入模拟（浏览器 dev 模式下至少 UI 流程可走）
   exportStart: async () => ({ jobId: `demo-export-${Date.now()}` }),
+  exportSnapshotWrite: async () => undefined,
   exportCancel: async () => true,
   exportPickPath: async () => null,
   importStart: async () => ({ jobId: `demo-import-${Date.now()}` }),

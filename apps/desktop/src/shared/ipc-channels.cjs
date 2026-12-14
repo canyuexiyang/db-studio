@@ -39,6 +39,7 @@ const IPC = {
   MUTATION_APPLY: 'mutation:apply',
 
   EXPORT_START: 'export:start',
+  EXPORT_SNAPSHOT_WRITE: 'export:snapshotWrite',
   EXPORT_CANCEL: 'export:cancel',
   EXPORT_PICK_PATH: 'export:pickPath',
   IMPORT_START: 'import:start',
@@ -89,5 +90,6 @@ const IPC = {
  * preload 与渲染层用它们按名订阅，避免字符串硬编码。
  */
 const EVENT_BEFORE_CLOSE_ASK = 'app:beforeCloseAsk';
+const EVENT_QUERY_PROGRESS = 'event:queryProgress';
 
-module.exports = { IPC, EVENT_BEFORE_CLOSE_ASK };
+module.exports = { IPC, EVENT_BEFORE_CLOSE_ASK, EVENT_QUERY_PROGRESS };

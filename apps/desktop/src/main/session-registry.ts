@@ -26,6 +26,8 @@ import {
   MySqlDriver,
   buildOpenTableSql,
   DriverError,
+  type FieldMeta,
+  type QueryRowObserver,
   type MySqlSslOptions,
   type QueryResult,
   type TunnelHandle,
@@ -66,10 +68,29 @@ import type {
 } from '../shared/ipc-channels.js';
 import { schemaShapeChanged } from './schema-shape.js';
 // T44：编码前的硬预算（按字节 + 行数双阈值，实测依据见 scripts/bench-result-memory.mjs）
-import { applyResultBudget } from './result-budget.js';
+import { applyResultBudget, createResultCollector } from './result-budget.js';
 
 /** 网格默认加载行数（PRD §6.3.1） */
 export const DEFAULT_PAGE_SIZE = 3000;
+const STREAM_PREVIEW_ROWS = [128, 512, 2048];
+const STREAM_PREVIEW_BYTES = 1024 * 1024;
+const STREAM_STOP_TIMEOUT_MS = 3000;
+
+function describeFields(fields: readonly FieldMeta[]) {
+  return fields.map((f) => ({
+    name: f.name,
+    typeCode: f.type ?? 0,
+    sourceTable: f.sourceTable ?? null,
+    sourceDatabase: f.sourceDatabase ?? null,
+    sourceColumn: f.sourceColumn ?? null,
+  }));
+}
+
+function isQueryInterrupted(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const failure = error as { code?: string; errno?: number; fatal?: boolean };
+  return !failure.fatal && (failure.code === 'ER_QUERY_INTERRUPTED' || failure.errno === 1317);
+}
 
 /** 当前正在跑的查询句柄 */
 export interface RunningQuery {
@@ -143,6 +164,8 @@ export interface QueryOutcome {
 export interface DriverLike {
   connect(): Promise<{ serverVersion: string; elapsedMs: number }>;
   query(sql: string, values?: unknown[]): Promise<QueryResult>;
+  queryRows?(sql: string, values: unknown[], observer: QueryRowObserver): Promise<void>;
+  abortQuery?(): void;
   /** 元数据 introspect。传 undefined = 自动选库 */
   introspect(schemas?: string[], table?: string): Promise<DatabaseMeta[]>;
   /**
@@ -1217,28 +1240,54 @@ export class SessionRegistry {
     connId: string,
     sql: string,
     params: unknown[] = [],
-    opts: { columnTypes?: (string | undefined)[]; queryId?: string | null; database?: string | null } = {},
+    opts: {
+      columnTypes?: (string | undefined)[];
+      queryId?: string | null;
+      database?: string | null;
+      onProgress?: (payload: ColumnarPayload, queryId: string) => void;
+    } = {},
   ): Promise<QueryOutcome> {
     const s = this.sessions.get(connId);
-    if (!s) throw new SessionError('NOT_CONNECTED', '连接未建立');
-    if (!s.driver) throw new SessionError('NOT_CONNECTED', '连接未建立');
+    const driver = s?.driver;
+    if (!s || !driver) throw new SessionError('NOT_CONNECTED', '连接未建立');
 
-    if (this.readOnlyProvider?.(connId) ?? s.cfg.readOnly) {
-      const guard = checkReadOnly(sql, 'mysql');
-      if (!guard.allowed) {
-        throw new SessionError('READ_ONLY', `只读连接：${guard.message}`);
-      }
+    const statementKind = statementKindOf(sql, 'mysql');
+    const readOnly = this.readOnlyProvider?.(connId) ?? s.cfg.readOnly;
+    const guard = readOnly || (statementKind === 'select' && driver.queryRows) ? checkReadOnly(sql, 'mysql') : null;
+    if (readOnly && guard && !guard.allowed) {
+      throw new SessionError('READ_ONLY', `只读连接：${guard.message}`);
     }
 
+    // 一次执行只走一种路径。流式查询失败时不能重新发送 SQL。
+    const streamRows = statementKind === 'select' && guard?.allowed ? driver.queryRows?.bind(driver) : undefined;
+    const queryId = opts.queryId || randomUUID();
+    if (this.running.has(queryId)) throw new SessionError('BUSY', '查询句柄正在使用');
     if (!this.beginQueryTracked(s)) {
       throw new SessionError('BUSY', `连接当前状态 ${s.runtime.state}，无法执行查询`);
     }
 
-    // 采用调用方给的 id：渲染层在【发起瞬间】就握有取消句柄，
-    // 不必等返回、不必轮询 —— 轮询会遇到"刚好跑完、句柄消失"的竞态
-    const queryId = opts.queryId || randomUUID();
     const startedAt = Date.now();
     let cancelled = false;
+    let stopRequest: Promise<boolean> | undefined;
+    let stopTimer: ReturnType<typeof setTimeout> | undefined;
+    let forceStopped = false;
+    const requestStop = () => {
+      if (stopRequest) return stopRequest;
+      stopRequest = driver.cancel().catch(() => false);
+      if (streamRows && driver.abortQuery) {
+        stopTimer = setTimeout(() => {
+          forceStopped = true;
+          driver.abortQuery?.();
+        }, STREAM_STOP_TIMEOUT_MS);
+      }
+      return stopRequest;
+    };
+    const waitForStop = async () => {
+      // 查询可能先读到 EOF，仍要等管理命令落定才能放行下一条语句。
+      await stopRequest;
+      clearTimeout(stopTimer);
+      if (forceStopped) throw new DriverError('查询停止未在限定时间内完成，连接已断开', 'PROTOCOL_CONNECTION_LOST');
+    };
     const handle: RunningQuery = {
       queryId,
       connectionId: connId,
@@ -1248,8 +1297,7 @@ export class SessionRegistry {
       cancel: async () => {
         cancelled = true;
         handle.cancelled = true;
-        // 🔴 KILL QUERY 走管理连接；被 KILL 的查询是 resolve 不是 reject
-        return s.driver!.cancel();
+        return requestStop();
       },
     };
     this.running.set(queryId, handle);
@@ -1258,19 +1306,61 @@ export class SessionRegistry {
       // 查询标签声明的库与会话当前库不一致时补一条 USE（同一库不重复发，省一个来回）。
       // beginQuery 已把该连接上的查询串行化，USE + 查询不会与其他语句交错。
       if (opts.database && opts.database !== s.currentDb) {
-        await s.driver.query('USE ' + quoteDb(opts.database));
+        try {
+          await driver.query('USE ' + quoteDb(opts.database));
+        } catch (error) {
+          if (!cancelled || !isQueryInterrupted(error)) throw error;
+        }
         // 取消可能只中断了 USE，不能再把目标语句交给同一连接执行。
         if (cancelled) {
+          await waitForStop();
           s.currentDb = null;
           return {
             payload: encodeColumnar([], []), elapsedMs: Date.now() - startedAt,
-            rowCount: 0, affectedRows: 0, insertId: null, statementKind: statementKindOf(sql, 'mysql'),
+            rowCount: 0, affectedRows: 0, insertId: null, statementKind,
             info: null, warnings: 0, cancelled: true, truncated: false, queryId,
           };
         }
         s.currentDb = opts.database;
       }
-      const res = await s.driver.query(sql, params);
+      let fields: FieldMeta[] = [];
+      let rows: unknown[][];
+      let truncated = false;
+      let packet: QueryResult | null = null;
+      if (streamRows) {
+        const collected = createResultCollector();
+        try {
+          await streamRows(sql, params, {
+            onFields: (incoming) => { fields = incoming; },
+            onRow: (row) => {
+              // 预算停止后继续排空已到达的包，不保留或再编码它们。
+              if (stopRequest) return;
+              if (!collected.add(row)) {
+                truncated = true;
+                void requestStop();
+                return;
+              }
+              if (opts.onProgress && STREAM_PREVIEW_ROWS.includes(collected.rows.length) && collected.bytes <= STREAM_PREVIEW_BYTES) {
+                opts.onProgress(encodeColumnar(collected.rows, describeFields(fields), opts.columnTypes), queryId);
+              }
+            },
+          });
+        } catch (error) {
+          if (!stopRequest || !isQueryInterrupted(error)) throw error;
+        }
+        rows = collected.rows;
+      } else {
+        try {
+          packet = await driver.query(sql, params);
+        } catch (error) {
+          if (!cancelled || !isQueryInterrupted(error)) throw error;
+        }
+        const budget = applyResultBudget(packet?.rows ?? []);
+        rows = budget.rows;
+        fields = packet?.fields ?? [];
+        truncated = budget.truncated;
+      }
+      await waitForStop();
       // 用户自己写了 USE xxx：以它为准 —— 否则 currentDb 缓存是陈旧的，
       // 后续带 database 的查询会误判"库没变"而送错库。
       //
@@ -1281,30 +1371,9 @@ export class SessionRegistry {
       const useMatch = /^(?:\s|\/\*[\s\S]*?\*\/|--[^\n]*\n)*USE\s+`?([^`;\s]+)`?/i.exec(sql);
       if (useMatch) s.currentDb = cancelled ? null : useMatch[1];
       const elapsedMs = Date.now() - startedAt;
-      // V15：这里刻意传列描述符而不是列名数组 —— 描述符能带上 sourceTable，
-      // JOIN 结果的列头才能告诉用户「这一列来自哪张表」。
-      // 只传列名的写法会把这个信息静默丢掉（且不会报错，正是最难查的那类）。
-      const descriptors = res.fields.map((f) => ({
-        name: f.name,
-        typeCode: f.type ?? 0,
-        sourceTable: f.sourceTable ?? null,
-        sourceDatabase: f.sourceDatabase ?? null,
-        sourceColumn: f.sourceColumn ?? null,
-      }));
-      /**
-       * T44：编码前的硬预算。
-       *
-       * 🔴 必须在 `encodeColumnar` **之前**：一旦编码，主进程与渲染层会同时
-       *    持有这份结果（IPC 还会再复制一次），那时再截断内存已经付过了。
-       *    预算按字节 + 行数双阈值（依据见 scripts/bench-result-memory.mjs 实测）。
-       *    截断是**显式**的：`truncated` 会一路传到结果标签的「结果已截断」。
-       */
-      const budget = applyResultBudget(res.rows);
-      const payload = encodeColumnar(budget.rows, descriptors, opts.columnTypes);
-      // 0.7.1：语句分类决定 UI 文案。放在这里而不是让渲染层自己再解析一遍 ——
-      // 渲染层拿不到方言、也不该为了显示一行字去跑 AST。
-      const statementKind = statementKindOf(sql, 'mysql');
-      const rowCount = budget.rows.length;
+      const descriptors = describeFields(fields);
+      const payload = encodeColumnar(rows, descriptors, opts.columnTypes);
+      const rowCount = rows.length;
       const table = extractSingleTable(sql, 'mysql');
       let source = table;
       if (source && source.database === null) {
@@ -1320,21 +1389,31 @@ export class SessionRegistry {
         rowCount,
         // 判据用 statementKind 而不是「有没有列」：空结果集（0 行但有列）也该
         // 报 0 行，而 OkPacket 才取服务端真实的受影响行数。
-        affectedRows: statementKind === 'select' ? rowCount : res.affectedRows,
-        insertId: res.insertId,
+        affectedRows: statementKind === 'select' ? rowCount : packet?.affectedRows ?? 0,
+        insertId: packet?.insertId ?? null,
         statementKind,
-        info: res.info,
-        warnings: res.warnings,
+        info: packet?.info ?? null,
+        warnings: packet?.warnings ?? 0,
         cancelled,
-        truncated: budget.truncated,
+        truncated,
         queryId,
         source,
       };
     } catch (e) {
-      // 连接级错误在这里推进断线状态机（查询中断线 ≠ 普通 SQL 错误）
+      if (streamRows && isConnectionLostError(e) && s.driver === driver) {
+        const tunnel = s.tunnel;
+        s.driver = null;
+        s.tunnel = null;
+        s.currentDb = null;
+        driver.abortQuery?.();
+        await driver.close().catch(() => {});
+        await this.closeTunnel(tunnel);
+      }
       this.noteDriverFailure(s, e);
       throw e;
     } finally {
+      await stopRequest;
+      clearTimeout(stopTimer);
       this.running.delete(queryId);
       this.endQueryTracked(s);
     }

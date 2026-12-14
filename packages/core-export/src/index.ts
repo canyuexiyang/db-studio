@@ -79,6 +79,8 @@ export interface ExportJob {
    * 严格对齐 —— 列裁剪已在渲染层（exportScope）做完。
    */
   rows?: readonly (readonly unknown[])[] | null;
+  /** 分批快照的精确行数；批次由主进程在同一个任务端口传入。 */
+  snapshotRowCount?: number;
   /** 细化配置（E2），csv/markdown 生效 */
   options?: ExportTextOptions | null;
   /** 'table'（默认）= 单表；'database' = 整库基础表（E4 轻量备份，仅 sql/markdown）；'snapshot' = 写 rows */

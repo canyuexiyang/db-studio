@@ -220,25 +220,19 @@ function sqlLiteral(v) {
   return "'" + String(v).replace(/\\/g, '\\\\').replace(/'/g, "''") + "'";
 }
 
-function buildInsertBatches(database, tableName, rows, mapping, columns, opts) {
-  opts = opts || {};
-  const batchSize = Math.max(1, opts.batchSize || 1000);
+function createImportBatchBuilder(database, tableName, mapping, columns, opts = {}) {
   const cols = usableColumns(mapping, columns);
   const colList = cols.map((c) => quoteIdentifier(c.col.name)).join(', ');
   const qualified = quoteQualified([database, tableName]);
-  const { validValues, invalidRows, invalidRowCount, totalRows } = prepareRows(rows, cols, opts);
-
-  const statements = [];
-  for (let start = 0; start < validValues.length; start += batchSize) {
-    const slice = validValues.slice(start, start + batchSize);
-    const rowTemplate = '(' + cols.map(() => '?').join(', ') + ')';
-    const placeholders = slice.map(() => rowTemplate).join(', ');
+  const rowTemplate = '(' + cols.map(() => '?').join(', ') + ')';
+  function buildStatement(rows) {
+    const placeholders = rows.map(() => rowTemplate).join(', ');
     const params = [];
-    for (const v of slice) params.push(...v);
+    for (const v of rows) params.push(...v);
     const statement = {
       sql: `INSERT INTO ${qualified} (${colList}) VALUES ${placeholders}`,
       params,
-      rowCount: slice.length,
+      rowCount: rows.length,
     };
     if (opts.withPreview === true) {
       // 只给预览用：把参数转成可读字面量。执行路径永远用 `?` 参数绑定。
@@ -248,7 +242,18 @@ function buildInsertBatches(database, tableName, rows, mapping, columns, opts) {
       }
       statement.previewSql = `INSERT INTO ${qualified} (${colList}) VALUES ${groups.join(', ')};`;
     }
-    statements.push(statement);
+    return statement;
+  }
+  return { prepareRow: createRowPreparer(cols, opts), buildStatement };
+}
+
+function buildInsertBatches(database, tableName, rows, mapping, columns, opts = {}) {
+  const batchSize = Math.max(1, opts.batchSize || 1000);
+  const { prepareRow, buildStatement } = createImportBatchBuilder(database, tableName, mapping, columns, opts);
+  const { validValues, invalidRows, invalidRowCount, totalRows } = prepareRows(rows, prepareRow, opts);
+  const statements = [];
+  for (let start = 0; start < validValues.length; start += batchSize) {
+    statements.push(buildStatement(validValues.slice(start, start + batchSize)));
   }
 
   return {
@@ -263,11 +268,33 @@ function buildInsertBatches(database, tableName, rows, mapping, columns, opts) {
 // ---------- 预览校验 ----------
 
 function validatePreview(rows, mapping, columns, hasHeader, opts) {
-  const { invalidRows, invalidRowCount } = prepareRows(rows, usableColumns(mapping, columns), { ...opts, hasHeader });
+  const options = { ...opts, hasHeader };
+  const prepareRow = createRowPreparer(usableColumns(mapping, columns), options);
+  const { invalidRows, invalidRowCount } = prepareRows(rows, prepareRow, options);
   return { issues: invalidRows, invalidRowCount };
 }
 
-function prepareRows(rows, cols, opts) {
+function createRowPreparer(cols, opts) {
+  const emptyAsNull = opts.emptyAsNull ?? !opts.json;
+  const parsers = Array.isArray(opts.parsers) ? opts.parsers : [];
+  return (row, fileRow, onIssue) => {
+    let valid = true;
+    const normalized = [];
+    for (const c of cols) {
+      const raw = row[c.fileIdx];
+      const value = normalizeImportCell(raw, parsers[c.fileIdx], emptyAsNull, opts.json);
+      normalized.push(value);
+      const reason = validateImportValue(value, c.col);
+      if (reason) {
+        valid = false;
+        onIssue({ fileRow, column: c.col.name, raw: raw ?? '', reason });
+      }
+    }
+    return valid ? normalized : null;
+  };
+}
+
+function prepareRows(rows, prepareRow, opts) {
   const offset = opts.hasHeader === false ? 0 : 1;
   const totalRows = Math.max(0, rows.length - offset);
   // 重试范围可以为空；只有缺省表示全部行。错误仍报告原始文件行号。
@@ -275,22 +302,12 @@ function prepareRows(rows, cols, opts) {
   const invalidRows = [];
   let invalidRowCount = 0;
   const validValues = [];
-  const emptyAsNull = opts.emptyAsNull ?? !opts.json;
-  const parsers = Array.isArray(opts.parsers) ? opts.parsers : [];
+  const collectIssue = (issue) => invalidRows.push(issue);
 
   for (let index = offset; index < rows.length; index++) {
     if (retry && !retry.has(index - offset)) continue;
-    const row = rows[index];
-    const normalized = [];
-    const issueCount = invalidRows.length;
-    for (const c of cols) {
-      const raw = row[c.fileIdx];
-      const value = normalizeImportCell(raw, parsers[c.fileIdx], emptyAsNull, opts.json);
-      normalized.push(value);
-      const reason = validateImportValue(value, c.col);
-      if (reason) invalidRows.push({ fileRow: index + 1, column: c.col.name, raw: raw ?? '', reason });
-    }
-    if (invalidRows.length === issueCount) validValues.push(normalized);
+    const normalized = prepareRow(rows[index], index + 1, collectIssue);
+    if (normalized) validValues.push(normalized);
     else invalidRowCount++;
   }
 
@@ -332,6 +349,7 @@ module.exports = {
   cellTextToValue,
   normalizeImportCell,
   buildInsertBatches,
+  createImportBatchBuilder,
   validatePreview,
   issuesToCsv,
   validateCellText,

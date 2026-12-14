@@ -39,6 +39,7 @@ try {
 }
 
 // ---------- 准备 fixture 库（真库，跑完好删） ----------
+const { quoteQualified } = await import('../packages/core-sql-ident/src/index.ts');
 const { MySqlDriver } = await import('../packages/core-driver-mysql/src/index.ts');
 const FIXTURE = { host: '127.0.0.1', port: 13306, user: 'root', password: 'dbstudio_local_2026' };
 
@@ -99,7 +100,7 @@ childEnv.DB_STUDIO_NO_SINGLE_LOCK = '1';
 
 const electronApp = await electron.launch({
   executablePath: BIN,
-  args: ['--no-sandbox'],
+  args: ['--no-sandbox', '--user-data-dir=' + userData],
   env: childEnv,
   timeout: 60_000,
 });
@@ -155,6 +156,9 @@ try {
   await page.waitForLoadState('domcontentloaded');
   await page.waitForSelector('.sidebar', { timeout: 20_000 });
 
+  // Electron 创建窗口早于 ready-to-show。首个点击须落在已激活的工作区。
+  await page.bringToFront();
+  await page.waitForFunction(() => document.hasFocus() && globalThis.__dbstudioEditorWarmed === true, null, { timeout: 10000 });
   // ---------- 1. UI 建连接并连接 ----------
   await page.locator('[data-testid="btn-new-connection"]').click();
   await page.waitForSelector('.connection-editor', { timeout: 15_000 });
@@ -283,7 +287,7 @@ try {
     ok('Step2 编码控件存在且预选 UTF-8', (await encSel.count()) === 1 && (await encSel.inputValue()) === 'utf8', '');
     ok('Step2 分隔符控件存在且预选逗号', (await delimSel.inputValue()) === ',', '');
     const hint = await page.locator('[data-testid="import-encoding-hint"]').innerText().catch(() => '');
-    ok('显示编码自动探测结论', /自动探测/.test(hint), hint.replace(/\n/g, ' ').slice(0, 40));
+    ok('无 BOM 的 CSV 明示按样本探测到 UTF-8', hint.trim() === '样本探测：UTF-8', hint.replace(/\n/g, ' ').slice(0, 40));
 
     const colCount = () => page.locator('[data-testid="import-mapping"] tbody tr').count();
     const before = await colCount();
@@ -357,8 +361,43 @@ try {
     await verify.close().catch(() => {});
   }
 
+  // 任务中心须保留关闭向导后的真实终态，包括部分成功的导入。
+  await page.getByTestId('open-transfer-tasks').click();
+  const center = page.getByRole('dialog', { name: '传输任务' });
+  await center.waitFor();
+  const transfers = await center.locator('.transfer-task-row').allInnerTexts();
+  ok('传输任务保留完成的导出', transfers.filter(line => /导出.*已完成/.test(line)).length >= 4);
+  ok('已写入有效行且存在无效行时显示部分成功', transfers.some(line => /导入.*部分成功/.test(line)));
+  if (process.env.DB_STUDIO_SCREENSHOT_DIR) {
+    await page.screenshot({ path: join(process.env.DB_STUDIO_SCREENSHOT_DIR, 'tasks15.png') });
+  }
+  await center.getByRole('button', { name: '关闭' }).click();
+
+  // 只读查询。每行带足够长的字段使 MySQL 刷出协议缓冲，限制 600 行并放慢返回速度。
+  const source = quoteQualified([DB_NAME, TBL]);
+  const sql = "SELECT a.id, REPEAT('x', 256) AS sample, SLEEP(0.002) AS elapsed FROM " +
+    source + " a CROSS JOIN " + source + " b CROSS JOIN " + source + " c LIMIT 600";
+  await page.getByTestId('btn-new-query').click();
+  await page.locator('.cm-content:visible').click();
+  await page.keyboard.press('Meta+a');
+  await page.keyboard.insertText(sql);
+  const runButton = page.getByTestId('sql-run-all');
+  await runButton.click();
+  const preview = page.getByTestId('query-progress');
+  await preview.locator('.grid-row').first().waitFor({ timeout: 8000 });
+  ok('真库首批先于执行结束出现', await runButton.isDisabled() && /128|512/.test(await preview.innerText()));
+  if (process.env.DB_STUDIO_SCREENSHOT_DIR) {
+    await page.screenshot({ path: join(process.env.DB_STUDIO_SCREENSHOT_DIR, 'stream-real15.png') });
+  }
+  await preview.waitFor({ state: 'hidden' });
+  await page.getByTestId('sql-result-tabs').waitFor();
+  ok('预览被完整结果替换', /600/.test(await page.locator('.sql-result-message').innerText()));
+
   ok('无控制台错误', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' ; '));
 } catch (e) {
+  if (process.env.DB_STUDIO_SCREENSHOT_DIR) {
+    await page.screenshot({ path: join(process.env.DB_STUDIO_SCREENSHOT_DIR, 'transfer-failed.png') }).catch(() => {});
+  }
   // 失败现场 dump，别对着一句 timeout 猜
   const dump = await page
     .evaluate(() => ({
@@ -372,6 +411,10 @@ try {
   aborted = e;
   process.exitCode = 1;
 } finally {
+  // 本脚本的隔离窗口含测试 SQL 草稿。原生关窗守卫由 e2e:app 专项覆盖。
+  await electronApp.evaluate(({ BrowserWindow }) => {
+    for (const win of BrowserWindow.getAllWindows()) win.destroy();
+  }).catch(() => {});
   await electronApp.close().catch(() => {});
   // 清理 fixture 库与临时目录（KEEP_FIXTURE=1 时保留现场供人工排查）
   if (process.env.KEEP_FIXTURE !== '1') {

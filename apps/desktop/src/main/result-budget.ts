@@ -40,6 +40,33 @@ export interface ResultBudgetOutcome {
   reason: 'rows' | 'bytes' | null;
 }
 
+/** 流式查询在保留当前行前检查上限。超限的行不进入结果，也不强留超大的第一行。 */
+export function createResultCollector(
+  { rowBudget = RESULT_ROW_BUDGET, byteBudget = RESULT_BYTE_BUDGET } = {},
+) {
+  const rows: unknown[][] = [];
+  let bytes = 0;
+  return {
+    rows,
+    get bytes() { return bytes; },
+    add(row: unknown[]): boolean {
+      if (rows.length >= rowBudget) return false;
+      // 每个单元格留出 NULL 标记、列式偏移或定宽数值的空间，同时计入行引用。
+      let cost = 24;
+      for (const value of row) {
+        if (typeof value === 'string') cost += Math.max(Buffer.byteLength(value, 'utf8'), value.length * 2) + 16;
+        else if (value instanceof Uint8Array) cost += value.byteLength + 16;
+        else cost += 16;
+        if (bytes + cost > byteBudget) return false;
+      }
+      if (bytes + cost > byteBudget) return false;
+      rows.push(row);
+      bytes += cost;
+      return true;
+    },
+  };
+}
+
 /** 单值字节估算：字符串按 UTF-8 粗估，Buffer/Uint8Array 按长度，其余按 8 字节 */
 function valueBytes(v: unknown): number {
   if (v === null || v === undefined) return 1;

@@ -10,8 +10,7 @@
  *    导出弹窗一打开就要知道「选区 N 行 / 已加载 M 行」才能决定选项可用性，
  *    但把 M 行全部解出来是纯浪费 —— 网格默认一页 3000 行，点过几次「加载更多」
  *    就是几万行（demo 表就是 5 万行），而用户可能只是想导「全部匹配」。
- *    所以这里交出的是 `readRows(scope)`：只有在用户点下「导出」且范围确实是
- *    快照时才调用一次。开弹窗的开销恒定 O(1)。
+ *    每批在选定输出列之后按下标读取；打开弹窗不解码。
  *
  * 🔴 「选区」不等于「聚焦的格子」。SelectionModel 一有数据就带一个
  *    `{0,0,0,0}` 的默认 range（见 core-grid-view 构造函数），所以「有 range」
@@ -23,9 +22,7 @@
  *    与 ⌘C 的复制口径故意不同：复制退化为「聚焦行」很自然（用户按 ⌘C 时
  *    光标就在那儿），而导出是一次会产生文件的动作，不能猜。
  *
- * 🔴 行是**整行**（列数 = 网格列数）：导出弹窗的列裁剪由 exportScope 统一做
- *    （`pickColumns` 连行一起裁）。这里如果只给选区覆盖的那几列，表头与数据
- *    就会错位 —— 属于数据损坏，不是格式差异。
+ * 🔴 输出列由导出计划决定。行范围不改变列口径，列下标与文件表头必须按同一顺序。
  */
 
 import type { CellValue } from '@dbstudio/core-ipc-codec';
@@ -52,12 +49,14 @@ export interface GridSnapshotSource {
   columns: { name: string; dataType?: string }[];
   /** 可见列名（显示顺序，隐藏列不在其中） */
   visibleColumns: string[];
+  /** 原始位置区分查询结果中的同名列。 */
+  visibleColumnIndexes: readonly number[];
   /** 显式选中的行数（0 = 没有选区） */
   selectedRowCount: number;
   /** 当前已加载的行数 */
   loadedRowCount: number;
-  /** 物化指定范围的行（整行，列序 = columns）。用户在导出时才调用一次 */
-  readRows(scope: SnapshotScope): CellValue[][];
+  /** 读取指定输出列的一批行，offset 为导出行范围内的偏移。 */
+  readBatch(scope: SnapshotScope, offset: number, columnIndexes: readonly number[], maxRows?: number): CellValue[][];
 }
 
 /**
@@ -105,6 +104,7 @@ export interface BuildGridSnapshotInput {
   columns: readonly { name: string; dataType?: string }[];
   /** 可见列名（显示顺序） */
   visibleColumns: readonly string[];
+  visibleColumnIndexes?: readonly number[];
   ranges: readonly SnapshotRange[];
   selectedRows: readonly number[];
   /** 逐格取值（渲染层传 source.value —— 含脏单元格的展示值） */
@@ -120,25 +120,34 @@ export function buildGridSnapshotSource(input: BuildGridSnapshotInput): GridSnap
   const total = Math.max(0, Math.floor(input.rowCount));
   const cols = Math.max(0, Math.floor(input.columnCount));
 
-  const readRow = (r: number): CellValue[] => {
-    const row: CellValue[] = new Array(cols);
-    for (let c = 0; c < cols; c++) row[c] = input.valueAt(r, c);
-    return row;
-  };
-
   // 选区下标在构造时算（O(range)，不涉及逐格解码），计数才能立刻给出
   const selectedIndexes = exportSelectionRowIndexes(input, total);
+  const visibleNames = new Set(input.visibleColumns);
+  const visibleIndexes = input.visibleColumnIndexes ?? input.columns.flatMap(({ name }, index) => visibleNames.has(name) ? [index] : []);
 
   return {
     columns: input.columns.map((c) => ({ name: c.name, dataType: c.dataType })),
     visibleColumns: [...input.visibleColumns],
+    visibleColumnIndexes: [...visibleIndexes],
     selectedRowCount: selectedIndexes.length,
     loadedRowCount: total,
-    readRows(scope: SnapshotScope): CellValue[][] {
-      if (scope === 'selection') return selectedIndexes.map(readRow);
-      const out: CellValue[][] = [];
-      for (let r = 0; r < total; r++) out.push(readRow(r));
-      return out;
+    readBatch(scope, offset, columnIndexes, maxRows = 1000) {
+      if (!cols || !columnIndexes.length) return [];
+      const rowCount = scope === 'selection' ? selectedIndexes.length : total;
+      const count = Math.max(1, Math.min(maxRows, Math.floor(16_384 / Math.max(1, columnIndexes.length))));
+      const rows: CellValue[][] = [];
+      let bytes = 0;
+      for (let i = offset; i < Math.min(offset + count, rowCount); i++) {
+        const row = scope === 'selection' ? selectedIndexes[i] : i;
+        rows.push(columnIndexes.map((col) => {
+          const value = input.valueAt(row, col);
+          bytes += typeof value === 'string' ? value.length * 2 : value instanceof Uint8Array ? value.byteLength : 8;
+          return value;
+        }));
+        // 单行本身可能很大。保留整行，达到预算后立刻结束这批。
+        if (bytes >= 1024 * 1024) break;
+      }
+      return rows;
     },
   };
 }

@@ -42,9 +42,10 @@ describe('导出弹窗初始状态', () => {
       snapshot: {
         columns: [{ name: 'id', dataType: 'int' }],
         visibleColumns: ['id'],
+        visibleColumnIndexes: [0],
         selectedRowCount: 0,
         loadedRowCount: 1,
-        readRows: () => [[1]],
+        readBatch: () => [[1]],
       },
     });
     expect(control(html, 'export-scope-loaded')).toContain('checked');

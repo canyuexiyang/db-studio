@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import type { ResultMemory } from '../workspace/resultMemory';
+import { useLayoutEffect, useEffect, useState } from 'react';
 import { ColumnarReader, columnarByteLength, type CellValue, type ColumnarPayload } from '@dbstudio/core-ipc-codec';
 import { cellToDisplay } from '@dbstudio/core-clipboard';
 import { useEscapeClose } from '../ui/useEscapeClose';
@@ -114,13 +115,21 @@ const KEY_PROBLEMS: Record<KeyProblem, string> = {
 };
 
 interface ResultSnapshotsProps {
+  memory?: ResultMemory;
+  owner?: string;
   payload: ColumnarPayload | null;
   truncated?: boolean;
   onToast?: (message: string) => void;
 }
 
-export function ResultSnapshots({ payload, truncated = false, onToast }: ResultSnapshotsProps) {
+export function ResultSnapshots({ memory, owner, payload, truncated = false, onToast }: ResultSnapshotsProps) {
   const [snapshots, setSnapshots] = useState<{ payload: ColumnarPayload; truncated: boolean }[]>([]);
+  useLayoutEffect(() => {
+    if (!memory || !owner) return;
+    const key = 'snapshots/' + owner;
+    memory.report(key, snapshots.map(({ payload }) => ({ payload, protected: true, release: () => {} })));
+    return () => memory.report(key, []);
+  }, [memory, owner, snapshots]);
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState(0);
   const [result, setResult] = useState<ReturnType<typeof compareResultSnapshot> | undefined>(undefined);

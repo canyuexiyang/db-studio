@@ -18,11 +18,14 @@ interface Column {
 
 interface ImportJob {
   filePath: string;
-  format: 'csv' | 'xlsx' | 'json';
+  format: 'csv' | 'tsv' | 'xlsx' | 'json';
   hasHeader: boolean;
   columns: Column[];
   emptyAsNull?: boolean;
   retryRows?: number[];
+  batchSize?: number;
+  delimiter?: string;
+  encoding?: 'utf8' | 'gbk';
 }
 
 interface WorkerResult {
@@ -31,10 +34,15 @@ interface WorkerResult {
   invalidRows?: number;
   invalidDetail?: { fileRow: number; column: string }[];
   invalidDetailsTruncated?: boolean;
-  preview?: { rows: (string | null)[][] };
+  preview?: { rows: (string | null)[][]; encoding?: string; delimiter?: string; bom?: boolean };
+  rowsRead?: number;
+  totalRows?: number;
+  bytesRead?: number;
+  totalBytes?: number;
+  message?: string;
 }
 
-function createFile(name: string, text: string) {
+function createFile(name: string, text: string | Uint8Array) {
   const filePath = join(fixtureDirectory, name);
   writeFileSync(filePath, text);
   return filePath;
@@ -44,6 +52,7 @@ function runWorker(name: string, data: unknown, query = vi.fn(async (_sql: strin
   const url = new URL(name, import.meta.url);
   const source = readFileSync(url, 'utf8');
   const workerRequire = createRequire(url);
+  const progress: WorkerResult[] = [];
   const connectWorker = vi.fn(async () => ({ connection: { query }, close: async () => {} }));
   const result = new Promise<WorkerResult>((resolve) => {
     runInNewContext(source, {
@@ -52,7 +61,10 @@ function runWorker(name: string, data: unknown, query = vi.fn(async (_sql: strin
       process: {
         parentPort: {
           once: (_event: string, receive: (message: unknown) => void) => receive({ data }),
-          postMessage: (message: WorkerResult) => { if (message.type !== 'progress') resolve(message); },
+          postMessage: (message: WorkerResult) => {
+            if (message.type === 'progress') progress.push(message);
+            else resolve(message);
+          },
         },
       },
       require: (specifier: string) => specifier === './worker-connection.cjs'
@@ -60,14 +72,14 @@ function runWorker(name: string, data: unknown, query = vi.fn(async (_sql: strin
         : workerRequire(specifier),
     }, { filename: url.pathname });
   });
-  return { result, connectWorker, query };
+  return { result, connectWorker, query, progress };
 }
 
-function runImport(job: ImportJob) {
+function runImport(job: ImportJob, query?: ReturnType<typeof vi.fn<(sql: string, params: unknown[]) => Promise<void>>>) {
   return runWorker('./import-worker.cjs', {
     jobId: 'test-import', database: 'db', tableName: 'target',
     mapping: job.columns.map((column) => column.name), ...job,
-  });
+  }, query);
 }
 
 function readPreview(filePath: string, maxRows = 50) {
@@ -78,6 +90,63 @@ const integer = (name: string): Column => ({ name, dataType: 'bigint', nullable:
 const text = (name: string): Column => ({ name, dataType: 'text', nullable: true });
 
 describe('导入 worker 保真与失败行回执', () => {
+  it('预览停止在所需样本，不让尾部的非法字节干扰 BOM、编码或分隔符', async () => {
+    const leading = Buffer.from('\ufeffid;note\r\n1;"甲;乙\r\n丙"\r\n');
+    const filePath = createFile('prefix-only.csv', Buffer.concat([leading, Buffer.alloc(128 * 1024, 0x61), Buffer.of(0xff)]));
+    expect((await readPreview(filePath, 2)).preview).toMatchObject({
+      rows: [['id', 'note'], ['1', '甲;乙\r\n丙']], encoding: 'utf8', delimiter: ';', bom: true,
+    });
+  });
+
+  it('同一输入流在逐字节分割时正确解码 UTF-8 BOM 和 GB18030 的四字节字符', async () => {
+    const { openDelimitedReader } = createRequire(import.meta.url)('./import-delimited.cjs');
+    const cases = [
+      { encoding: 'utf8', bom: true, bytes: Buffer.from('\ufeffid;note\r\n1;"😀;甲"') },
+      { encoding: 'gbk', bom: false, bytes: Buffer.concat([Buffer.from('id;note\r\n1;"'), Buffer.of(0x94, 0x39, 0xfc, 0x36, 0x3b, 0xbc, 0xd7, 0x22)]) },
+    ];
+    for (const { encoding, bom, bytes } of cases) {
+      const filePath = createFile(`${encoding}.csv`, bytes);
+      const reader = await openDelimitedReader(filePath, { encoding, delimiter: ';', chunkBytes: 1 });
+      const rows = [];
+      for await (const row of reader.rows) rows.push(row);
+      expect(reader.bom).toBe(bom);
+      expect(rows).toEqual([['id', 'note'], ['1', '😀;甲']]);
+    }
+  });
+
+  it('遇到晚到的无效编码时保留已确认的批次，从未读取完整文件便开始 INSERT', async () => {
+    const filePath = createFile('late-invalid.csv', Buffer.concat([
+      Buffer.from('id,note\n1,正确\n2,"'), Buffer.alloc(128 * 1024, 0x61), Buffer.of(0xff), Buffer.from('"\n'),
+    ]));
+    const { result, query, progress } = runImport({ filePath, format: 'csv', encoding: 'utf8', hasHeader: true,
+      columns: [integer('id'), { name: 'note', dataType: 'longtext', nullable: true }], batchSize: 1 });
+    expect(await result).toMatchObject({ type: 'error', rowsDone: 1, message: expect.stringContaining('无效的 UTF-8') });
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls[0]?.[1]).toEqual(['1', '正确']);
+    expect(progress[0]?.rowsDone).toBe(1);
+    expect(progress[0]?.bytesRead).toBeLessThan(progress[0]?.totalBytes ?? 0);
+  });
+
+  it('服务端拒绝下一批时只报告已确认写入的行，不再提交后续批次', async () => {
+    const filePath = createFile('batch-error.csv', 'id\n1\n2\n3\n');
+    const query = vi.fn(async (_sql: string, _params: unknown[]) => {})
+      .mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('重复主键'));
+    const { result } = runImport({ filePath, format: 'csv', hasHeader: true, batchSize: 1, columns: [integer('id')] }, query);
+    expect(await result).toMatchObject({ type: 'error', rowsDone: 1, message: expect.stringContaining('重复主键') });
+    expect(query.mock.calls.map(([, params]) => params)).toEqual([['1'], ['2']]);
+  });
+
+  it('TSV 遵循确认过的分号，含换行的字段不会导致失败和重试记录号偏移', async () => {
+    const filePath = createFile('custom-delimiter.tsv', 'id;note\r\n1;"甲\r\n乙"\r\nBAD;失败\r\n3;成功');
+    const job = { filePath, format: 'tsv' as const, delimiter: ';', hasHeader: true, columns: [integer('id'), text('note')] };
+    const first = runImport(job);
+    expect(await first.result).toMatchObject({ type: 'done', rowsDone: 2, totalRows: 3, invalidRows: 1, invalidDetail: [{ fileRow: 3, column: 'id' }] });
+    expect(first.query.mock.calls[0]?.[1]).toEqual(['1', '甲\r\n乙', '3', '成功']);
+    writeFileSync(filePath, 'id;note\r\n1;"甲\r\n乙"\r\n2;已修复\r\n3;成功');
+    const retry = runImport({ ...job, retryRows: [1, 1, 10] });
+    expect(await retry.result).toMatchObject({ type: 'done', rowsDone: 1, totalRows: 3, invalidRows: 0 });
+    expect(retry.query.mock.calls[0]?.[1]).toEqual(['2', '已修复']);
+  });
   it('JSON 预览和 INSERT 参数保留大整数、嵌套数字、null、空字符串与 NULL 文本', async () => {
     const filePath = createFile('fidelity.json', String.raw`[{"id":9007199254740993,"empty":"","missing":null,"literal":"NULL","slash":"\\N","spaces":"  ","nested":{"n":9007199254740993,"dec":0.1234567890123456789}}]`);
     const columns = [integer('id'), ...['empty', 'missing', 'literal', 'slash', 'spaces', 'nested'].map(text)];

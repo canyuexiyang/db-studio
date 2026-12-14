@@ -147,6 +147,7 @@ Spike 阶段用 **1000 万行 fixture**（MySQL 8.0，Docker）在 M5 Pro / 120H
 - macOS 原生菜单栏、原生交通灯、Liquid Glass 玻璃窗、三栏可拖拽布局、多标签、多窗口、会话恢复、三态主题、⌘K 命令面板
 - **命令面板连接 scope（0.10.0）**：输入 `#` 按分组切连接；已连接定位到树，未连接走既有握手
 - **状态栏结果透明度（0.10.0）**：行数 / 是否截断 / 列式字节 / 本次耗时集中显示；工具栏主题与行高下沉到偏好设置（⌘,）
+- **0.15.0 大数据体验**　执行只读查询时分段预览，在状态栏查看结果缓存。从「传输任务」跟踪导出、导入和 SQL 脚本。CSV 和 TSV 分批读取，网格快照只解码选中的列。见 [0.15.0 迭代清单](docs/product/PLAN-0.15.0-迭代清单.md)。
 - **0.14.0 数据探索**　从当前行查看引用它的记录，用 ⌘[ 和 ⌘] 切换数据视图。列方案、历史筛选与收藏分组帮助复用排查步骤。查询结果支持本地筛选和按键比较。见 [0.14.0 迭代清单](docs/product/PLAN-0.14.0-迭代清单.md)。
 - **0.13.0 工作区效率**　在身份条确认连接，在修改中心按表复核草稿，用 F4 和 F12 定位到修改或字段。数据刷新与结构刷新分开。见 [0.13.0 迭代清单](docs/product/PLAN-0.13.0-迭代清单.md)。
 - **0.12.1 可靠性修复**　切库后从旧结果重查仍使用原库，取消执行将停止后续语句。未保存的查询和表格改动受关闭保护，整批保存前需解决全部被拒项。草稿容量、JSON 空值与重试规则见 [0.12.1 迭代清单](docs/product/PLAN-0.12.1-迭代清单.md)。
@@ -382,8 +383,11 @@ npm run typecheck       # 两套 tsconfig，0 error
 npm test                # vitest 全部单测
 npm run e2e:workspace   # 工作区生产构建回归，先运行 check:bundle
 npm run e2e:query       # Chromium 查询与草稿回归，无需 MySQL
+npm run e2e:transfer    # 流式导入导出和真库回读
+npm run e2e:transfer:ui # 指定 DB_STUDIO_INSTALLED_APP 验证打包后的传输与查询预览
 npm run check:bundle    # 体积预算门卫（首屏 ≤1.5MB、编辑器 lazy chunk ≤150KB gzip）
-npm run verify          # 全量门禁：typecheck + test + check:bundle + e2e 全家桶
+npm run check:resources # 先运行 build，核对应用文件清单并报告未打包的构建残留
+npm run verify          # 类型、动作目录、单测、体积、运行时构建、资源核对与端到端回归
 npm run verify:installed # 已安装 .app 的真机验收（22 项，含版本一致性断言）
 npm run verify:traffic-lights # 原生交通灯像素级门禁（6 项，渲染层之外验证）
 ```

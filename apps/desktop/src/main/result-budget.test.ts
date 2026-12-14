@@ -3,8 +3,26 @@ import {
   RESULT_BYTE_BUDGET,
   RESULT_ROW_BUDGET,
   applyResultBudget,
+  createResultCollector,
   estimateResultBytes,
 } from './result-budget';
+
+describe('流式结果预算', () => {
+  it('第一行过宽时不留存，按 UTF-8 长度计算中文', () => {
+    const result = createResultCollector({ byteBudget: 300 });
+    expect(result.add(['汉'.repeat(100)])).toBe(false);
+    expect(result.rows).toEqual([]);
+    expect(result.bytes).toBe(0);
+  });
+
+  it('保留限额内的原值，超过行数以后不增长', () => {
+    const result = createResultCollector({ rowBudget: 2, byteBudget: 500 });
+    expect(result.add([null, ''])).toBe(true);
+    expect(result.add(['9007199254740993', '2026-09-20 15:04:05.123456'])).toBe(true);
+    expect(result.add([3])).toBe(false);
+    expect(result.rows).toEqual([[null, ''], ['9007199254740993', '2026-09-20 15:04:05.123456']]);
+  });
+});
 
 function rows(n: number, width = 10): unknown[][] {
   return Array.from({ length: n }, (_, i) => Array.from({ length: 3 }, (_, c) => `${i}-${c}`.padEnd(width, 'x')));

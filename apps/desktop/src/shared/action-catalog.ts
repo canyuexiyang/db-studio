@@ -167,6 +167,7 @@ const RAW: Raw[] = [
   { id: 'check-update', target: 'app', label: '检查更新…', accelerator: null, surfaces: ['menu', 'palette'], scope: 'global', availableWhen: '始终可用', localDraftOnly: true, requiresSqlConfirm: false },
 
   { id: 'open-history', target: 'sql', label: '查询历史…', accelerator: null, surfaces: ['palette', 'sql-toolbar'], scope: 'global', availableWhen: '始终可用', localDraftOnly: true, requiresSqlConfirm: false },
+  { id: 'transfer-tasks', target: 'window', label: '查看传输任务', accelerator: null, surfaces: ['palette', 'toolbar'], scope: 'global', availableWhen: '本窗口的导入、导出与脚本任务', localDraftOnly: true, requiresSqlConfirm: false },
   { id: 'data-back', target: 'table', label: '后退到上一个数据视图', accelerator: 'CmdOrCtrl+[', surfaces: ['palette', 'toolbar'], scope: 'global', availableWhen: '表标签有可用的浏览记录', localDraftOnly: true, requiresSqlConfirm: false },
   { id: 'data-forward', target: 'table', label: '前进到下一个数据视图', accelerator: 'CmdOrCtrl+]', surfaces: ['palette', 'toolbar'], scope: 'global', availableWhen: '表标签有可用的浏览记录', localDraftOnly: true, requiresSqlConfirm: false },
   { id: 'open-object', target: 'window', label: '快速打开对象', accelerator: 'CmdOrCtrl+P', surfaces: ['palette', 'toolbar'], scope: 'global', availableWhen: '搜索对象，空输入优先显示最近打开', localDraftOnly: true, requiresSqlConfirm: false },

@@ -674,7 +674,13 @@ export function TablePane({
         </div>
       ) : null}
 
-      {showStateBlock ? (
+      {tab.released && !tab.loading && !tab.loadError ? (
+        <div className="gs-block gs-empty" data-testid="table-released" data-tone="muted">
+          <div className="gs-title">已释放后台表格数据</div>
+          <div className="gs-hint">已保留排序和筛选条件，刷新后将显示数据库中的最新内容。</div>
+          <button type="button" className="gs-retry" onClick={handleReload}>刷新数据</button>
+        </div>
+      ) : showStateBlock ? (
         <GridStateBlock
           state={gridState}
           onRetry={onReload ? handleReload : null}

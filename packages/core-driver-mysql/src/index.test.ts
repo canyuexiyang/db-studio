@@ -1,4 +1,6 @@
 import { describe, it, expect } from 'vitest';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import {
   MySqlDriver,
   R10_DRIVER_OPTIONS,
@@ -124,6 +126,43 @@ describe('驱动生命周期', () => {
     expect(d.isConnected).toBe(true);
     await d.close();
     expect(d.isConnected).toBe(false);
+  });
+
+  it('原生流逐行回传并能收敛连接级错误，完成后移除连接监听', async () => {
+    const stream = new PassThrough({ objectMode: true, highWaterMark: 2 });
+    const queries: string[] = [];
+    const raw = Object.assign(new EventEmitter(), {
+      query: (sql: string) => {
+        queries.push(sql);
+        return { stream: ({ highWaterMark }: { highWaterMark: number }) => {
+          expect(highWaterMark).toBe(32);
+          return stream;
+        } };
+      },
+      stream: { destroy: () => {} },
+    });
+    const module: MySqlModuleLike = {
+      createConnection: async () => ({ connection: raw, query: async () => versionOnly(), end: async () => {} }),
+    };
+    const driver = new MySqlDriver({ host: 'test', port: 3306, user: 'user', password: null }, {}, { loadModule: async () => module });
+    await driver.connect();
+    let seen = 0;
+    let first!: () => void;
+    const firstRow = new Promise<void>((resolve) => { first = resolve; });
+    const result = driver.queryRows('SELECT alias FROM source', [], {
+      onFields: (fields) => expect(fields[0]).toMatchObject({
+        name: 'alias', sourceDatabase: 'db', sourceTable: 'source', sourceColumn: 'id',
+      }),
+      onRow: (row) => { expect(row).toEqual(['9007199254740993']); seen++; first(); },
+    });
+    stream.emit('fields', [{ name: 'alias', schema: 'db', orgTable: 'source', orgName: 'id' }]);
+    stream.write(['9007199254740993']);
+    await firstRow;
+    expect(seen).toBe(1);
+    expect(queries).toEqual(['SELECT alias FROM source']);
+    raw.emit('error', Object.assign(new Error('网络中断'), { code: 'PROTOCOL_CONNECTION_LOST' }));
+    await expect(result).rejects.toMatchObject({ code: 'PROTOCOL_CONNECTION_LOST' });
+    expect(raw.listenerCount('error')).toBe(0);
   });
 
   it('取消走管理连接 KILL QUERY（MySQL 无带内取消）', async () => {

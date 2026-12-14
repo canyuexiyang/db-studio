@@ -35,7 +35,7 @@ export function workspaceFocusHotkey(event: KeyboardEvent): WorkspaceTarget | un
 
 /** 命令面板与按键从动作目录读取同一组工作区命令。 */
 export const workspaceActions = [
-  'data-back', 'data-forward', 'open-object', 'toggle-sidebar', 'toggle-detail', 'maximize-workspace', 'cycle-focus', 'cycle-focus-back',
+  'transfer-tasks', 'data-back', 'data-forward', 'open-object', 'toggle-sidebar', 'toggle-detail', 'maximize-workspace', 'cycle-focus', 'cycle-focus-back',
   'pending-changes', 'next-change', 'prev-change', 'refresh-data', 'open-sql-file', 'save-sql-as',
   'grid-column-finder', 'save', 'refresh-schema', 'open-shortcuts',
 ] as const;
