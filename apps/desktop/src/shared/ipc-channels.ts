@@ -40,6 +40,7 @@ export const IPC = {
   SCHEMA_GET_TABLE_INFO: 'schema:getTableInfo',
   /** V9：外键列表（KEY_COLUMN_USAGE + REFERENTIAL_CONSTRAINTS，按需单表查） */
   SCHEMA_GET_FOREIGN_KEYS: 'schema:getForeignKeys',
+  SCHEMA_GET_REFERENCING_FOREIGN_KEYS: 'schema:getReferencingForeignKeys',
   /** V9：外键候选值（引用表的 value/label，服务端 LIMIT，绝不全表扫描） */
   SCHEMA_GET_REFERENCED_VALUES: 'schema:getReferencedValues',
 
@@ -479,6 +480,10 @@ export interface ForeignKeysRequest {
   table: string;
 }
 
+export interface TableLookupOptions {
+  scope?: 'table';
+}
+
 /**
  * 一条外键（复合外键的多个列合并在 columns/referencedColumns 里，顺序一一对应）。
  *
@@ -493,6 +498,14 @@ export interface ForeignKeyDto {
   referencedColumns: string[];
   onDelete: string | null;
   onUpdate: string | null;
+}
+
+export interface ReferencingForeignKeyDto {
+  database: string;
+  table: string;
+  constraintName: string;
+  columns: string[];
+  referencedColumns: string[];
 }
 
 export interface ReferencedValuesRequest {
@@ -753,7 +766,7 @@ export interface DbStudioApi {
   // ---- Schema ----
   schemaGet(connId: string): Promise<IpcResult<DatabaseMeta[]>>;
   schemaRefresh(connId: string): Promise<IpcResult<DatabaseMeta[]>>;
-  schemaGetTable(connId: string, database: string, table: string): Promise<IpcResult<TableBundle>>;
+  schemaGetTable(connId: string, database: string, table: string, options?: TableLookupOptions): Promise<IpcResult<TableBundle>>;
   schemaSearchColumn(connId: string, column: string): Promise<IpcResult<string[]>>;
   /** 对象定义查看（C2）：视图/存储过程/函数/触发器/事件/表的 SHOW CREATE */
   schemaGetObjectDdl(req: ObjectDdlRequest): Promise<IpcResult<ObjectDdlResult>>;
@@ -761,6 +774,7 @@ export interface DbStudioApi {
   schemaGetTableInfo(req: TableInfoRequest): Promise<IpcResult<TableInfoDto>>;
   /** V9：外键列表（按需单表查，不进 introspect 的批量元数据） */
   schemaGetForeignKeys(req: ForeignKeysRequest): Promise<IpcResult<ForeignKeyDto[]>>;
+  schemaGetReferencingForeignKeys(req: ForeignKeysRequest): Promise<IpcResult<ReferencingForeignKeyDto[]>>;
   /** V9：外键候选值（服务端 LIMIT，绝不全表扫描） */
   schemaGetReferencedValues(req: ReferencedValuesRequest): Promise<IpcResult<ReferencedValuesDto>>;
 

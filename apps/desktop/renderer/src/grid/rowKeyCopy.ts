@@ -1,4 +1,4 @@
-import { sqlLiteral } from '@dbstudio/core-clipboard';
+import { sqlLiteral, type CellValue } from '@dbstudio/core-clipboard';
 import { quoteIdentifier } from '@dbstudio/core-sql-ident';
 import type { GridColumn } from './DataGrid';
 import type { GridDataSource } from './useGridData';
@@ -24,13 +24,8 @@ export function buildRowKeyCopy(
     const value = source.raw(row, index);
     if (value === undefined || (col.isPrimaryKey && value === null)) return null;
 
-    const exactNumeric = /^(?:tinyint|smallint|mediumint|int|integer|bigint|decimal|numeric)\b/i.test(col.dataType);
     if (typeof value === 'number' && !Number.isFinite(value)) return null;
-    // MySQL 对字符串与数值的比较可能做浮点转换。只将声明为数值的纯数字文本
-    // 输出成数值字面量，保留 BIGINT / DECIMAL 的每一位，文本键仍保持原类型。
-    const literal = exactNumeric && typeof value === 'string' && /^[+-]?\d+(?:\.\d+)?$/.test(value)
-      ? value
-      : sqlLiteral(value);
+    const literal = conditionLiteral(col.dataType, value);
     entries.push({ col, literal, value });
   }
 
@@ -47,4 +42,29 @@ export function buildRowKeyCopy(
     return value === null ? `${name} IS NULL` : `${name} = ${literal}`;
   });
   return { primaryKey, where: `WHERE ${where.join(' AND ')}` };
+}
+
+export function buildVisibleRowCondition(
+  source: GridDataSource,
+  columns: readonly { col: GridColumn; originalIndex: number }[],
+  row: number,
+): string | null {
+  if (!Number.isInteger(row) || row < 0 || row >= source.rowCount || columns.length === 0) return null;
+  const predicates: string[] = [];
+  const seen = new Set<string>();
+  for (const { col, originalIndex } of columns) {
+    if (seen.has(col.name) || source.columnName(originalIndex) !== col.name) return null;
+    seen.add(col.name);
+    const value = source.raw(row, originalIndex);
+    if (value === undefined || (typeof value === 'number' && !Number.isFinite(value))) return null;
+    const name = quoteIdentifier(col.name);
+    predicates.push(value === null ? `${name} IS NULL` : `${name} = ${conditionLiteral(col.dataType, value)}`);
+  }
+  return predicates.join(' AND ');
+}
+
+function conditionLiteral(dataType: string, value: CellValue): string {
+  // 用经过校验的数值字面量保留 BIGINT / DECIMAL 精度，文本列沿用原类型和转义。
+  const exactNumeric = /^(?:tinyint|smallint|mediumint|int|integer|bigint|decimal|numeric)\b/i.test(dataType);
+  return exactNumeric && typeof value === 'string' && /^[+-]?\d+(?:\.\d+)?$/.test(value) ? value : sqlLiteral(value);
 }

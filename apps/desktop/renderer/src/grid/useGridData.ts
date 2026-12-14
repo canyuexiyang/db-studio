@@ -53,8 +53,8 @@ export class GridDataSource {
   private readonly blankRows = new Map<number, number>();
   private rowOffset = 0;
 
-  constructor(payload: ColumnarPayload) {
-    this.reader = new ColumnarReader(payload);
+  constructor(payload: ColumnarPayload | ColumnarReader) {
+    this.reader = payload instanceof ColumnarReader ? payload : new ColumnarReader(payload);
   }
 
   get rowCount(): number {

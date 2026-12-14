@@ -454,7 +454,7 @@ export function extractSingleTable(
   //    `into: {position: null}`，按真值判会把所有 SELECT 全拒掉。
   //    改用文本级关键字检测：误拒（WHERE 里恰好有 "into" 单词）无害，
   //    漏放 INTO OUTFILE 才是事故。
-  if (ast.with || ast.distinct || ast.groupby || ast.having) return null;
+  if (ast.with || ast.distinct || ast.groupby || ast.having || ast._next || ast.set_op) return null;
   if (ast.for_update || ast.lock_mode) return null;
   if (/\bINTO\b/.test(stripCommentsAndNormalize(sql).toUpperCase())) return null;
 

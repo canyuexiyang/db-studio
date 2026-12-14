@@ -71,6 +71,7 @@ import {
   type CellPos,
   type FindMatch,
   type SelectionAggregate,
+  type GridViewState,
 } from '@dbstudio/core-grid-view';
 import { validateSqlExpression } from '@dbstudio/core-mutation';
 import {
@@ -90,7 +91,8 @@ import { CellContextMenu, type CellContextMenuState } from './CellContextMenu';
 import { ColumnQuickFinder } from './ColumnQuickFinder';
 import { ColumnVisibilityPicker } from './ColumnVisibilityPicker';
 import { HeaderContextMenu, type HeaderContextMenuState } from './HeaderContextMenu';
-import { buildRowKeyCopy } from './rowKeyCopy';
+import { buildRowKeyCopy, buildVisibleRowCondition } from './rowKeyCopy';
+import { loadGridViewProfiles, saveGridViewProfiles, type GridViewProfile } from './gridViewProfiles';
 import { TransposedView } from './TransposedView';
 import { ForeignKeyPicker } from './ForeignKeyPicker';
 import { buildGroupStripes, stripeClassAt, type GroupStripeClass } from './groupStripe';
@@ -182,14 +184,25 @@ export interface GridForeignKey {
   displayColumn: string | null;
 }
 
+export interface GridViewportSnapshot {
+  scrollTop: number;
+  scrollLeft: number;
+  focus: { row: number; col: number; column: string } | null;
+}
+
 export interface DataGridHandle {
   openColumnFinder(): boolean;
   /** 用当前数据源的 0 基行号和精确列名定位。隐藏的目标列会显示。 */
   focusCell(row: number, column: string): boolean;
+  captureViewport(): GridViewportSnapshot | null;
+  restoreViewport(snapshot: GridViewportSnapshot): boolean;
+  visibleColumnIndexes(): readonly number[];
 }
 
 export interface DataGridProps {
   ref?: Ref<DataGridHandle>;
+  /** 查询结果筛选更新时清除旧行序上的焦点和选区。 */
+  selectionResetKey?: unknown;
   source: GridDataSource;
   columns: GridColumn[];
   rowHeightMode?: RowHeightMode;
@@ -331,6 +344,7 @@ export interface DataGridProps {
    * value = null 表示本格是 NULL（没有可跳转的目标，网格不画链接）。
    */
   onFollowForeignKey?: (fk: GridForeignKey, row: number, value: string | null) => void;
+  onFindReferencingRows?: (row: number) => void;
   /**
    * V9：编辑外键列时拉候选值。返回 null 表示不可用（宿主未接线/引用表拿不到）。
    * 🔴 必须带 limit（宿主侧已钳制），不做全表扫描。
@@ -430,6 +444,7 @@ function formatAggValue(n: number): string {
 export function DataGrid(props: DataGridProps) {
   const {
     ref,
+    selectionResetKey,
     source,
     columns,
     rowHeightMode = 'standard',
@@ -458,6 +473,7 @@ export function DataGrid(props: DataGridProps) {
     onBatchDiscard,
     foreignKeys,
     onFollowForeignKey,
+    onFindReferencingRows,
     onLookupForeignKeyValues,
     readOnly = false,
     sortable = true,
@@ -501,6 +517,8 @@ export function DataGrid(props: DataGridProps) {
   const selectionRef = useRef<SelectionModel | null>(null);
   if (!selectionRef.current) selectionRef.current = new SelectionModel(rowCount, colCount);
   const selection = selectionRef.current;
+  /** Shift/拖选的行号锚点，与矩形选区分开。 */
+  const rowAnchorRef = useRef<number | null>(null);
   const [selVersion, setSelVersion] = useState(0);
   const bumpSelection = useCallback(() => setSelVersion((v) => v + 1), []);
 
@@ -573,6 +591,7 @@ export function DataGrid(props: DataGridProps) {
   // 若未来出现同一实例换 key，应改为 key 变化时重建组件。
   const [widths, setWidths] = useState<Record<string, number>>({});
   const [hidden, setHidden] = useState<string[]>([]);
+  const [viewProfiles, setViewProfiles] = useState<GridViewProfile[]>(() => loadGridViewProfiles(memoryKey));
   const [wrap, setWrap] = useState(false);
   // ---- V8：冻结列（可见列前 N 列左钉）----
   // 口径是「可见列序号」而非原始下标：冻结是视觉概念，隐藏列变化时不必换算。
@@ -610,17 +629,18 @@ export function DataGrid(props: DataGridProps) {
     return () => ro.disconnect();
   }, [transposed]);
 
+  const applyGridView = useCallback((view: GridViewState) => {
+    setWidths(view.widths);
+    setHidden(view.hidden);
+    setWrap(view.wrap);
+    setFrozenCount(view.frozenCount ?? 0);
+  }, []);
+
   useEffect(() => {
     if (!memoryKey) return;
     const restored = restoreGridView(window.localStorage.getItem(gridViewStorageKey(memoryKey)));
-    if (restored) {
-      setWidths(restored.widths);
-      setHidden(restored.hidden);
-      setWrap(restored.wrap);
-      // V8：frozenCount 在 GridViewState 里是可选字段（旧快照没有），读回时兜 0
-      setFrozenCount(restored.frozenCount ?? 0);
-    }
-  }, [memoryKey]);
+    if (restored) applyGridView(restored);
+  }, [memoryKey, applyGridView]);
 
   useEffect(() => {
     if (!memoryKey) return;
@@ -653,6 +673,21 @@ export function DataGrid(props: DataGridProps) {
     () => columns.map((col, originalIndex) => ({ col, originalIndex })).filter(({ originalIndex }) => !hiddenSet.has(columnKeys[originalIndex])),
     [columns, columnKeys, hiddenSet],
   );
+  const visibleColumnIndexes = useMemo(() => visibleColumns.map(({ originalIndex }) => originalIndex), [visibleColumns]);
+
+  function updateProfiles(next: GridViewProfile[]): boolean {
+    if (!memoryKey || !saveGridViewProfiles(memoryKey, next)) {
+      onNotice?.('无法保存列显示方案');
+      return false;
+    }
+    setViewProfiles(next);
+    return true;
+  }
+
+  function saveProfile(name: string): boolean {
+    const view = { widths, hidden, wrap, frozenCount };
+    return updateProfiles([...viewProfiles.filter((profile) => profile.name !== name), { name, view }]);
+  }
 
   // 可见列变化回报宿主（回调用 ref 包一层：宿主传内联函数也不会引发重复通知）
   const visibleCbRef = useRef(onVisibleColumnsChange);
@@ -827,9 +862,13 @@ export function DataGrid(props: DataGridProps) {
     const payloadColumns = source.reader.payload.columns;
     return columns.map((c, i) => {
       const d = matchColumnDescriptor(columns, payloadColumns, i);
+      const table = sourceTableOf(d);
       return {
         typeText: columnTypeText(c.dataType, d?.typeCode),
-        sourceTable: sourceTableOf(d),
+        sourceTable: table,
+        sourceLabel: table && d?.sourceDatabase && d.sourceColumn
+          ? `来源列：${d.sourceDatabase}.${table}.${d.sourceColumn}`
+          : table ? `来源表：${table}` : null,
       };
     });
   }, [source, columns]);
@@ -843,6 +882,7 @@ export function DataGrid(props: DataGridProps) {
   const [colMenuOpen, setColMenuOpen] = useState(false);
   const finderReturnFocusRef = useRef<HTMLElement | null>(null);
   const [location, setLocation] = useState<{ row: number | null; col: number } | null>(null);
+  const [viewportRestore, setViewportRestore] = useState<GridViewportSnapshot | null>(null);
   const openColumnFinder = useCallback(() => {
     if (colCount === 0) return false;
     if (!finderOpen) {
@@ -878,7 +918,27 @@ export function DataGrid(props: DataGridProps) {
       requestLocation(row, index);
       return true;
     },
-  }), [columns, openColumnFinder, requestLocation, rowCount]);
+    captureViewport() {
+      const viewport = viewportRef.current;
+      if (!viewport || viewport.clientHeight === 0) return null;
+      const { row, col } = selection.focus;
+      const column = columns[col]?.name;
+      return {
+        scrollTop: viewport.scrollTop,
+        scrollLeft: viewport.scrollLeft,
+        focus: row >= 0 && row < rowCount && column !== undefined ? { row, col, column } : null,
+      };
+    },
+    restoreViewport(snapshot) {
+      if (!viewportRef.current && !transposed) return false;
+      setTransposed(false);
+      setViewportRestore(snapshot);
+      return true;
+    },
+    visibleColumnIndexes() {
+      return visibleColumnIndexes;
+    },
+  }), [columns, openColumnFinder, requestLocation, rowCount, selection, transposed, visibleColumnIndexes]);
 
   // ---- V19：分组行条纹（预计算一次，行渲染 O(1) 查表）----
   const stripeColIndex = useMemo(() => {
@@ -1121,6 +1181,40 @@ export function DataGrid(props: DataGridProps) {
     viewport.focus({ preventScroll: true });
   }, [location, rowCount, colCount, transposed, selection, revealCell, revealColumn,
     onCellActivated, updateColumnWindow, bumpSelection]);
+
+  useLayoutEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewportRestore || !viewport || transposed || viewport.clientHeight === 0) return;
+    setViewportRestore(null);
+    viewport.scrollTop = viewportRestore.scrollTop;
+    viewport.scrollLeft = viewportRestore.scrollLeft;
+    setScrollTop(viewport.scrollTop);
+    updateColumnWindow(viewport);
+    const focus = viewportRestore.focus;
+    if (!focus || focus.row >= rowCount) return;
+    const target = columns[focus.col]?.name === focus.column ? focus.col : columns.findIndex(({ name }) => name === focus.column);
+    if (target < 0 || hiddenSet.has(columnKeys[target])) return;
+    selection.clearRows();
+    selection.clearColumns();
+    selection.selectCell({ row: focus.row, col: target });
+    bumpSelection();
+  }, [viewportRestore, viewportHeight, viewportWidth, transposed, rowCount, columns, hiddenSet, columnKeys, selection, updateColumnWindow, bumpSelection]);
+
+  const lastSelectionReset = useRef(selectionResetKey);
+  useLayoutEffect(() => {
+    if (lastSelectionReset.current === selectionResetKey) return;
+    lastSelectionReset.current = selectionResetKey;
+    selection.resize(rowCount, colCount);
+    selection.clearRows();
+    rowAnchorRef.current = null;
+    selection.clearColumns();
+    selection.clearRanges();
+    selection.setFocus({ row: 0, col: visibleColumns[0]?.originalIndex ?? 0 });
+    const viewport = viewportRef.current;
+    if (viewport) viewport.scrollTop = 0;
+    setScrollTop(0);
+    bumpSelection();
+  }, [selectionResetKey, selection, rowCount, colCount, visibleColumns, bumpSelection]);
 
   // 当前匹配：聚焦 + 滚动 + 高亮（lastNavRef 去重，避免列宽等无关依赖变化时反复跳）
   const currentMatch = searchMatches[searchCurrent] ?? null;
@@ -2094,9 +2188,6 @@ export function DataGrid(props: DataGridProps) {
 
   // ---- A19：行号列（gutter）—— 点选 / Cmd 多选 / Shift 范围选 / 拖选 ----
 
-  /** Shift/拖选的锚点行（plain 点击时更新；Shift 无锚点时退化为单行点选） */
-  const rowAnchorRef = useRef<number | null>(null);
-
   /** 行号点击后焦点落到该行首列（Space/方向键/Enter 的落点）；不碰选区 */
   const focusRowStart = useCallback(
     (row: number) => {
@@ -2730,6 +2821,10 @@ export function DataGrid(props: DataGridProps) {
           visibleCount={visibleColumns.length}
           onToggle={toggleColumn}
           onShowAll={() => setHidden([])}
+          profiles={memoryKey ? viewProfiles : undefined}
+          onSaveProfile={saveProfile}
+          onApplyProfile={(profile) => applyGridView(profile.view)}
+          onDeleteProfile={(name) => updateProfiles(viewProfiles.filter((profile) => profile.name !== name))}
           onClose={closeColumnPicker}
         />
       ) : null}
@@ -2913,8 +3008,7 @@ export function DataGrid(props: DataGridProps) {
               const fk = fkByColumn.get(c.name);
               // V14：开关关闭时整段类型文本不渲染（默认关 —— 类型挤占列名空间）
               const typeText = showColumnTypes ? headerMeta[originalIndex].typeText : null;
-              // V15：来源表名（JOIN 结果里这一列属于哪张表）；null = 不显示任何 tooltip
-              const srcTable = headerMeta[originalIndex].sourceTable;
+              const sourceLabel = headerMeta[originalIndex].sourceLabel;
               // 0.11.0 CS-04：列选中态（表头高亮 + 整列底色）
               const colSelected = selection.isColumnSelected(originalIndex);
               return (
@@ -2923,7 +3017,7 @@ export function DataGrid(props: DataGridProps) {
                   data-col={originalIndex}
                   className={`grid-header-cell gd-header-cell${isFrozen ? ' gd-frozen' : ''}${
                     isFrozen && vi === effectiveFrozen - 1 ? ' gd-frozen-last' : ''
-                  }${srcTable ? ' gd-has-src' : ''}${colSelected ? ' gd-col-selected' : ''}`}
+                  }${sourceLabel ? ' gd-has-src' : ''}${colSelected ? ' gd-col-selected' : ''}`}
                   style={{
                     width: w,
                     flex: `0 0 ${w}px`,
@@ -2932,7 +3026,7 @@ export function DataGrid(props: DataGridProps) {
                   // C4：名称 · 类型 · 注释；V9 追加外键引用说明；V15 追加来源表
                   title={`${c.name} · ${c.dataType}${c.comment ? ` · ${c.comment}` : ''}${
                     fk ? `\n外键 → ${fk.referencedDatabase}.${fk.referencedTable}.${fk.referencedColumn}` : ''
-                  }${srcTable ? `\n来源表：${srcTable}` : ''}${
+                  }${sourceLabel ? `\n${sourceLabel}` : ''}${
                     colSelected ? '\n（已选中整列 · ⌘C 复制 · Esc 取消）' : ''
                   }`}
                   onClick={(e) => onSortChange(c.name, e.shiftKey)}
@@ -2953,9 +3047,9 @@ export function DataGrid(props: DataGridProps) {
                     不引 state —— 不然每次 hover 都要重渲染整个列头）。
                     单表查询也照样显示：用户看得到「来源表：users」才会信任列头。
                   */}
-                  {srcTable ? (
+                  {sourceLabel ? (
                     <span className="gd-src-tip" role="tooltip" data-testid="src-tip">
-                      来源表：{srcTable}
+                      {sourceLabel}
                     </span>
                   ) : null}
                   {/*
@@ -3306,6 +3400,10 @@ export function DataGrid(props: DataGridProps) {
               : null
           }
           canExprEdit={editable && !readOnly && !!ctxMenu.column}
+          onFindReferencingRows={ctxMenu.row < source.rowCount && onFindReferencingRows ? () => {
+            setCtxMenu(null);
+            onFindReferencingRows(ctxMenu.row);
+          } : undefined}
           batchLabel={
             batchTarget && batchColumn
               ? `批量编辑「${batchColumn.name}」（${batchTarget.rows.length} 行）`
@@ -3367,6 +3465,14 @@ export function DataGrid(props: DataGridProps) {
             ? () => copyRowKey(primaryKeyForMenu, '主键')
             : undefined}
           onCopyWhere={rowKeyForMenu ? () => copyRowKey(rowKeyForMenu.where, ' WHERE 定位条件') : undefined}
+          onCopyCondition={ctxMenu.row < source.rowCount ? () => {
+            const condition = buildVisibleRowCondition(source, visibleColumns, ctxMenu.row);
+            if (condition) copyRowKey(condition, '当前行条件');
+            else {
+              onNotice?.('无法用当前可见列生成条件');
+              closeCtxAndFocus();
+            }
+          } : undefined}
           /**
            * T23：单列 IN 清单。文案把「几个值 / 有没有被上限截断 / 有没有 NULL」
            * 全部摆在按钮上 —— 这三件事都会让粘出来的 SQL **结果变窄**，

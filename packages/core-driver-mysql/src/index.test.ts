@@ -977,6 +977,24 @@ describe('V9：listForeignKeys（外键元数据装配）', () => {
     expect(fkSql).toContain('ORDER BY kcu.CONSTRAINT_NAME, kcu.ORDINAL_POSITION');
     await d.close();
   });
+
+  it('反向查询两侧库表精确，跨库同名约束分开装配复合列', async () => {
+    const { d, seen } = driverWithFkRows([
+      ['child1', 'items', 'shared_fk', 'part_b', 'b', 'shop', 'parent'],
+      ['child1', 'items', 'shared_fk', 'part_a', 'a', 'shop', 'parent'],
+      ['child2', 'items', 'shared_fk', 'id', 'a', 'shop', 'parent'],
+      ['child2', 'other', 'case_fk', 'id', 'a', 'shop', 'Parent'],
+    ]);
+    await d.connect();
+    expect(await d.listReferencingForeignKeys('shop', 'parent')).toEqual([
+      { database: 'child1', table: 'items', constraintName: 'shared_fk', columns: ['part_b', 'part_a'], referencedColumns: ['b', 'a'] },
+      { database: 'child2', table: 'items', constraintName: 'shared_fk', columns: ['id'], referencedColumns: ['a'] },
+    ]);
+    const sql = seen.find((call) => call.sql.includes('KEY_COLUMN_USAGE'))?.sql;
+    expect(sql).toContain('WHERE REFERENCED_TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME = ?');
+    expect(sql).toContain('ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION');
+    await d.close();
+  });
 });
 
 describe('V9：lookupReferencedValues（结果整形与截断判定）', () => {

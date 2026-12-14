@@ -49,6 +49,8 @@ import type {
   TableInfoDto,
   ForeignKeysRequest,
   ForeignKeyDto,
+  ReferencingForeignKeyDto,
+  TableLookupOptions,
   ReferencedValuesRequest,
   ReferencedValuesDto,
   ScriptStartRequest,
@@ -133,7 +135,7 @@ export interface Backend {
 
   schemaGet(connId: string): Promise<DatabaseMeta[]>;
   schemaRefresh(connId: string): Promise<DatabaseMeta[]>;
-  schemaGetTable(connId: string, database: string, table: string): Promise<TableBundle>;
+  schemaGetTable(connId: string, database: string, table: string, options?: TableLookupOptions): Promise<TableBundle>;
   schemaSearchColumn(connId: string, column: string): Promise<string[]>;
   /** 对象定义查看（C2）：视图/存储过程/函数/触发器/事件/表的 SHOW CREATE */
   schemaGetObjectDdl(req: ObjectDdlRequest): Promise<ObjectDdlResult>;
@@ -145,6 +147,7 @@ export interface Backend {
    * 渲染层据此决定「画不画跳转链接」，不要把它当错误处理。
    */
   schemaGetForeignKeys(req: ForeignKeysRequest): Promise<ForeignKeyDto[]>;
+  schemaGetReferencingForeignKeys(req: ForeignKeysRequest): Promise<ReferencingForeignKeyDto[]>;
   /** V9：外键候选值（服务端 LIMIT，绝不全表扫描） */
   schemaGetReferencedValues(req: ReferencedValuesRequest): Promise<ReferencedValuesDto>;
 
@@ -261,11 +264,12 @@ export const ipcBackend: Backend = {
     // handler 返回 { databases, capturedAt }，这里统一成 DatabaseMeta[]
     return (r as unknown as { databases: DatabaseMeta[] }).databases ?? (r as unknown as DatabaseMeta[]);
   },
-  schemaGetTable: (connId, database, table) => unwrap(api().schemaGetTable(connId, database, table)),
+  schemaGetTable: (connId, database, table, options) => unwrap(api().schemaGetTable(connId, database, table, options)),
   schemaSearchColumn: (connId, column) => unwrap(api().schemaSearchColumn(connId, column)),
   schemaGetObjectDdl: (req) => unwrap(api().schemaGetObjectDdl(req)),
   schemaGetTableInfo: (req) => unwrap(api().schemaGetTableInfo(req)),
   schemaGetForeignKeys: (req) => unwrap(api().schemaGetForeignKeys(req)),
+  schemaGetReferencingForeignKeys: (req) => unwrap(api().schemaGetReferencingForeignKeys(req)),
   schemaGetReferencedValues: (req) => unwrap(api().schemaGetReferencedValues(req)),
 
   queryRun: (req) => unwrap(api().queryRun(req)),
@@ -358,6 +362,7 @@ const demoHistory = (() => {
       return rows.filter((entry) =>
         (!connId || entry.connectionId === connId) &&
         (options?.success === undefined || entry.success === options.success) &&
+        (options?.starred === undefined || entry.starred === options.starred) &&
         entry.sql.toLowerCase().includes(keyword),
       ).sort((a, b) =>
         (options?.chronological ? 0 : Number(b.starred) - Number(a.starred)) ||
@@ -599,6 +604,10 @@ const demoBackend: Backend = {
    * 「有外键的表画链接、没有的表不画」两种形态。
    */
   schemaGetForeignKeys: async (_req) => {
+    if (_req.database === 'order_db' && _req.table === 'order_item') return [{
+      constraintName: 'fk_order_item_order', columns: ['order_no'], referencedDatabase: 'order_db',
+      referencedTable: 'order', referencedColumns: ['order_no'], onDelete: 'RESTRICT', onUpdate: 'CASCADE',
+    }];
     if (_req.table !== 'order') return [];
     return [
       {
@@ -611,6 +620,19 @@ const demoBackend: Backend = {
         onUpdate: 'CASCADE',
       },
     ];
+  },
+
+  schemaGetReferencingForeignKeys: async (req) => {
+    if (req.database !== 'order_db') return [];
+    if (req.table === 'order') return [{
+      database: 'order_db', table: 'order_item', constraintName: 'fk_order_item_order',
+      columns: ['order_no'], referencedColumns: ['order_no'],
+    }];
+    if (req.table === 'user') return [{
+      database: 'order_db', table: 'order', constraintName: 'fk_order_user',
+      columns: ['user_id'], referencedColumns: ['id'],
+    }];
+    return [];
   },
 
   /**
@@ -715,17 +737,22 @@ const demoBackend: Backend = {
         queryId: 'demo-query',
       };
     }
+    // 演示页也按外键值返回真实匹配的子记录，浏览器可断言没误开整张表。
+    const byOrderNo = req.database === 'order_db' && req.table === 'order_item' && req.where === '`order_no` = ?';
+    const orderNumber = byOrderNo ? /^NO(\d{6})$/.exec(String(req.whereParams?.[0] ?? '')) : null;
+    const offset = orderNumber ? Number(orderNumber[1]) - 100_000 : 0;
+    const count = byOrderNo ? Number(!!orderNumber && offset >= 0 && offset < 50_000) : 50_000;
     return {
-      payload: buildDemoPayload(50_000),
+      payload: buildDemoPayload(count, offset),
       elapsedMs: 8,
-      rowCount: 50_000,
-      affectedRows: 50_000,
+      rowCount: count,
+      affectedRows: count,
       insertId: null,
       statementKind: 'select' as const,
       info: null,
       warnings: 0,
       cancelled: false,
-      truncated: req.limit ? 50_000 >= req.limit : false,
+      truncated: req.limit ? count >= req.limit : false,
       queryId: 'demo-query',
     };
   },

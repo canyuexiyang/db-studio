@@ -68,14 +68,15 @@ contextBridge.exposeInMainWorld('dbStudio', {
   // ---- Schema ----
   schemaGet: (connId) => invoke(IPC.SCHEMA_GET, connId),
   schemaRefresh: (connId) => invoke(IPC.SCHEMA_REFRESH, connId),
-  schemaGetTable: (connId, database, table) =>
-    invoke(IPC.SCHEMA_GET_TABLE, { connId, database, table }),
+  schemaGetTable: (connId, database, table, options) =>
+    invoke(IPC.SCHEMA_GET_TABLE, { connId, database, table, options }),
   schemaSearchColumn: (connId, column) => invoke(IPC.SCHEMA_SEARCH_COLUMN, { connId, column }),
   // 对象定义 / 表信息（C2/C9/A14）
   schemaGetObjectDdl: (req) => invoke(IPC.SCHEMA_GET_OBJECT_DDL, req),
   schemaGetTableInfo: (req) => invoke(IPC.SCHEMA_GET_TABLE_INFO, req),
   // V9：外键导航与候选值
   schemaGetForeignKeys: (req) => invoke(IPC.SCHEMA_GET_FOREIGN_KEYS, req),
+  schemaGetReferencingForeignKeys: (req) => invoke(IPC.SCHEMA_GET_REFERENCING_FOREIGN_KEYS, req),
   schemaGetReferencedValues: (req) => invoke(IPC.SCHEMA_GET_REFERENCED_VALUES, req),
 
   // ---- 查询 ----

@@ -151,6 +151,9 @@ export interface FieldMeta {
    * 聚合列 / 常量列 / 表达式列没有来源表，为 null（渲染层据此不显示 tooltip）。
    */
   sourceTable?: string | null;
+  /** 原始库和列名。结果的显示别名不能作为行定位依据。 */
+  sourceDatabase?: string | null;
+  sourceColumn?: string | null;
 }
 
 export interface QueryResult {
@@ -384,6 +387,15 @@ export interface ForeignKeyMeta {
   onUpdate: string | null;
 }
 
+/** 当前表被哪张子表的哪些列引用，列按外键中的位置一一对应。 */
+export interface ReferencingForeignKeyMeta {
+  database: string;
+  table: string;
+  constraintName: string;
+  columns: string[];
+  referencedColumns: string[];
+}
+
 export class MySqlDriver {
   private conn: DriverConn | null = null;
   private admin: DriverConn | null = null;
@@ -474,13 +486,14 @@ export class MySqlDriver {
     }
 
     // V15：顺手带上列的来源表名。mysql2 的字段包里 `table` 是别名、
-    // `orgTable` 才是物理表名；两者都可能是 undefined（聚合/常量列）——
-    // 用 ?? null 归一，让渲染层只判 null 不用判 undefined。
+    // `orgTable` 才是物理表名。普通表达式没有物理来源，不回退到显示别名。
     const fields: FieldMeta[] = Array.isArray(fieldsRaw)
       ? (fieldsRaw as any[]).map((f) => ({
           name: String(f?.name ?? ''),
           type: Number(f?.type ?? 0),
-          sourceTable: (f?.orgTable ?? f?.table ?? null) as string | null,
+          sourceTable: f?.orgTable || null,
+          sourceDatabase: f?.schema || null,
+          sourceColumn: f?.orgName || null,
         }))
       : [];
 
@@ -580,52 +593,54 @@ export class MySqlDriver {
    * （权限不足、老版本服务端缺 EVENTS 表等），所以单独 catch 成空结果，
    * 而不是和库/表/字段一样让整个 introspect 失败。
    */
-  async introspect(schemas?: string[]): Promise<DatabaseMeta[]> {
+  async introspect(schemas?: string[], table?: string): Promise<DatabaseMeta[]> {
     const targets = schemas ?? (this.cred.database ? [this.cred.database] : await this.listDatabases());
     if (targets.length === 0) return [];
 
     const placeholders = targets.map(() => '?').join(',');
+    const tablePredicate = table === undefined ? '' : ' AND TABLE_NAME = ?';
+    const tableParams = table === undefined ? [...targets] : [...targets, table];
 
     const [dbRes, tblRes, colRes, idxRes, trgRes, evtRes] = await Promise.all([
-      this.query(
+      table === undefined ? this.query(
         `SELECT SCHEMA_NAME, DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME
          FROM information_schema.SCHEMATA WHERE SCHEMA_NAME IN (${placeholders})`,
         [...targets],
-      ),
+      ) : null,
       this.query(
         `SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, ENGINE, TABLE_ROWS, TABLE_COMMENT, TABLE_COLLATION
-         FROM information_schema.TABLES WHERE TABLE_SCHEMA IN (${placeholders})
+         FROM information_schema.TABLES WHERE TABLE_SCHEMA IN (${placeholders})${tablePredicate}
          ORDER BY TABLE_SCHEMA, TABLE_NAME`,
-        [...targets],
+        tableParams,
       ),
       this.query(
         `SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE,
                 COLUMN_DEFAULT, COLUMN_COMMENT, COLUMN_KEY, EXTRA,
                 CHARACTER_SET_NAME, COLLATION_NAME
-         FROM information_schema.COLUMNS WHERE TABLE_SCHEMA IN (${placeholders})
+         FROM information_schema.COLUMNS WHERE TABLE_SCHEMA IN (${placeholders})${tablePredicate}
          ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION`,
-        [...targets],
+        tableParams,
       ),
       // 唯一键分组：复合唯一键必须按【索引组】定位，单列判定会过约束
       this.query(
         `SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, COLUMN_NAME, NON_UNIQUE, SEQ_IN_INDEX
-         FROM information_schema.STATISTICS WHERE TABLE_SCHEMA IN (${placeholders})
+         FROM information_schema.STATISTICS WHERE TABLE_SCHEMA IN (${placeholders})${tablePredicate}
          ORDER BY TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX`,
-        [...targets],
+        tableParams,
       ),
-      this.query(
+      table === undefined ? this.query(
         `SELECT TRIGGER_SCHEMA, TRIGGER_NAME, EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION
          FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA IN (${placeholders})
          ORDER BY TRIGGER_SCHEMA, TRIGGER_NAME`,
         [...targets],
-      ).catch(() => null),
+      ).catch(() => null) : null,
       // 只列启用中的事件：DISABLED 的事件不执行，列出来只会误导
-      this.query(
+      table === undefined ? this.query(
         `SELECT EVENT_SCHEMA, EVENT_NAME FROM information_schema.EVENTS
          WHERE EVENT_SCHEMA IN (${placeholders}) AND STATUS = 'ENABLED'
          ORDER BY EVENT_SCHEMA, EVENT_NAME`,
         [...targets],
-      ).catch(() => null),
+      ).catch(() => null) : null,
     ]);
 
     // 库：以 targets 为基准建节点，SCHEMATA 只用于补充字符集/排序规则。
@@ -635,7 +650,7 @@ export class MySqlDriver {
     for (const name of targets) {
       dbMap.set(name, { name, charset: null, collation: null, tables: [] });
     }
-    for (const r of dbRes.rows) {
+    for (const r of dbRes?.rows ?? []) {
       const name = String(r[0]);
       const meta = dbMap.get(name);
       if (!meta) continue;
@@ -936,6 +951,31 @@ export class MySqlDriver {
       byName.set(name, fk);
     }
     return [...byName.values()];
+  }
+
+  async listReferencingForeignKeys(database: string, table: string): Promise<ReferencingForeignKeyMeta[]> {
+    const res = await this.query(
+      `SELECT TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_COLUMN_NAME,
+              REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME
+       FROM information_schema.KEY_COLUMN_USAGE
+       WHERE REFERENCED_TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME = ?
+       ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION`,
+      [database, table],
+    );
+    const byConstraint = new Map<string, ReferencingForeignKeyMeta>();
+    for (const [schema, child, name, column, referenced, parentSchema, parentTable] of res.rows) {
+      // information_schema 的比较可能忽略大小写；按服务器回传名称再核对一次。
+      if (parentSchema !== database || parentTable !== table || column == null || referenced == null) continue;
+      const key = `${schema}\u0000${child}\u0000${name}`;
+      let fk = byConstraint.get(key);
+      if (!fk) {
+        fk = { database: String(schema), table: String(child), constraintName: String(name), columns: [], referencedColumns: [] };
+        byConstraint.set(key, fk);
+      }
+      fk.columns.push(String(column));
+      fk.referencedColumns.push(String(referenced));
+    }
+    return [...byConstraint.values()];
   }
 
   /**

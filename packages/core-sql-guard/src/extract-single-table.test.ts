@@ -44,6 +44,11 @@ describe('extractSingleTable —— 单表 SELECT 识别', () => {
 });
 
 describe('extractSingleTable —— 可疑形态全部拒绝（fail-closed）', () => {
+  it('集合运算的返回行不能归到第一张表', () => {
+    expect(extractSingleTable('SELECT id FROM customers UNION ALL SELECT id FROM staff')).toBeNull();
+    expect(extractSingleTable('SELECT id FROM a.customer UNION SELECT id FROM b.customer')).toBeNull();
+  });
+
   it('JOIN 两表 → null', () => {
     expect(extractSingleTable('SELECT * FROM a JOIN b ON a.id = b.id')).toBeNull();
   });

@@ -182,6 +182,8 @@ export function FilterBuilder({ model, onChange, columns, connId, database, tabl
                 conditions: g.conditions.map((c) => {
                   if (c.id !== condId) return c;
                   const next = { ...c, ...patch };
+                  if ((patch.column !== undefined && patch.column !== c.column) ||
+                    (patch.operator !== undefined && patch.operator !== c.operator)) delete next.exactValue;
                   // 换列时操作符可能不再合法（数值列 → 文本列）→ 回落到"等于"
                   if (patch.column !== undefined) {
                     const col = columns.find((x) => x.name === patch.column);

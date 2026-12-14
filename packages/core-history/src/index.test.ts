@@ -160,6 +160,7 @@ describe('HistoryStore — 列表与清理', () => {
     expect(store.setStarred(old, true)).toBe(true);
     expect(store.listFiltered('conn-A', 1, {})[0].id).toBe(old);
     expect(store.listFiltered('conn-A', 1, { chronological: true })[0].sql).toBe('SELECT 8');
+    expect(store.listFiltered('conn-A', 1, { chronological: true, starred: true })[0].id).toBe(old);
     expect(store.listFiltered('conn-A', 10, { success: false, keyword: 'a_b' }).map((entry) => entry.id)).toEqual([old]);
     expect(store.listFiltered('conn-B', 10, { success: false, keyword: 'a_b' })).toEqual([]);
     expect(store.listFiltered('conn-A', 10, { success: false, keyword: '%' })).toEqual([]);

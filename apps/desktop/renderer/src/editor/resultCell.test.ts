@@ -8,6 +8,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
+import { encodeColumnar } from '@dbstudio/core-ipc-codec';
 import {
   readResultCell,
   readResultRow,
@@ -15,6 +16,7 @@ import {
   resultDisplayTable,
   resultDisplayDatabase,
   resolveResultLocation,
+  resultSourceValues,
   type ResultCellSourceLike,
   type ResultCellRef,
 } from './resultCell';
@@ -75,6 +77,25 @@ describe('源表行定位使用完整的键', () => {
       .toEqual({ kind: 'ready', values: [tenant, id] });
     expect(resolveResultLocation(keys, [id, { ...tenant, value: null }])).toEqual({ kind: 'null' });
     expect(resolveResultLocation([], [id])).toEqual({ kind: 'none' });
+  });
+
+  it('只使用与目标库表精确匹配的原列，显示别名和同名表不能冒充键列', () => {
+    const source = { database: 'primary', table: 'customers' };
+    const column = { name: 'id', typeCode: 0, sourceDatabase: 'primary', sourceTable: 'customers' };
+    const payload = encodeColumnar([['假主键', id.value, '另一个库', '表达式']], [
+      { ...column, sourceColumn: 'name' },
+      { ...column, name: 'alias', sourceColumn: 'id' },
+      { ...column, sourceDatabase: 'secondary', sourceColumn: 'id' },
+      { name: 'id', typeCode: 0 },
+    ]);
+    const values = resultSourceValues([
+      { column: 'id', value: '假主键' },
+      { column: 'alias', value: id.value },
+      { column: 'id', value: '另一个库' },
+      { column: 'id', value: '表达式' },
+    ], payload.columns, source);
+    expect(resolveResultLocation(['id'], values)).toEqual({ kind: 'ready', values: [id] });
+    expect(values).toEqual([{ column: 'name', value: '假主键' }, id]);
   });
 });
 

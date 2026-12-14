@@ -14,6 +14,11 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, lazy, Suspense, memo } from 'react';
+import { ReferencingRowsModal } from './workspace/ReferencingRowsModal';
+import { referencingRowOptions, type ReferencingRowOption } from './workspace/referencingRowsModel';
+import { DataNavigation } from './workspace/dataNavigation';
+import { useDataNavigation } from './workspace/useDataNavigation';
+import { IconChevronLeft, IconChevronRight } from './ui/icons';
 import { GridDataSource } from './grid/useGridData';
 import { SavePreviewModal } from './grid/SavePreviewModal';
 import { ColumnarReader, columnarByteLength, type CellValue } from '@dbstudio/core-ipc-codec';
@@ -606,7 +611,15 @@ export function App() {
   const [treeSelection, setTreeSelection] = useState<Set<string>>(() => new Set());
 
   // ---- 多标签工作区（P0-4）：表/查询混排，切换保留状态 ----
-  const ws = useWorkspaceTabs();
+  const gridRef = useRef<DataGridHandle>(null);
+  const [visits] = useState(() => new DataNavigation());
+  const capturePosition = useCallback((id: string) => {
+    const visit = visits.current;
+    if (visit?.id !== id) return;
+    const viewport = gridRef.current?.captureViewport();
+    if (viewport) visit.viewport = viewport;
+  }, [visits]);
+  const ws = useWorkspaceTabs(capturePosition);
   const [focusedWorkspace, setFocusedWorkspace] = useState<WorkspaceTarget | null>(null);
   /** 当前激活的 table tab（激活的是 query tab 时为 null） */
   const openTab: TableTabState | null = ws.active?.kind === 'table' ? ws.active : null;
@@ -814,7 +827,6 @@ export function App() {
   }, []);
 
   const fileRef = useRef<SqlFileActionsHandle>(null);
-  const gridRef = useRef<DataGridHandle>(null);
   const [changesOpen, setChangesOpen] = useState(false);
   /**
    * 重渲染触发器。
@@ -1382,6 +1394,7 @@ export function App() {
        * 三条出口 —— 先保存（走既有预演链路，确认成功后由 onConfirmSave 重拉）/
        * 明确放弃（清脏标记后照常重载）/ 取消（本次不重载，调用方回滚乐观写入）。
        */
+      if (ws.activeId === tabId) capturePosition(tabId);
       const guardSource = sourcesRef.current.get(tabId)?.source;
       if (guardSource && guardSource.dirtyCount > 0) {
         const decision = await requestDirtyDecision(tabId, guardSource.dirtyCount);
@@ -1499,6 +1512,10 @@ export function App() {
    */
   const loadTableRef = useRef<typeof loadTable | null>(null);
   loadTableRef.current = loadTable;
+  const navigation = useDataNavigation(visits, ws, gridRef,
+    (table, visit) => loadTable(table.id, table, { keepSort: true, sorts: visit.sorts, filter: visit.filter }),
+    () => setBrowseMode(false),
+  );
   const connectionsRef = useRef(connections);
   connectionsRef.current = connections;
   /** ensureConnection 的 ref 桥（赋值在 ensureConnection 定义之后，见下方） */
@@ -1711,16 +1728,16 @@ export function App() {
 
         let filter: FilterModel | null = null;
         let locateNote = '';
-        if (locate && locate.length > 0) {
+        if (locate) {
           const keyCols = locateColumns(bundle.table).map((c) => c.name);
           const location = resolveResultLocation(keyCols, locate);
           if (location.kind === 'none') {
-            locateNote = '该表没有主键/唯一键，无法定位到具体行（表格已按无条件下打开）';
+            locateNote = '该表没有主键/唯一键，无法定位到具体行';
           } else if (location.kind === 'missing') {
             locateNote = `结果里缺少完整定位键 ${keyCols.join(' / ')} 这些定位列，未做行定位（不猜行身份）`;
           } else if (location.kind === 'null') {
             // NULL 不能进 `=` 比较（SQL 里 NULL = NULL 恒为假）—— 如实说明，不静默丢条件
-            locateNote = '定位列在结果里是 NULL，无法用等值定位该行（表格已按无条件下打开）';
+            locateNote = '定位列在结果里是 NULL，无法用等值定位该行';
           } else {
             filter = {
               groups: [
@@ -1731,6 +1748,7 @@ export function App() {
                     id: `c-locate-${i}`,
                     column: h.column,
                     operator: 'eq' as const,
+                    exactValue: 'literal' as const,
                     value: h.value as string,
                   })),
                 },
@@ -2544,6 +2562,12 @@ export function App() {
         setToast('该连接为只读模式，不允许粘贴写入（写语句会被主进程 AST 守卫拦截）');
         return;
       }
+      // 在读取剪贴板前固定可见列，避免隐藏列被连续下标误写。
+      const columnIndexes = s.totalRows ? gridRef.current?.visibleColumnIndexes() : undefined;
+      if (s.totalRows && !columnIndexes?.length) {
+        setToast('请先打开数据网格并显示目标列');
+        return;
+      }
       let text = '';
       try {
         text = await navigator.clipboard.readText();
@@ -2552,10 +2576,15 @@ export function App() {
         return;
       }
       // 脏单元格按原始列索引寻址，anchor.col 已是原始索引（DataGrid 契约）
-      const anchorCol = anchor ? Math.min(Math.max(anchor.col, 0), table.columns.length - 1) : 0;
+      if (sourcesRef.current.get(tabId)?.source !== s) {
+        setToast('表格数据已变化，请重新选择粘贴位置');
+        return;
+      }
+      const anchorCol = anchor?.col ?? columnIndexes?.[0] ?? 0;
       const plan = planPasteFromText(text, {
         startRow: anchor?.row ?? 0,
         startCol: anchorCol,
+        columnIndexes,
         loadedRows: s.rowCount,
         columns: table.columns,
         editable: true,
@@ -2792,6 +2821,74 @@ export function App() {
    *
    * 引用行不存在 → 明确提示（PRD 要求「而非静默失败」）。
    */
+  const [references, setReferences] = useState<{
+    tabId: string; source: GridDataSource; row: number;
+    target: { connId: string; database: string; table: string };
+    options: ReferencingRowOption[] | null; error: string | null;
+  } | null>(null);
+  const referenceRequest = useRef(0);
+  const closeReferences = useCallback(() => {
+    ++referenceRequest.current;
+    setReferences(null);
+  }, []);
+
+  const onFindReferencingRows = useCallback(async (tabId: string, source: GridDataSource, row: number) => {
+    const tab = ws.getTable(tabId);
+    if (!tab || sourcesRef.current.get(tabId)?.source !== source || row < 0 || row >= source.rowCount) {
+      setToast('请选择数据库中已存在的行');
+      return;
+    }
+    const request = ++referenceRequest.current;
+    const target = { connId: tab.connId, database: tab.database, table: tab.tableName };
+    const base = { tabId, row, source, target, options: null, error: null };
+    setReferences(base);
+    try {
+      const ready = await ensureConnection(tab.connId);
+      if (request !== referenceRequest.current) return;
+      if (ready === 'need-password') {
+        const cfg = connectionsRef.current.find(c => c.id === tab.connId);
+        if (cfg) {
+          closeReferences();
+          pendingAfterConnectRef.current = () => void onFindReferencingRows(tabId, source, row);
+          setPwdPrompt(cfg);
+          return;
+        }
+      }
+      if (ready !== 'ready') throw new Error('连接不可用，无法查找引用关系');
+      const relations = await backend.schemaGetReferencingForeignKeys(target);
+      if (request !== referenceRequest.current) return;
+      setReferences({ ...base, options: referencingRowOptions(relations, source, row) });
+    } catch (err) {
+      if (request === referenceRequest.current) {
+        setReferences({ ...base, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  }, [ws, ensureConnection, closeReferences, backend, setToast]);
+
+  const openReferencingRows = async (option: ReferencingRowOption) => {
+    if (!references || !option.filter) return;
+    const { connId } = references.target;
+    const { database, table } = option.relation;
+    const request = ++referenceRequest.current;
+    setReferences({ ...references, options: null });
+    try {
+      const bundle = await backend.schemaGetTable(connId, database, table, { scope: 'table' });
+      if (request !== referenceRequest.current) return;
+      closeReferences();
+      // 已打开的子表可能仍显示上一次的条件。新结果就绪后才激活，避免多出一次历史跳转。
+      const { id } = ws.openTable(connId, database, bundle.table, { activate: false });
+      const rows = await loadTable(id, { connId, database, tableName: table, table: bundle.table },
+        { keepSort: true, sorts: [], filter: option.filter });
+      if (rows === null) return;
+      ws.activate(id);
+      setToast(rows === 0 ? '未找到引用此行的记录' : '已打开引用表 ' + database + '.' + table);
+    } catch (err) {
+      if (request === referenceRequest.current) {
+        setReferences({ ...references, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  };
+
   const onFollowForeignKey = useCallback(
     (tabId: string, fk: GridForeignKey, _row: number, value: string | null) => {
       const tab = ws.getTable(tabId);
@@ -2811,10 +2908,10 @@ export function App() {
           const bundle = await backend.schemaGetTable(tab.connId, fk.referencedDatabase, fk.referencedTable);
           // 复用既有 tab 也要重拉：跳转的意义就是「带上引用列 = 本格值这个筛选」，
           // 沿用 tab 里的旧筛选会跳到错误的行集（所以不看 needsLoad，一律 loadTable）
-          const { id } = ws.openTable(tab.connId, fk.referencedDatabase, bundle.table);
+          const { id } = ws.openTable(tab.connId, fk.referencedDatabase, bundle.table, { activate: false });
           // 按引用列 = 本格值筛选，直接定位到那一行（值走 ? 参数，防注入不破）
           const filter: FilterModel = {
-            groups: [{ id: 'g1', logic: 'AND', conditions: [filterByCellValue(fk.referencedColumn, value)] }],
+            groups: [{ id: 'g1', logic: 'AND', conditions: [{ ...filterByCellValue(fk.referencedColumn, value), exactValue: 'literal' }] }],
           };
           // 🔴 用 loadTable 的返回值判断命中，不读 sources/ws ——
           //    那两处要等 React 重渲染才更新，await 之后立刻读会拿到旧值
@@ -2825,6 +2922,8 @@ export function App() {
             { keepSort: true, sorts: [], filter },
           );
           // 命中 0 行要给明确提示 —— 静默打开一张空表是最坏的体验
+          if (hit === null) return;
+          ws.activate(id);
           setToast(
             hit === 0
               ? `引用行不存在：${fk.referencedTable}.${fk.referencedColumn} = ${value}（可能已被删除）`
@@ -3040,6 +3139,7 @@ export function App() {
       onBatchEdit,
       onBatchDiscard,
       // V9：外键跳转与候选值
+      onFindReferencingRows,
       onFollowForeignKey,
       onLookupForeignKeyValues,
       // P1-9 / P2-18a/b：网格的一句话反馈（只读拒绝、跳转超界、复制失败…）
@@ -3054,7 +3154,7 @@ export function App() {
       },
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [onSortChange, onRequestSave, openTab, sources, ws, onDuplicateRow, onAddBlankRow, onQuickFilter, onPasteRows, onDeleteRows, onBatchEdit, onBatchDiscard, onFollowForeignKey, onLookupForeignKeyValues, readOnlyConns, registerExportSnapshot],
+    [onSortChange, onRequestSave, openTab, sources, ws, onDuplicateRow, onAddBlankRow, onQuickFilter, onPasteRows, onDeleteRows, onBatchEdit, onBatchDiscard, onFindReferencingRows, onFollowForeignKey, onLookupForeignKeyValues, readOnlyConns, registerExportSnapshot],
   );
 
   /**
@@ -4787,6 +4887,13 @@ if (table.kind === 'table') {
 
   const runWorkspaceAction = useCallback((action: WorkspaceAction) => {
     switch (action) {
+      case 'data-back':
+      case 'data-forward': {
+        const back = action === 'data-back';
+        if (back ? navigation.back : navigation.forward) void navigation.go(back ? -1 : 1);
+        else setToast('当前没有可用的表浏览记录');
+        break;
+      }
       case 'pending-changes': setChangesOpen(true); break;
       case 'next-change':
       case 'prev-change': {
@@ -4817,7 +4924,7 @@ if (table.kind === 'table') {
         }
         break;
     }
-  }, [openTab, activeCellByTab, pendingChanges, revealChange, setToast, toggleDetail,
+  }, [navigation, openTab, activeCellByTab, pendingChanges, revealChange, setToast, toggleDetail,
     reloadTableData, onRefreshSchemas, openColumnFinder, requestSaveActive]);
 
   // ---- 全局快捷键（§9.2 键盘优先）----
@@ -4864,7 +4971,7 @@ if (table.kind === 'table') {
       }
       const action = workspaceActionForKey(e);
       if (action) {
-        if (inFormField || (inEditable && ['grid-column-finder', 'next-change', 'prev-change'].includes(action))) return;
+        if (inFormField || (inEditable && ['data-back', 'data-forward', 'grid-column-finder', 'next-change', 'prev-change'].includes(action))) return;
         runWorkspaceAction(action);
         e.preventDefault();
         return;
@@ -4957,13 +5064,15 @@ if (table.kind === 'table') {
   // ---- 命令面板候选项 ----
   const paletteItems: PaletteItem[] = useMemo(() => {
     const out: PaletteItem[] = [];
+    if (!paletteOpen) return out;
     for (const [connId, dbs] of Object.entries(schemas)) {
+      const connectionName = connections.find(c => c.id === connId)?.name;
       for (const db of dbs) {
         for (const t of db.tables) {
           out.push({
             id: `${connId}:${db.name}:${t.name}`,
             title: t.name,
-            subtitle: [connections.find((c) => c.id === connId)?.name, db.name].filter(Boolean).join(' · '),
+            subtitle: [connectionName, db.name].filter(Boolean).join(' · '),
             badge: t.kind === 'view' ? '视图' : '表',
             // P1-14：带上「最近使用」时间，排序才会把常看的表排前面
             lastUsedAt: recentTables[`${connId}:${db.name}:${t.name}`],
@@ -5463,7 +5572,7 @@ if (table.kind === 'table') {
   const identity = (() => {
     const act = ws.active;
     if (!act) return null;
-    const connId = act.kind === 'table' ? act.connId : act.connId ?? '';
+    const connId = act.connId ?? sqlConnId ?? '';
     const conn = connections.find((c) => c.id === connId) ?? null;
     if (act.kind === 'table') {
       return resolveIdentity({
@@ -5729,6 +5838,14 @@ if (table.kind === 'table') {
         />
 
         <div className="workspace-context">
+          {openTab && !browseMode ? (
+            <div className="view-navigation" role="group" aria-label="浏览记录">
+              <button type="button" data-testid="data-back" title="后退（⌘[）" aria-label="后退"
+                disabled={!navigation.back} onClick={() => void navigation.go(-1)}><IconChevronLeft /></button>
+              <button type="button" data-testid="data-forward" title="前进（⌘]）" aria-label="前进"
+                disabled={!navigation.forward} onClick={() => void navigation.go(1)}><IconChevronRight /></button>
+            </div>
+          ) : null}
           {/* T46：身份条 —— 连接 / 环境 / 库 / 对象，四段常驻，永不折叠 */}
           {identity ? (
             <div className="tb-identity" data-testid="toolbar-identity" title={identity.ariaLabel} aria-label={identity.ariaLabel}>
@@ -6363,6 +6480,18 @@ if (table.kind === 'table') {
               筛选 — {openTab.database}.{openTab.tableName}
             </header>
             <div className="body">
+              {visits.filters(openTab.id).length > 0 && (
+                <label className="filter-history">最近使用
+                  <select data-testid="recent-filter" value="" onChange={(event) => {
+                    const selected = visits.filters(openTab.id)[Number(event.target.value)];
+                    if (selected && event.target.value !== '') setFilterDraft(selected.model);
+                  }}>
+                    <option value="">恢复本标签的条件到草稿…</option>
+                    {visits.filters(openTab.id).map(({ label }, index) =>
+                      <option key={index} value={index}>{label}</option>)}
+                  </select>
+                </label>
+              )}
               <FilterBuilder
                 model={filterDraft}
                 onChange={setFilterDraft}
@@ -6698,6 +6827,16 @@ if (table.kind === 'table') {
         </Suspense>
       ) : null}
 
+      {references && (
+        <ReferencingRowsModal
+          target={references.target}
+          options={references.options}
+          error={references.error}
+          onClose={closeReferences}
+          onRetry={() => void onFindReferencingRows(references.tabId, references.source, references.row)}
+          onOpen={option => void openReferencingRows(option)}
+        />
+      )}
       {changesOpen && (
         <PendingChangesModal
           changes={pendingChanges()}

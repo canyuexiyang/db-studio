@@ -28,6 +28,8 @@ import {
   type TableInfoRequest,
   type ForeignKeysRequest,
   type ForeignKeyDto,
+  type TableLookupOptions,
+  type ReferencingForeignKeyDto,
   type ReferencedValuesRequest,
   type ReferencedValuesDto,
   // T41：SQL 文件编辑闭环
@@ -282,17 +284,18 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
     }),
   );
 
-  ipcMain.handle(IPC.SCHEMA_GET_TABLE, (_e, req: { connId: string; database: string; table: string }) =>
+  ipcMain.handle(IPC.SCHEMA_GET_TABLE, (_e, req: { connId: string; database: string; table: string; options?: TableLookupOptions }) =>
     wrap(async () => {
-      const table = await sessions.getTable(req.connId, req.database, req.table);
+      const table = await sessions.getTable(req.connId, req.database, req.table, req.options);
       if (!table) {
         throw Object.assign(new Error(`表 ${req.database}.${req.table} 不存在`), { code: ERROR_CODES.NOT_FOUND });
       }
-      const cached = sessions.snapshotInfo(req.connId);
+      const precise = req.options?.scope === 'table';
+      const cached = precise ? null : sessions.snapshotInfo(req.connId);
       return {
         database: req.database,
         table,
-        fromCache: !sessions.isSchemaLive(req.connId),
+        fromCache: !precise && !sessions.isSchemaLive(req.connId),
         capturedAt: cached?.capturedAt ?? null,
       };
     }),
@@ -326,6 +329,10 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
    */
   ipcMain.handle(IPC.SCHEMA_GET_FOREIGN_KEYS, (_e, req: ForeignKeysRequest) =>
     wrap<ForeignKeyDto[]>(async () => sessions.getForeignKeys(req.connId, req.database, req.table)),
+  );
+
+  ipcMain.handle(IPC.SCHEMA_GET_REFERENCING_FOREIGN_KEYS, (_e, req: ForeignKeysRequest) =>
+    wrap<ReferencingForeignKeyDto[]>(async () => sessions.getReferencingForeignKeys(req.connId, req.database, req.table)),
   );
 
   /**

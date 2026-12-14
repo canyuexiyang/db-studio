@@ -31,6 +31,7 @@ import {
   type TunnelHandle,
   type TableInfo,
   type ForeignKeyMeta,
+  type ReferencingForeignKeyMeta,
   type ReferencedValueQuery,
   type ReferencedValueLookup,
 } from '@dbstudio/core-driver-mysql';
@@ -57,6 +58,7 @@ import type { ConnectionConfig, SslConfig } from '@dbstudio/core-connection';
 import { interpretResult } from '@dbstudio/core-mutation';
 import type {
   ForeignKeyDto,
+  TableLookupOptions,
   ReferencedValuesDto,
   MutationApplyRequest,
   MutationApplyResult,
@@ -142,7 +144,7 @@ export interface DriverLike {
   connect(): Promise<{ serverVersion: string; elapsedMs: number }>;
   query(sql: string, values?: unknown[]): Promise<QueryResult>;
   /** 元数据 introspect。传 undefined = 自动选库 */
-  introspect(schemas?: string[]): Promise<DatabaseMeta[]>;
+  introspect(schemas?: string[], table?: string): Promise<DatabaseMeta[]>;
   /**
    * v0.6.0：当前账号可见的全部库（已排除系统库）。
    *
@@ -160,6 +162,7 @@ export interface DriverLike {
   ): Promise<TableInfo | null>;
   /** V9：外键列表（KEY_COLUMN_USAGE，复合外键按约束名分组、按 ORDINAL_POSITION 排序） */
   listForeignKeys(database: string, table: string): Promise<ForeignKeyMeta[]>;
+  listReferencingForeignKeys(database: string, table: string): Promise<ReferencingForeignKeyMeta[]>;
   /** V9：外键候选值（服务端 LIMIT，驱动层钳制，绝不全表扫描） */
   lookupReferencedValues(o: ReferencedValueQuery): Promise<ReferencedValueLookup>;
   cancel(): Promise<boolean>;
@@ -997,7 +1000,21 @@ export class SessionRegistry {
   }
 
   /** 取表元数据。网格要靠它判定可编辑性（B5 红线） */
-  async getTable(connId: string, database: string, table: string): Promise<TableMeta | null> {
+  async getTable(connId: string, database: string, table: string, options?: TableLookupOptions): Promise<TableMeta | null> {
+    if (options?.scope === 'table') {
+      const s = this.sessions.get(connId);
+      if (!s?.driver) throw new SessionError('NOT_CONNECTED', '连接未建立');
+      if (!this.beginQueryTracked(s)) throw new SessionError('BUSY', '连接正在处理其它请求，无法读取表结构');
+      try {
+        const [db] = await s.driver.introspect([database], table);
+        return db?.tables.find((t) => t.name === table) ?? null;
+      } catch (e) {
+        this.noteDriverFailure(s, e);
+        throw e;
+      } finally {
+        this.endQueryTracked(s);
+      }
+    }
     const dbs = await this.getSchema(connId);
     const db = dbs.find((d) => d.name === database);
     if (!db) return null;
@@ -1102,6 +1119,20 @@ export class SessionRegistry {
     }
   }
 
+  async getReferencingForeignKeys(connId: string, database: string, table: string): Promise<ReferencingForeignKeyMeta[]> {
+    const s = this.sessions.get(connId);
+    if (!s?.driver) throw new SessionError('NOT_CONNECTED', '连接未建立');
+    if (!this.beginQueryTracked(s)) throw new SessionError('BUSY', '连接正在处理其它请求，无法读取引用关系');
+    try {
+      return await s.driver.listReferencingForeignKeys(database, table);
+    } catch (e) {
+      this.noteDriverFailure(s, e);
+      throw e;
+    } finally {
+      this.endQueryTracked(s);
+    }
+  }
+
   /**
    * 外键候选值（下拉数据源）。
    *
@@ -1152,7 +1183,10 @@ export class SessionRegistry {
    * 结果编码时传列定义 dataType，把数值列还原成真数值。
    */
   async openTable(connId: string, o: OpenTableOptions): Promise<QueryOutcome> {
-    const table = await this.getTable(connId, o.database, o.table);
+    const cached = this.sessions.get(connId)?.schema?.find((db) => db.name === o.database)
+      ?.tables.find((table) => table.name === o.table);
+    // 树缓存未加载跨库外键的目标表时，读取该表就足以完成数据编码。
+    const table = cached ?? await this.getTable(connId, o.database, o.table, { scope: 'table' });
     const columnTypes = table?.columns.map((c) => c.dataType);
     const built = buildOpenTableSql({
       database: o.database,
@@ -1250,7 +1284,13 @@ export class SessionRegistry {
       // V15：这里刻意传列描述符而不是列名数组 —— 描述符能带上 sourceTable，
       // JOIN 结果的列头才能告诉用户「这一列来自哪张表」。
       // 只传列名的写法会把这个信息静默丢掉（且不会报错，正是最难查的那类）。
-      const descriptors = res.fields.map((f) => ({ name: f.name, typeCode: f.type ?? 0, sourceTable: f.sourceTable ?? null }));
+      const descriptors = res.fields.map((f) => ({
+        name: f.name,
+        typeCode: f.type ?? 0,
+        sourceTable: f.sourceTable ?? null,
+        sourceDatabase: f.sourceDatabase ?? null,
+        sourceColumn: f.sourceColumn ?? null,
+      }));
       /**
        * T44：编码前的硬预算。
        *
@@ -1265,6 +1305,15 @@ export class SessionRegistry {
       // 渲染层拿不到方言、也不该为了显示一行字去跑 AST。
       const statementKind = statementKindOf(sql, 'mysql');
       const rowCount = budget.rows.length;
+      const table = extractSingleTable(sql, 'mysql');
+      let source = table;
+      if (source && source.database === null) {
+        const physicalTable = source.table;
+        const databases = new Set(descriptors.flatMap((field) =>
+          field.sourceTable === physicalTable && field.sourceDatabase && field.sourceColumn ? [field.sourceDatabase] : [],
+        ));
+        source = { ...source, database: databases.size === 1 ? [...databases][0] : s.currentDb };
+      }
       return {
         payload,
         elapsedMs,
@@ -1279,9 +1328,7 @@ export class SessionRegistry {
         cancelled,
         truncated: budget.truncated,
         queryId,
-        // A12：单表 SELECT 检测。解析失败的语句返回 null（fail-closed），
-        // 结果集保持只读；这里只做判定，真正写回仍走 mutationApply 全链路
-        source: extractSingleTable(sql, 'mysql'),
+        source,
       };
     } catch (e) {
       // 连接级错误在这里推进断线状态机（查询中断线 ≠ 普通 SQL 错误）

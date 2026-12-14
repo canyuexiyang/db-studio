@@ -131,12 +131,14 @@ export interface CellContextMenuProps {
   /** 仅复制右键所在行的原始定位键。键缺失时不显示对应动作。 */
   onCopyPrimaryKey?: () => void;
   onCopyWhere?: () => void;
+  onCopyCondition?: () => void;
   /** T23：复制单列 IN 清单（只用右键那一列的值，NULL/去重/上限的规则在 core-clipboard） */
   onCopyInList: () => void;
   /** A22：快速筛选（value 为 null 时宿主映射 isNull） */
   onQuickFilter: (op: QuickFilterOp) => void;
   /** V9：跳转到引用表的那一行 */
   onFollowForeignKey: () => void;
+  onFindReferencingRows?: () => void;
   /** V10：以 SQL 表达式模式编辑本格 */
   onExprEdit: () => void;
   /** V13：打开批量编辑条 */
@@ -209,9 +211,11 @@ export function CellContextMenu({
   onCopyRows,
   onCopyPrimaryKey,
   onCopyWhere,
+  onCopyCondition,
   onCopyInList,
   onQuickFilter,
   onFollowForeignKey,
+  onFindReferencingRows,
   onExprEdit,
   onBatchEdit,
   onSetNull,
@@ -463,6 +467,13 @@ export function CellContextMenu({
         </>
       ) : null}
 
+      {onFindReferencingRows ? (
+        <button type="button" className="gd-ctx-item" role="menuitem" data-testid="ctx-find-referencing-rows" onClick={onFindReferencingRows}>
+          <span className="gd-ctx-ico"><IconLink size={11} /></span>
+          <span className="gd-ctx-label">查看引用行…</span>
+        </button>
+      ) : null}
+
       {/* T22：复制**整体**收进二级面板 —— 顶层不再一次铺开 10 个格式项（报告 §5 D20）。
           入口文案写清是「整个选区」还是「整行」，避免用户以为复制的是眼前这一格。 */}
       <button
@@ -495,6 +506,12 @@ export function CellContextMenu({
         <button type="button" className="gd-ctx-item" role="menuitem" onClick={onCopyWhere} title="复制右键所在行的原始键值条件">
           <span className="gd-ctx-ico"><IconCopy size={11} /></span>
           <span className="gd-ctx-label">复制 WHERE 定位条件</span>
+        </button>
+      ) : null}
+      {onCopyCondition ? (
+        <button type="button" className="gd-ctx-item" role="menuitem" onClick={onCopyCondition} title="将本行可见列的数据库原值复制为 AND 条件">
+          <span className="gd-ctx-ico"><IconCopy size={11} /></span>
+          <span className="gd-ctx-label">复制为条件</span>
         </button>
       ) : null}
 

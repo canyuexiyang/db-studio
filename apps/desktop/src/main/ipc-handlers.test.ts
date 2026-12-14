@@ -125,6 +125,11 @@ class FakeDriver implements DriverLike {
     if (this.foreignKeysThrow) throw this.foreignKeysThrow;
     return this.foreignKeysResult;
   }
+
+  async listReferencingForeignKeys(database: string, table: string) {
+    this.foreignKeysCalls.push({ database, table });
+    return [{ database: 'child_db', table: 'child', constraintName: 'fk_parent', columns: ['parent_id'], referencedColumns: ['id'] }];
+  }
   async lookupReferencedValues(o: ReferencedValueQuery): Promise<ReferencedValueLookup> {
     this.referencedCalls.push(o);
     return this.referencedResult;
@@ -837,6 +842,34 @@ describe('V9 外键导航 handler', () => {
     const r = await ipc.call(IPC.SCHEMA_GET_FOREIGN_KEYS, { connId: 'c1', database: 'app_db', table: 'order' });
     expect(r.ok).toBe(true);
     expect(r.data).toEqual([]);
+  });
+
+  it('反向外键 IPC 使用请求中的连接读取，并保留子表所在的库', async () => {
+    const req = { connId: 'c1', database: 'app_db', table: 'parent' };
+    const result = await ipc.call(IPC.SCHEMA_GET_REFERENCING_FOREIGN_KEYS, req);
+    expect(result.ok).toBe(true);
+    expect(result.data).toEqual([{ database: 'child_db', table: 'child', constraintName: 'fk_parent', columns: ['parent_id'], referencedColumns: ['id'] }]);
+    expect((await ipc.call(IPC.SCHEMA_GET_REFERENCING_FOREIGN_KEYS, { ...req, connId: 'missing' })).ok).toBe(false);
+    expect(driver.foreignKeysCalls).toEqual([{ database: 'app_db', table: 'parent' }]);
+  });
+
+  it('只读连接可读取反向关系及精确单表元数据', async () => {
+    expect((await ipc.call(IPC.CONN_UPDATE, { config: cfg({ readOnly: true }) })).ok).toBe(true);
+    const target = { connId: 'c1', database: 'app_db', table: 'order' };
+    expect((await ipc.call(IPC.SCHEMA_GET_REFERENCING_FOREIGN_KEYS, target)).ok).toBe(true);
+    const introspect = vi.spyOn(driver, 'introspect');
+    const result = await ipc.call(IPC.SCHEMA_GET_TABLE, { ...target, options: { scope: 'table' } });
+    expect(result).toMatchObject({ ok: true, data: { fromCache: false, table: { name: 'order' } } });
+    expect(introspect).toHaveBeenCalledExactlyOnceWith(['app_db'], 'order');
+    introspect.mockClear();
+    const data = await ipc.call(IPC.QUERY_OPEN_TABLE, { ...target, table: 'uncached_child', where: '`id` = ?', whereParams: ['7'], limit: 1 });
+    expect(data.ok).toBe(true);
+    expect(introspect).toHaveBeenCalledExactlyOnceWith(['app_db'], 'uncached_child');
+    expect(driver.calls.at(-1)?.values[0]).toBe('7');
+    await sessions.getSchema('c1');
+    introspect.mockClear();
+    expect((await ipc.call(IPC.QUERY_OPEN_TABLE, { ...target, limit: 1 })).ok).toBe(true);
+    expect(introspect).not.toHaveBeenCalled();
   });
 
   it('🔴 表不存在/无权限 → 降级为空数组，不冒泡成「打开表失败」', async () => {

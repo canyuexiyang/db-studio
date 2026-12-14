@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { encodeColumnar } from '@dbstudio/core-ipc-codec';
-import { compareResultSnapshot } from './ResultSnapshots';
+import { compareResultSnapshot, compareResultSnapshotByKey } from './ResultSnapshots';
 
 describe('结果快照比较', () => {
   it('按位置比较，区分 NULL 和空串，按字节识别二进制相等', () => {
@@ -18,5 +18,26 @@ describe('结果快照比较', () => {
     const first = encodeColumnar([[1, 2]], ['主键', '数值']);
     const reordered = encodeColumnar([[2, 1]], ['数值', '主键']);
     expect(compareResultSnapshot(first, reordered)).toBeNull();
+  });
+
+  it('用完整复合键匹配重排的行，保真并区分两侧独有的键', () => {
+    const columns = ['租户', '主键', '值'];
+    const first = encodeColumnar([['a', '9007199254740993', null], ['b', '9007199254740993', 'b'], ['c', '2', 'c']], columns);
+    const second = encodeColumnar([['b', '9007199254740993', 'b'], ['a', '9007199254740993', ''], ['d', '2', 'd']], columns);
+    expect(compareResultSnapshotByKey(first, second, [0, 1])).toMatchObject({
+      kind: 'ok', rowsCompared: 2, changedCells: 1, onlyBefore: 1, onlyAfter: 1,
+      changes: [{ row: 2, column: '值' }],
+    });
+  });
+
+  it('拒绝 NULL、重复、未明确指定的键和未能完整比对的结果', () => {
+    const one = encodeColumnar([['1']], ['id']);
+    const missing = encodeColumnar([[null]], ['id']);
+    const repeated = encodeColumnar([['1'], ['1']], ['id']);
+    const huge = encodeColumnar(Array.from({ length: 20_001 }, (_, i) => [i]), ['id']);
+    expect(compareResultSnapshotByKey(one, missing, [0])).toMatchObject({ kind: 'null-key' });
+    expect(compareResultSnapshotByKey(repeated, one, [0])).toMatchObject({ kind: 'duplicate-key' });
+    expect(compareResultSnapshotByKey(one, one, [])).toMatchObject({ kind: 'invalid-key' });
+    expect(compareResultSnapshotByKey(one, huge, [0])).toMatchObject({ kind: 'budget' });
   });
 });

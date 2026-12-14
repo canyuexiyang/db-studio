@@ -48,6 +48,9 @@ export interface ColumnDescriptor {
    * 所以加了它不会破坏既有载荷的二进制兼容性。
    */
   sourceTable?: string | null;
+  /** MySQL 字段元数据的原始库和列名，按列下标与缓冲区对应。 */
+  sourceDatabase?: string | null;
+  sourceColumn?: string | null;
 }
 
 /**

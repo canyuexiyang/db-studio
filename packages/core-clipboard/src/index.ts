@@ -781,8 +781,10 @@ export interface PasteTarget {
   startCol: number;
   /** 当前已加载的行数（超出部分追加新行） */
   loadedRows: number;
-  /** 列元数据，顺序 = 网格列顺序 */
+  /** 列元数据按原始 schema 下标排列。 */
   columns: ColumnMeta[];
+  /** 网格可见列的原始下标，按显示顺序排列。缺省时参与全部列。 */
+  columnIndexes?: readonly number[];
   /** 表是否可编辑（无主键/唯一键 → false）。只读时整个粘贴被拒 */
   editable: boolean;
 }
@@ -863,8 +865,12 @@ export function buildPastePlan(
   if (target.startCol < 0 || target.startCol >= colCount) {
     return { ...empty, rejected: '起始列超出表格列范围', summary: '起始列超出表格列范围' };
   }
-  const startCol = target.startCol;
-  const remaining = colCount - startCol;
+  const displayColumns = target.columnIndexes;
+  const startCol = displayColumns ? displayColumns.indexOf(target.startCol) : target.startCol;
+  if (startCol < 0) {
+    return { ...empty, rejected: '粘贴起始列不可见', summary: '粘贴起始列不可见' };
+  }
+  const remaining = (displayColumns?.length ?? colCount) - startCol;
 
   // 列对齐：超出剩余列数的部分丢弃，绝不自动新增列
   const droppedColumns = Math.max(0, parsed.colCount - remaining);
@@ -902,7 +908,7 @@ export function buildPastePlan(
       appendedRows++;
     }
     for (let c = 0; c < usableCols; c++) {
-      const colIndex = startCol + c;
+      const colIndex = displayColumns ? displayColumns[startCol + c] : startCol + c;
       const meta = target.columns[colIndex];
       if (!meta) continue;
 

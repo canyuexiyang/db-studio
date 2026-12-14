@@ -133,6 +133,8 @@ class FakeDriver implements DriverLike {
     return this.foreignKeysResult;
   }
 
+  async listReferencingForeignKeys() { return []; }
+
   async lookupReferencedValues(o: ReferencedValueQuery): Promise<ReferencedValueLookup> {
     this.referencedCalls.push(o);
     if (this.referencedThrow) throw this.referencedThrow;

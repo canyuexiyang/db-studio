@@ -14,6 +14,7 @@
  */
 
 import type { TableMeta } from '@dbstudio/core-schema-cache';
+import type { ColumnDescriptor } from '@dbstudio/core-ipc-codec';
 
 /**
  * 结果网格数据源的最小形状。
@@ -85,6 +86,18 @@ export function buildResultInspectHandler(
 export interface ResultRowValue {
   column: string;
   value: string | null;
+}
+
+/** 列显示名可以重复或被别名替换，只认驱动返回的物理原列。 */
+export function resultSourceValues(
+  row: readonly ResultRowValue[],
+  columns: readonly ColumnDescriptor[],
+  source: { database: string; table: string },
+): ResultRowValue[] {
+  return columns.flatMap((column, index) => {
+    if (column.sourceDatabase !== source.database || column.sourceTable !== source.table || !column.sourceColumn || !row[index]) return [];
+    return [{ column: column.sourceColumn, value: row[index].value }];
+  });
 }
 
 type ResultLocation =

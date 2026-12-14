@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type Ref } from 'react';
 import { IconX } from '../ui/icons';
 import { isImeComposing } from '../ui/imeGuard';
 import type { GridColumn } from './DataGrid';
+import type { GridViewProfile } from './gridViewProfiles';
 
 interface ColumnVisibilityPickerProps {
   id: string;
@@ -12,13 +13,20 @@ interface ColumnVisibilityPickerProps {
   visibleCount: number;
   onToggle: (index: number) => void;
   onShowAll: () => void;
+  profiles?: readonly GridViewProfile[];
+  onSaveProfile: (name: string) => boolean;
+  onApplyProfile: (profile: GridViewProfile) => void;
+  onDeleteProfile: (name: string) => boolean;
   onClose: () => void;
 }
 
 export function ColumnVisibilityPicker({
-  id, panelRef, columns, columnKeys, hidden, visibleCount, onToggle, onShowAll, onClose,
+  id, panelRef, columns, columnKeys, hidden, visibleCount, onToggle, onShowAll,
+  profiles, onSaveProfile, onApplyProfile, onDeleteProfile, onClose,
 }: ColumnVisibilityPickerProps) {
   const [query, setQuery] = useState('');
+  const [profileName, setProfileName] = useState('');
+  const [selectedProfile, setSelectedProfile] = useState('');
   const titleId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
   const search = query.trim().toLowerCase();
@@ -59,6 +67,43 @@ export function ColumnVisibilityPicker({
           <IconX size={13} />
         </button>
       </div>
+      {profiles ? (
+        <div className="gd-column-profiles">
+          <select
+            aria-label="列显示方案"
+            value={selectedProfile}
+            onChange={(event) => {
+              const name = event.target.value;
+              setSelectedProfile(name);
+              const profile = profiles.find((entry) => entry.name === name);
+              if (profile) onApplyProfile(profile);
+            }}
+          >
+            <option value="">选择列显示方案</option>
+            {profiles.map(({ name }) => <option key={name} value={name}>{name}</option>)}
+          </select>
+          <button type="button" disabled={!selectedProfile} onClick={() => {
+            if (onDeleteProfile(selectedProfile)) {
+              setSelectedProfile('');
+              inputRef.current?.focus();
+            }
+          }}>删除方案</button>
+          <input aria-label="方案名称" placeholder="方案名称" value={profileName} maxLength={60}
+            onChange={(event) => setProfileName(event.target.value)} />
+          <button
+            type="button"
+            disabled={!profileName.trim() || profiles.some(({ name }) => name === profileName.trim())}
+            onClick={() => {
+              const name = profileName.trim();
+              if (onSaveProfile(name)) {
+                setSelectedProfile(name);
+                setProfileName('');
+                inputRef.current?.focus();
+              }
+            }}
+          >保存方案</button>
+        </div>
+      ) : null}
       <input
         ref={inputRef}
         type="search"
@@ -75,17 +120,17 @@ export function ColumnVisibilityPicker({
           const last = visible && visibleCount === 1;
           const label = key === column.name ? column.name : `${column.name}（第 ${index + 1} 列）`;
           return (
-            <label key={key} className="gd-col-menu-item" title={last ? '至少保留一列' : label}>
-              <input
-                type="checkbox"
-                aria-label={label}
-                checked={visible}
-                disabled={last}
-                onChange={() => onToggle(index)}
-              />
-              <span className="gd-col-menu-name">{column.name}</span>
-              <span className="gd-col-menu-type">{column.sourceTable ?? column.dataType}</span>
-            </label>
+              <label key={key} className="gd-col-menu-item" title={last ? '至少保留一列' : label}>
+                <input
+                  type="checkbox"
+                  aria-label={label}
+                  checked={visible}
+                  disabled={last}
+                  onChange={() => onToggle(index)}
+                />
+                <span className="gd-col-menu-name">{column.name}</span>
+                <span className="gd-col-menu-type">{column.sourceTable ?? column.dataType}</span>
+              </label>
           );
         })}
       </div>

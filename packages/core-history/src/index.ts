@@ -18,6 +18,7 @@ import { dirname } from 'node:path';
 export interface HistoryListOptions {
   keyword?: string;
   success?: boolean;
+  starred?: boolean;
   chronological?: boolean;
 }
 
@@ -325,6 +326,10 @@ this.stmts.insertSnippet = this.db.prepare(`
     if (typeof options.success === 'boolean') {
       clauses.push('success = ?');
       params.push(Number(options.success));
+    }
+    if (typeof options.starred === 'boolean') {
+      clauses.push('starred = ?');
+      params.push(Number(options.starred));
     }
     if (typeof options.keyword === 'string' && options.keyword.trim()) {
       clauses.push("sql LIKE ? ESCAPE '\\'");

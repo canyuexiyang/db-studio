@@ -421,6 +421,15 @@ describe('粘贴计划', () => {
     expect(plan.cells[1].value).toBe('李四');
   });
 
+  it('粘贴跳过隐藏列，以原始列号为锚点并拒绝隐藏锚点', () => {
+    const visible = { ...target, columnIndexes: [0, 2] };
+    const plan = planPasteFromText('1\t27\t36', visible);
+    expect(plan.cells.map(({ col, value }) => [col, value])).toEqual([[0, '1'], [2, '27']]);
+    expect(plan.droppedColumns).toBe(1);
+    expect(planPasteFromText('张三', { ...visible, startCol: 1 }).rejected).toMatch(/不可见/);
+    expect(planPasteFromText('37', { ...visible, startCol: 2 }).cells[0].col).toBe(2);
+  });
+
   it('列数超出剩余列 → 超出部分丢弃并提示，绝不新增列', () => {
     // 从 name 起只剩 name/age 两列；用 20 是为了让 age 这一列通过数值校验
     const plan = planPasteFromText('张三\t20\t李四\t30\n', { ...target, startCol: 1 });

@@ -117,7 +117,7 @@ export interface WorkspaceTabsApi {
   getTable(id: string): TableTabState | null;
 }
 
-export function useWorkspaceTabs(): WorkspaceTabsApi {
+export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): WorkspaceTabsApi {
   const [tabs, setTabs] = useState<WorkspaceTab[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [draftRevision, setDraftRevision] = useState(0);
@@ -135,9 +135,13 @@ export function useWorkspaceTabs(): WorkspaceTabsApi {
   const getQueryDraft = useCallback((id: string) => queryDrafts.current.get(id), []);
   useEffect(() => () => clearTimeout(draftTimer.current), []);
 
+  const activeIdRef = useRef(activeId);
+  activeIdRef.current = activeId;
   const activate = useCallback((id: string) => {
+    const old = activeIdRef.current;
+    if (old && old !== id) onLeaveTable?.(old);
     setActiveId(id);
-  }, []);
+  }, [onLeaveTable]);
 
   /**
    * 打开表 tab。
@@ -165,11 +169,11 @@ export function useWorkspaceTabs(): WorkspaceTabsApi {
         (t): t is TableTabState =>
           t.kind === 'table' && t.connId === connId && t.database === database && t.tableName === table.name,
       );
-      const activate = opts?.activate !== false;
+      const shouldActivate = opts?.activate !== false;
       if (existing) {
         // 元数据可能刷新过（新建列等），跟上
         setTabs((ts) => ts.map((t) => (t.id === existing.id && t.kind === 'table' ? { ...t, table } : t)));
-        if (activate) setActiveId(existing.id);
+        if (shouldActivate) activate(existing.id);
         return { id: existing.id, needsLoad: existing.payload === null };
       }
       const id = nextTabId('table');
@@ -191,10 +195,10 @@ export function useWorkspaceTabs(): WorkspaceTabsApi {
         dirtyCount: 0,
       };
       setTabs((ts) => [...ts, tab]);
-      if (activate) setActiveId(id);
+      if (shouldActivate) activate(id);
       return { id, needsLoad: true };
     },
-    [],
+    [activate],
   );
 
   const newQuery = useCallback(
@@ -210,10 +214,10 @@ export function useWorkspaceTabs(): WorkspaceTabsApi {
         initialDraftDirty, fileDirty: initialDraftDirty,
       };
       setTabs((ts) => [...ts, tab]);
-      setActiveId(id);
+      activate(id);
       return id;
     },
-    [],
+    [activate],
   );
 
   const closeTab = useCallback((id: string) => {
@@ -236,13 +240,13 @@ export function useWorkspaceTabs(): WorkspaceTabsApi {
     if (cur.length === 0) return;
     const idx = cur.findIndex((t) => t.id === activeId);
     const next = cur[(idx + delta + cur.length) % cur.length];
-    if (next) setActiveId(next.id);
-  }, [activeId]);
+    if (next) activate(next.id);
+  }, [activeId, activate]);
 
   const jumpTo = useCallback((index: number) => {
     const t = tabsRef.current[index];
-    if (t) setActiveId(t.id);
-  }, []);
+    if (t) activate(t.id);
+  }, [activate]);
 
   /**
    * P1-7：拖拽排序。

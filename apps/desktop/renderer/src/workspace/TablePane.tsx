@@ -118,6 +118,7 @@ export interface TablePaneHandlers {
    * 走既有 locateStrategy 链路，App 侧负责「引用行不存在」的明确提示。
    */
   onFollowForeignKey?: (tabId: string, fk: GridForeignKey, row: number, value: string | null) => void;
+  onFindReferencingRows?: (tabId: string, source: GridDataSource, row: number) => void;
   /**
    * V9：外键候选值查询（App 侧走 backend，主进程 LIMIT 钳制）。
    * 返回 null = 不可用（宿主未接 / 引用表拿不到），下拉会显示原因并保留手输。
@@ -269,6 +270,17 @@ export function TablePane({
       setView('data');
       requestAnimationFrame(() => dataGrid.current?.focusCell(row, column));
       return true;
+    },
+    captureViewport() {
+      return dataGrid.current?.captureViewport() ?? null;
+    },
+    restoreViewport(snapshot) {
+      if (!dataGrid.current) return false;
+      setView('data');
+      return dataGrid.current.restoreViewport(snapshot);
+    },
+    visibleColumnIndexes() {
+      return dataGrid.current?.visibleColumnIndexes() ?? [];
     },
   }), [view]);
   const [structureMounted, setStructureMounted] = useState(false);
@@ -721,6 +733,7 @@ export function TablePane({
           // V9：外键导航与候选值下拉
           foreignKeys={foreignKeys}
           onFollowForeignKey={handlers.onFollowForeignKey ? handleFollowFk : undefined}
+          onFindReferencingRows={handlers.onFindReferencingRows ? (row) => handlers.onFindReferencingRows?.(tab.id, source, row) : undefined}
           onLookupForeignKeyValues={handlers.onLookupForeignKeyValues ? handleLookupFk : undefined}
           // V13：批量编辑条（Apply 只标脏，落库仍走既有保存预演）
           onBatchEdit={handlers.onBatchEdit ? handleBatchEdit : undefined}

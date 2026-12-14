@@ -38,6 +38,7 @@ const outcomeHarness = `
     ? window.queryHistoryFixture.filter((row) =>
       (!connId || row.connectionId === connId) &&
       (options?.success === undefined || options.success === row.success) &&
+      (options?.starred === undefined || options.starred === row.starred) &&
       row.sql.includes(options?.keyword ?? ''),
     ).slice(0, limit)
     : historyList(connId, limit, options);
@@ -50,11 +51,16 @@ const outcomeHarness = `
       return { cancelled: true, elapsedMs: 10, rowCount: 0, payload: buildDemoPayload(0), truncated: false };
     }
     const compound = req.sql.includes('compound_key');
-    const payload = !compound ? buildDemoPayload(1) : req.sql.includes('missing_key')
-      ? encodeColumnar([['1', '完整键']], ['id', 'missing_key'])
-      : encodeColumnar([['1']], ['id']);
+    const field = (name, original = name) => ({
+      name, typeCode: 0, sourceColumn: original, sourceDatabase: 'order_db', sourceTable: 'compound_key',
+    });
+    const payload = req.sql.includes('snapshot_before') ? encodeColumnar([['a', '1', '甲'], ['b', '1', '乙']], ['租户', '编号', '内容']) :
+      req.sql.includes('snapshot_after') ? encodeColumnar([['b', '1', '乙'], ['a', '1', '新']], ['租户', '编号', '内容']) :
+      !compound ? buildDemoPayload(1) : req.sql.includes('missing_key')
+      ? encodeColumnar([['1', '完整键']], [field('alias_id', 'id'), field('missing_key')])
+      : encodeColumnar([['1']], [field('id', req.sql.includes('user_id AS id') ? 'user_id' : 'id')]);
     return {
-      cancelled: false, elapsedMs: 2, rowCount: 1, payload, truncated: req.sql.includes('888889'),
+      cancelled: false, elapsedMs: 2, rowCount: payload.rowCount, payload, truncated: req.sql.includes('888889') || req.sql.includes('snapshot_before'),
       source: /FROM/i.test(req.sql)
         ? { database: req.sql.includes('log_db.') ? 'log_db' : null, table: compound ? 'compound_key' : 'user' } : null,
     };
@@ -350,15 +356,82 @@ try {
     await page.getByText(/缺少.*missing_key/).waitFor();
   });
 
-  await verify('完整复合键从源表请求两个等值条件', async (context) => {
-    const page = await setupPage(context, { tabs: [withSql('SELECT id, missing_key FROM compound_key;')] });
+  await verify('真实键列使用别名时仍能定位完整复合键', async (context) => {
+    const page = await setupPage(context, { tabs: [withSql('SELECT id AS alias_id, missing_key FROM compound_key;')] });
     await runAll(page).click();
+    const column = sqlPane(page).locator('.grid-header-cell').filter({ hasText: 'alias_id' });
+    assert.match(await column.getAttribute('title'), /order_db\.compound_key\.id/);
     await sqlPane(page).locator('.grid-cell[data-col="0"]').first().click();
     await sqlPane(page).getByTestId('sql-open-editable').click();
     const [query] = await readTrace(page, 'tableQueries', 1);
     assert.equal(query.table, 'compound_key');
     assert.match(query.where, /`id` = \?.*AND.*`missing_key` = \?/);
     assert.deepEqual(query.whereParams, ['1', '完整键']);
+  });
+
+  await verify('普通列伪装成键列别名时不使用别名值定位', async (context) => {
+    const page = await setupPage(context, { tabs: [withSql('SELECT user_id AS id FROM compound_key;')] });
+    await runAll(page).click();
+    await sqlPane(page).locator('.grid-cell[data-col="0"]').first().click();
+    await sqlPane(page).getByTestId('sql-open-editable').click();
+    const [query] = await readTrace(page, 'tableQueries', 1);
+    assert.equal(query.table, 'compound_key');
+    assert.equal(query.where, null);
+    assert.deepEqual(query.whereParams, []);
+  });
+
+  await verify('快照按复合键匹配重排结果，明确截断的覆盖范围', async (context) => {
+    const page = await setupPage(context, { tabs: [withSql("SELECT 'snapshot_before';")] });
+    const trigger = sqlPane(page).getByRole('button', { name: '结果快照', exact: true });
+    await runAll(page).click();
+    await trigger.click();
+    const modal = page.getByRole('dialog', { name: '结果快照' });
+    await modal.getByRole('button', { name: '保存当前结果' }).click();
+    await modal.getByRole('button', { name: '关闭' }).click();
+    await enterSql(page, "SELECT 'snapshot_after';");
+    await runAll(page).click();
+    await sqlPane(page).getByText('新', { exact: true }).waitFor();
+    await trigger.click();
+    await modal.getByLabel('对比方式').selectOption('key');
+    await modal.getByRole('checkbox', { name: '租户' }).check();
+    await modal.getByRole('checkbox', { name: '编号' }).check();
+    await modal.getByRole('button', { name: '与当前结果对比' }).click();
+    assert.match(await modal.getByRole('status').innerText(), /匹配 2 行.*1 处不同.*当前结果中 0 行/);
+    await modal.getByText(/仅对比已载入的行/).waitFor();
+    assert.match(await modal.locator('.result-snapshot-changes').innerText(), /当前第 2 行.*甲 → 新/);
+  });
+
+  await verify('查询收藏可按库或自定义名称分组，并支持组合搜索', async (context) => {
+    const page = await setupPage(context, { tabs: [withSql('SELECT 1;')] });
+    await page.evaluate(() => {
+      window.queryHistoryFixture = Array.from({ length: 204 }, (_, i) => ({
+        id: i + 1, connectionId: 'c1', database: 'order_db', sql: 'SELECT 999',
+        success: true, error: null, durationMs: 1, rowCount: 1, executedAt: Date.now(), starred: false,
+      })).concat([
+        { id: 400, connectionId: 'c1', database: 'order_db', sql: 'SELECT 777', success: true, durationMs: 3, starred: true },
+        { id: 401, connectionId: 'c1', database: 'log_db', sql: 'SELECT 778', success: true, durationMs: 3, starred: true },
+      ]);
+    });
+    const open = async () => {
+      await sqlPane(page).getByTestId('sql-recent').click();
+      await sqlPane(page).getByText('查看查询历史', { exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: '查询历史' });
+      await dialog.getByLabel('历史范围').selectOption('favorites');
+      return dialog;
+    };
+    const dialog = await open();
+    await dialog.getByRole('heading', { name: 'prod_order / order_db' }).waitFor();
+    await dialog.getByRole('heading', { name: 'prod_order / log_db' }).waitFor();
+    await dialog.getByRole('button', { name: /SELECT 777/ }).click();
+    await dialog.getByLabel('收藏分组').fill('日常排查');
+    await dialog.getByRole('button', { name: '保存分组' }).click();
+    await dialog.getByRole('heading', { name: '日常排查' }).waitFor();
+    await dialog.getByRole('button', { name: '关闭' }).click();
+    await open();
+    await dialog.getByRole('heading', { name: '日常排查' }).waitFor();
+    await dialog.getByLabel('搜索 SQL').fill('778');
+    await dialog.getByRole('heading', { name: '日常排查' }).waitFor({ state: 'hidden' });
+    await dialog.getByRole('button', { name: /SELECT 778/ }).waitFor();
   });
 
   await verify('切库后旧结果导出与打开源表仍使用执行时的库', async (context) => {

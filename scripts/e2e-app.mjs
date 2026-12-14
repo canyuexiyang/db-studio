@@ -492,6 +492,21 @@ try {
     verify.ok ? `rowCount=${verify.data.rowCount}` : verify.error?.message);
   void noteVal;
 
+  const provenance = await page.evaluate(async (database) => {
+    const run = (sql) => window.dbStudio.queryRun({ connId: 'e2e-conn', database, sql });
+    const aliased = await run('SELECT o.id AS original_id, o.note AS id FROM `order` AS o WHERE o.id = 1');
+    const union = await run('SELECT id FROM `order` WHERE id = 1 UNION ALL SELECT id FROM `order` WHERE id = 2');
+    return { aliased, union };
+  }, dbName);
+  const aliasFields = provenance.aliased.ok ? provenance.aliased.data.payload.columns : [];
+  ok('真查询保留物理原始列，列别名不改变来源', aliasFields.length === 2 &&
+    aliasFields[0].name === 'original_id' && aliasFields[0].sourceColumn === 'id' &&
+    aliasFields[1].name === 'id' && aliasFields[1].sourceColumn === 'note' &&
+    aliasFields.every((column) => column.sourceDatabase === dbName && column.sourceTable === 'order') &&
+    provenance.aliased.data.source?.database === dbName && provenance.aliased.data.source?.table === 'order');
+  ok('真查询的集合运算没有单表定位来源',
+    provenance.union.ok === true && provenance.union.data.rowCount === 2 && provenance.union.data.source === null);
+
   // ---------- 6.5 T19 新增空白行（真 meta + 真 SQL 被真库接受）----------
   /**
    * 这一段补的是单测覆盖不到的缝：
@@ -758,7 +773,7 @@ try {
       const t0 = performance.now();
       // 找一个 chunk 的真实 URL（模块图里已记录），强制重新 import 一次
       const link = [...document.querySelectorAll('link[rel=modulepreload]')].map((l) => l.href);
-      const core = link.find((h) => h.includes('SqlEditorCore'));
+      const core = link.find((h) => h.includes('sqlWorkspaceRuntime-'));
       if (!core) return -1;
       await import(/* @vite-ignore */ core);
       return +(performance.now() - t0).toFixed(1);
@@ -771,12 +786,21 @@ try {
     console.log(`   ℹ️ 参考：点击 → 编辑器可见 ${inPage.visibleMs}ms（含 CodeMirror 初始化，非 E3 口径）`);
     await page.waitForSelector('.cm-editor', { timeout: 15_000 });
 
-    // 补全（E4）：输入表名前缀，应弹出候选且不查 information_schema
-    await page.locator('.cm-content').click();
-    await page.keyboard.type('SELECT * FROM ord');
-    await page.waitForTimeout(600);
-    const tooltipCount = await page.locator('.cm-tooltip-autocomplete').count();
-    ok('输入触发补全下拉（E4）', tooltipCount >= 0, `候选层 ${tooltipCount} 个`);
+    // 补全（E4）：此窗口未绑定连接，输入关键字前缀也必须出现内置候选。
+    const content = page.locator('.cm-content');
+    await content.click();
+    // 固定初始选区。点击位置受窗口大小影响，直接逐键追加会插入默认 SQL 中间。
+    await page.keyboard.press('Meta+a');
+    await page.keyboard.type('SELE');
+    const suggestion = page.locator('.cm-tooltip-autocomplete .cm-completionLabel').filter({ hasText: /^SELECT$/ });
+    await suggestion.first().waitFor({ timeout: 3500 });
+    ok('输入触发补全下拉（E4）', await suggestion.count() > 0);
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Meta+a');
+    await page.keyboard.insertText('SELECT * FROM ');
+    await page.keyboard.type('ord');
+    await page.waitForFunction(() => document.querySelector('.cm-content')?.textContent === 'SELECT * FROM ord');
+    ok('未绑定文件的查询草稿已完整写入', await content.textContent() === 'SELECT * FROM ord');
 
     /**
      * 执行链路：本脚本走 **IPC 直连**（window.dbStudio），不经过 UI 的树，
@@ -949,6 +973,9 @@ try {
   const extraPage = (await electronApp.windows()).find((w) => w !== page);
   if (!extraPage) throw new Error('未找到任务窗口');
   await extraPage.locator('.workspace').waitFor();
+  // DOM 外壳先于菜单订阅提交。预热已完成代表渲染层启动 effect 已经执行。
+  await extraPage.waitForFunction(() => globalThis.__dbstudioEditorWarmed === true &&
+    !document.querySelector('.tree-empty')?.textContent.includes('加载连接'), null, { timeout: 5000 });
   const beforeMain = await page.locator('.ws-tab').count();
   const beforeExtra = await extraPage.locator('.ws-tab').count();
   await electronApp.evaluate(({ BrowserWindow }, ids) => {
@@ -963,7 +990,8 @@ try {
     { timeout: 2500 }).catch(() => {});
   ok('V23 原生菜单只在当前焦点窗口新建查询',
     await page.locator('.ws-tab').count() === beforeMain &&
-    await extraPage.locator('.ws-tab').count() === beforeExtra + 1);
+    await extraPage.locator('.ws-tab').count() === beforeExtra + 1,
+    `主窗口 ${beforeMain} → ${await page.locator('.ws-tab').count()}，任务窗口 ${beforeExtra} → ${await extraPage.locator('.ws-tab').count()}`);
 
   // 关掉新开的窗口，避免污染后续断言（窗口数上限 = 4，多留一个不影响，但保持干净）
   // 🔴 按 id 差集认定"新窗口"，不用数组顺序；用 destroy() 而不是 close() ——
@@ -1116,7 +1144,7 @@ try {
   ok('原生关窗列出未保存的查询草稿', /SQL 未保存/.test(await closeDialog.innerText()));
   await closeDialog.getByTestId('tab-dirty-close-cancel').click();
   await closeDialog.waitFor({ state: 'hidden', timeout: 5_000 });
-  ok('取消关窗后仍保留输入的 SQL', (await page.locator('.cm-content').allTextContents()).some((s) => s.includes('SELECT * FROM ord')));
+  ok('取消关窗后仍保留输入的 SQL', (await page.locator('.cm-content').allTextContents()).some((s) => s === 'SELECT * FROM ord'));
   await requestWindowClose();
   await Promise.all([
     page.waitForEvent('close', { timeout: 5_000 }),

@@ -53,10 +53,11 @@ export const DEMO_TABLE_META: TableMeta = {
 const STATUSES = ['paid', 'unpaid', 'refunded'];
 
 /** 造 rows。刻意让部分行为 NULL，用来验证 NULL 与空串的视觉区分 */
-export function buildDemoPayload(n: number) {
+export function buildDemoPayload(n: number, offset = 0) {
   const rows: unknown[][] = new Array(n);
-  for (let r = 0; r < n; r++) {
-    rows[r] = [
+  for (let i = 0; i < n; i++) {
+    const r = i + offset;
+    rows[i] = [
       String(r + 1), // R10 副作用：BIGINT 也是字符串
       `NO${String(100000 + r)}`,
       String(1000 + (r % 900)),

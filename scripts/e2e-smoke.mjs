@@ -15,11 +15,14 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { MySqlDriver } from '../packages/core-driver-mysql/src/index.js';
+import { MySqlDriver, buildOpenTableSql, quoteIdentifier, quoteQualified } from '../packages/core-driver-mysql/src/index.js';
 import { encodeColumnar, ColumnarReader, columnarByteLength } from '../packages/core-ipc-codec/src/index.js';
 import { SchemaCache } from '../packages/core-schema-cache/src/index.js';
 import { checkReadOnly } from '../packages/core-sql-guard/src/index.js';
 import { buildMutationPlan, locateStrategy, isEditable, interpretResult } from '../packages/core-mutation/src/index.js';
+import { buildWhere } from '../packages/core-filter/src/index.js';
+import { GridDataSource } from '../apps/desktop/renderer/src/grid/useGridData.ts';
+import { referencingRowOptions } from '../apps/desktop/renderer/src/workspace/referencingRowsModel.ts';
 
 const CRED = {
   host: '127.0.0.1',
@@ -199,6 +202,43 @@ try {
   });
   check('候选值查询可执行（真库 LIMIT 路径通）',
     Array.isArray(lookup.items) && lookup.truncated === false, `${lookup.items.length} 条`);
+
+  // 反向外键使用生产筛选模型，真库确认复合列顺序、精确值及跨库时不会点开错误行。
+  const childDb = `${db}_child`;
+  const parent = quoteQualified([db, 'fk_reverse_parent']);
+  const child = quoteQualified([childDb, 'fk_reverse_child']);
+  await writeDriver.query(`CREATE DATABASE ${quoteIdentifier(childDb)}`);
+  try {
+    await writeDriver.query(`CREATE TABLE ${parent} (a VARCHAR(20) NOT NULL, b VARCHAR(20) NOT NULL, PRIMARY KEY (a,b))`);
+    for (const database of [db, childDb]) {
+      const table = quoteQualified([database, 'fk_reverse_child']);
+      await writeDriver.query(`CREATE TABLE ${table} (id INT NOT NULL PRIMARY KEY, x VARCHAR(20), y VARCHAR(20),
+        CONSTRAINT fk_reverse_pair FOREIGN KEY (x,y) REFERENCES ${parent}(a,b))`);
+    }
+    await writeDriver.query(`INSERT INTO ${parent} (a,b) VALUES (?,?),(?,?)`, ['NULL', '', 'NULL', 'other']);
+    await writeDriver.query(`INSERT INTO ${child} (id,x,y) VALUES (?,?,?),(?,?,?),(?,?,?)`, [7, 'NULL', '', 8, 'NULL', 'other', 9, null, '']);
+    const incoming = await writeDriver.listReferencingForeignKeys(db, 'fk_reverse_parent');
+    check('共享约束名的跨库引用单独装配', incoming.length === 2 && incoming.some((fk) => fk.database === childDb) && incoming.some((fk) => fk.database === db));
+    const qualifiedChild = incoming.find((fk) => fk.database === childDb);
+    check('反向复合外键按声明顺序对应', qualifiedChild?.columns.join(',') === 'x,y' && qualifiedChild?.referencedColumns.join(',') === 'a,b');
+    if (qualifiedChild) {
+      const source = new GridDataSource(encodeColumnar([['', 'NULL'], ['', null]], ['b', 'a']));
+      const [option] = referencingRowOptions([qualifiedChild], source, 0);
+      check('父键含 NULL 时没有引用行查询', referencingRowOptions([qualifiedChild], source, 1)[0].filter === null);
+      if (option.filter) {
+        const where = buildWhere(option.filter);
+        const opened = buildOpenTableSql({ database: childDb, table: qualifiedChild.table, where: where.sql, whereParams: where.params, limit: 10 });
+        const rows = await writeDriver.query(opened.sql, opened.params);
+        check('按字面量 NULL 和空串仅命中预期子行', rows.rows.length === 1 && String(rows.rows[0][0]) === '7', JSON.stringify(rows.rows));
+      } else {
+        check('非 NULL 父键生成过滤条件', false, option.unavailableReason ?? '');
+      }
+    }
+    const scoped = await writeDriver.introspect([childDb], 'fk_reverse_child');
+    check('单表元数据仅带目标表和真实列', scoped[0]?.tables.length === 1 && scoped[0]?.tables[0]?.columns.map((c) => c.name).join(',') === 'id,x,y');
+  } finally {
+    await writeDriver.query(`DROP DATABASE ${quoteIdentifier(childDb)}`);
+  }
 
   // ---------- 4. schema 快照 ----------
   console.log('\n【4】Schema 快照落盘与恢复');

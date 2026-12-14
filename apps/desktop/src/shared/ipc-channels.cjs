@@ -27,6 +27,7 @@ const IPC = {
   SCHEMA_GET_TABLE_INFO: 'schema:getTableInfo',
   // V9：外键导航与候选值（两份通道表必须一致，有测试守着）
   SCHEMA_GET_FOREIGN_KEYS: 'schema:getForeignKeys',
+  SCHEMA_GET_REFERENCING_FOREIGN_KEYS: 'schema:getReferencingForeignKeys',
   SCHEMA_GET_REFERENCED_VALUES: 'schema:getReferencedValues',
 
   QUERY_RUN: 'query:run',

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { encodeColumnar } from '@dbstudio/core-ipc-codec';
-import { buildRowKeyCopy } from './rowKeyCopy';
+import { buildRowKeyCopy, buildVisibleRowCondition } from './rowKeyCopy';
 import { GridDataSource } from './useGridData';
 import type { GridColumn } from './DataGrid';
 
@@ -68,5 +68,16 @@ describe('buildRowKeyCopy', () => {
       primaryKey: "O'Brien\\",
       where: "WHERE `code` = 'O\\'Brien\\\\'",
     });
+  });
+});
+
+describe('buildVisibleRowCondition', () => {
+  it('采用可见列顺序及原值，区分 NULL 和空串', () => {
+    const columns = ['a`b', 'empty', 'hidden'].map((name) => ({ name, width: 100, dataType: 'varchar(8)' }));
+    const source = new GridDataSource(encodeColumnar([[null, '', 'omitted']], columns.map(({ name }) => name)));
+    source.setDirty(0, 0, '草稿');
+    const visible = [{ col: columns[1], originalIndex: 1 }, { col: columns[0], originalIndex: 0 }];
+    expect(buildVisibleRowCondition(source, visible, 0)).toBe("`empty` = '' AND `a``b` IS NULL");
+    expect(buildVisibleRowCondition(source, visible, 1)).toBeNull();
   });
 });

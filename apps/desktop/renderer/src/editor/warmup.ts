@@ -26,7 +26,7 @@ export function warmupEditorChunk(): void {
 
   const run = (): void => {
     // 失败无所谓 —— 用户真用到时会再走一次正常路径
-    void import('./SqlEditorCore')
+    void import('./sqlWorkspaceRuntime')
       .then(() => {
         /**
          * 打标记给门禁断言用。

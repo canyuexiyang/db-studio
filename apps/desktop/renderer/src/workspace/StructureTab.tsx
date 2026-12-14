@@ -9,11 +9,12 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { TableMeta } from '@dbstudio/core-schema-cache';
+import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
 import type { Backend } from '../backend';
 import type { ForeignKeyDto, TableInfoDto } from '../../../src/shared/ipc-channels.js';
 import { formatResultBytes } from './resultMeta';
-import { IconDesign, IconRefresh } from '../ui/icons';
+import { IconDesign, IconRefresh, IconSearch, IconX } from '../ui/icons';
+import { isImeComposing } from '../ui/imeGuard';
 
 export interface StructureTabProps {
   backend: Backend;
@@ -44,11 +45,19 @@ export async function readStructure(
   return [info, fks] as const;
 }
 
+export function searchStructureFields(columns: ColumnMeta[], text: string): ColumnMeta[] {
+  const query = text.trim().toLowerCase();
+  if (!query) return columns;
+  return columns.filter((column) => [column.name, column.dataType, column.comment].some((value) => value?.toLowerCase().includes(query)));
+}
+
 export function StructureTab({ backend, connId, database, table, onEdit, onToast }: StructureTabProps) {
   const [info, setInfo] = useState<TableInfoDto | null>(null);
   const [fks, setFks] = useState<ForeignKeyDto[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [fieldQuery, setFieldQuery] = useState('');
+  const fieldSearchRef = useRef<HTMLInputElement>(null);
 
   // onToast 是宿主内联函数（每次渲染新引用）；放进 load 依赖会让 effect 反复拉结构。
   const onToastRef = useRef(onToast);
@@ -78,6 +87,7 @@ export function StructureTab({ backend, connId, database, table, onEdit, onToast
   }, [load]);
 
   const indexes = info?.indexes ?? null;
+  const fields = useMemo(() => searchStructureFields(table.columns, fieldQuery), [table.columns, fieldQuery]);
 
   return (
     <div className="structure-tab" data-testid="structure-tab">
@@ -114,15 +124,33 @@ export function StructureTab({ backend, connId, database, table, onEdit, onToast
         </section>
 
         <section className="structure-section">
-          <h4>字段（{table.columns.length}）</h4>
+          <div className="structure-field-header">
+            <h4 role="status">字段（{fieldQuery.trim() ? `${fields.length} / ` : ''}{table.columns.length}）</h4>
+            <div className="ri-search structure-field-search">
+              <IconSearch size={11} />
+              <input ref={fieldSearchRef} type="search" aria-label="搜索表结构字段" data-testid="structure-field-search"
+                placeholder="名称、类型或注释" value={fieldQuery} onChange={(event) => setFieldQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key !== 'Escape' || isImeComposing(event) || !fieldQuery) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setFieldQuery('');
+                }} />
+              {fieldQuery ? <button type="button" className="ri-icon-btn" aria-label="清空字段搜索" onClick={() => {
+                setFieldQuery('');
+                fieldSearchRef.current?.focus();
+              }}><IconX size={11} /></button> : null}
+            </div>
+          </div>
+          {fields.length === 0 && fieldQuery.trim() ? <div className="detail-empty" data-testid="structure-field-empty">没有匹配的字段。</div> : (
           <div className="structure-table-wrap">
             <table className="structure-table">
               <thead>
                 <tr><th>名称</th><th>类型</th><th>可空</th><th>默认</th><th>键</th><th>注释</th></tr>
               </thead>
               <tbody>
-                {table.columns.map((c) => (
-                  <tr key={c.name}>
+                {fields.map((c) => (
+                  <tr key={c.name} data-testid="structure-field" data-column={c.name}>
                     <td className="mono">{c.name}</td>
                     <td className="mono dim">{c.dataType}</td>
                     <td>{c.nullable ? '是' : '否'}</td>
@@ -138,6 +166,7 @@ export function StructureTab({ backend, connId, database, table, onEdit, onToast
               </tbody>
             </table>
           </div>
+          )}
         </section>
 
         <section className="structure-section">

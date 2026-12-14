@@ -37,7 +37,8 @@ import {
 } from '@dbstudio/core-sql-editor';
 import { DataGrid, type GridColumn, type DataGridHandle } from '../grid/DataGrid';
 import type { GridSnapshotSource } from '../grid/exportSnapshot';
-import { useGridDataSource } from '../grid/useGridData';
+import { GridDataSource } from '../grid/useGridData';
+import { FilteredResultRows, scanResultRows } from './resultGridFilter';
 import { IconX, IconCheck, IconSave, IconExport, IconBraces, IconStarFilled, IconFolder, IconFileCode, IconRun, IconStop, IconInfo, IconAlert, IconPin, IconChevronLeft, IconChevronRight, IconClock } from '../ui/icons';
 // T33：值查看器**只调用不改**（detail/ 归别的并行任务）
 import { CellValueModal } from '../detail/CellValueModal';
@@ -47,6 +48,7 @@ import {
   readResultRow,
   resultDisplayDatabase,
   resultDisplayTable,
+  resultSourceValues,
   type ResultCellRef,
   type ResultRowValue,
 } from './resultCell';
@@ -82,7 +84,6 @@ import {
 import { describeRunResult, type RunResultText, type StatementKind } from './resultMessage';
 // 0.7.1：非结果集语句的执行摘要卡（替代空网格）
 import { RunSummaryCard } from './RunSummaryCard';
-import { ResultSnapshots } from './ResultSnapshots';
 import type { ConnectionConfig } from '@dbstudio/core-connection';
 // T28/T29：右键菜单与工具栏执行对象的纯逻辑（不依赖 React/DOM，可单测）
 import {
@@ -116,12 +117,12 @@ import { useEscapeClose } from '../ui/useEscapeClose';
 import { useMenuBehavior } from '../ui/useMenuBehavior';
 import { focusWorkspaceTarget, type QueryFocus } from '../workspace/workspaceFocus';
 
-type CoreModule = typeof import('./SqlEditorCore');
+type CoreModule = typeof import('./sqlWorkspaceRuntime');
 
 let corePromise: Promise<CoreModule> | null = null;
 /** 惰性载入 CodeMirror。缓存 promise —— 第二次打开标签页要秒开（E3） */
 function lazyCodemirror(): Promise<CoreModule> {
-  if (!corePromise) corePromise = import('./SqlEditorCore');
+  if (!corePromise) corePromise = import('./sqlWorkspaceRuntime');
   return corePromise;
 }
 
@@ -421,7 +422,8 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
   const fileMenuRef = useRef<HTMLDivElement>(null);
   const lastFocus = useRef<'sql' | 'grid'>('sql');
 
-  const [coreLoading, setCoreLoading] = useState(true);
+  const [editorTools, setEditorTools] = useState<CoreModule | null>(null);
+  const coreLoading = !editorTools;
   const [toolbarScroll, setToolbarScroll] = useState({ left: false, right: false });
   const [running, setRunning] = useState(false);
   const [runStartedAt, setRunStartedAt] = useState<number | null>(null);
@@ -701,7 +703,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
           created.focus();
         },
       );
-      setCoreLoading(false);
+      setEditorTools(core);
       handle.focus();
     })();
 
@@ -1872,10 +1874,11 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
               ) : null}
               {staleResult ? <span className="sql-result-warning">与当前查询目标不同</span> : null}
               {active.truncated ? <span className="sql-result-warning">结果已截断</span> : null}
-              <ResultSnapshots
+              {editorTools && <editorTools.ResultSnapshots
                 payload={!active.error && !active.explain && active.statementKind === 'select' ? active.payload : null}
+                truncated={active.truncated}
                 onToast={onToast}
-              />
+              />}
               {props.onExportResult && active.payload && !active.error ? (
                 <button
                   className="sql-mini-btn"
@@ -1899,12 +1902,12 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
                       onToast?.('找不到打开源表所需的原连接或数据库');
                       return;
                     }
+                    const row = lastRowRef.current[active.id];
+                    const table = { database: sourceDatabase, table: active.source.table };
                     props.onOpenEditableResult?.({
                       connId: active.connId,
-                      database: sourceDatabase,
-                      table: active.source.table,
-                      // 没点过行 = 不传 locate（宿主据此不做定位，而不是猜第一行）
-                      locate: lastRowRef.current[active.id],
+                      ...table,
+                      locate: row && resultSourceValues(row, active.payload?.columns ?? [], table),
                     });
                   }}
                 >
@@ -1953,7 +1956,8 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
                   // T39：记住用户点过的那一行（点「打开源表」时用它做行定位）。
                   // 取值在 ResultGrid 内部完成 —— 它手里才有 GridDataSource（raw 读原值）。
                   onRowActivated={(values) => {
-                    lastRowRef.current[active.id] = values;
+                    if (values) lastRowRef.current[active.id] = values;
+                    else delete lastRowRef.current[active.id];
                   }}
                   // P0-1：快照取数口（导出弹窗的「选区 / 当前已加载」靠它）
                   onSnapshotReady={(get) => {
@@ -2165,12 +2169,31 @@ function ResultGrid({
   /** T33：值查看回调（面板传入；读值走 buildResultInspectHandler → source.raw） */
   onInspectCell?: (cell: ResultCellRef) => void;
   /** T39：用户点了一行 → 回传该行原始值（面板存起来做「打开源表」的行定位） */
-  onRowActivated?: (values: ResultRowValue[]) => void;
+  onRowActivated?: (values: ResultRowValue[] | null) => void;
   /** P0-1：导出快照取数口（查询结果的「选区 / 当前已加载」范围靠它） */
   onSnapshotReady?: (get: (() => GridSnapshotSource) | null) => void;
   showCopyFormats?: boolean;
 }) {
-  const source = useGridDataSource(payload);
+  const source = useMemo(() => new GridDataSource(payload), [payload]);
+  const [filterText, setFilterText] = useState('');
+  const [filtered, setFiltered] = useState<{ source: GridDataSource; query: string; rows: FilteredResultRows } | null>(null);
+  const query = filterText.trim();
+  const filteredView = query && filtered?.source === source ? filtered.rows : null;
+  const view = filteredView ?? source;
+  const scanning = query !== '' && (filtered?.source !== source || filtered.query !== query);
+  const lastView = useRef(view);
+  useEffect(() => {
+    if (!query) {
+      setFiltered(null);
+      return;
+    }
+    return scanResultRows(source, query, (indexes) => setFiltered({ source, query, rows: new FilteredResultRows(source, indexes) }));
+  }, [source, query]);
+  useEffect(() => {
+    if (lastView.current === view) return;
+    lastView.current = view;
+    onRowActivated?.(null);
+  }, [view, onRowActivated]);
   const columns = useMemo<GridColumn[]>(
     () =>
       payload.columns.map((c) => ({
@@ -2188,20 +2211,29 @@ function ResultGrid({
    * 谁漏了接线编译期就红（这正是 resultCell.ts 的设计意图）。
    */
   const inspect = useMemo(
-    () => (source && onInspectCell ? buildResultInspectHandler(source, onInspectCell) : null),
+    () => (onInspectCell ? buildResultInspectHandler(source, onInspectCell) : null),
     [source, onInspectCell],
   );
-  if (!source) return null;
   // V1：查询结果网格是只读的（写入口只走「在表格中打开」→ 表 tab）。
   // ⌘V / ⌘⌫ 此前被静默吃掉 —— 用户按键毫无反应。这里给明确出口提示，
   // 把"下一个动作该去哪"告诉用户，而不是假装按键不存在。
   const readonlyHint = () =>
     onToast?.('查询结果网格只读，「在表格中打开」后即可编辑/粘贴/删除');
   return (
-    <DataGrid
+    <div className="result-local-grid">
+      <div className="result-local-filter">
+        <input type="search" aria-label="本地筛选查询结果" placeholder="筛选已加载结果"
+          value={filterText} onChange={(event) => setFilterText(event.target.value)} />
+        {filterText ? <button type="button" className="gd-tool-btn" aria-label="清除结果筛选" onClick={() => setFilterText('')}><IconX size={12} /></button> : null}
+        <span role="status">
+          {scanning ? '正在筛选已加载结果…' : query ? `匹配 ${view.rowCount} / ${source.rowCount} 行（已加载）` : `已加载 ${source.rowCount} 行`}
+        </span>
+      </div>
+      <DataGrid
       ref={gridRef}
       showCopyFormats={showCopyFormats}
-      source={source}
+      source={view}
+      selectionResetKey={view}
       columns={columns}
       editable={false}
       database={database}
@@ -2214,19 +2246,24 @@ function ResultGrid({
       onPaste={readonlyHint}
       onDeleteRows={readonlyHint}
       onCellEdited={() => undefined}
-      onInspectCell={inspect?.onInspectCell}
+      onInspectCell={inspect ? (row, col) => {
+        const original = filteredView ? filteredView.originalRow(row) : row;
+        if (original !== undefined) inspect.onInspectCell(original, col);
+      } : undefined}
       // T39：点击即记住这一行（只在面板接了 onRowActivated 时才取值）
       onCellActivated={
         onRowActivated
           ? (row) => {
-              const values = readResultRow(source, row);
+              const original = filteredView ? filteredView.originalRow(row) : row;
+              const values = original === undefined ? null : readResultRow(source, original);
               if (values) onRowActivated(values);
             }
           : undefined
       }
       // P0-1：把快照取数口交给面板（面板在用户点「导出结果」时调用）
       onExportSnapshot={onSnapshotReady}
-    />
+      />
+    </div>
   );
 }
 

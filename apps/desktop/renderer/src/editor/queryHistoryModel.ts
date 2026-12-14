@@ -14,6 +14,26 @@ export function historyEntryDetails(entry: QueryHistoryItem, connections: readon
   return `${name} · ${entry.database ?? '未指定库'} · ${historyOutcome(entry)} · ${entry.durationMs} ms`;
 }
 
+export function groupHistoryFavorites(
+  entries: readonly HistoryEntry[],
+  names: Readonly<Record<string, string>>,
+  connections: readonly { id: string; name: string }[],
+) {
+  const groups = new Map<string, { key: string; label: string; rows: HistoryEntry[] }>();
+  for (const row of entries) {
+    const name = row.id === undefined ? undefined : names[String(row.id)];
+    const key = name ? JSON.stringify([name]) : JSON.stringify([row.connectionId, row.database]);
+    let group = groups.get(key);
+    if (group === undefined) {
+      const conn = connections.find((conn) => conn.id === row.connectionId)?.name ?? row.connectionId;
+      group = { key, label: name || `${conn} / ${row.database ?? '未指定库'}`, rows: [] };
+      groups.set(key, group);
+    }
+    group.rows.push(row);
+  }
+  return [...groups.values()];
+}
+
 /** 追加历史只增加正文。先按编辑器的拆句规则确认新语句不会被未闭合的字符串或注释吞掉。 */
 export function historyAppendText(draft: string, sql: string): string | null {
   if (!draft.trim()) return sql;

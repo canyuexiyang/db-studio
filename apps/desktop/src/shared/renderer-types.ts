@@ -41,6 +41,8 @@ export type {
   TableInfoDto,
   ForeignKeysRequest,
   ForeignKeyDto,
+  ReferencingForeignKeyDto,
+  TableLookupOptions,
   ReferencedValuesRequest,
   ReferencedValuesDto,
   ScriptStartRequest,
