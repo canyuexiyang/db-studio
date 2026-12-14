@@ -10,10 +10,12 @@ export interface InsertShape {
   mergeable: boolean;
   /** 库（空串 = 未限定） */
   database: string;
-  /** 表名（小写） */
+  /** 表名（保留大小写） */
   table: string;
-  /** 列清单（小写、去引号），用于判等 */
+  /** 列清单（去引号），用于判等 */
   columns: string[];
+  /** 会改变 INSERT 行为的修饰词，按语法顺序保存 */
+  modifiers: string;
   /** VALUES 子句的内容（已 trim），拼接时直接取用 */
   valuesClause: string;
 }

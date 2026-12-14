@@ -30,9 +30,9 @@ export interface DirtyReloadModalProps {
 
 export function DirtyReloadModal({ title, count, reason, onResolve }: DirtyReloadModalProps) {
   return (
-    <div className="modal-mask" data-testid="dirty-reload-guard">
+    <div className="modal-mask" data-testid="dirty-reload-guard" onClick={() => onResolve('cancel')}>
       <div
-        className="modal"
+        className="modal" role="dialog" aria-modal="true" aria-label="未保存的改动"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
           // T13：组合期 Esc 是取消候选词，不该顺手关掉「未保存改动」守卫
@@ -52,7 +52,7 @@ export function DirtyReloadModal({ title, count, reason, onResolve }: DirtyReloa
           <p>你可以先提交这些改动，也可以明确放弃后再继续。</p>
         </div>
         <footer>
-          <button onClick={() => onResolve('cancel')} data-testid="dirty-guard-cancel">
+          <button autoFocus onClick={() => onResolve('cancel')} data-testid="dirty-guard-cancel">
             取消
           </button>
           <span className="spacer" />

@@ -14,6 +14,11 @@ function state(patch: Partial<GridStateInput>) {
 }
 
 describe('T47 resolveGridState', () => {
+  it('预算连首行也无法加载时，展示独立截断状态', () => {
+    const s = state({ rowCount: 0, truncated: true, hasFilter: true });
+    expect(s.kind).toBe('truncated');
+    expect(s.title).toContain('大小');
+  });
   it('六种状态各自的 kind 互不重叠', () => {
     expect(state({ loading: true }).kind).toBe('loading');
     expect(state({ error: 'Access denied' }).kind).toBe('error');

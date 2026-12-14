@@ -38,6 +38,7 @@ const WARN_HINTS = ['跳过', '部分', '仍有', '注意', '建议', '已取消
 export function inferToastTone(text: string): ToastTone {
   const t = (text ?? '').trim();
   if (!t) return 'warn';
+  if (t.startsWith('失败明细已导出：')) return 'ok';
   if (WARN_HINTS.some((k) => t.includes(k))) return 'warn';
   if (ERROR_HINTS.some((k) => t.includes(k))) return 'error';
   if (t.startsWith('已') || t.startsWith('成功') || t.includes('完成')) return 'ok';

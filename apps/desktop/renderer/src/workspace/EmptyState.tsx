@@ -38,6 +38,7 @@ export function EmptyState({ onNewConnection, onPasteUrl }: EmptyStateProps) {
       return;
     }
     setError(null);
+    setUrl('');
     onPasteUrl?.(text);
   };
 
@@ -50,14 +51,15 @@ export function EmptyState({ onNewConnection, onPasteUrl }: EmptyStateProps) {
       <p className="es-desc">粘贴一条连接 URL，或手动填写连接信息，就可以浏览表、查改数据。</p>
       <div className="es-url">
         <input
-          type="text"
+          type="password"
+          autoComplete="off"
           value={url}
           onChange={(e) => {
             setUrl(e.target.value);
             if (error) setError(null);
           }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter') submit();
+            if (!e.nativeEvent.isComposing && e.key === 'Enter') submit();
           }}
           placeholder="mysql://user:password@127.0.0.1:3306/database"
           aria-label="连接 URL"

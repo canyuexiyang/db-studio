@@ -18,7 +18,14 @@ import {
   type ColumnDescriptor,
   type CellValue,
 } from '@dbstudio/core-ipc-codec';
-import { loadState, shouldWarnLargeTable, LARGE_TABLE_THRESHOLD, DEFAULT_PAGE_SIZE } from '@dbstudio/core-grid-view';
+import { loadState, shouldWarnLargeTable, LARGE_TABLE_THRESHOLD } from '@dbstudio/core-grid-view';
+import type { TableMeta } from '@dbstudio/core-schema-cache';
+
+/** 表编辑按位置读写，列名和顺序都必须与本次载荷一致。 */
+export function gridColumnsMatchTable(table: Pick<TableMeta, 'columns'>, payload: Pick<ColumnarPayload, 'columns'>): boolean {
+  return table.columns.length === payload.columns.length &&
+    table.columns.every(({ name }, col) => name === payload.columns[col].name);
+}
 
 export interface DirtyCell {
   value: string | null;
@@ -52,6 +59,7 @@ export class GridDataSource {
   /** 每个显式新增行的已编辑格数。零格时仍有一次 DEFAULT 插入待提交。 */
   private readonly blankRows = new Map<number, number>();
   private rowOffset = 0;
+  private valueRevision = 0;
 
   constructor(payload: ColumnarPayload | ColumnarReader) {
     this.reader = payload instanceof ColumnarReader ? payload : new ColumnarReader(payload);
@@ -80,6 +88,10 @@ export class GridDataSource {
 
   get totalRows(): number {
     return this.reader.rowCount + this.rowOffset;
+  }
+
+  get revision(): number {
+    return this.valueRevision;
   }
 
   /** 原始值（不含脏标记覆盖） */
@@ -124,6 +136,7 @@ export class GridDataSource {
     const count = this.blankRows.get(row);
     if (count !== undefined && !this.dirty.has(key)) this.blankRows.set(row, count + 1);
     this.dirty.set(key, cell);
+    this.valueRevision++;
   }
 
   /** V10：读取某格的值形态（缺省 literal） */
@@ -133,6 +146,7 @@ export class GridDataSource {
 
   clearCell(row: number, col: number): void {
     if (!this.dirty.delete(cellKey(row, col))) return;
+    this.valueRevision++;
     const count = this.blankRows.get(row);
     if (count !== undefined) this.blankRows.set(row, count - 1);
   }
@@ -150,6 +164,7 @@ export class GridDataSource {
   }
 
   clearAll(): void {
+    if (this.dirty.size) this.valueRevision++;
     this.dirty.clear();
     this.blankRows.clear();
   }
@@ -336,10 +351,10 @@ export interface LoadMoreInput {
   loaded: number;
   /** 估算总行数（InnoDB 近似值）；null = 宿主没给 */
   estimated: number | null;
-  /** 结果集被截断（宿主按 limit 截断 / 驱动层 truncated） */
+  /** 结果集碰到硬预算上限 */
   truncated?: boolean;
-  /** 本次加载的行上限，缺省 DEFAULT_PAGE_SIZE（core-grid-view） */
-  limit?: number;
+  /** 服务端探明确实还有下一批 */
+  hasMore?: boolean;
 }
 
 export interface LoadMoreState {
@@ -347,7 +362,7 @@ export interface LoadMoreState {
   visible: boolean;
   /** 是否还有更多（决定「加载更多」按钮是否渲染） */
   hasMore: boolean;
-  /** 主文案：已加载 N 行，可能还有更多 */
+  /** 主文案：已加载的行数及查询状态 */
   loadedText: string;
   /** 估算文案（null = 宿主没给估算值，不显示） */
   estimateText: string | null;
@@ -359,33 +374,22 @@ function fmtRows(n: number): string {
   return n.toLocaleString('en-US');
 }
 
-/**
- * V22：底部提示条的全部文案与可见性。
- *
- * 数字口径完全交给 core-grid-view 的 `loadState` / `shouldWarnLargeTable`
- * （此前渲染层零引用，判定只有一处，不在这里重写一遍）。
- *
- * 「还有更多」的判定：
- *  - `truncated` 为真（宿主明确说截断了）→ 有；
- *  - 有估算值 → 已加载 < 估算（loadState.hasMore）；
- *  - 没有估算值 → 已加载 ≥ limit（默认 3000）：这一页是满的，只能假定还有。
- *    🔴 有估算值时**不能**用 limit 判，否则正好 3000 行的小表会永远提示"还有更多"。
- */
+/** 底部提示条统一采用服务端分页信号。行数估算仅用于显示。 */
 export function loadMoreState(input: LoadMoreInput): LoadMoreState {
-  const limit = input.limit ?? DEFAULT_PAGE_SIZE;
   const ls = loadState(input.loaded, input.estimated);
-  const hasMore =
-    input.truncated === true || (ls.estimated == null ? ls.loaded >= limit : ls.hasMore);
+  const truncated = input.truncated === true;
+  const hasMore = !truncated && input.hasMore === true;
   const warn = shouldWarnLargeTable(ls.estimated);
+  const suffix = truncated ? '（已达大小上限，结果已截断）' : hasMore ? '，还有更多' : '';
 
   return {
-    visible: hasMore || warn,
+    visible: truncated || hasMore || warn,
     hasMore,
-    loadedText: `已加载 ${fmtRows(ls.loaded)} 行，可能还有更多`,
+    loadedText: `已加载 ${fmtRows(ls.loaded)} 行${suffix}`,
     estimateText: ls.estimated == null ? null : `约 ${fmtRows(ls.estimated)} 行（InnoDB 估算）`,
     warnText:
       warn && ls.estimated != null
-        ? `该表约 ${fmtRows(ls.estimated)} 行，超过 ${fmtRows(LARGE_TABLE_THRESHOLD)} 行：加载更多会拉全表，可能很慢，建议先筛选`
+        ? `该表约 ${fmtRows(ls.estimated)} 行，超过 ${fmtRows(LARGE_TABLE_THRESHOLD)} 行，建议先筛选`
         : null,
   };
 }

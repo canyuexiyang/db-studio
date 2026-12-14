@@ -19,13 +19,13 @@
 import { utilityProcess, dialog, type BrowserWindow, type WebContents } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, realpathSync, renameSync, rmSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, extname, join, resolve } from 'node:path';
 import type { ExportJob } from '@dbstudio/core-export';
 import { checkReadOnly } from '@dbstudio/core-sql-guard';
 import type { ConnectionStore } from './connection-store.js';
 import { readSslMaterial, type SessionRegistry } from './session-registry.js';
 import { buildTunnelConfig } from './tunnel-manager.js';
-import type { ExportSnapshotBatch, ImportPeekResult } from '../shared/ipc-channels.js';
+import type { ConnectionCredentials, ExportSnapshotBatch, ImportPeekResult, ScriptStartRequest } from '../shared/ipc-channels.js';
 
 /** 渲染层订阅的推送通道（与 EVENT_CONN_STATE 同风格） */
 export const EVENT_EXPORT = 'event:export';
@@ -33,7 +33,7 @@ export const EVENT_IMPORT = 'event:import';
 /** 运行 SQL 脚本的进度/摘要推送（scan/progress/done/error） */
 export const EVENT_SCRIPT = 'event:script';
 
-export interface ExportRequest {
+export interface ExportRequest extends ConnectionCredentials {
   connId: string;
   format: 'xlsx' | 'csv' | 'json' | 'sql' | 'markdown';
   outputPath: string;
@@ -64,7 +64,7 @@ export interface ExportRequest {
   } | null;
 }
 
-export interface ImportRequest {
+export interface ImportRequest extends ConnectionCredentials {
   connId: string;
   filePath: string;
   format: 'csv' | 'tsv' | 'xlsx' | 'json';
@@ -82,6 +82,7 @@ export interface ImportRequest {
   batchSize?: number;
   /** E5 失败行重跑：只导这些 0 基数据行。缺省 = 全部行，空数组 = 不导入 */
   retryRows?: number[] | null;
+  sourceVersion?: string;
   /** 缺省时 JSON 保留空字符串，其他格式将空字段写为 NULL */
   emptyAsNull?: boolean;
   parsers?: (('auto' | 'text' | 'number' | 'date' | 'boolean') | null)[] | null;
@@ -94,6 +95,7 @@ const TRANSFER_CHANNEL = { export: EVENT_EXPORT, import: EVENT_IMPORT, script: E
 interface TaskEntry {
   kind: TransferKind;
   jobId: string;
+  connId: string;
   owner?: WebContents;
   process?: ReturnType<ForkFn>;
   output?: { directory: string; staging: string; destination: string };
@@ -131,6 +133,7 @@ export interface TransferManagerDeps {
 
 export class TransferManager {
   private readonly tasks = new Map<string, TaskEntry>();
+  private readonly startingConnections = new Map<string, number>();
   private readonly fork: ForkFn;
 
   constructor(private readonly deps: TransferManagerDeps) {
@@ -230,24 +233,49 @@ export class TransferManager {
     return true;
   }
 
+  hasConnectionTask(connId: string): boolean {
+    return this.startingConnections.has(connId) || [...this.tasks.values()].some((entry) => entry.connId === connId);
+  }
+
+  private async startOnConnection(connId: string, start: () => Promise<{ jobId: string }>): Promise<{ jobId: string }> {
+    if (this.deps.sessions.isChangingTarget(connId)) {
+      throw Object.assign(new Error('正在更换连接目标，请稍后再试'), { code: 'BUSY' });
+    }
+    this.startingConnections.set(connId, (this.startingConnections.get(connId) ?? 0) + 1);
+    try {
+      return await start();
+    } finally {
+      const remaining = this.startingConnections.get(connId)! - 1;
+      if (remaining === 0) this.startingConnections.delete(connId);
+      else this.startingConnections.set(connId, remaining);
+    }
+  }
+
   /** 连接参数 + 解密密码（只进 worker 内存）。database 用请求里表实际所在的库 */
-  private async connectionFor(connId: string, database?: string | null): Promise<{
+  private async connectionFor(input: ConnectionCredentials & { connId: string; database: string }): Promise<{
     host: string; port: number; user: string; password: string | null; database: string;
     ssl: Awaited<ReturnType<typeof readSslMaterial>>;
     ssh: Awaited<ReturnType<typeof buildTunnelConfig>> | null;
   }> {
+    const { connId, database } = input;
     const cfg = this.deps.connections.get(connId);
     if (!cfg) throw Object.assign(new Error('连接不存在'), { code: 'NOT_FOUND' });
     if (!this.deps.sessions.isLive(connId)) {
       throw Object.assign(new Error('连接未建立，先连接再导出'), { code: 'NOT_CONNECTED' });
     }
     const [password, ssl, ssh] = await Promise.all([
-      this.deps.connections.passwordFor(connId),
+      input.password ?? this.deps.connections.passwordFor(connId),
       readSslMaterial(cfg.ssl),
       cfg.ssh?.enabled
-        ? buildTunnelConfig(cfg, { credentials: (config) => this.deps.connections.sshCredentialsFor(config) })
+        ? buildTunnelConfig(cfg, { credentials: (config) => this.deps.connections.sshCredentialsFor(config, input) })
         : null,
     ]);
+    if (cfg.promptEveryTime && password == null) {
+      throw Object.assign(new Error('该连接设置为每次手动输入密码'), { code: 'VALIDATION' });
+    }
+    if (cfg.ssh.enabled && cfg.ssh.authType === 'password' && !ssh?.password) {
+      throw Object.assign(new Error('请输入 SSH 密码'), { code: 'VALIDATION' });
+    }
     return {
       host: cfg.host,
       port: cfg.port,
@@ -264,7 +292,11 @@ export class TransferManager {
 
   // ---------- 导出 ----------
 
-  async exportStart(req: ExportRequest, owner?: WebContents): Promise<{ jobId: string }> {
+  exportStart(req: ExportRequest, owner?: WebContents): Promise<{ jobId: string }> {
+    return this.startOnConnection(req.connId, () => this.startExport(req, owner));
+  }
+
+  private async startExport(req: ExportRequest, owner?: WebContents): Promise<{ jobId: string }> {
     const snapshotRows = Array.isArray(req.rows) ? req.rows : null;
     const streamed = req.snapshotRowCount !== undefined;
     const snapshotRowCount = req.snapshotRowCount ?? 0;
@@ -292,7 +324,7 @@ export class TransferManager {
      */
     const connection = snapshotRows || streamed
       ? { host: '', port: 0, user: '', password: null, database: req.database }
-      : await this.connectionFor(req.connId, req.database);
+      : await this.connectionFor(req);
     const jobId = randomUUID();
 
     // 列定义兜底：渲染层没传就查表元数据。三条路径例外（worker 自己解决列名）：
@@ -333,7 +365,7 @@ export class TransferManager {
 
     return this.launch(
       {
-        kind: 'export', jobId, owner, output: { directory, staging, destination },
+        kind: 'export', jobId, connId: req.connId, owner, output: { directory, staging, destination },
         snapshot: streamed ? { rowCount: snapshotRowCount, columnCount: columns?.length ?? 0, offset: 0 } : undefined,
       },
       'export-worker.cjs',
@@ -371,14 +403,22 @@ export class TransferManager {
 
   // ---------- 导入 ----------
 
-  async importStart(req: ImportRequest, owner?: WebContents): Promise<{ jobId: string }> {
+  importStart(req: ImportRequest, owner?: WebContents): Promise<{ jobId: string }> {
+    return this.startOnConnection(req.connId, () => this.startImport(req, owner));
+  }
+
+  private async startImport(req: ImportRequest, owner?: WebContents): Promise<{ jobId: string }> {
+    rejectLegacyExcel(req.filePath);
     if (!existsSync(req.filePath)) {
+      if (req.retryRows != null) {
+        throw Object.assign(new Error('原始导入文件已不存在，请重新预检'), { code: 'SOURCE_CHANGED' });
+      }
       throw Object.assign(new Error('导入文件不存在'), { code: 'NOT_FOUND' });
     }
-    const connection = await this.connectionFor(req.connId, req.database);
+    const connection = await this.connectionFor(req);
     const jobId = randomUUID();
 
-    return this.launch({ kind: 'import', jobId, owner }, 'import-worker.cjs', {
+    return this.launch({ kind: 'import', jobId, connId: req.connId, owner }, 'import-worker.cjs', {
       jobId,
       filePath: req.filePath,
       format: req.format,
@@ -394,6 +434,7 @@ export class TransferManager {
       tableName: req.table,
       // 空数组必须原样下发，不能回退为全量导入。
       retryRows: req.retryRows ?? undefined,
+      sourceVersion: req.sourceVersion,
       // 0.10.0 P0-03：空字段语义 / 逐列解析必须一路带到 worker，否则预览与落库两套口径
       emptyAsNull: req.emptyAsNull,
       parsers: req.parsers ?? undefined,
@@ -413,20 +454,18 @@ export class TransferManager {
    * scan 消息推给渲染层等用户确认摘要后，由 scriptConfirm 放行执行 ——
    * 「写操作先展示」红线在脚本场景的落地形态。
    */
-  async scriptStart(req: {
-    connId: string;
-    filePath: string;
-    database: string;
-    encoding?: 'utf8' | 'gbk' | null;
-    onError?: 'stop' | 'continue' | null;
-  }, owner?: WebContents): Promise<{ jobId: string }> {
+  scriptStart(req: ScriptStartRequest, owner?: WebContents): Promise<{ jobId: string }> {
+    return this.startOnConnection(req.connId, () => this.startScript(req, owner));
+  }
+
+  private async startScript(req: ScriptStartRequest, owner?: WebContents): Promise<{ jobId: string }> {
     if (!existsSync(req.filePath)) {
       throw Object.assign(new Error('脚本文件不存在'), { code: 'NOT_FOUND' });
     }
-    const connection = await this.connectionFor(req.connId, req.database);
+    const connection = await this.connectionFor(req);
     const jobId = randomUUID();
 
-    return this.launch({ kind: 'script', jobId, owner }, 'sql-script-worker.cjs', {
+    return this.launch({ kind: 'script', jobId, connId: req.connId, owner }, 'sql-script-worker.cjs', {
       jobId,
       filePath: req.filePath,
       encoding: req.encoding ?? 'utf8',
@@ -481,7 +520,7 @@ export class TransferManager {
         title: '选择导入文件',
         properties: ['openFile'],
         filters: [
-          { name: '表格文件', extensions: ['csv', 'tsv', 'xlsx', 'xls', 'json'] },
+          { name: '表格文件', extensions: ['csv', 'tsv', 'xlsx', 'json'] },
           { name: '所有文件', extensions: ['*'] },
         ],
       });
@@ -517,6 +556,7 @@ export class TransferManager {
     opts: { encoding?: 'utf8' | 'gbk' | null; delimiter?: string | null } = {},
     owner?: WebContents,
   ): Promise<ImportPeekResult> {
+    rejectLegacyExcel(filePath);
     if (!existsSync(filePath)) throw Object.assign(new Error('文件不存在'), { code: 'NOT_FOUND' });
     const limit = Number.isFinite(maxRows) ? Math.max(1, Math.min(200, Math.trunc(maxRows))) : 50;
     const child = this.fork(this.workerPath('import-preview-worker.cjs'));
@@ -564,5 +604,11 @@ export class TransferManager {
 
   get runningCount(): number {
     return this.tasks.size;
+  }
+}
+
+function rejectLegacyExcel(filePath: string): void {
+  if (extname(filePath).toLowerCase() === '.xls') {
+    throw Object.assign(new Error('不支持 .xls，请另存为 .xlsx 或 CSV 后导入'), { code: 'VALIDATION' });
   }
 }

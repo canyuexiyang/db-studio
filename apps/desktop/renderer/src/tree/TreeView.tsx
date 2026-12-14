@@ -58,10 +58,10 @@ export interface TreeViewProps {
   expanded: Set<string>;
   onExpandedChange: (next: Set<string>) => void;
   activeKey: string | null;
-  onOpenObject: (node: TreeNode) => void;
+  onOpenObject: (node: TreeNode, temporary?: boolean) => void;
   /** 任意节点的单击选中（连接树导航的最小动作） */
   onSelectNode?: (node: TreeNode) => void;
-  columnIndex?: Record<string, string[]>;
+  columnIndex?: import('@dbstudio/core-tree-view').TreeSearchOptions['columnIndex'];
   /** 连接 id → 运行时状态。用于在节点上显示连接中/失败 */
   connStates?: Record<string, { state: string; lastError: string | null }>;
   /** 切换连接握手：live=true 表示当前已连接（调它 = 断开），否则 = 连接 */
@@ -78,7 +78,7 @@ export interface TreeViewProps {
    */
   onNewDatabase?: (connId: string) => void;
   /** 搜索按字段名命中（Q2）时打开对应表 —— 列命中在树里没有节点，由这里跳转 */
-  onOpenTableRef?: (database: string, tableName: string) => void;
+  onOpenTableRef?: (connId: string, database: string, tableName: string) => void;
   /**
    * 右键节点：出该级别的操作菜单（x/y 为视口坐标）。右键同时选中该节点。
    * 第 4 参 extra.treeItems 是树侧自管菜单项（C2/C3/C5），宿主合并进自己的菜单；
@@ -278,7 +278,7 @@ export function TreeView({
     if (!first) return;
     // 列命中：树里没有这个节点，直接打开命中的表
     if (first.matchedBy === 'column') {
-      if (first.database && first.tableName) onOpenTableRef?.(first.database, first.tableName);
+      if (first.connId && first.database && first.tableName) onOpenTableRef?.(first.connId, first.database, first.tableName);
       return;
     }
     onExpandedChange(expandAncestors(expanded, roots, first.key));
@@ -537,6 +537,19 @@ export function TreeView({
       if (!inInput) {
         const idx = visible.findIndex((f) => f.node.key === activeKey);
         const cur = idx >= 0 ? visible[idx] : null;
+        if (cur && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.repeat) {
+          if (e.key === ' ' && cur.node.kind === 'object' && cur.node.table?.kind === 'table') {
+            e.preventDefault();
+            onOpenObject(cur.node, true);
+            return;
+          }
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            if (cur.node.kind === 'object' || cur.node.kind === 'connection') onDoubleClick(cur);
+            else if (cur.hasChildren) onToggle(cur.node.key);
+            return;
+          }
+        }
         if (e.key === 'ArrowDown') {
           moveActiveTo(idx < 0 ? 0 : Math.min(idx + 1, visible.length - 1));
           e.preventDefault();
@@ -629,7 +642,7 @@ export function TreeView({
         onDeleteRequest({ connId, database: node.database, table: node.table });
       }
     },
-    [roots, activeKey, onRenameRequest, onDesignRequest, onDeleteRequest, visible, onToggle, moveActiveTo],
+    [roots, activeKey, onRenameRequest, onDesignRequest, onDeleteRequest, visible, onToggle, moveActiveTo, onDoubleClick, onOpenObject],
   );
 
   return (
@@ -651,7 +664,7 @@ export function TreeView({
         value={query}
         onChange={(e) => setQuery(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === 'Enter') onSearchEnter();
+          if (!isImeComposing(e) && e.key === 'Enter') onSearchEnter();
           if (e.key === 'Escape') setQuery('');
         }}
       />
@@ -903,7 +916,7 @@ onSelectNode?.(n);
               style={{ paddingLeft: 8 }}
               title={`点击打开 ${h.path}.${h.tableName}`}
               onClick={() => {
-                if (h.database && h.tableName) onOpenTableRef?.(h.database, h.tableName);
+                if (h.connId && h.database && h.tableName) onOpenTableRef?.(h.connId, h.database, h.tableName);
               }}
             >
               <span className="tree-caret" />

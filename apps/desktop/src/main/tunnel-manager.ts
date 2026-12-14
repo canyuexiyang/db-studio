@@ -27,6 +27,7 @@ import {
 import type { ConnectionConfig } from '@dbstudio/core-connection';
 import type { TunnelHandle } from '@dbstudio/core-driver-mysql';
 import type { TunnelManager } from './session-registry.js';
+import type { ConnectionCredentials } from '../shared/ipc-channels.js';
 
 /** 读私钥文件失败时的具体原因（UI 要能区分"不存在"和"没权限"） */
 export class SshKeyReadError extends Error {
@@ -44,7 +45,7 @@ export interface TunnelManagerDeps {
   /** 读私钥文件内容。默认走 fs.readFileSync */
   readKeyFile?: (path: string) => string;
   /** 取 SSH 明文凭据（密码 / passphrase） */
-  credentials: (cfg: ConnectionConfig) => Promise<{ password: string | null; passphrase: string | null }>;
+  credentials: (cfg: ConnectionConfig, input?: ConnectionCredentials) => Promise<{ password: string | null; passphrase: string | null }>;
   /** 隧道建立超时（ms）。默认 10s（PRD §6.1.2） */
   timeoutMs?: number;
   /**
@@ -129,8 +130,9 @@ export class SshTunnelManager implements TunnelManager {
   async open(
     cfg: ConnectionConfig,
     target: { host: string; port: number },
+    input?: ConnectionCredentials,
   ): Promise<{ tunnel: TunnelHandle; streamFactory: () => Promise<unknown> } | null> {
-    return this.openWithModule(cfg, target, this.deps.loadSshModule);
+    return this.openWithModule(cfg, target, this.deps.loadSshModule, input);
   }
 
   /** 显式传入 ssh2 模块加载器（测试替身走这里） */
@@ -138,10 +140,11 @@ export class SshTunnelManager implements TunnelManager {
     cfg: ConnectionConfig,
     target: { host: string; port: number },
     loadModule: (() => Promise<import('@dbstudio/core-ssh-tunnel').SshModuleLike>) | undefined,
+    input?: ConnectionCredentials,
   ): Promise<{ tunnel: TunnelHandle; streamFactory: () => Promise<unknown> } | null> {
     if (!cfg.ssh?.enabled) return null;
 
-    const tunnelCfg = await buildTunnelConfig(cfg, this.deps);
+    const tunnelCfg = await buildTunnelConfig(cfg, { ...this.deps, credentials: (config) => this.deps.credentials(config, input) });
     const tunnel = new SshTunnel(tunnelCfg, { loadModule });
 
     // 建隧道失败要自己收尾：此刻还没有驱动接管它

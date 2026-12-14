@@ -1,0 +1,96 @@
+import { useLayoutEffect, useRef, useState } from 'react';
+import type { ConnectionConfig } from '@dbstudio/core-connection';
+import { SingleModalGate } from './workspace/singleModalGate';
+import { isImeComposing } from './ui/imeGuard';
+
+export type Credentials = { password?: string; sshPassword?: string; passphrase?: string };
+
+export function credentialFields(config: ConnectionConfig): (keyof Credentials)[] {
+  const fields: (keyof Credentials)[] = [];
+  if (config.promptEveryTime) fields.push('password');
+  const ssh = config.ssh;
+  if (ssh.enabled) {
+    if (ssh.authType === 'password' && (ssh.promptEveryTime || ssh.passwordEnc == null)) fields.push('sshPassword');
+    if (ssh.authType === 'privateKey' && ssh.promptEveryTime) fields.push('passphrase');
+  }
+  return fields;
+}
+
+type Request = { cfg: ConnectionConfig; task: boolean; fields: (keyof Credentials)[] };
+let ask: ((id: string) => Promise<Credentials>) | undefined;
+
+// 每个窗口有自己独立的 renderer。worker 使用一次性凭据，不能复用其它窗口的授权。
+export async function requestTaskCredentials(id: string): Promise<Credentials> {
+  if (!ask) throw new Error('窗口已关闭，无法启动传输');
+  return ask(id);
+}
+
+const labels = { password: '数据库密码', sshPassword: 'SSH 密码', passphrase: '私钥口令' };
+export function useCredentialPrompt(connections: ConnectionConfig[]) {
+  const [request, setRequest] = useState<Request | null>(null);
+  const gate = useRef(new SingleModalGate<Credentials | null>());
+  const prompt = useRef((cfg: ConnectionConfig, task = false): Promise<Credentials | null> => {
+    const fields = credentialFields(cfg);
+    if (!fields.length) return Promise.resolve({});
+    return new Promise(resolve => {
+      if (!gate.current.tryAcquire(resolve)) return resolve(null);
+      setRequest({ cfg, fields, task });
+    });
+  }).current;
+  const latest = useRef(connections);
+  latest.current = connections;
+  useLayoutEffect(() => {
+    ask = async id => {
+      const cfg = latest.current.find(c => c.id === id);
+      if (!cfg) throw new Error('连接已删除，请重新选择');
+      const credentials = await prompt(cfg, true);
+      if (!credentials) throw new Error('未提供本次任务的凭据，传输未启动');
+      return credentials;
+    };
+    return () => {
+      ask = undefined;
+      gate.current.release()?.(null);
+    };
+  }, [prompt]);
+
+  const finish = (answer: Credentials | null) => {
+    setRequest(null);
+    gate.current.release()?.(answer);
+  };
+  const dialog = request && (
+    <div className="modal-mask credentials-mask" onClick={() => finish(null)} onKeyDown={e => {
+      e.stopPropagation();
+      if (isImeComposing(e.nativeEvent)) return;
+      if (e.key === 'Escape') finish(null);
+    }}>
+      <form className="modal password-modal" role="dialog" aria-modal="true" aria-labelledby="password-title"
+        onClick={e => e.stopPropagation()} onSubmit={e => {
+          e.preventDefault();
+          const data = new FormData(e.currentTarget);
+          const result: Credentials = {};
+          for (const name of request.fields) result[name] = String(data.get(name) ?? '');
+          e.currentTarget.reset();
+          finish(result);
+        }}>
+        <header id="password-title">输入密码 — {request.cfg.name}</header>
+        <div className="body">
+          {request.task && <p>仅用于本次传输，不保存到连接。</p>}
+          {request.fields.map((name, index) => (
+            <label key={name} className="ce-field" data-field={name === 'password' ? 'connect-password' : name}>
+              <span className="ce-label">{labels[name]}</span>
+              <div className="ce-input">
+                <input name={name} type="password" required={name !== 'passphrase'} autoFocus={index === 0}
+                  autoComplete="off" placeholder={name === 'password' ? '该连接要求每次手动输入密码' : labels[name]} />
+              </div>
+            </label>
+          ))}
+        </div>
+        <footer>
+          <button type="button" onClick={() => finish(null)}>取消</button>
+          <button className="primary" type="submit">{request.task ? '继续' : '连接'}</button>
+        </footer>
+      </form>
+    </div>
+  );
+  return { prompt, dialog };
+}

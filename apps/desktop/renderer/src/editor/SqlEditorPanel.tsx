@@ -35,6 +35,7 @@ import { DataGrid, type GridColumn, type DataGridHandle } from '../grid/DataGrid
 import type { GridSnapshotSource } from '../grid/exportSnapshot';
 import { GridDataSource } from '../grid/useGridData';
 import { FilteredResultRows, scanResultRows } from './resultGridFilter';
+import { runQueryBatch, type StatementExecution } from './queryBatch';
 import { IconX, IconCheck, IconSave, IconExport, IconBraces, IconStarFilled, IconFolder, IconFileCode, IconRun, IconStop, IconInfo, IconAlert, IconPin, IconChevronLeft, IconChevronRight, IconClock } from '../ui/icons';
 // T33：值查看器**只调用不改**（detail/ 归别的并行任务）
 import { CellValueModal } from '../detail/CellValueModal';
@@ -109,7 +110,7 @@ import type {
 // 🔴 只在这里 import【类型】，值一律走 lazyCodemirror()
 import type { CompletionForeignKey, SqlEditorHandle } from './SqlEditorCore';
 import { isImeComposing } from '../ui/imeGuard';
-import { useEscapeClose } from '../ui/useEscapeClose';
+import { QueryDialog } from './QueryDialog';
 import { useMenuBehavior } from '../ui/useMenuBehavior';
 import { focusWorkspaceTarget, type QueryFocus } from '../workspace/workspaceFocus';
 
@@ -126,6 +127,7 @@ export type SqlFileAction = 'open' | 'save' | 'save-as';
 
 export interface SqlFileActionsHandle {
   fileCommand(action: SqlFileAction): boolean;
+  exportResult(): boolean;
 }
 
 export interface SqlEditorPanelProps {
@@ -149,6 +151,7 @@ export interface SqlEditorPanelProps {
     cancelled: boolean;
     truncated: boolean;
     queryId: string | null;
+    currentDatabase?: string | null;
     /**
      * 0.7.1：影响行数与语句分类（结果文案的判据）。
      *
@@ -211,6 +214,7 @@ export interface SqlEditorPanelProps {
      * 「选区」「当前已加载」，而不是偷偷改成重查。
      */
     snapshot: GridSnapshotSource | null;
+    locallyFiltered: boolean;
   }) => void;
   /**
    * A12 / T39：结果集来自单表 SELECT 时提供「打开源表」入口。
@@ -264,6 +268,7 @@ interface ResultTab extends ResultTabMeta {
   scope: ResultScope;
   statementIndex: number;
   statementCount: number;
+  batchId?: string;
   /**
    * 产生该结果的语句在编辑器文档中的起始偏移（B6「定位到语句」用）。
    * EXPLAIN 页签存的是被 EXPLAIN 的原语句偏移；拿不到就 null（不显示链接）。
@@ -403,6 +408,11 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
   const [elapsedTick, setElapsedTick] = useState(0);
   const [tabs, setTabs] = useState<ResultTab[]>([]);
   const [activeTab, setActiveTab] = useState<string | null>(null);
+  const [batch, setBatch] = useState<{
+    spans: readonly SqlStatementSpan[];
+    statements: StatementExecution[];
+  } | null>(null);
+  const [batchLogOpen, setBatchLogOpen] = useState(false);
   const [timeoutPrompt, setTimeoutPrompt] = useState(false);
   const [snippetOpen, setSnippetOpen] = useState(false);
   const fileBusyRef = useRef(false);
@@ -421,7 +431,6 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
     if (saveConflict) setSaveConflict(null);
     else setUnsavedAsk(null);
   }, [saveConflict]);
-  useEscapeClose(closeFilePrompt, !!(unsavedAsk || saveConflict));
   /** T42：正在重命名的结果标签 id */
   const [renaming, setRenaming] = useState<string | null>(null);
   /** T42：结果标签右键菜单 */
@@ -464,6 +473,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
     scope: ResultScope;
     /** T42 来源时间：同一批语句共用一个 */
     producedAt: number;
+    batchId: string;
   } | null>(null);
   /**
    * S1：编辑器内右键菜单状态；null = 不显示。
@@ -532,7 +542,9 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
    * 它置回 null，新网格挂载再填上）。`exportResult` 是 deps 为空的稳定回调，
    * 通过 ref 读它才拿得到最新值。
    */
-  const resultSnapshotRef = useRef<(() => GridSnapshotSource) | null>(null);
+  const resultSnapshotRef = useRef<{ id: string; get: () => GridSnapshotSource } | null>(null);
+  const resultGridRef = useRef<DataGridHandle>(null);
+  const [resultView, setResultView] = useState<{ id: string; scanning: boolean; filtered: FilteredResultRows | null } | null>(null);
 
   // T29：目标连接清单（连接名 / 环境分组 / 生产标记的唯一来源）
   useEffect(() => {
@@ -702,120 +714,88 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
 
   // ---------- 执行 ----------
 
-  /**
-   * P2-18h：逐条执行 `[startIndex, spans.length)`，**遇到第一条失败就停下**。
-   *
-   * 抽出来是为了让「首次执行」和「从失败处继续」共用同一段循环 —— 否则续跑
-   * 会变成第二份实现，两份对"失败语句要不要留在结果区""偏移怎么带"的判断
-   * 迟早分叉。返回值里的 `failedIndex` 就是续跑起点：失败语句本身**没有生效**
-   * （MySQL 单条 DDL/DML 原子），所以下次仍要从它开始跑。
-   */
-  const runSpans = useCallback(
-    async (arg: {
-      spans: SqlStatementSpan[];
-      startIndex: number;
-      connId: string;
-      connectionName: string;
-      database: string | null;
-      scope: ResultScope;
-      producedAt: number;
-      queryId: string;
-    }): Promise<{ produced: ResultTab[]; failedIndex: number | null }> => {
-      const produced: ResultTab[] = [];
-      const { onRun } = propsRef.current;
-      for (let i = arg.startIndex; i < arg.spans.length; i++) {
-        const st = arg.spans[i].text;
-        // 每次只执行一个语句。批内多个语句复用取消句柄，但不能共用预览标识。
-        const progressId = arg.queryId + '/' + i;
+  const runSpans = useCallback(async (arg: {
+    spans: SqlStatementSpan[];
+    startIndex: number;
+    connId: string;
+    connectionName: string;
+    database: string | null;
+    scope: ResultScope;
+    producedAt: number;
+    batchId: string;
+    queryId: string;
+  }) => {
+    const { onRun } = propsRef.current;
+    const summary = { elapsedMs: 0, rowCount: 0, cancelled: false, count: 0, single: null as RunResultText | null };
+    const record = (state: StatementExecution) => setBatch((current) => {
+      if (!current) return current;
+      const statements = current.statements.slice();
+      statements[state.index] = state;
+      return { ...current, statements };
+    });
+    const publish = (state: StatementExecution, detail: Pick<ResultTab, 'payload' | 'rowCount' | 'statementKind' | 'text' | 'info' | 'warnings' | 'truncated' | 'error' | 'source'>) => {
+      const span = arg.spans[state.index];
+      const tab: ResultTab = {
+        ...detail,
+        id: nextTabId(), sql: span.text, connId: arg.connId, connectionName: arg.connectionName,
+        database: state.database, scope: arg.scope, statementIndex: state.index + 1,
+        statementCount: arg.spans.length, batchId: arg.batchId, createdAt: arg.producedAt,
+        pinned: false, name: null, offset: span.from, elapsedMs: state.elapsedMs ?? 0,
+        cancelled: state.status === 'cancelled', explain: false, message: detail.text.headline,
+      };
+      record(state);
+      // 交给结果缓存后立刻释放本批对载荷的引用，避免执行完整批才纳入内存预算。
+      setTabs((current) => {
+        // 续跑生成新回执，保留上一次失败供对照。结果数量仍由 mergeResults 限制。
+        const sameBatch = current.filter((item) => item.batchId === arg.batchId);
+        return mergeResults(current.filter((item) => item.batchId !== arg.batchId), [...sameBatch, tab]);
+      });
+      if (summary.count === 0 || tab.error) setActiveTab(tab.id);
+      summary.count++;
+      summary.elapsedMs += tab.elapsedMs;
+      summary.rowCount += tab.rowCount;
+      summary.cancelled ||= tab.cancelled;
+      summary.single = summary.count === 1 ? tab.text : null;
+      setLastRun({ ...summary });
+    };
+    return runQueryBatch({
+      spans: arg.spans, from: arg.startIndex, database: arg.database, before: record,
+      async execute(span, index, database) {
+        // 批内复用取消句柄，每条语句独立订阅预览。
+        const progressId = arg.queryId + '/' + index;
         try {
           stopProgress.current = pickBackend().onQueryProgress?.((event) => {
             if (event.progressId !== progressId || event.queryId !== arg.queryId || queryIdRef.current !== arg.queryId) return;
-            setPartial({ payload: event.payload, loadedRows: event.loadedRows, index: i + 1 });
+            setPartial({ payload: event.payload, loadedRows: event.loadedRows, index: index + 1 });
           });
-          const r = await onRun({ connId: arg.connId, sql: st, database: arg.database, queryId: arg.queryId, progressId });
-          // 0.7.1：语句分类与影响行数（旧宿主不传时按 SELECT 退回旧文案）
-          const kind: StatementKind = r.statementKind ?? 'select';
-          const text = describeRunResult({
-            statementKind: kind,
-            rowCount: r.rowCount,
-            affectedRows: r.affectedRows ?? r.rowCount,
-            insertId: r.insertId ?? null,
-            info: r.info ?? null,
-            warnings: r.warnings ?? 0,
-            cancelled: r.cancelled,
-            elapsedMs: r.elapsedMs,
-          });
-          produced.push({
-            id: nextTabId(),
-            sql: st,
-            // T42：来源 SQL / 连接 / 库 / 时间 —— 结果越多越需要知道它是哪次跑出来的
-            connId: arg.connId,
-            connectionName: arg.connectionName,
-            database: arg.database,
-            scope: arg.scope,
-            statementIndex: i + 1,
-            statementCount: arg.spans.length,
-            createdAt: arg.producedAt,
-            pinned: false,
-            name: null,
-            offset: arg.spans[i].from,
-            payload: r.payload,
-            elapsedMs: r.elapsedMs,
-            rowCount: r.rowCount,
-            statementKind: kind,
-            text,
-            info: r.info ?? null,
-            warnings: r.warnings ?? 0,
-            truncated: r.truncated,
-            error: null,
-            cancelled: r.cancelled,
-            explain: false,
-            // 0.7.1：三处展示共用 text —— 这里是消息行，标签标题与内联耗时读的是同一份
-            message: text.headline,
-            source: r.source ?? null,
-          });
-          // 用户取消执行或放弃前置确认，剩余语句不得再发往服务器。
-          if (r.cancelled) break;
-        } catch (e) {
-          // Q5/C3：失败语句也要留在结果区 —— 用户得看清是哪条炸的
-          produced.push({
-            id: nextTabId(),
-            sql: st,
-            connId: arg.connId,
-            connectionName: arg.connectionName,
-            database: arg.database,
-            scope: arg.scope,
-            statementIndex: i + 1,
-            statementCount: arg.spans.length,
-            createdAt: arg.producedAt,
-            pinned: false,
-            name: null,
-            offset: arg.spans[i].from,
-            payload: null,
-            elapsedMs: 0,
-            rowCount: 0,
-            // 失败语句没有行数口径：分类给 other，文案只说失败（不出现「0 行」）
-            statementKind: 'other',
-            text: { title: '执行失败', detail: null, headline: '执行失败', inline: '执行失败' },
-            info: null,
-            warnings: 0,
-            truncated: false,
-            error: e instanceof Error ? e.message : String(e),
-            cancelled: false,
-            explain: false,
-            message: '执行失败',
-          });
-          return { produced, failedIndex: i };
+          return await onRun({ connId: arg.connId, sql: span.text, database, queryId: arg.queryId, progressId });
         } finally {
           stopProgress.current?.();
           stopProgress.current = undefined;
           setPartial(null);
         }
-      }
-      return { produced, failedIndex: null };
-    },
-    [],
-  );
+      },
+      after(state, result) {
+        const kind: StatementKind = result.statementKind ?? 'select';
+        const text = describeRunResult({
+          statementKind: kind, rowCount: result.rowCount, affectedRows: result.affectedRows ?? result.rowCount,
+          insertId: result.insertId ?? null, info: result.info ?? null, warnings: result.warnings ?? 0,
+          cancelled: result.cancelled, elapsedMs: result.elapsedMs,
+        });
+        publish(state, {
+          payload: result.payload, rowCount: result.rowCount, statementKind: kind, text,
+          info: result.info ?? null, warnings: result.warnings ?? 0, truncated: result.truncated,
+          error: null, source: result.source ?? null,
+        });
+      },
+      failed(state, error) {
+        publish(state, {
+          payload: null, rowCount: 0, statementKind: 'other', info: null, warnings: 0, truncated: false,
+          error: errText(error), text: { title: '执行失败', detail: null, headline: '执行失败', inline: '执行失败' },
+        });
+      },
+    });
+  }, []);
 
   const execute = useCallback(
     async (mode: 'all' | 'selection'): Promise<void> => {
@@ -875,44 +855,20 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
 
       // T42：来源追溯用的时间快照（同一批语句共用一个「这次执行」的时刻）
       const producedAt = Date.now();
-      let produced: ResultTab[] = [];
-      let failedIndex: number | null = null;
+      setInterrupted(null);
+      setBatch({ spans, statements: [] });
       try {
-        // 新的一次执行 = 上一批的续跑入口作废（否则 banner 会指向已经过期的一批）
-        setInterrupted(null);
-        const res = await runSpans({ spans, startIndex: 0, connId, connectionName, database, scope, producedAt, queryId });
-        produced = res.produced;
-        failedIndex = res.failedIndex;
+        const { failedIndex, database: stoppedDatabase } = await runSpans({
+          spans, startIndex: 0, connId, connectionName, database, scope, producedAt, batchId: queryId, queryId,
+        });
+        if (failedIndex !== null) {
+          setInterrupted({ spans, from: failedIndex, connId, connectionName, database: stoppedDatabase, scope, producedAt, batchId: queryId });
+        }
       } finally {
         clearTimeout(timer);
         setRunning(false);
         setRunStartedAt(null);
         queryIdRef.current = null;
-        // V17：内联耗时。多语句按**合计**展示 —— 用户关心的是"这一下 ⌘R 花了多久"
-        if (produced.length > 0) {
-          setLastRun({
-            elapsedMs: produced.reduce((s, t) => s + t.elapsedMs, 0),
-            rowCount: produced.reduce((s, t) => s + t.rowCount, 0),
-            cancelled: produced.some((t) => t.cancelled),
-            count: produced.length,
-            // 单条语句才有「一个」结果文案；多语句的合计行数对混合语句没意义
-            single: produced.length === 1 ? produced[0].text : null,
-          });
-        }
-      }
-
-      if (produced.length > 0) {
-        // T42：合并而非 slice —— 固定结果永不被新结果挤掉（见 resultTabs.mergeResults）
-        setTabs((prev) => mergeResults(prev, produced));
-        setActiveTab(produced[0].id);
-      }
-
-      /**
-       * P2-18h：停在失败处并**记住剩下的语句**。只留在结果区是不够的 ——
-       * 用户看不到"后面还有几条没跑"，也不知道能不能接着跑。
-       */
-      if (failedIndex !== null) {
-        setInterrupted({ spans, from: failedIndex, connId, connectionName, database, scope, producedAt });
       }
     },
     [runSpans],
@@ -934,34 +890,19 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
     setRunStartedAt(Date.now());
     setTimeoutPrompt(false);
     const timer = setTimeout(() => setTimeoutPrompt(true), 30_000);
-    let produced: ResultTab[] = [];
-    let failedIndex: number | null = null;
+    setInterrupted(null);
     try {
-      const res = await runSpans({
-        spans: p.spans,
-        startIndex: p.from,
-        connId: p.connId,
-        connectionName: p.connectionName,
-        database: p.database,
-        scope: p.scope,
-        producedAt: p.producedAt,
-        queryId,
+      const { failedIndex, database: stoppedDatabase } = await runSpans({
+        spans: p.spans, startIndex: p.from, connId: p.connId, connectionName: p.connectionName,
+        database: p.database, scope: p.scope, producedAt: p.producedAt, batchId: p.batchId, queryId,
       });
-      produced = res.produced;
-      failedIndex = res.failedIndex;
+      if (failedIndex !== null) setInterrupted({ ...p, from: failedIndex, database: stoppedDatabase });
     } finally {
       clearTimeout(timer);
       setRunning(false);
       setRunStartedAt(null);
       queryIdRef.current = null;
     }
-    if (produced.length > 0) {
-      setTabs((prev) => mergeResults(prev, produced));
-      setActiveTab(produced[0].id);
-    }
-    // 又失败了 → 起点前移（或原地），横幅继续挂着；跑完 → 收起横幅
-    if (failedIndex !== null) setInterrupted({ ...p, from: failedIndex });
-    else setInterrupted(null);
   }, [interrupted, runSpans]);
 
   /** P2-18h：「全部停止」—— 明确放弃剩余语句，并说清还剩几条 */
@@ -1137,7 +1078,6 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
     else void saveSqlFile({ saveAs: action === 'save-as' || fileStateRef.current.path === null });
     return true;
   }, [openSqlFile, saveConflict, saveSqlFile, unsavedAsk]);
-  useImperativeHandle(props.fileRef, () => ({ fileCommand }), [fileCommand]);
 
   /** T41：未保存保护里选了「保存」→ 存盘成功才继续，失败就停在原地 */
   const runAfterSave = useCallback(
@@ -1253,7 +1193,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
         // T42：EXPLAIN 结果同样可固定 / 命名 —— 元数据与普通结果同一形状
         connId,
         connectionName,
-        database,
+        database: r.currentDatabase === undefined ? database : r.currentDatabase,
         scope: target.fromSelection ? 'selection' : 'statement',
         statementIndex: 1,
         statementCount: 1,
@@ -1371,26 +1311,63 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
     setSnippetOpen(true);
   }, [onToast]);
 
-  /** B7：把结果页签的语句原文 + 列元数据交给宿主的导出流程 */
-  const exportResult = useCallback((tab: ResultTab) => {
-    if (!tab.payload) return;
-    if (!tab.connId) {
-      propsRef.current.onToast?.('找不到导出所需的原连接');
-      return;
-    }
-    // 列式载荷只带 typeCode —— 映射成可读类型名；精确的 MySQL 列类型
-    // 在 schema 层，结果集载荷刻意不携带（见 core-ipc-codec 的设计）
-    propsRef.current.onExportResult?.({
-      connId: tab.connId,
-      sql: tab.sql,
-      database: tab.database,
-      columns: tab.payload.columns.map((c) => ({ name: c.name, dataType: typeCodeName(c.typeCode) })),
-      // P0-1：快照在**点击这一刻**读（结果网格里的选区/已加载行只在此刻准）
-      snapshot: resultSnapshotRef.current?.() ?? null,
-    });
-  }, []);
-
   const active = tabs.find((t) => t.id === activeTab) ?? tabs[0] ?? null;
+  const resultFiltering = resultView?.id === active?.id && resultView?.scanning === true;
+  const setResultGrid = useCallback((handle: DataGridHandle | null) => {
+    resultGridRef.current = handle;
+    const ref = props.gridRef;
+    if (typeof ref === 'function') {
+      const cleanup = ref(handle);
+      if (cleanup) return () => { resultGridRef.current = null; cleanup(); };
+    } else if (ref) ref.current = handle;
+  }, [props.gridRef]);
+
+  const exportResult = useCallback(() => {
+    const { onExportResult, onToast } = propsRef.current;
+    if (resultFiltering) {
+      onToast?.('正在筛选结果，请等待筛选完成后导出');
+      return true;
+    }
+    if (!active?.payload?.columns.length || active.error || partial || !onExportResult) {
+      onToast?.('当前没有可导出的查询结果');
+      return false;
+    }
+    if (!active.connId) {
+      onToast?.('找不到导出所需的原连接');
+      return false;
+    }
+    const locallyFiltered = resultView?.id === active.id && resultView.filtered !== null;
+    const snapshot = resultSnapshotRef.current?.id === active.id ? resultSnapshotRef.current.get() : null;
+    onExportResult({
+      connId: active.connId, sql: active.sql, database: active.database,
+      columns: active.payload.columns.map((column) => ({ name: column.name, dataType: typeCodeName(column.typeCode) })),
+      snapshot, locallyFiltered,
+    });
+    return true;
+  }, [active, partial, resultFiltering, resultView]);
+  useImperativeHandle(props.fileRef, () => ({ fileCommand, exportResult }), [fileCommand, exportResult]);
+
+  const locateDiff = (row: number, col: number) => {
+    if (resultFiltering) {
+      onToast?.('正在筛选结果，请等待筛选完成后定位');
+      return false;
+    }
+    const filtered = resultView?.id === active?.id ? resultView?.filtered : null;
+    const target = filtered ? filtered.viewRowOf(row) : row;
+    if (target === undefined) {
+      onToast?.('该行不在当前筛选结果中，清除筛选后可定位');
+      return false;
+    }
+    return resultGridRef.current?.focusCellByIndex(target, col) ?? false;
+  };
+
+  const locateStatement = (offset: number) => {
+    if (props.focusMode === 'grid') {
+      props.onFocusMode?.('split');
+      requestAnimationFrame(() => handleRef.current?.revealOffset(offset));
+    } else handleRef.current?.revealOffset(offset);
+  };
+
   const memoryOwner = props.injectorKey;
   const memory = props.memory;
   useLayoutEffect(() => {
@@ -1487,8 +1464,8 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
               requestAnimationFrame(() => focusWorkspaceTarget(mode === 'split' ? lastFocus.current : mode));
             }}>
               <option value="split">分栏</option>
-              <option value="sql">聚焦编辑器</option>
-              <option value="grid" disabled={!active}>聚焦结果</option>
+              <option value="sql">最大化编辑器</option>
+              <option value="grid" disabled={!active && !partial}>最大化结果</option>
             </select>
           ) : null}
           <button
@@ -1777,6 +1754,28 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
             </button>
           </div>
         ) : null}
+        {batch && batch.spans.length > 1 ? (
+          <details className="sql-batch-log" data-testid="sql-batch-log" onToggle={(event) => setBatchLogOpen(event.currentTarget.open)}>
+            <summary>语句执行记录 · {batch.statements.filter((statement) => statement.status !== 'running').length}/{batch.spans.length}</summary>
+            {batchLogOpen ? <ol>
+              {batch.spans.map((span, index) => {
+                const statement = batch.statements[index];
+                const labels = { running: '执行中', success: '成功', cancelled: '已取消', failed: '失败' };
+                return (
+                  <li key={span.from} data-status={statement?.status ?? 'pending'}>
+                    <span>第 {index + 1} 条</span>
+                    <span>{statement ? labels[statement.status] : '未执行'}</span>
+                    <span>{statement ? statement.database ?? '未指定库' : '—'}</span>
+                    <span>{statement?.elapsedMs != null ? `${statement.elapsedMs} ms` : '—'}</span>
+                    <button type="button" className="sql-locate-link" title={span.text} onClick={() => locateStatement(span.from)}>
+                      定位语句 <code>{span.text}</code>
+                    </button>
+                  </li>
+                );
+              })}
+            </ol> : null}
+          </details>
+        ) : null}
         {tabs.length > 0 ? (
           <div className="sql-tabs" data-testid="sql-result-tabs">
             {/*
@@ -1890,13 +1889,15 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
                 payload={!active.error && !active.explain && active.statementKind === 'select' ? active.payload : null}
                 truncated={active.truncated}
                 onToast={onToast}
+                onLocate={locateDiff}
               />}
-              {props.onExportResult && active.payload && !active.error ? (
+              {props.onExportResult && !!active.payload?.columns.length && !active.error ? (
                 <button
                   className="sql-mini-btn"
-                  title="导出此结果集（携带语句原文与列元数据）"
+                  title={resultFiltering ? '正在筛选结果…' : `导出结果（${displayOf('export') ?? '⇧⌘E'}）`}
+                  disabled={resultFiltering}
                   data-testid={`sql-export-result-${active.id}`}
-                  onClick={() => exportResult(active)}
+                  onClick={exportResult}
                 >
                   <IconExport size={11} /> 导出
                 </button>
@@ -1935,7 +1936,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
                     className="sql-locate-link"
                     title="滚动编辑器到这条语句（不重新执行）"
                     data-testid="sql-locate-statement"
-                    onClick={() => handleRef.current?.revealOffset(active.offset as number)}
+                    onClick={() => locateStatement(active.offset as number)}
                   >
                     定位到语句
                   </button>
@@ -1960,7 +1961,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
                    元数据保持禁用。检测不出（JOIN/聚合/非 SELECT）→ 静默降级 */
                 <ResultGrid
                   key={active.id}
-                  gridRef={props.gridRef}
+                  gridRef={setResultGrid}
                   showCopyFormats
                   payload={active.payload}
                   database={sourceDatabase ?? undefined}
@@ -1978,8 +1979,11 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
                   }}
                   // P0-1：快照取数口（导出弹窗的「选区 / 当前已加载」靠它）
                   onSnapshotReady={(get) => {
-                    resultSnapshotRef.current = get;
+                    resultSnapshotRef.current = get ? { id: active.id, get } : null;
                   }}
+                  onFilterState={(scanning, filtered) => setResultView((previous) =>
+                    previous?.id === active.id && previous.scanning === scanning && previous.filtered === filtered
+                      ? previous : { id: active.id, scanning, filtered })}
                 />
               )
             ) : null}
@@ -2007,40 +2011,37 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
 
       {/* T41：未保存保护弹窗（保存 / 不保存 / 取消 —— 取消停在原地，绝不换内容） */}
       {unsavedAsk !== null ? (
-        <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="SQL 未保存的改动" data-testid="sql-unsaved-ask" onClick={closeFilePrompt}>
-          <div className="modal" onClick={(event) => event.stopPropagation()}>
-            <h3>{unsavedAsk.prompt.title}</h3>
-            <p className="modal-note">{unsavedAsk.prompt.detail}</p>
-            <div className="modal-actions">
+        <QueryDialog label="SQL 未保存的改动" testId="sql-unsaved-ask" onClose={closeFilePrompt}>
+            <header>{unsavedAsk.prompt.title}</header>
+            <div className="body"><p className="modal-note">{unsavedAsk.prompt.detail}</p></div>
+            <footer>
               {unsavedAsk.prompt.choices.map((c) => (
                 <button
                   key={c.id}
                   className={c.primary ? 'primary' : ''}
-                  autoFocus={c.id === 'cancel'}
+                  data-dialog-initial-focus={c.id === 'cancel' ? '' : undefined}
                   data-testid={`sql-unsaved-${c.id}`}
                   onClick={() => answerUnsaved(c.id)}
                 >
                   {c.label}
                 </button>
               ))}
-            </div>
-          </div>
-        </div>
+            </footer>
+        </QueryDialog>
       ) : null}
 
       {/* T41：保存冲突（文件被外部改过）—— 覆盖 / 另存为 / 取消，绝不静默覆盖 */}
       {saveConflict !== null ? (
-        <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="SQL 文件保存冲突" data-testid="sql-save-conflict" onClick={closeFilePrompt}>
-          <div className="modal" onClick={(event) => event.stopPropagation()}>
-            <h3>文件在磁盘上已被修改</h3>
-            <p className="modal-note">
+        <QueryDialog label="SQL 文件保存冲突" testId="sql-save-conflict" onClose={closeFilePrompt}>
+            <header>文件在磁盘上已被修改</header>
+            <div className="body"><p className="modal-note">
               {saveConflict.path}
               {saveConflict.current
                 ? `（磁盘版本：${new Date(saveConflict.current.mtimeMs).toLocaleString('zh-CN')} · ${saveConflict.current.size} 字节）`
                 : ''}
-              —— 一个字节都还没写。覆盖会丢掉外部改动。
-            </p>
-            <div className="modal-actions">
+              ，覆盖后会替换磁盘上的外部改动。
+            </p></div>
+            <footer>
               <button
                 className="primary"
                 data-testid="sql-conflict-overwrite"
@@ -2063,12 +2064,11 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
               >
                 另存为新文件
               </button>
-              <button autoFocus data-testid="sql-conflict-cancel" onClick={closeFilePrompt}>
+              <button data-dialog-initial-focus data-testid="sql-conflict-cancel" onClick={closeFilePrompt}>
                 取消
               </button>
-            </div>
-          </div>
-        </div>
+            </footer>
+        </QueryDialog>
       ) : null}
 
       {/* T33：结果网格「查看完整值」—— 与表网格共用同一个值查看器 */}
@@ -2174,6 +2174,7 @@ function ResultGrid({
   onInspectCell,
   onRowActivated,
   onSnapshotReady,
+  onFilterState,
   showCopyFormats,
 }: {
   gridRef?: Ref<DataGridHandle>;
@@ -2189,16 +2190,18 @@ function ResultGrid({
   onRowActivated?: (values: ResultRowValue[] | null) => void;
   /** P0-1：导出快照取数口（查询结果的「选区 / 当前已加载」范围靠它） */
   onSnapshotReady?: (get: (() => GridSnapshotSource) | null) => void;
+  onFilterState?: (scanning: boolean, filtered: FilteredResultRows | null) => void;
   showCopyFormats?: boolean;
 }) {
   const source = useMemo(() => new GridDataSource(payload), [payload]);
   const [filterText, setFilterText] = useState('');
   const [filtered, setFiltered] = useState<{ source: GridDataSource; query: string; rows: FilteredResultRows } | null>(null);
   const query = filterText.trim();
-  const filteredView = query && filtered?.source === source ? filtered.rows : null;
+  const filteredView = query && filtered?.source === source && filtered.query === query ? filtered.rows : null;
   const view = filteredView ?? source;
   const scanning = query !== '' && (filtered?.source !== source || filtered.query !== query);
   const lastView = useRef(view);
+  useLayoutEffect(() => onFilterState?.(scanning, filteredView), [onFilterState, scanning, filteredView]);
   useEffect(() => {
     if (!query) {
       setFiltered(null);
@@ -2445,68 +2448,34 @@ function SnippetSaveDialog({
     }
   }, [name, description, saving, sql, onSaved, connectionId, database]);
 
-  // 全局捕获 Enter/Esc：焦点不在输入框上（比如刚点了别处）时快捷键依然可用
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (isImeComposing(e)) return;
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        onClose();
-      } else if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault();
-        void submit();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [onClose, submit]);
-
+  const requestClose = () => { if (!saving) onClose(); };
   return (
-    <div
-      className="sql-dialog-mask"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div className="sql-dialog" role="dialog" aria-label="保存片段" data-testid="sql-snippet-dialog">
-<div className="sql-dialog-title">保存片段</div>
-        <div className="sql-dialog-field">
-     <span>归属：{database || '未指定库'}</span>
-        </div>
-      <label className="sql-dialog-field">
-          <span>
- 名称（必填；写「这段 SQL 干什么用」，同一库内重名将覆盖已有片段）
-     </span>
-          <input
-    autoFocus
-     value={name}
-         onChange={(e) => setName(e.target.value)}
- placeholder="如：按状态统计订单"
-   data-testid="sql-snippet-name"
-          />
-{/* 字数按码点计（中文/emoji 都算 1 个），超限即禁用保存 */}
-    <em className={tooLong ? 'sql-dialog-count over' : 'sql-dialog-count'}>
-    {nameLen} / {SNIPPET_NAME_MAX}
-     </em>
-     </label>
+    <QueryDialog label="保存片段" testId="sql-snippet-dialog" onClose={requestClose}>
+      <header>保存片段</header>
+      <div className="body" onKeyDown={(event) => {
+        if (event.key !== 'Enter' || event.shiftKey || isImeComposing(event)) return;
+        event.preventDefault();
+        void submit();
+      }}>
+        <p className="modal-note">归属 {database || '未指定库'}</p>
+        <label className="sql-dialog-field">
+          <span>名称（同一库内重名将覆盖已有片段）</span>
+          <input data-dialog-initial-focus value={name} onChange={(event) => setName(event.target.value)}
+            placeholder="如：按状态统计订单" data-testid="sql-snippet-name" />
+          <em className={tooLong ? 'sql-dialog-count over' : 'sql-dialog-count'}>{nameLen} / {SNIPPET_NAME_MAX}</em>
+        </label>
         <label className="sql-dialog-field">
           <span>描述（可选）</span>
-          <input
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-            placeholder="这段 SQL 做什么用"
-          />
+          <input value={description} onChange={(event) => setDescription(event.target.value)} placeholder="这段 SQL 做什么用" />
         </label>
-        {error ? <div className="sql-dialog-error">{error}</div> : null}
-        <div className="sql-dialog-actions">
-          <button onClick={onClose} disabled={saving}>
-            取消
-          </button>
-<button className="primary" onClick={() => void submit()} disabled={saving || !name.trim() || tooLong}>
-     {saving ? '保存中…' : '保存'}
-          </button>
-        </div>
+        {error ? <div className="sql-dialog-error" role="alert">{error}</div> : null}
       </div>
-    </div>
+      <footer>
+        <button onClick={requestClose} disabled={saving}>取消</button>
+        <button className="primary" onClick={() => void submit()} disabled={saving || !name.trim() || tooLong}>
+          {saving ? '保存中…' : '保存'}
+        </button>
+      </footer>
+    </QueryDialog>
   );
 }

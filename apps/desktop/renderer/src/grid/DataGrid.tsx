@@ -53,9 +53,7 @@ import {
   computeVisibleRange,
   rowHeightPx,
   selectionStats,
-  findMatches,
   estimateColumnWidth,
-  aggregateSelection,
   serializeGridView,
   restoreGridView,
   gridViewStorageKey,
@@ -69,8 +67,6 @@ import {
   type SortDirection,
   type SortSpec,
   type CellPos,
-  type FindMatch,
-  type SelectionAggregate,
   type GridViewState,
 } from '@dbstudio/core-grid-view';
 import { validateSqlExpression } from '@dbstudio/core-mutation';
@@ -89,6 +85,7 @@ import { IconSearch, IconColumns, IconWrap, IconJumpDown, IconX, IconCopy, IconF
 import { displayOf } from '../../../src/shared/action-catalog.js';
 import { CellContextMenu, type CellContextMenuState } from './CellContextMenu';
 import { ColumnQuickFinder } from './ColumnQuickFinder';
+import { aggregateGridRanges, createGridSearch } from './gridAnalysis';
 import { ColumnVisibilityPicker } from './ColumnVisibilityPicker';
 import { HeaderContextMenu, type HeaderContextMenuState } from './HeaderContextMenu';
 import { buildRowKeyCopy, buildVisibleRowCondition } from './rowKeyCopy';
@@ -194,6 +191,7 @@ export interface DataGridHandle {
   openColumnFinder(): boolean;
   /** 用当前数据源的 0 基行号和精确列名定位。隐藏的目标列会显示。 */
   focusCell(row: number, column: string): boolean;
+  focusCellByIndex(row: number, col: number): boolean;
   captureViewport(): GridViewportSnapshot | null;
   restoreViewport(snapshot: GridViewportSnapshot): boolean;
   visibleColumnIndexes(): readonly number[];
@@ -250,8 +248,7 @@ export interface DataGridProps {
    */
   onInspectCell?: (row: number, col: number) => void;
   /**
-   * A2：本格脏改动被清除（⌥0 幂等清除 / 右键「清除本格改动」）后回调，
-   * 宿主用它刷新 dirtyCount 角标。设 NULL 本身走 onCellEdited(row, col, null)。
+   * 请求宿主清除本格改动并登记到撤销栈。设 NULL 通过 onCellEdited 提交草稿。
    */
   onCellCleared?: (row: number, col: number) => void;
   /**
@@ -356,15 +353,12 @@ export interface DataGridProps {
 
   // ---- 网格 D（V14 / V15 / V19 / V22）----
 
-  /**
-   * V22：结果集被截断（宿主按 limit 截断 / 驱动层 truncated 标记）。
-   * 与 estimatedRows / rowLimit 三条一起决定底部提示条；全缺省 = 不显示提示条。
-   */
+  /** 结果集碰到硬预算上限。 */
   truncated?: boolean;
+  /** 服务端确认还有下一批。 */
+  hasMore?: boolean;
   /** V22：估算总行数（InnoDB 近似值，如 SHOW TABLE STATUS 的 TABLE_ROWS）；null/缺省 = 未知 */
   estimatedRows?: number | null;
-  /** V22：本次加载的行上限（判定「行数达到 limit」）；缺省用 core-grid-view 的 DEFAULT_PAGE_SIZE */
-  rowLimit?: number;
   /**
    * V22：点击「加载更多」（宿主重拉并放宽 limit）。可返回 Promise —— 期间按钮
    * disabled 并显示「加载中…」，防重复点击。
@@ -397,12 +391,8 @@ export interface DataGridProps {
 const OVERSCAN = 10;
 const WIDE_READONLY_OVERSCAN = 6;
 const WIDE_COLUMN_THRESHOLD = 24;
-/** A1：分块扫描的块大小 —— 每块解码 ≤2000 行后让出主线程 */
-const FIND_CHUNK_ROWS = 2000;
 /** A7：自适应列宽只量可视区起 ≤200 行样本 */
 const AUTOFIT_SAMPLE_ROWS = 200;
-/** A8：聚合统计的解码上限（超出显示「仅统计前 2 万格」） */
-const AGGREGATE_CELL_LIMIT = 20_000;
 /** A7：手动拖拽的宽度上限（自适应上限由 estimateColumnWidth 控制，600） */
 const DRAG_WIDTH_MAX = 2000;
 /** A19：行号列宽（100 万行 7 位数 + 千分位余量；不随列宽记忆，恒定） */
@@ -486,8 +476,8 @@ export function DataGrid(props: DataGridProps) {
     onCopy,
     // 网格 D
     truncated,
+    hasMore,
     estimatedRows = null,
-    rowLimit,
     onLoadMore,
     groupStripeColumn = null,
     onToggleGroupStripe,
@@ -919,6 +909,11 @@ export function DataGrid(props: DataGridProps) {
       requestLocation(row, index);
       return true;
     },
+    focusCellByIndex(row, col) {
+      if (!Number.isInteger(row) || row < 0 || row >= rowCount || !Number.isInteger(col) || col < 0 || col >= columns.length) return false;
+      requestLocation(row, col);
+      return true;
+    },
     captureViewport() {
       const viewport = viewportRef.current;
       if (!viewport || viewport.clientHeight === 0) return null;
@@ -973,8 +968,8 @@ export function DataGrid(props: DataGridProps) {
   // ---- V22：加载更多 / 大表警告 ----
   const [loadingMore, setLoadingMore] = useState(false);
   const loadMore = useMemo(
-    () => loadMoreState({ loaded: rowCount, estimated: estimatedRows, truncated, limit: rowLimit }),
-    [rowCount, estimatedRows, truncated, rowLimit],
+    () => loadMoreState({ loaded: source.rowCount, estimated: estimatedRows, truncated, hasMore }),
+    [source, estimatedRows, truncated, hasMore],
   );
 
   /**
@@ -1028,94 +1023,60 @@ export function DataGrid(props: DataGridProps) {
   // ---- A1：结果集内查找 ----
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [searchMatches, setSearchMatches] = useState<FindMatch[]>([]);
   const [searchCurrent, setSearchCurrent] = useState(0);
-  const [searchScanning, setSearchScanning] = useState(false);
-  const [searchScannedRows, setSearchScannedRows] = useState(0);
-  const searchTimerRef = useRef<number | null>(null);
-  /** 已导航过的匹配 key 去重：列宽等无关依赖变化时不反复跳转 */
-  const lastNavRef = useRef('');
+  const revision = source.revision;
+  const search = useMemo(
+    () => searchOpen && searchQuery && rowCount > 0 ? createGridSearch(source, visibleColumnIndexes, searchQuery) : null,
+    [searchOpen, searchQuery, rowCount, source, revision, visibleColumnIndexes],
+  );
+  const [searchProgress, setSearchProgress] = useState<{
+    search: NonNullable<typeof search>;
+    matchCount: number;
+    scanning: boolean;
+    scannedRows: number;
+  } | null>(null);
+  const progress = searchProgress?.search === search ? searchProgress : null;
+  const matchCount = progress?.matchCount ?? 0;
+  const lastNavRef = useRef(-1);
 
   const openSearch = useCallback(() => setSearchOpen(true), []);
-  const closeSearch = useCallback(() => {
-    // 关闭即清高亮（matches 清空 → matchSet 清空）；query 保留，重开 ⌘F 可继续
-    setSearchOpen(false);
-    setSearchMatches([]);
-  }, []);
+  const closeSearch = useCallback(() => setSearchOpen(false), []);
 
-  // 组件卸载时兜底清理定时器（扫描 effect 的 cleanup 已覆盖 query 变化场景）
   useEffect(() => {
-    return () => {
-      if (searchTimerRef.current !== null) window.clearTimeout(searchTimerRef.current);
-    };
-  }, []);
-
-  // 分块扫描：每块 ≤2000 行、setTimeout(0) 让出主线程 —— 绝不一次性 decodeAll（约束 1）
-  useEffect(() => {
-    if (!searchOpen || searchQuery === '' || rowCount === 0) {
-      setSearchMatches([]);
-      setSearchScanning(false);
-      return;
-    }
-    let cancelled = false;
-    const acc: FindMatch[] = [];
-    setSearchMatches([]);
-    setSearchScanning(true);
-    setSearchScannedRows(0);
+    setSearchProgress(null);
     setSearchCurrent(0);
-    lastNavRef.current = '';
-    const colIdxs = visibleColumns.map((v) => v.originalIndex);
-
-    let pos = 0;
-    const step = () => {
-      if (cancelled) return;
-      const end = Math.min(pos + FIND_CHUNK_ROWS, rowCount);
-      const chunk = source.decodeRange(pos, end);
-      const found = findMatches(chunk, pos, searchQuery, { columnIndexes: colIdxs });
-      if (found.length > 0) {
-        acc.push(...found);
-        setSearchMatches(acc.slice()); // 拷贝触发渲染：扫描中即有部分结果可用
-      }
-      pos = end;
-      setSearchScannedRows(pos);
-      if (pos < rowCount) {
-        searchTimerRef.current = window.setTimeout(step, 0);
-      } else {
-        setSearchScanning(false);
-        searchTimerRef.current = null;
-      }
-    };
-    step();
-
-    return () => {
-      cancelled = true;
-      if (searchTimerRef.current !== null) {
-        window.clearTimeout(searchTimerRef.current);
-        searchTimerRef.current = null;
-      }
-    };
-  }, [searchOpen, searchQuery, rowCount, source, visibleColumns]);
+    lastNavRef.current = -1;
+    if (!search) return;
+    let timer = window.setTimeout(function step() {
+      const next = search.scanNext();
+      setSearchProgress({ search, ...next });
+      if (next.scanning) timer = window.setTimeout(step, 0);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [search]);
 
   const nextMatch = useCallback(
-    () => setSearchCurrent((i) => (searchMatches.length ? (i + 1) % searchMatches.length : 0)),
-    [searchMatches.length],
+    () => setSearchCurrent((i) => (matchCount ? (i + 1) % matchCount : 0)),
+    [matchCount],
   );
   const prevMatch = useCallback(
-    () => setSearchCurrent((i) => (searchMatches.length ? (i - 1 + searchMatches.length) % searchMatches.length : 0)),
-    [searchMatches.length],
+    () => setSearchCurrent((i) => (matchCount ? (i - 1 + matchCount) % matchCount : 0)),
+    [matchCount],
   );
 
   const onSearchKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLInputElement>) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape') {
         closeSearch();
         viewportRef.current?.focus();
         e.preventDefault();
         e.stopPropagation();
-      } else if (e.key === 'Enter') {
+      } else if (e.key === 'Enter' || ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'g')) {
         if (e.shiftKey) prevMatch();
         else nextMatch();
         e.preventDefault();
+        e.stopPropagation();
       }
     },
     [closeSearch, nextMatch, prevMatch],
@@ -1158,7 +1119,12 @@ export function DataGrid(props: DataGridProps) {
   const revealCell = useCallback((row: number, originalCol: number) => {
     revealRow(row);
     revealColumn(originalCol);
-  }, [revealRow, revealColumn]);
+    const viewport = viewportRef.current;
+    if (viewport) {
+      setScrollTop(viewport.scrollTop);
+      updateColumnWindow(viewport);
+    }
+  }, [revealRow, revealColumn, updateColumnWindow]);
 
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
@@ -1217,55 +1183,38 @@ export function DataGrid(props: DataGridProps) {
     bumpSelection();
   }, [selectionResetKey, selection, rowCount, colCount, visibleColumns, bumpSelection]);
 
-  // 当前匹配：聚焦 + 滚动 + 高亮（lastNavRef 去重，避免列宽等无关依赖变化时反复跳）
-  const currentMatch = searchMatches[searchCurrent] ?? null;
-  const currentMatchKey = currentMatch ? `${currentMatch.row}:${currentMatch.col}@${searchCurrent}` : '';
-  useEffect(() => {
-    if (!searchOpen || !currentMatch) return;
-    if (lastNavRef.current === currentMatchKey) return;
-    lastNavRef.current = currentMatchKey;
-    selection.selectCell({ row: currentMatch.row, col: currentMatch.col });
+  useLayoutEffect(() => {
+    if (!rowCount || !visibleColumnIndexes.length) return;
+    const focus = selection.focus;
+    if (visibleColumnIndexes.includes(focus.col)) return;
+    const col = visibleColumnIndexes.find((index) => index > focus.col) ?? visibleColumnIndexes[visibleColumnIndexes.length - 1];
+    const next = { row: focus.row, col };
+    const range = selection.primaryRange;
+    if (selection.ranges.length === 1 && range && range.c0 === focus.col && range.c1 === focus.col && range.r0 === range.r1) {
+      selection.selectCell(next);
+    } else {
+      selection.setFocus(next);
+    }
+    revealCell(next.row, next.col);
     bumpSelection();
-    revealCell(currentMatch.row, currentMatch.col);
-  }, [searchOpen, currentMatch, currentMatchKey, selection, bumpSelection, revealCell]);
+  }, [rowCount, visibleColumnIndexes, selection, revealCell, bumpSelection]);
 
-  // 匹配高亮集合：数字编码 row*stride+col（原始列数做步长），滚动热路径零字符串分配
-  const colStride = columns.length || 1;
-  const matchSet = useMemo(() => {
-    const s = new Set<number>();
-    for (const m of searchMatches) s.add(m.row * colStride + m.col);
-    return s;
-  }, [searchMatches, colStride]);
-  const currentMatchCode = currentMatch ? currentMatch.row * colStride + currentMatch.col : -1;
-
-  // ---- A8：选中区聚合统计（选择变化时计算，用户主动触发允许分配） ----
-  const [aggregate, setAggregate] = useState<{ agg: SelectionAggregate; truncated: boolean } | null>(null);
+  const colStride = source.columnCount || 1;
+  const currentMatchCode = matchCount ? search?.matchAt(searchCurrent) ?? -1 : -1;
   useEffect(() => {
-    const ranges = selection.ranges; // range 快照 API
-    if (ranges.length === 0) {
-      setAggregate(null);
-      return;
-    }
-    const values: number[] = [];
-    let truncated = false;
-    outer: for (const r of ranges) {
-      for (let row = r.r0; row <= r.r1; row++) {
-        for (let col = r.c0; col <= r.c1; col++) {
-          if (values.length >= AGGREGATE_CELL_LIMIT) {
-            truncated = true;
-            break outer;
-          }
-          // 隐藏列不参与统计（用户看不见的数不该出现在总数里）
-          const key = columnKeys[col];
-          if (key === undefined || hiddenSet.has(key)) continue;
-          const v = source.value(row, col);
-          if (typeof v === 'number') values.push(v);
-        }
-      }
-    }
-    const agg = aggregateSelection(values);
-    setAggregate(agg ? { agg, truncated } : null);
-  }, [selVersion, selection, source, columnKeys, hiddenSet]);
+    if (currentMatchCode < 0 || lastNavRef.current === currentMatchCode) return;
+    lastNavRef.current = currentMatchCode;
+    const row = Math.floor(currentMatchCode / colStride);
+    const col = currentMatchCode % colStride;
+    selection.selectCell({ row, col });
+    bumpSelection();
+    revealCell(row, col);
+  }, [currentMatchCode, colStride, selection, bumpSelection, revealCell]);
+
+  const aggregate = useMemo(
+    () => aggregateGridRanges(source, selection.ranges, visibleColumnIndexes),
+    [source, revision, selection, selVersion, visibleColumnIndexes],
+  );
 
   // ---- F5：选中统计回报（ref 包回调，只随 summary 值变化触发） ----
   const summaryCbRef = useRef(onSelectionSummary);
@@ -1429,8 +1378,7 @@ export function DataGrid(props: DataGridProps) {
       if (!editable) return;
       const cur = source.value(row, col);
       if (cur === null || cur === undefined) {
-        source.clearCell(row, col);
-        onCellCleared?.(row, col);
+        if (source.isDirty(row, col)) onCellCleared?.(row, col);
       } else {
         onCellEdited(row, col, null);
       }
@@ -1445,11 +1393,10 @@ export function DataGrid(props: DataGridProps) {
    */
   const clearCellDirty = useCallback(
     (row: number, col: number) => {
-      source.clearCell(row, col);
       onCellCleared?.(row, col);
       bumpSelection();
     },
-    [source, onCellCleared, bumpSelection],
+    [onCellCleared, bumpSelection],
   );
 
   /**
@@ -1797,13 +1744,15 @@ export function DataGrid(props: DataGridProps) {
         } else if (e.key === 'Enter') {
           // commitEdit 返回 false = 表达式不合法被拦下，留在编辑态、不移动焦点
           if (commitEdit()) {
-            selection.navigate('down', {});
+            const next = selection.navigate('down', {}, visibleColumnIndexes);
+            revealCell(next.row, next.col);
             bumpSelection();
           }
           e.preventDefault();
         } else if (e.key === 'Tab') {
           if (commitEdit()) {
-            selection.navigate(e.shiftKey ? 'left' : 'right', {});
+            const next = selection.navigate(e.shiftKey ? 'left' : 'right', {}, visibleColumnIndexes);
+            revealCell(next.row, next.col);
             bumpSelection();
           }
           e.preventDefault();
@@ -1840,9 +1789,14 @@ export function DataGrid(props: DataGridProps) {
         return;
       }
 
-      if (dir) {
-        selection.navigate(dir, { cmd: meta && !e.shiftKey, shift: e.shiftKey });
-        revealRow(selection.focus.row);
+      const tabDirection = e.key === 'Tab' && !meta && !e.altKey && rowCount > 0
+        ? e.shiftKey ? 'left' : 'right'
+        : null;
+      if (tabDirection && selection.focus.col === visibleColumnIndexes[tabDirection === 'left' ? 0 : visibleColumnIndexes.length - 1]) return;
+      const moveDirection = dir ?? tabDirection;
+      if (moveDirection) {
+        const next = selection.navigate(moveDirection, { cmd: meta && !e.shiftKey, shift: !!dir && e.shiftKey }, visibleColumnIndexes);
+        revealCell(next.row, next.col);
         bumpSelection();
         e.preventDefault();
         return;
@@ -1859,7 +1813,10 @@ export function DataGrid(props: DataGridProps) {
       if (!meta && !e.altKey && (e.key === 'Home' || e.key === 'End')) {
         const first = visibleColumns[0]?.originalIndex ?? 0;
         const last = visibleColumns[visibleColumns.length - 1]?.originalIndex ?? first;
-        selection.setFocus({ row: selection.focus.row, col: e.key === 'Home' ? first : last });
+        const { row } = selection.focus;
+        const col = e.key === 'Home' ? first : last;
+        selection.setFocus({ row, col });
+        revealCell(row, col);
         bumpSelection();
         e.preventDefault();
         return;
@@ -1921,6 +1878,19 @@ export function DataGrid(props: DataGridProps) {
         e.preventDefault();
         return;
       }
+      if (meta && !e.altKey && searchOpen && e.key.toLowerCase() === 'g') {
+        if (e.shiftKey) prevMatch();
+        else nextMatch();
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      if (meta && !e.altKey && e.shiftKey && e.key.toLowerCase() === 'j' && onFindReferencingRows && selection.focus.row < source.rowCount) {
+        onFindReferencingRows(selection.focus.row);
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       if (e.key === 'Escape' && searchOpen) {
         closeSearch();
         e.preventDefault();
@@ -1959,7 +1929,7 @@ export function DataGrid(props: DataGridProps) {
         e.preventDefault();
         return;
       }
-      if (meta && e.key.toLowerCase() === 's') {
+      if (meta && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 's') {
         onSave();
         e.preventDefault();
         // 0.7.5：本 handler 是挂在 .grid-viewport 上的 React 合成事件；stopPropagation
@@ -2045,12 +2015,16 @@ export function DataGrid(props: DataGridProps) {
       openSearch,
       closeSearch,
       searchOpen,
+      nextMatch,
+      prevMatch,
       revealRow,
+      revealCell,
       setCellNull,
       copySelection,
       onUndo,
       onRedo,
       onDuplicateRow,
+      onFindReferencingRows,
       onAddBlankRow,
       onNotice,
       source,
@@ -2058,6 +2032,7 @@ export function DataGrid(props: DataGridProps) {
       viewportHeight,
       rowCount,
       visibleColumns,
+      visibleColumnIndexes,
     ],
   );
 
@@ -2436,6 +2411,25 @@ export function DataGrid(props: DataGridProps) {
     setCtxMenu(null);
     viewportRef.current?.focus();
   }, []);
+
+  const rowForeignKeys = useMemo(() => {
+    if (!ctxMenu || ctxMenu.column || ctxMenu.rows.length > 1 || !foreignKeys || !onFollowForeignKey) return undefined;
+    const row = ctxMenu.row;
+    return foreignKeys.flatMap((fk) => {
+      const col = columns.findIndex(({ name }) => name === fk.column);
+      if (col < 0 || source.valueKindOf(row, col) === 'sql-expr') return [];
+      const value = displayValueOf(row, col);
+      if (value === null) return [];
+      return [{
+        label: fk.column,
+        target: `${fk.referencedDatabase}.${fk.referencedTable}.${fk.referencedColumn}`,
+        open() {
+          closeCtxAndFocus();
+          onFollowForeignKey(fk, row, value);
+        },
+      }];
+    });
+  }, [ctxMenu, foreignKeys, onFollowForeignKey, columns, source, revision, displayValueOf, closeCtxAndFocus]);
 
   const copyRowKey = useCallback((text: string, label: string) => {
     const write = navigator.clipboard?.writeText(text);
@@ -2903,27 +2897,27 @@ export function DataGrid(props: DataGridProps) {
           <span className="gd-search-count">
             {!searchQuery
               ? `仅搜索已加载的 ${loadedRowsText} 行`
-              : searchScanning
-                ? `扫描中 ${searchScannedRows.toLocaleString('en-US')}/${loadedRowsText}`
-                : searchMatches.length === 0
+              : search && (progress?.scanning ?? true)
+                ? `扫描中 ${(progress?.scannedRows ?? 0).toLocaleString('en-US')}/${loadedRowsText}`
+                : matchCount === 0
                   ? `无匹配 · 仅搜索已加载的 ${loadedRowsText} 行`
-                  : `${searchCurrent + 1}/${searchMatches.length} · 仅搜索已加载的 ${loadedRowsText} 行`}
+                  : `${searchCurrent + 1}/${matchCount} · 仅搜索已加载的 ${loadedRowsText} 行`}
           </span>
           <button
             type="button"
             className="gd-tool-btn"
-            title="上一个（Shift+Enter）"
+            title={`上一个（${displayOf('grid-find-previous') ?? '⇧⌘G'} / ⇧Enter）`}
             onClick={prevMatch}
-            disabled={searchMatches.length === 0}
+            disabled={matchCount === 0}
           >
             ↑
           </button>
           <button
             type="button"
             className="gd-tool-btn"
-            title="下一个（Enter）"
+            title={`下一个（${displayOf('grid-find-next') ?? '⌘G'} / Enter）`}
             onClick={nextMatch}
-            disabled={searchMatches.length === 0}
+            disabled={matchCount === 0}
           >
             ↓
           </button>
@@ -2965,18 +2959,6 @@ export function DataGrid(props: DataGridProps) {
             </button>
           ))}
           {invalidCells.length > 5 ? <span className="gd-invalid-more">…等 {invalidCells.length} 处</span> : null}
-        </div>
-      ) : null}
-
-      {/* A8：选中区聚合浮动条（左下角，不遮右/下滚动条） */}
-      {aggregate ? (
-        <div className="gd-aggregate" role="status">
-          <span className="gd-agg-item">求和 {formatAggValue(aggregate.agg.sum)}</span>
-          <span className="gd-agg-item">平均 {formatAggValue(aggregate.agg.avg)}</span>
-          <span className="gd-agg-item">最小 {formatAggValue(aggregate.agg.min)}</span>
-          <span className="gd-agg-item">最大 {formatAggValue(aggregate.agg.max)}</span>
-          <span className="gd-agg-item gd-agg-dim">{aggregate.agg.count} 个数字</span>
-          {aggregate.truncated ? <span className="gd-agg-item gd-agg-warn">仅统计前 2 万格</span> : null}
         </div>
       ) : null}
 
@@ -3134,7 +3116,7 @@ export function DataGrid(props: DataGridProps) {
                     const isNull = v === null || v === undefined;
                     // A1 匹配高亮：数字编码，热路径零字符串分配
                     const matchCode = rowIndex * colStride + originalIndex;
-                    const isMatch = matchSet.size > 0 && matchSet.has(matchCode);
+                    const isMatch = matchCount > 0 && search?.hasMatch(matchCode);
                     const isCurMatch = matchCode === currentMatchCode;
                     // V8：冻结列（sticky + 实色底）
                     const isFrozen = vi < effectiveFrozen;
@@ -3328,6 +3310,21 @@ export function DataGrid(props: DataGridProps) {
         </div>
       </div>
 
+      {aggregate.agg || aggregate.truncated ? (
+        <div className="gd-aggregate" role="status">
+          {aggregate.agg ? (
+            <>
+              <span className="gd-agg-item">求和 {formatAggValue(aggregate.agg.sum)}</span>
+              <span className="gd-agg-item">平均 {formatAggValue(aggregate.agg.avg)}</span>
+              <span className="gd-agg-item">最小 {formatAggValue(aggregate.agg.min)}</span>
+              <span className="gd-agg-item">最大 {formatAggValue(aggregate.agg.max)}</span>
+              <span className="gd-agg-item gd-agg-dim">{aggregate.agg.count} 个数字</span>
+            </>
+          ) : null}
+          {aggregate.truncated ? <span className="gd-agg-item gd-agg-warn">仅统计前 2 万格</span> : null}
+        </div>
+      ) : null}
+
       {/*
         V22：底部「加载更多」提示条。
         🔴 位置刻意放在 .grid-viewport **外面**：滚区内加节点会顶掉虚拟滚动的
@@ -3400,6 +3397,7 @@ export function DataGrid(props: DataGridProps) {
               ? `→ ${fkByColumn.get(ctxMenu.column)!.referencedTable}.${fkByColumn.get(ctxMenu.column)!.referencedColumn}`
               : null
           }
+          rowForeignKeys={rowForeignKeys}
           canExprEdit={editable && !readOnly && !!ctxMenu.column}
           onFindReferencingRows={ctxMenu.row < source.rowCount && onFindReferencingRows ? () => {
             setCtxMenu(null);
@@ -3423,7 +3421,7 @@ export function DataGrid(props: DataGridProps) {
           setEmptyState={ctxEditContext ? acceptsEmptyString(ctxEditContext) : DISABLED_STATE}
           useDefaultState={ctxEditContext ? canUseDefault(ctxEditContext) : DISABLED_STATE}
           useDefaultHint={ctxEditContext ? describeDefaultAction(ctxEditContext) : ''}
-          discardCellState={ctxEditContext ? canDiscardCell(ctxEditContext) : DISABLED_STATE}
+          discardCellState={ctxEditContext && onCellCleared ? canDiscardCell(ctxEditContext) : DISABLED_STATE}
           setNullDisabledReason={
             readOnly
               ? '该连接已标记为只读：写语句会被主进程 AST 守卫拦截'

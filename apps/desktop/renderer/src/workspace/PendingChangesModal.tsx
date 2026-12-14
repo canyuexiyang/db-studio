@@ -121,7 +121,7 @@ export function PendingChangesModal({ changes, onClose, onReveal, onRevert, onPr
                           </button>
                         </div>
                         <ul className="pending-change-rows">
-                          {table.rows.map(({ row, kind, cells }) => {
+                          {table.rows.map(({ row, kind, cells, identity }) => {
                             const rowLabel = `第 ${row + 1} 行`;
                             const rowTarget = { tabId: table.tabId, row };
                             return (
@@ -129,6 +129,7 @@ export function PendingChangesModal({ changes, onClose, onReveal, onRevert, onPr
                                 <div className="pending-change-row-heading">
                                   <div className="pending-change-row-label">
                                     <strong>{rowLabel}</strong>
+                                    {identity && <code className="pending-row-identity" title={identity}>{identity}</code>}
                                     <span data-kind={kind}>{kind === 'insert' ? '新增行' : '修改行'}</span>
                                   </div>
                                   <div className="pending-change-actions">

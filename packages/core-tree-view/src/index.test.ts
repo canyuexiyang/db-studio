@@ -306,8 +306,18 @@ describe('搜索', () => {
     expect(hits.map((h) => h.label)).toContain('订单明细');
   });
 
+  it('同名库表按连接分别定位，保留标识符中的点', () => {
+    const metadata = db('sales.one', [table('users.today')]);
+    const columnIndex = buildColumnIndex({ a: [metadata], b: [metadata] });
+    const hits = searchTree([], 'name', { columnIndex });
+    expect(hits.map(h => [h.connId, h.database, h.tableName])).toEqual([
+      ['a', 'sales.one', 'users.today'], ['b', 'sales.one', 'users.today'],
+    ]);
+    expect(hits[0].key).not.toBe(hits[1].key);
+  });
+
   it('Q2：按字段名反查表', () => {
-    const hits = searchTree(roots, 'name', { columnIndex: { name: ['order_db.order', 'order_db.user'] } });
+    const hits = searchTree(roots, 'name', { columnIndex: buildColumnIndex({ c1: [db('order_db', [table('order'), table('user')])] }) });
     const byColumn = hits.filter((h) => h.matchedBy === 'column');
     expect(byColumn.length).toBe(2);
     expect(byColumn[0].label).toMatch(/含字段 name/);
@@ -325,9 +335,9 @@ describe('搜索', () => {
       c2: [db('other_db')],
     });
     // id 在 order_db 与 shop_db 都有；other_db 没有对应表数据？有：db() 默认含 id 列
-    expect(idx['id']).toContain('order_db.order');
-    expect(idx['id']).toContain('shop_db.buyer');
-    expect(idx['id']).toContain('other_db.order');
+    expect(idx['id']).toContainEqual({ connId: 'c1', database: 'order_db', tableName: 'order' });
+    expect(idx['id']).toContainEqual({ connId: 'c1', database: 'shop_db', tableName: 'buyer' });
+    expect(idx['id']).toContainEqual({ connId: 'c2', database: 'other_db', tableName: 'order' });
     // 同表同名列（这里每列名唯一）不重复
     expect(new Set(idx['id']).size).toBe(idx['id'].length);
     // 空库表不出键

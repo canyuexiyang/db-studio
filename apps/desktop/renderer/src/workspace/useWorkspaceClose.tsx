@@ -2,11 +2,12 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { hasIpc } from '../backend';
 import { SingleModalGate } from './singleModalGate';
 import { TabDirtyCloseModal } from './TabDirtyCloseModal';
-import { planBatchClose, type BatchClosePlan } from './tabContextMenuModel';
+import { isTransferActive, type TransferTasks } from '../transfer/transferTasks';
+import { planBatchClose, planWindowClose, type BatchClosePlan } from './tabContextMenuModel';
 import type { WorkspaceTabsApi } from './useWorkspaceTabs';
 
 /** 标签关闭和窗口关闭统一走同一套未保存清单。 */
-export function useWorkspaceClose(ws: WorkspaceTabsApi) {
+export function useWorkspaceClose(ws: WorkspaceTabsApi, tasks: TransferTasks) {
   // DDL 回执可能晚于下一次编辑。关闭时必须用最新清单。
   const latestTabs = useRef(ws.tabs);
   latestTabs.current = ws.tabs;
@@ -49,17 +50,18 @@ export function useWorkspaceClose(ws: WorkspaceTabsApi) {
       void window.dbStudio.replyBeforeClose('pending', requestId).then(async (reply) => {
         if (!reply.ok) return;
         const tabs = currentTabs();
-        const plan = planBatchClose(tabs, tabs.map((tab) => tab.id));
+        const plan = planWindowClose(tabs, tasks.activeCount());
         const ids = await confirmClose(plan, true);
         await window.dbStudio.replyBeforeClose(ids !== null, requestId);
       }).catch(() => undefined);
     });
-  }, [currentTabs, confirmClose]);
+  }, [currentTabs, confirmClose, tasks]);
 
   const workspaceCloseDialog = pendingClose ? (
     <TabDirtyCloseModal
       plan={pendingClose.plan}
       wholeWindow={pendingClose.wholeWindow}
+      activeTasks={pendingClose.wholeWindow ? tasks.read().filter(t => isTransferActive(t.status)).map(t => t.title) : []}
       onCancel={() => finishClose(null)}
       onConfirm={finishClose}
     />

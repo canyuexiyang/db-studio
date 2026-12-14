@@ -19,7 +19,9 @@ npm run e2e:perf   # 真库性能预算（1000 万行表）
 | 发起和停止查询 | [MySQL 驱动](core-driver-mysql/src/index.ts)提供逐行读取和取消。[会话注册表](../apps/desktop/src/main/session-registry.ts)负责选库、判断只读、限制结果、处理取消和连接释放 |
 | 解码和比对 | [列式协议](core-ipc-codec/src/index.ts)统一列类型和来源。网格按可视区解码，[快照](../apps/desktop/renderer/src/editor/ResultSnapshots.tsx)支持按行序或唯一键比对 |
 | 从数据定位来源 | [结构缓存](core-schema-cache/src/index.ts)提供定位键，[数据导航](../apps/desktop/renderer/src/workspace/dataNavigation.ts)保存浏览位置，避免把结果集写入导航历史 |
-| 写入和传输 | [修改计划](core-mutation/src/index.ts)只更新改过的单元格。[导入](core-import/src/runtime.cjs)和[导出](core-export/src/index.ts)提供解析、映射及格式处理，任务生命周期由桌面端的独立进程管理 |
+| 表格查找与筛选 | [网格视图](core-grid-view/src/index.ts)提供导航和选区逻辑，[筛选](core-filter/src/index.ts)区分 SQL NULL、空串与文本。[网格分析](../apps/desktop/renderer/src/grid/gridAnalysis.ts)分片读取可见列和未提交的修改 |
+| 写入 | [修改计划](core-mutation/src/index.ts)使用原定位键，只更新改过的单元格。结构过期时由桌面端阻止继续提交 |
+| 传输 | [导入预检](core-import/src/preview-runtime.cjs)、[导入执行](core-import/src/runtime.cjs)和[导出](core-export/src/index.ts)提供解析、映射及格式处理。桌面端负责源文件版本校验、进程管理、回执和取消 |
 
 完整版本边界见[桌面端 IPC 契约](../apps/desktop/README.md#ipc-契约)和[版本总览](../docs/RELEASES.md#版本总览)。下文保留开发时的批次及实测条件。
 

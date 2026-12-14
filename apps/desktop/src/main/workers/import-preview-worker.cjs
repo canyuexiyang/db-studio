@@ -1,18 +1,17 @@
 'use strict';
 
 const { readFile, stat } = require('node:fs/promises');
-const { extname } = require('node:path');
 const {
   sniffEncoding, decodeBytes, utf8BomLength,
 } = require('@dbstudio/core-import');
-const { JSON_MAX_BYTES, readJsonRows, xlsxCellText, readXlsxWorkbookRows } = require('./import-file.cjs');
+const { JSON_MAX_BYTES, importFileExtension, readJsonRows, xlsxCellText, readXlsxWorkbookRows } = require('./import-file.cjs');
 const { openDelimitedReader } = require('./import-delimited.cjs');
 
 const port = process.parentPort;
 
 async function preview({ filePath, maxRows, encoding: requestedEncoding, delimiter: requestedDelimiter }) {
-  const ext = extname(filePath).toLowerCase();
-  if (ext === '.xlsx' || ext === '.xls') {
+  const ext = importFileExtension(filePath);
+  if (ext === '.xlsx') {
     const ExcelJS = require('exceljs');
     const workbook = new ExcelJS.stream.xlsx.WorkbookReader(filePath, { sharedStrings: 'cache', styles: 'cache' });
     let rows = [];

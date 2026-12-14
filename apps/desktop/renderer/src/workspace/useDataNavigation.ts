@@ -44,9 +44,9 @@ export function useDataNavigation(
     setDirections(old => old.back === back && old.forward === forward ? old : { back, forward });
   }, [active, ws.tabs, ws.activeId, grid, history, busy]);
 
-  async function go(step: 1 | -1) {
+  async function go(step: 1 | -1 | Visit) {
     if (running.current || !active || active.loading) return;
-    const target = history.target(step);
+    const target = typeof step === 'number' ? history.target(step) : step;
     if (!target) return;
     const table = ws.getTable(target.id);
     if (!table || table.loading) return;
@@ -54,7 +54,7 @@ export function useDataNavigation(
     running.current = true;
     setBusy(true);
     try {
-      if (!table.payload || table.loadError || !sameView(target, table)) {
+      if (!table.payload || table.staleSchema || table.loadError || !sameView(target, table)) {
         if (await reload(table, target) === null) return;
         if (currentId.current !== active.id || !ws.getTable(table.id)) return;
       }

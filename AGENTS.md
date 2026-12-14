@@ -88,13 +88,13 @@ DB Studio 面向间歇性查看、修改数据的开发者，单机自用，MySQ
 | 数据与连接 | `npm run e2e` 为真库冒烟，`npm run e2e:app` 覆盖真实 Electron。按需跑 `npm run e2e:idle`、`npm run e2e:idle:ui`、`npm run e2e:transfer`、`npm run e2e:perf`。DDL 见第四节第 14 条 |
 | 构建与资源 | `npm run build` 构建渲染层和运行时，再跑 `npm run check:resources`。`npm run start` 会先构建再启动 Electron |
 
-**独立验证。** 以下三项不在 `verify` 内。改窗口参数后先 `npm run build` 再 `npm run verify:traffic-lights`。验收打包应用时，`npm run verify:installed` 和 `npm run e2e:transfer:ui` 默认指向 `/Applications/DB Studio.app`，可用 `DB_STUDIO_INSTALLED_APP` 指定候选包。前者设置 `DB_STUDIO_VERIFY_PROFILE` 为独立目录，后者会创建和清理测试库。
+**独立验证。** `verify:traffic-lights` 和 `verify:installed` 不在 `verify` 内。改窗口参数后先 `npm run build` 再 `npm run verify:traffic-lights`。`verify` 内的 `e2e:transfer:ui` 使用当次桌面构建（`DB_STUDIO_USE_DIST=1`）。独立验收打包应用时，不设该变量，`npm run verify:installed` 和 `npm run e2e:transfer:ui` 默认指向 `/Applications/DB Studio.app`，可用 `DB_STUDIO_INSTALLED_APP` 指定候选包。前者设置 `DB_STUDIO_VERIFY_PROFILE` 为独立目录，后者会创建和清理测试库。
 
 **隔离与授权。** 真机测试同时隔离 `--user-data-dir` 和 `DB_STUDIO_E2E_USER_DATA`，后者只隔离主进程文件，无法隔离 Chromium 的 localStorage。浏览器测试复用 `~/Library/Caches/ms-playwright/`，缺失时按对应脚本设置 `PLAYWRIGHT_CHROMIUM_EXECUTABLE`。
 
 运行涉及数据库写入的脚本前，按本次授权核对实际主机、端口及库名。项目的[本机测试容器](spike/s5-fixture-ipc/README.md)为 `dbstudio-mysql`（`127.0.0.1:13306`）。部分脚本固定端口，例如 [e2e-keys.mjs](scripts/e2e-keys.mjs) 不读取 `DB_STUDIO_E2E_PORT`。历史测试授权不能当作长期许可。
 
-部分脚本直接执行 `DROP DATABASE IF EXISTS`，涉及的库名包括 `dbstudio_e2e_affected`、`e2e_scriptdata`、`script_ui`、`e2e_conflict_t10` 和 `transfer_ui`。发现已有同名库先停下，结束后只清理本轮测试数据。
+影响行数、脚本数据、脚本界面、并发冲突与传输界面测试使用带随机后缀的临时库名。创建时发现同名库必须停止，只清理本次成功创建的库。随机命名不能代替真库授权。
 
 ### 版本号、打包与安装
 

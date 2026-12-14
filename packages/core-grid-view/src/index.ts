@@ -506,7 +506,7 @@ export class SelectionModel {
   }
 
   /** 方向键移动。Shift 扩展（anchor 不动），否则收焦为单格 */
-  navigate(dir: NavDirection, mods: NavModifiers = {}): CellPos {
+  navigate(dir: NavDirection, mods: NavModifiers = {}, visibleColumns?: readonly number[]): CellPos {
     if (this._rowCount === 0 || this._colCount === 0) return this._focus;
 
     let { row, col } = this._focus;
@@ -523,6 +523,15 @@ export class SelectionModel {
       else col += 1;
     }
 
+    if (visibleColumns?.length) {
+      const forward = dir !== 'left';
+      // 搜索排序过的原始索引，数据层与选区的列坐标始终保持原样。
+      if (forward) col = visibleColumns.find((index) => index >= col) ?? visibleColumns[visibleColumns.length - 1];
+      else {
+        const after = visibleColumns.findIndex((index) => index > col);
+        col = visibleColumns[after < 0 ? visibleColumns.length - 1 : Math.max(0, after - 1)];
+      }
+    }
     const next = clampCell({ row, col }, this._rowCount, this._colCount);
     this._focus = next;
     // V11：方向键导航打断递进阶梯（下一次 ⌥↑ 重新从「当前列」起步）
@@ -906,6 +915,16 @@ export function cellMatches(value: unknown, query: string, caseSensitive = false
   return text.toLowerCase().includes(query.toLowerCase());
 }
 
+/** 编译一批匹配共用的查询值，避免每格重复转换查询大小写。 */
+export function prepareCellMatcher(query: string, caseSensitive = false): (value: unknown) => boolean {
+  const needle = caseSensitive ? query : query.toLowerCase();
+  return (value) => {
+    if (value === null || value === undefined) return false;
+    const text = typeof value === 'string' ? value : String(value);
+    return (caseSensitive ? text : text.toLowerCase()).includes(needle);
+  };
+}
+
 /**
  * 在一块已解码的行里找出全部匹配（A1 分块扫描的单块处理）。
  *
@@ -920,7 +939,7 @@ export function findMatches(
   options?: FindOptions,
 ): FindMatch[] {
   if (!query) return [];
-  const caseSensitive = options?.caseSensitive ?? false;
+  const matchesCell = prepareCellMatcher(query, options?.caseSensitive);
   const colFilter = options?.columnIndexes ?? null;
   const matches: FindMatch[] = [];
 
@@ -929,13 +948,13 @@ export function findMatches(
     if (!row) continue;
     if (colFilter) {
       for (const c of colFilter) {
-        if (c >= 0 && c < row.length && cellMatches(row[c], query, caseSensitive)) {
+        if (c >= 0 && c < row.length && matchesCell(row[c])) {
           matches.push({ row: startRow + r, col: c });
         }
       }
     } else {
       for (let c = 0; c < row.length; c++) {
-        if (cellMatches(row[c], query, caseSensitive)) {
+        if (matchesCell(row[c])) {
           matches.push({ row: startRow + r, col: c });
         }
       }

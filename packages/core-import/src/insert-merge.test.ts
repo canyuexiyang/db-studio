@@ -68,10 +68,20 @@ describe('parseInsertShape', () => {
     expect(parseInsertShape('WITH x AS (SELECT 1) INSERT INTO t (a) SELECT * FROM x').mergeable).toBe(false);
   });
 
-  it('mysqldump 的条件注释头部不影响识别', () => {
+  it('mysqldump 条件注释保留原语句单独执行', () => {
     const s = parseInsertShape('/*!40101 INSERT INTO `t` (`a`) VALUES (1) */');
-    expect(s.mergeable).toBe(true);
-    expect(s.table).toBe('t');
+    expect(s.mergeable).toBe(false);
+  });
+
+  it.each([
+    'INSERT INTO t (a) VALUES (1) RETURNING (a)',
+    'INSERT INTO t (a) VALUES (1) /*+ hint */',
+    'INSERT INTO t (a) VALUES (1) AS alias',
+    'INSERT INTO t (a) VALUES (NOW())',
+    'INSERT INTO t (a) VALUES (1), garbage(2)',
+    'INSERT DELAYED INTO t (a) VALUES (1)',
+  ])('歧义内容退回逐条执行：%s', (sql) => {
+    expect(parseInsertShape(sql).mergeable).toBe(false);
   });
 
   it('空串/空白不合并', () => {
@@ -114,13 +124,34 @@ describe('canMergeWith', () => {
     expect(canMergeWith(sel, a)).toBe(false);
   });
 
-  it('表名大小写差异不影响判等（MySQL 表名不区分大小写）', () => {
+  it('库表标识符保留大小写，兼容表名区分大小写的 MySQL', () => {
     const upper = parseInsertShape('INSERT INTO DB1.T (id, name) VALUES (5, \'e\')');
-    expect(canMergeWith(a, upper)).toBe(true);
+    expect(canMergeWith(a, upper)).toBe(false);
+  });
+
+  it('INSERT IGNORE 仅合并同修饰词，不改变普通 INSERT 的错误语义', () => {
+    const ignore = parseInsertShape("INSERT IGNORE INTO db1.t (id, name) VALUES (3, 'c')");
+    expect(canMergeWith(a, ignore)).toBe(false);
+    expect(canMergeWith(ignore, parseInsertShape("insert ignore into db1.t (id, name) VALUES (4, 'd')"))).toBe(true);
+  });
+
+  it('反引号内的逗号不参与列清单拆分', () => {
+    const singleColumn = parseInsertShape('INSERT INTO t (`a,b`) VALUES (1)');
+    const twoColumns = parseInsertShape('INSERT INTO t (`a`,`b`) VALUES (1, 2)');
+    expect(singleColumn.columns).toEqual(['a,b']);
+    expect(canMergeWith(singleColumn, twoColumns)).toBe(false);
   });
 });
 
 describe('mergeTwoInsert', () => {
+  it('原样保留引号内的注释标记、分号、双写引号与空白', () => {
+    const first = "INSERT INTO t (v, w) VALUES ('x*/y', '/*!40101  keep */'), ('a; b', 'with ''quote''')";
+    const next = "INSERT INTO t (v, w) VALUES ('n*/m', '  z  ')";
+    const firstShape = parseInsertShape(first);
+    const nextShape = parseInsertShape(next);
+    expect(canMergeWith(firstShape, nextShape)).toBe(true);
+    expect(mergeTwoInsert(first, firstShape, nextShape)).toBe(`${first}, ('n*/m', '  z  ')`);
+  });
   it('拼接结果是一条语句、含两组值', () => {
     const p = parseInsertShape('INSERT INTO `db1`.`t` (`id`) VALUES (1)');
     const n = parseInsertShape('INSERT INTO `db1`.`t` (`id`) VALUES (2)');

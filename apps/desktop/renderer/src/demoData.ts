@@ -122,7 +122,7 @@ export const DEMO_WIDE_TABLE_META: TableMeta = {
   name: 'wide_metrics',
   kind: 'table',
   comment: '宽表（40 列，V8 冻结列 / V12 转置的验证靶子）',
-  estimatedRows: 240_000,
+  estimatedRows: 2000,
   engine: 'InnoDB',
   collation: 'utf8mb4_general_ci',
   columns: WIDE_COLUMNS,
@@ -140,16 +140,17 @@ export const DEMO_WIDE_TABLE_NAME = DEMO_WIDE_TABLE_META.name;
  * 行数刻意给 2000（不是 50000）：宽表的验证重点是横向，
  * 少一点行数让 e2e 打开更快，纵向虚拟滚动的压力测试已由 order 表覆盖。
  */
-export function buildDemoWidePayload(n = 2000) {
+export function buildDemoWidePayload(n = 2000, offset = 0) {
   const rows: unknown[][] = new Array(n);
-  for (let r = 0; r < n; r++) {
+  for (let index = 0; index < n; index++) {
+    const r = index + offset;
     const vals: unknown[] = [String(r + 1), `实体 ${r + 1}`];
     for (let i = 1; i <= 38; i++) {
       if (i % 3 === 0) vals.push(i % 7 === 0 ? null : `v${i}-${r % 100}`);
       else if (i % 3 === 1) vals.push(((r * 13 + i * 7) % 99999 / 100).toFixed(2));
       else vals.push((r + i) % 1000);
     }
-    rows[r] = vals;
+    rows[index] = vals;
   }
   return encodeColumnar(
     rows,

@@ -231,10 +231,10 @@ this.db.exec('ALTER TABLE query_history ADD COLUMN starred INTEGER NOT NULL DEFA
 
     this.stmts.setStarred = this.db.prepare('UPDATE query_history SET starred = ? WHERE id = ?');
 
-    this.stmts.clearHistory = this.db.prepare('DELETE FROM query_history');
+    this.stmts.clearHistory = this.db.prepare('DELETE FROM query_history WHERE starred = 0 OR ?');
 
     this.stmts.clearHistoryByConn = this.db.prepare(
-      'DELETE FROM query_history WHERE connectionId = ?',
+      'DELETE FROM query_history WHERE connectionId = ? AND (starred = 0 OR ?)',
     );
 
     /**
@@ -360,10 +360,10 @@ this.stmts.insertSnippet = this.db.prepare(`
     return this.stmts.setStarred.run(starred ? 1 : 0, id).changes > 0;
   }
 
-  clearHistory(connectionId?: string): number {
+  clearHistory(connectionId?: string, includeStarred = false): number {
     const r = connectionId
-      ? this.stmts.clearHistoryByConn.run(connectionId)
-      : this.stmts.clearHistory.run();
+      ? this.stmts.clearHistoryByConn.run(connectionId, Number(includeStarred))
+      : this.stmts.clearHistory.run(Number(includeStarred));
     return Number(r.changes);
   }
 

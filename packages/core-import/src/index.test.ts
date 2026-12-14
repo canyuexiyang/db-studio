@@ -39,6 +39,10 @@ const C = (over: Partial<ColumnMeta> = {}): ColumnMeta => ({
 });
 
 describe('parseDelimited', () => {
+  it('真正到达 EOF 时拒绝仍未闭合的引号', () => {
+    expect(() => parseDelimited('id,note\r\n1,"unfinished\r\n', ',')).toThrow('引号未闭合');
+    expect(parseDelimited('id,note\r\n1,"finished"', ',')).toEqual([['id', 'note'], ['1', 'finished']]);
+  });
   it('所有首尾切点都保持转义引号、引号内换行、跨块 CRLF 和最后一个空字段', () => {
     const csv = '\ufeffa;b\r\n1;"双""引号\r\n下一行"\r\n2;""';
     const expected = [['a', 'b'], ['1', '双"引号\r\n下一行'], ['2', '']];
@@ -564,6 +568,13 @@ describe('createStatementSplitter', () => {
     expect(splitScript(text, 1)).toEqual(splitScript(text, 100));
   });
 
+  it('优化器提示保留原文，普通块注释分隔前后词元', () => {
+    const text = 'INSERT /*+ SET_VAR(foreign_key_checks=OFF) */ INTO t (a) VALUES (1);\nSELECT/*说明*/1;';
+    const expected = [['INSERT /*+ SET_VAR(foreign_key_checks=OFF) */ INTO t (a) VALUES (1)', 1], ['SELECT 1', 2]];
+    expect(splitScript(text, 100)).toEqual(expected);
+    expect(splitScript(text, 1)).toEqual(expected);
+  });
+
   it('DELIMITER 指令改写分隔符（存储过程脚本）；行中 DELIMITER 不是指令', () => {
     const text = 'DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END$$\nDELIMITER ;\nSELECT 2;\n';
     expect(splitScript(text, 1000)).toEqual([
@@ -640,5 +651,12 @@ describe('classifyScriptStatement', () => {
   it('DROP DATABASE 单独成类（触发第三层确认）', () => {
     expect(classifyScriptStatement('DROP DATABASE foo')).toBe('drop-db');
     expect(classifyScriptStatement('drop schema `foo`')).toBe('drop-db');
+  });
+
+  it('版本指令可在首词、词间或其中一个版本分支出现，字面文本维持原类别', () => {
+    expect(classifyScriptStatement('/*!80000 DROP */ /*!80001 SCHEMA */ isolated_fixture')).toBe('drop-db');
+    expect(classifyScriptStatement('DROP /*!90000 TABLE */ /*!80000 DATABASE */ isolated_fixture')).toBe('drop-db');
+    expect(classifyScriptStatement("SELECT 'DROP /*!80000 SCHEMA */ isolated_fixture'")).toBe('session');
+    expect(classifyScriptStatement("DROP TABLE `identifier /*!80000 SCHEMA */`")).toBe('ddl');
   });
 });

@@ -41,7 +41,7 @@ export function mergeResults<T extends ResultTabMeta>(
 ): T[] {
   const all = [...incoming, ...existing];
   const pinned = all.filter((t) => t.pinned);
-  const unpinned = all.filter((t) => !t.pinned);
+  const unpinned = [...incoming.slice().reverse(), ...existing].filter((t) => !t.pinned);
   // 固定项占掉多少，未固定项就只剩多少位置；
   // 至少留 1 个位置给最新结果 —— 否则「固定满 20 个后新查询什么都不显示」更难懂
   const room = Math.max(1, max - pinned.length);

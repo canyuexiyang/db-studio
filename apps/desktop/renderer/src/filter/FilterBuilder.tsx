@@ -71,6 +71,7 @@ import {
 import { IconPlus, IconX, IconTrash } from '../ui/icons';
 // P1-15：命名对话框的组合期守卫（中文输入法 Enter 是「确认候选词」不是「提交」）
 import { isImeComposing } from '../ui/imeGuard';
+import { isModalEscape } from '../ui/modalFocus';
 
 export interface FilterBuilderProps {
   model: FilterModel;
@@ -439,35 +440,21 @@ function NameDialog(props: {
     else setError(err);
   }, [value, onSubmit, onClose]);
 
-  // 焦点不在输入框上（点了别处）时快捷键依然要能用 → 挂 window 捕获相
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      // 组合期整段放行：Enter 是给输入法确认候选的
-      if (isImeComposing(e)) return;
-      if (e.key === 'Escape') {
-        // 必须吃掉：外层筛选面板也监听 Esc，否则一次 Esc 连面板一起关掉
-        e.stopPropagation();
-        e.preventDefault();
-        onClose();
-      } else if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault();
-        e.stopPropagation();
-        submit();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [onClose, submit]);
-
   return (
     <div
-      className="sql-dialog-mask dlg-over-modal"
+      className="modal-mask sql-dialog-mask dlg-over-modal"
       // 点遮罩 = 取消（与 SnippetSaveDialog 一致）；点对话框内部不关
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="sql-dialog" role="dialog" aria-label={title} data-testid="filter-name-dialog">
+      <div className="sql-dialog" role="dialog" aria-label={title} data-testid="filter-name-dialog"
+        onKeyDown={(event) => {
+          if (!isModalEscape(event.nativeEvent)) return;
+          event.preventDefault();
+          event.stopPropagation();
+          onClose();
+        }}>
         <div className="sql-dialog-title">{title}</div>
         <label className="sql-dialog-field">
           <span>{hint}</span>
@@ -477,6 +464,11 @@ function NameDialog(props: {
             onChange={(e) => {
               setValue(e.target.value);
               setError(null);
+            }}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter' || event.shiftKey || isImeComposing(event.nativeEvent)) return;
+              event.preventDefault();
+              submit();
             }}
             placeholder={placeholder}
             data-testid="filter-name-input"

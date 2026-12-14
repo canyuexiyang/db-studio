@@ -58,6 +58,7 @@ const t0 = Date.now();
 const suffix = Date.now().toString(36);
 const DB = `e2e_ddl_${suffix}`; // 一次性临时库
 let admin = null;
+let ownsDatabase = false;
 
 /** fixture 可达性探测：连不上就整体 skip（造不出前提就别假装通过） */
 async function fixtureAlive() {
@@ -150,6 +151,7 @@ try {
       collation: 'utf8mb4_general_ci',
     });
     await admin.query(createDbSql);
+    ownsDatabase = true;
     const dbExists = await admin.query(
       `SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='${DB}'`,
     );
@@ -293,6 +295,7 @@ try {
       // 先断开库内连接再删（DROP DATABASE 需要没有活动 USE 该库的语句阻塞；这里直接 admin 执行）
       await driver.close();
       await admin.query(dropSql);
+      ownsDatabase = false;
       const gone = await admin.query(
         `SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='${DB}'`,
       );
@@ -309,7 +312,7 @@ try {
   // 兜底清理：临时库可能因中途失败残留（DROP IF EXISTS 幂等，重复删不报错）
   try {
     if (admin) {
-      await admin.query(`DROP DATABASE IF EXISTS \`${DB}\``);
+      if (ownsDatabase) await admin.query(`DROP DATABASE IF EXISTS \`${DB}\``);
       await admin.close();
     }
   } catch {}

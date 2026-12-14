@@ -69,7 +69,7 @@ export function serializeSession(
   activeId: string | null,
   getQueryDraft?: (id: string) => QueryDraft | undefined,
 ): SessionSnapshot {
-  const kept = tabs.slice(0, SESSION_MAX_TABS);
+  const kept = tabs.filter(t => t.kind !== 'table' || !t.temporary).slice(0, SESSION_MAX_TABS);
   const at = activeId ? kept.findIndex((t) => t.id === activeId) : -1;
   const out: RestoredTab[] = [];
   let remaining = SESSION_MAX_ENCODED_SQL_CHARS;

@@ -59,6 +59,7 @@ import { encodeColumnar, type ColumnarPayload } from '@dbstudio/core-ipc-codec';
 import type { ConnectionConfig, SslConfig } from '@dbstudio/core-connection';
 import { interpretResult } from '@dbstudio/core-mutation';
 import type {
+  ConnectionCredentials,
   ForeignKeyDto,
   TableLookupOptions,
   ReferencedValuesDto,
@@ -67,6 +68,7 @@ import type {
   MutationConflict,
 } from '../shared/ipc-channels.js';
 import { schemaShapeChanged } from './schema-shape.js';
+import { databaseSelectedByUse } from '../shared/sql-database.js';
 // T44：编码前的硬预算（按字节 + 行数双阈值，实测依据见 scripts/bench-result-memory.mjs）
 import { applyResultBudget, createResultCollector } from './result-budget.js';
 
@@ -143,10 +145,13 @@ export interface QueryOutcome {
   warnings: number;
   /** 是否因取消而提前返回（mysql2 被 KILL 是 resolve，不是 reject） */
   cancelled: boolean;
-  /** 是否命中截断（行数 == limit，可能还有更多） */
+  /** 是否因结果预算提前结束。 */
   truncated: boolean;
+  /** 表浏览是否实际读到了额外一行。 */
+  hasMore?: boolean;
   /** 取消句柄 id */
   queryId: string;
+  currentDatabase?: string | null;
   /**
    * A12 查询结果写回：单表 SELECT 检测（core-sql-guard extractSingleTable）。
    * 检测通过时渲染层提供「打开可编辑表格」入口；null = 保持只读。
@@ -284,6 +289,7 @@ export interface TunnelManager {
   open(
     cfg: ConnectionConfig,
     target: { host: string; port: number },
+    input?: ConnectionCredentials,
   ): Promise<{ tunnel: TunnelHandle; streamFactory: () => Promise<unknown> } | null>;
 }
 
@@ -314,6 +320,8 @@ interface Session {
   schema: DatabaseMeta[] | null;
   /** 快照落到磁盘的时间（用于 UI 提示"可能过期"） */
   schemaCapturedAt: number | null;
+  schemaFromCache: boolean;
+  backgroundSchemaActive: boolean;
   /**
    * 会话当前 USE 的库。null = 未选库（连接时没配默认库）。
    *
@@ -347,6 +355,7 @@ export const MAX_LIVE_SESSIONS = 20;
 export class SessionRegistry {
   private readonly sessions = new Map<string, Session>();
   private readonly handshakes = new Map<string, Promise<{ serverVersion: string; elapsedMs: number }>>();
+  private readonly changingTargets = new Set<string>();
   private readonly running = new Map<string, RunningQuery>();
   /** D1 状态推送回调。null = 无人订阅 */
   private onStateChangeCb:
@@ -356,7 +365,7 @@ export class SessionRegistry {
    * v0.6.0：schema 后台刷新回调（快照 → 真库回源完成后推送新结构）。
    * null = 无人订阅。语义与 onStateChangeCb 同为"旁路推送，异常不影响会话"。
    */
-  private onSchemaChangeCb: ((connId: string, dbs: DatabaseMeta[]) => void) | null = null;
+  private onSchemaChangeCb: ((connId: string, dbs: DatabaseMeta[] | undefined, capturedAt: number) => void) | null = null;
   /** v0.6.0：在飞的后台回源（按连接去重，避免 CONN_LIST 打出一排 introspect） */
   private readonly inFlightSchema = new Map<string, Promise<void>>();
   /**
@@ -439,16 +448,16 @@ export class SessionRegistry {
    * v0.6.0：订阅 schema 变化（后台回源完成时推送）。
    * 主进程接到 `event:schema` 通道。传 null 退订。
    */
-  setOnSchemaChange(cb: ((connId: string, dbs: DatabaseMeta[]) => void) | null): void {
+  setOnSchemaChange(cb: ((connId: string, dbs: DatabaseMeta[] | undefined, capturedAt: number) => void) | null): void {
     this.onSchemaChangeCb = cb;
   }
 
-  /** 推送新结构。异常绝不影响会话本身（与 emitState 同口径） */
-  private emitSchema(connId: string, dbs: DatabaseMeta[]): void {
+  /** 结构相同时只通知采集时间，不重复传输对象树。 */
+  private emitSchema(connId: string, dbs: DatabaseMeta[] | undefined, capturedAt: number): void {
     const cb = this.onSchemaChangeCb;
     if (!cb) return;
     try {
-      cb(connId, dbs);
+      cb(connId, dbs, capturedAt);
     } catch {
       // 订阅方的问题不能炸主进程
     }
@@ -530,6 +539,11 @@ export class SessionRegistry {
   private async autoReconnect(connId: string): Promise<void> {
     const s = this.sessions.get(connId);
     if (!s || s.reconnectBusy || s.connecting || s.runtime.state !== 'connecting') return;
+    if (s.cfg.promptEveryTime || (s.cfg.ssh.enabled && s.cfg.ssh.promptEveryTime)) {
+      s.runtime.onConnectFailed('请手动重新连接并输入密码');
+      this.emitState(connId);
+      return;
+    }
     s.reconnectBusy = true;
     try {
       const password = this.passwordProvider ? await this.passwordProvider(connId) : null;
@@ -558,6 +572,7 @@ export class SessionRegistry {
 
   /** beginQuery + 推送（busy 迁移也是一次状态变化） */
   private beginQueryTracked(s: Session): boolean {
+    if (this.isChangingTarget(s.cfg.id)) return false;
     const ok = s.runtime.beginQuery();
     if (ok) this.emitState(s.cfg.id);
     return ok;
@@ -680,8 +695,8 @@ export class SessionRegistry {
    * ⚠️ 测试连接**也要走隧道**：否则"测试连接"通过、真正连接失败，
    *    用户会以为是应用的问题，实际是隧道配置没被验证到。
    */
-  async makeTestDriver(cfg: ConnectionConfig, password: string | null): Promise<DriverLike> {
-    const ctx = await this.openTunnel(cfg);
+  async makeTestDriver(cfg: ConnectionConfig, password: string | null, input?: ConnectionCredentials): Promise<DriverLike> {
+    const ctx = await this.openTunnel(cfg, input);
     // 工厂自身也可能失败（如 SSL 证书文件读取失败）：此时驱动还没被造出来、
     // 不持有隧道，必须在这里关掉，否则测试一次就漏一条孤儿隧道
     try {
@@ -698,11 +713,11 @@ export class SessionRegistry {
    * ⚠️ 失败必须抛：隧道建不起来就连不上，静默降级成直连会让用户
    *    连到一个完全不对的目标（PRD §6.1.2 跳板机语义）。
    */
-  private async openTunnel(cfg: ConnectionConfig): Promise<DriverContext> {
+  private async openTunnel(cfg: ConnectionConfig, input?: ConnectionCredentials): Promise<DriverContext> {
     if (!this.tunnels || !cfg.ssh?.enabled) {
       return { tunnel: null, streamFactory: null };
     }
-    const opened = await this.tunnels.open(cfg, { host: cfg.host, port: cfg.port });
+    const opened = await this.tunnels.open(cfg, { host: cfg.host, port: cfg.port }, input);
     if (!opened) return { tunnel: null, streamFactory: null };
     return { tunnel: opened.tunnel, streamFactory: opened.streamFactory };
   }
@@ -728,7 +743,8 @@ export class SessionRegistry {
   }
 
   /** 建立连接。密码由调用方（ConnectionStore）解密后传入，不在这里碰密钥环 */
-  async connect(cfg: ConnectionConfig, password: string | null): Promise<{ serverVersion: string; elapsedMs: number }> {
+  async connect(cfg: ConnectionConfig, password: string | null, input?: ConnectionCredentials): Promise<{ serverVersion: string; elapsedMs: number }> {
+    if (this.isChangingTarget(cfg.id)) throw new SessionError('BUSY', '正在更换连接目标，请稍后再试');
     const pending = this.handshakes.get(cfg.id);
     if (pending) return pending;
     const existing = this.sessions.get(cfg.id);
@@ -740,7 +756,7 @@ export class SessionRegistry {
         throw new SessionError('TOO_MANY_CONNECTIONS', `已达连接数上限（${MAX_LIVE_SESSIONS} 条）。请先断开不用的连接再试。`);
       }
     }
-    const handshake = this.connectSession(cfg, password);
+    const handshake = this.connectSession(cfg, password, input);
     this.handshakes.set(cfg.id, handshake);
     try {
       return await handshake;
@@ -749,7 +765,7 @@ export class SessionRegistry {
     }
   }
 
-  private async connectSession(cfg: ConnectionConfig, password: string | null): Promise<{ serverVersion: string; elapsedMs: number }> {
+  private async connectSession(cfg: ConnectionConfig, password: string | null, input?: ConnectionCredentials): Promise<{ serverVersion: string; elapsedMs: number }> {
     let s = this.sessions.get(cfg.id);
     if (!s) {
       s = {
@@ -760,6 +776,8 @@ export class SessionRegistry {
         tunnel: null,
         schema: null,
         schemaCapturedAt: null,
+        schemaFromCache: false,
+        backgroundSchemaActive: false,
         // 驱动建连时 mysql2 会直接连到 defaultDatabase（有配的话），初始库以它为准
         currentDb: cfg.defaultDatabase || null,
         connecting: false,
@@ -791,7 +809,7 @@ export class SessionRegistry {
       // 否则用户会先看到"数据库认证失败"，而真正的原因是跳板机不通。
       let ctx: DriverContext;
       try {
-        ctx = await this.openTunnel(cfg);
+        ctx = await this.openTunnel(cfg, input);
       } catch (e) {
         const msg = String(e instanceof Error ? e.message : e);
         await this.closeTunnel(s.tunnel);
@@ -882,6 +900,8 @@ export class SessionRegistry {
     s.driver = null;
     s.tunnel = null;
     s.schema = null;
+    s.schemaCapturedAt = null;
+    s.schemaFromCache = false;
     // 0.7.1：失败计数跟着连接走 —— 重连成功后不该继承旧连接的失败次数
     this.keepAliveFailures.delete(connId);
     // 最后一条活连接断开后停掉保活扫描器（不然会一直空转，见文档里的 verify 卡死事故）
@@ -898,6 +918,29 @@ export class SessionRegistry {
     return !!s && s.runtime.isLive();
   }
 
+  isChangingTarget(connId: string): boolean {
+    return this.changingTargets.has(connId);
+  }
+
+  async changeTarget<T>(connId: string, save: () => Promise<T>): Promise<T> {
+    const s = this.sessions.get(connId);
+    if (this.isChangingTarget(connId) || this.handshakes.has(connId) || s?.reconnectBusy ||
+        s?.runtime.state === 'connecting' || s?.runtime.state === 'busy') {
+      throw new SessionError('BUSY', '连接正在使用，请等当前操作结束后再更换目标');
+    }
+    this.changingTargets.add(connId);
+    try {
+      // 新地址落盘后，按同一个连接 ID 读取快照必须永远看不到旧目标的结构。
+      this.cache.remove(connId);
+      const saved = await save();
+      await this.disconnect(connId);
+      this.sessions.delete(connId);
+      return saved;
+    } finally {
+      this.changingTargets.delete(connId);
+    }
+  }
+
   // ---------- Schema ----------
 
   /**
@@ -912,27 +955,51 @@ export class SessionRegistry {
    *   拿到新结构后通过 schema 推送通道通知渲染层更新。
    */
   async getSchema(connId: string, opts: { force?: boolean } = {}): Promise<DatabaseMeta[]> {
+    if (opts.force) return (await this.refreshSchema(connId)).databases;
     const s = this.sessions.get(connId);
     if (!s) throw new SessionError('NOT_CONNECTED', '连接未建立');
 
-    if (!opts.force && s.schema) return s.schema;
+    if (s.schema) {
+      if (s.schemaFromCache) this.refreshInBackground(connId);
+      return s.schema;
+    }
 
     const cached = this.cache.load(connId);
-    if (!opts.force && cached.snapshot) {
+    if (cached.snapshot) {
       s.schema = cached.snapshot.databases;
       s.schemaCapturedAt = cached.snapshot.capturedAt;
+      s.schemaFromCache = true;
       // 后台回源：快照只负责"立刻有东西看"，真库才是事实来源。
       // 并发去重用 inFlightSchema —— CONN_LIST 会对每个连接各调一次，不去重会打出一排 introspect。
       this.refreshInBackground(connId);
       return s.schema;
     }
 
-    if (!s.driver) throw new SessionError('NOT_CONNECTED', '连接未建立');
+    return (await this.refreshSchema(connId)).databases;
+  }
+
+  async refreshSchema(connId: string): Promise<{ databases: DatabaseMeta[]; capturedAt: number }> {
+    const pending = this.activeBackgroundSchema(connId);
+    if (pending) await pending;
+    const s = this.sessions.get(connId);
+    if (!s?.driver) throw new SessionError('NOT_CONNECTED', '连接未建立');
+    const gen = s.gen;
     const dbs = await this.introspect(s);
+    if (s.gen !== gen) throw new SessionError('NOT_CONNECTED', '会话已断开，已丢弃结构刷新结果');
+    return { databases: dbs, capturedAt: this.saveSchema(s, dbs) };
+  }
+
+  private saveSchema(s: Session, dbs: DatabaseMeta[]): number {
+    const capturedAt = Date.now();
+    this.cache.save(s.cfg.id, dbs, capturedAt);
     s.schema = dbs;
-    s.schemaCapturedAt = Date.now();
-    this.cache.save(connId, dbs);
-    return dbs;
+    s.schemaCapturedAt = capturedAt;
+    s.schemaFromCache = false;
+    return capturedAt;
+  }
+
+  private activeBackgroundSchema(connId: string): Promise<void> | undefined {
+    if (this.sessions.get(connId)?.backgroundSchemaActive) return this.inFlightSchema.get(connId);
   }
 
   /**
@@ -942,26 +1009,30 @@ export class SessionRegistry {
    *  1. **失败静默**：这是"锦上添花的刷新"，主调用方已经拿到快照可用了，
    *     在这里抛错只会把一次成功的读变成失败。连接未建立属正常态（还没连上）。
    *  2. **去重**：同一连接同时只允许一次在飞的回源。
-   *  3. **只在结构真变了才推送**：每轮 introspect 都推一次会让渲染层白重渲染整棵树。
+   *  3. **只在结构真变了才推送库表**：每轮 introspect 都推一次会让渲染层白重渲染整棵树。
    */
   private refreshInBackground(connId: string): void {
     if (this.inFlightSchema.has(connId)) return;
     const s = this.sessions.get(connId);
     if (!s?.driver) return;
 
-    let inflight: Promise<void>;
-    inflight = (async () => {
+    const gen = s.gen;
+    const inflight = (async () => {
       try {
+        // 先交付快照，给本轮前台请求机会占用会话。
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        if (s.gen !== gen || s.runtime.state !== 'connected' || !s.schemaFromCache) return;
+        s.backgroundSchemaActive = true;
         const before = s.schema;
         const dbs = await this.introspect(s);
-        s.schema = dbs;
-        s.schemaCapturedAt = Date.now();
-        this.cache.save(connId, dbs);
-        // 只有结构真变了才推送：每轮 introspect 都推会让渲染层白重渲染整棵树（上千节点）
-        if (schemaShapeChanged(before, dbs)) this.emitSchema(connId, dbs);
+        if (s.gen !== gen) return;
+        const capturedAt = this.saveSchema(s, dbs);
+        // 回源成功会刷新采集时间。仅当结构变化时重建上千节点的树。
+        this.emitSchema(connId, schemaShapeChanged(before, dbs) ? dbs : undefined, capturedAt);
       } catch {
         // 见纪律 1：静默。快照仍可用，用户想强制刷新有刷新按钮。
       } finally {
+        s.backgroundSchemaActive = false;
         this.inFlightSchema.delete(connId);
       }
     })();
@@ -969,13 +1040,11 @@ export class SessionRegistry {
   }
 
   private async introspect(s: Session): Promise<DatabaseMeta[]> {
-    if (!s.driver) throw new SessionError('NOT_CONNECTED', '连接未建立');
-    if (s.runtime.state !== 'connected' && s.runtime.state !== 'busy') {
+    const driver = s.driver;
+    if (!driver || (s.runtime.state !== 'connected' && s.runtime.state !== 'busy')) {
       throw new SessionError('NOT_CONNECTED', `当前状态 ${s.runtime.state}，无法读取元数据`);
     }
-    // 与既有行为一致：busy 中的嵌套 introspect 不算 BUSY 错误（驱动层会串行化），
-    // 但迁移（connected→busy）发生时照常推送
-    this.beginQueryTracked(s);
+    if (!this.beginQueryTracked(s)) throw new SessionError('BUSY', '连接正在处理其它请求，无法读取元数据');
     try {
       /**
        * 🔴 v0.6.0 缺陷修复：原来这里写死 `defaultDatabase ? [defaultDatabase] : undefined`，
@@ -990,11 +1059,11 @@ export class SessionRegistry {
        *   `cred.database ? [cred.database] : listDatabases()`（core-driver-mysql:517），
        *   配了库名的连接照样只扫一个库。所以必须显式列出全部可见库。
        */
-      const visible = await s.driver.listDatabases();
+      const visible = await driver.listDatabases();
       // 可见库为空（如受限账号只能看到一个未在 SCHEMATA 授权的库）时退回连接配置里的库，
       // 否则刷新会把树清空 —— 比"刷不全"更糟
       const targets = visible.length > 0 ? visible : s.cfg.defaultDatabase ? [s.cfg.defaultDatabase] : [];
-      return await s.driver.introspect(targets);
+      return await driver.introspect(targets);
     } catch (e) {
       this.noteDriverFailure(s, e);
       throw e;
@@ -1017,14 +1086,21 @@ export class SessionRegistry {
     };
   }
 
+  schemaCapturedAt(connId: string): number | null {
+    return this.sessions.get(connId)?.schemaCapturedAt ?? this.snapshotInfo(connId)?.capturedAt ?? null;
+  }
+
   /** 连接的 schema 是否已从真库拉取过（区分"磁盘快照"与"本次会话真实数据"） */
   isSchemaLive(connId: string): boolean {
-    return this.sessions.get(connId)?.schema != null;
+    const s = this.sessions.get(connId);
+    return s?.schema != null && !s.schemaFromCache;
   }
 
   /** 取表元数据。网格要靠它判定可编辑性（B5 红线） */
   async getTable(connId: string, database: string, table: string, options?: TableLookupOptions): Promise<TableMeta | null> {
     if (options?.scope === 'table') {
+      const pending = this.activeBackgroundSchema(connId);
+      if (pending) await pending;
       const s = this.sessions.get(connId);
       if (!s?.driver) throw new SessionError('NOT_CONNECTED', '连接未建立');
       if (!this.beginQueryTracked(s)) throw new SessionError('BUSY', '连接正在处理其它请求，无法读取表结构');
@@ -1206,6 +1282,7 @@ export class SessionRegistry {
    * 结果编码时传列定义 dataType，把数值列还原成真数值。
    */
   async openTable(connId: string, o: OpenTableOptions): Promise<QueryOutcome> {
+    const limit = Number.isFinite(o.limit) ? Math.max(0, Math.floor(o.limit!)) : DEFAULT_PAGE_SIZE;
     const cached = this.sessions.get(connId)?.schema?.find((db) => db.name === o.database)
       ?.tables.find((table) => table.name === o.table);
     // 树缓存未加载跨库外键的目标表时，读取该表就足以完成数据编码。
@@ -1214,20 +1291,13 @@ export class SessionRegistry {
     const built = buildOpenTableSql({
       database: o.database,
       table: o.table,
-      limit: o.limit ?? DEFAULT_PAGE_SIZE,
+      limit: limit + 1,
       offset: o.offset ?? 0,
       orderBy: o.orderBy,
       where: o.where ?? null,
       whereParams: o.whereParams ?? [],
     });
-    const out = await this.runQuery(connId, built.sql, built.params, { columnTypes });
-    // 🔴 两个截断来源必须取并集，不能互相覆盖：
-    //   runQuery 里的 applyResultBudget 按 200k 行 / 64MiB 做过字节级截断，
-    //   openTable 这里再按「行数正好等于 limit」判断分页是否还有下一页。
-    // 旧写法 `out.truncated = ...` 会把预算截断静默抹掉 —— 结果已经被切了，
-    // UI 却不提示，用户会把截断数据当成全表（正是 T44 要防的那类误判）。
-    out.truncated = out.truncated || out.rowCount >= (o.limit ?? DEFAULT_PAGE_SIZE);
-    return out;
+    return this.runQuery(connId, built.sql, built.params, { columnTypes, pageLimit: limit });
   }
 
   /**
@@ -1245,8 +1315,11 @@ export class SessionRegistry {
       queryId?: string | null;
       database?: string | null;
       onProgress?: (payload: ColumnarPayload, queryId: string) => void;
+      pageLimit?: number;
     } = {},
   ): Promise<QueryOutcome> {
+    const pending = this.activeBackgroundSchema(connId);
+    if (pending) await pending;
     const s = this.sessions.get(connId);
     const driver = s?.driver;
     if (!s || !driver) throw new SessionError('NOT_CONNECTED', '连接未建立');
@@ -1326,6 +1399,8 @@ export class SessionRegistry {
       let fields: FieldMeta[] = [];
       let rows: unknown[][];
       let truncated = false;
+      const { pageLimit } = opts;
+      let hasMore = false;
       let packet: QueryResult | null = null;
       if (streamRows) {
         const collected = createResultCollector();
@@ -1335,6 +1410,10 @@ export class SessionRegistry {
             onRow: (row) => {
               // 预算停止后继续排空已到达的包，不保留或再编码它们。
               if (stopRequest) return;
+              if (collected.rows.length === pageLimit) {
+                hasMore = true;
+                return;
+              }
               if (!collected.add(row)) {
                 truncated = true;
                 void requestStop();
@@ -1355,10 +1434,18 @@ export class SessionRegistry {
         } catch (error) {
           if (!cancelled || !isQueryInterrupted(error)) throw error;
         }
-        const budget = applyResultBudget(packet?.rows ?? []);
+        const packetRows = packet?.rows ?? [];
+        hasMore = pageLimit !== undefined && packetRows.length > pageLimit;
+        const budget = applyResultBudget(hasMore ? packetRows.slice(0, pageLimit) : packetRows);
         rows = budget.rows;
         fields = packet?.fields ?? [];
         truncated = budget.truncated;
+        if (!cancelled && /^(?:CHECK|ANALYZE|OPTIMIZE|REPAIR)\s+TABLE\b/i.test(sql.trimStart())) {
+          const typeIndex = fields.findIndex((field) => field.name.toLowerCase() === 'msg_type');
+          const messageIndex = fields.findIndex((field) => field.name.toLowerCase() === 'msg_text');
+          const failure = typeIndex < 0 ? undefined : packetRows.find((row) => String(row[typeIndex]).toLowerCase() === 'error');
+          if (failure) throw new SessionError('INTERNAL', String(failure[messageIndex] ?? '表维护失败'));
+        }
       }
       await waitForStop();
       // 用户自己写了 USE xxx：以它为准 —— 否则 currentDb 缓存是陈旧的，
@@ -1368,8 +1455,8 @@ export class SessionRegistry {
       //    旧正则 `^\s*USE` 匹配不到 → currentDb 仍停在上一条声明的库 → 下一条带
       //    database 的查询会误判「库没变」而**跳过补 USE**，语句在错误库里执行。
       //    只跳过普通块注释与行注释，不解析可执行注释（`/*!`）—— 那种语句由守卫层判。
-      const useMatch = /^(?:\s|\/\*[\s\S]*?\*\/|--[^\n]*\n)*USE\s+`?([^`;\s]+)`?/i.exec(sql);
-      if (useMatch) s.currentDb = cancelled ? null : useMatch[1];
+      const selectedDatabase = databaseSelectedByUse(sql);
+      if (selectedDatabase) s.currentDb = cancelled ? null : selectedDatabase;
       const elapsedMs = Date.now() - startedAt;
       const descriptors = describeFields(fields);
       const payload = encodeColumnar(rows, descriptors, opts.columnTypes);
@@ -1396,7 +1483,9 @@ export class SessionRegistry {
         warnings: packet?.warnings ?? 0,
         cancelled,
         truncated,
+        ...(pageLimit === undefined ? {} : { hasMore: hasMore && !truncated && !cancelled }),
         queryId,
+        currentDatabase: s.currentDb,
         source,
       };
     } catch (e) {

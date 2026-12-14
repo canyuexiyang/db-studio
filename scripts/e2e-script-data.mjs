@@ -1,265 +1,228 @@
 #!/usr/bin/env node
-/**
- * 脚本导入的**数据完整性**门禁（2026-10-13 新增）
- *
- * ## 为什么单独一个脚本
- *
- * 原有 `e2e-script-ui.mjs` 的脚本用例只有 **2 条 INSERT**，所以一个
- * 「50000 行只落 30~50 行」的缺陷能全绿通过 —— 小样本对这类缺陷没有分辨力。
- * 本脚本专测一件事：**脚本里的 INSERT 有多少行，库里就必须有多少行**。
- *
- * ## 覆盖的形态（都是用户真实脚本的形状）
- *  - CREATE TABLE + 连续 INSERT（触发 INSERT 合并路径）
- *  - 值里含逗号/括号/中文/单引号转义（切分逻辑最易崩的输入）
- *  - 反引号标识符里含空格与点
- *  - 大于合并阈值（500）以确认跨批不丢
- *  - 多个表交替（每次切表触发 flush）
- *
- * 用真 MySQL fixture + 真实 worker 逻辑（同一个 runtime.cjs，同一个分句器），
- * 只把 `conn` 换成真连接 —— 不是"照着实现再写一遍"。
- */
-
-import { createRequire } from 'node:module';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+/** 从 Electron 启动构建后的 SQL 脚本 worker，再用独立 MySQL 连接核对数据与终态。 */
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import mysql from 'mysql2/promise';
 
-const ROOT = resolve(fileURLToPath(new URL('.', import.meta.url)), '..');
-const require = createRequire(join(ROOT, 'x.js'));
-
-// 🔴 与 worker 完全同一份实现（含修复），不是复刻
-const {
-  createStatementSplitter,
-  parseInsertShape,
-  canMergeWith,
-  mergeTwoInsert,
-  MERGED_INSERT_MAX_ROWS,
-  MERGED_INSERT_MAX_BYTES,
-} = require('@dbstudio/core-import');
-
-const results = [];
-const ok = (name, pass, detail = '') => {
-  results.push({ name, pass, detail });
-  console.log(`${pass ? '✅' : '❌'} ${name}${detail ? ' — ' + detail : ''}`);
-};
-
-const CFG = {
+const root = resolve(import.meta.dirname, '..');
+const worker = join(root, 'apps/desktop/dist/main/workers/sql-script-worker.cjs');
+const connection = {
   host: '127.0.0.1',
   port: Number(process.env.DB_STUDIO_E2E_PORT ?? 13306),
   user: 'root',
   password: process.env.DB_STUDIO_E2E_PWD ?? 'dbstudio_local_2026',
-  multipleStatements: false,
 };
 
-/**
- * 跑一个脚本文件，返回实际落库行数。
- * 🔴 与 worker 的执行段同构（分句 → 合并 → 每 50 条一事务）。
- */
-async function runScript(conn, filePath, targetDb, table) {
-  const fs = await import('node:fs');
-  const fd = fs.openSync(filePath, 'r');
-  const dec = new TextDecoder('utf-8');
-  let queue = [];
-  const splitter = createStatementSplitter((sql) => queue.push(sql));
+function fixtureAvailable() {
+  return new Promise((resolveAvailable) => {
+    const socket = createConnection({ host: connection.host, port: connection.port });
+    socket.setTimeout(2000);
+    socket.once('connect', () => { socket.destroy(); resolveAvailable(true); });
+    socket.once('error', () => resolveAvailable(false));
+    socket.once('timeout', () => { socket.destroy(); resolveAvailable(false); });
+  });
+}
 
-  let executed = 0;
-  let failed = 0;
-  let realAffected = 0;
-  let sinceCommit = 0;
-  let txOpen = false;
-  let pending = null;
-  const errors = [];
-
-  const beginTx = async () => { if (!txOpen) { await conn.query('START TRANSACTION'); txOpen = true; } };
-  const commitTx = async () => { if (txOpen) { await conn.query('COMMIT'); txOpen = false; } };
-  const rollbackTx = async () => { if (txOpen) { try { await conn.query('ROLLBACK'); } catch {} txOpen = false; } };
-
-  const flushMerged = async () => {
-    if (!pending) return;
-    const batch = pending;
-    pending = null;
-    try {
-      const [res] = await conn.query(batch.sql);
-      executed += batch.count;
-      realAffected += res.affectedRows;
-    } catch (e) {
-      failed += batch.count;
-      if (errors.length < 20) errors.push(String(e.message).slice(0, 140));
-    }
-  };
-
-  const offerMerge = async (sql) => {
-    const shape = parseInsertShape(sql);
-    if (!shape.mergeable) return false;
-    if (pending && !canMergeWith(pending.shape, shape)) await flushMerged();
-    if (pending) {
-      // 🔴 注意：shape **故意不更新** —— 这正是触发原缺陷的写法，
-      // 合并函数必须对这种用法幂等（修复见 runtime.cjs 的 mergeTwoInsert）
-      pending.sql = mergeTwoInsert(pending.sql, pending.shape, shape);
-      pending.count++;
-    } else {
-      pending = { sql, count: 1, shape };
-    }
-    if (pending.count >= MERGED_INSERT_MAX_ROWS || pending.sql.length >= MERGED_INSERT_MAX_BYTES) {
-      await flushMerged();
-    }
-    return true;
-  };
-
-  const handle = async (sql) => {
-    try {
-      await beginTx();
-      sinceCommit++;
-      const offer = await offerMerge(sql);
-      if (offer === false) {
-        await flushMerged();
-        await conn.query(sql);
-        executed++;
+function executeScript(utilityProcess, cwd, database, statements, { onError = 'stop', afterScan, cancelAfterScan = false } = {}) {
+  const jobId = randomUUID();
+  const filePath = join(cwd, jobId + '.sql');
+  writeFileSync(filePath, statements.join(';\n') + ';\n');
+  return new Promise((resolveResult, reject) => {
+    const child = utilityProcess.fork(worker, undefined, { stdio: 'pipe' });
+    let scanned = false;
+    const timeout = setTimeout(() => {
+      child.kill();
+      reject(new Error('SQL 工作进程超时'));
+    }, 60_000);
+    child.on('message', (message) => {
+      if (message?.jobId !== jobId) return;
+      if (message.type === 'scan') {
+        try {
+          assert.equal(message.stats.statements, statements.length);
+          scanned = true;
+          afterScan?.(filePath, message.stats);
+          if (cancelAfterScan) assert.equal(child.kill(), true);
+          else child.postMessage({ type: 'execute' });
+        } catch (error) {
+          clearTimeout(timeout);
+          child.kill();
+          reject(error);
+        }
       }
-      if (sinceCommit >= 50) {
-        await flushMerged();
-        await commitTx();
-        sinceCommit = 0;
+      if (message.type === 'done' || message.type === 'error') {
+        clearTimeout(timeout);
+        if (!scanned) reject(new Error(message.message ?? '工作进程未扫描脚本'));
+        else resolveResult(message);
       }
-    } catch (e) {
-      await rollbackTx();
-      sinceCommit = 0;
-      failed++;
-      if (errors.length < 20) errors.push(String(e.message).slice(0, 140));
-    }
+    });
+    child.on('exit', () => {
+      clearTimeout(timeout);
+      if (scanned && cancelAfterScan) resolveResult({ type: 'cancelled' });
+      else reject(new Error('SQL 工作进程提前退出'));
+    });
+    child.postMessage({ jobId, filePath, encoding: 'utf8', onError, connection: { ...connection, database } });
+  });
+}
+
+export async function run(utilityProcess, cwd) {
+  const admin = await mysql.createConnection(connection);
+  const database = 'e2e_scriptdata_' + randomUUID().replaceAll('-', '').slice(0, 16);
+  const schema = mysql.escapeId(database);
+  let created = false;
+  const run = (statements, options) => executeScript(utilityProcess, cwd, database, statements, options);
+  const insert = (table, id) => `INSERT INTO ${mysql.escapeId(table)} (id) VALUES (${id})`;
+  const ids = async (table) => {
+    const [rows] = await admin.query(`SELECT id FROM ${schema}.${mysql.escapeId(table)} ORDER BY id`);
+    return rows.map((row) => row.id);
   };
-
-  for (;;) {
-    const buf = Buffer.alloc(256 * 1024);
-    const n = fs.readSync(fd, buf, 0, buf.length, null);
-    if (n <= 0) break;
-    queue.length = 0;
-    splitter.push(dec.decode(buf.subarray(0, n), { stream: true }));
-    for (const sql of queue) await handle(sql);
+  function resultFields(result, expected) {
+    for (const [name, value] of Object.entries(expected)) assert.equal(result[name], value, name);
   }
-  splitter.push(dec.decode());
-  queue.length = 0;
-  splitter.flush();
-  for (const sql of queue) await handle(sql);
 
-  await flushMerged();
-  await commitTx();
-  fs.closeSync(fd);
+  try {
+    await admin.query('CREATE DATABASE ' + schema);
+    created = true;
+    await admin.query('USE ' + schema);
+    {
+      const total = 50_000;
+      const statements = [
+        'CREATE TABLE `odd.name` (id INT PRIMARY KEY, value VARCHAR(100)) ENGINE=InnoDB',
+        'CREATE TABLE `odd other` (id INT PRIMARY KEY) ENGINE=InnoDB',
+      ];
+      const special = "x*/y; 中文 'quoted' /*!40101 z */";
+      const values = [special, '普通内容'];
+      for (let id = 1; id <= total; id++) {
+        const tuple = admin.format('?', [values[(id - 1) % values.length]]);
+        statements.push(`INSERT INTO ${mysql.escapeId('odd.name', true)} (id, value) VALUES (${id}, ${tuple})`);
+        if (id % 97 === 0) statements.push(insert('odd other', id));
+      }
+      const result = await run(statements);
+      const [[aggregate]] = await admin.query('SELECT COUNT(*) AS total, SUM(id) AS totalId FROM `odd.name`');
+      const [[sample]] = await admin.query('SELECT value FROM `odd.name` WHERE id = 1');
+      resultFields(result, { type: 'done', executed: statements.length, failed: 0, aborted: false,
+        committed: statements.length, affectedRows: total + Math.floor(total / 97) });
+      assert.equal(aggregate.total, total);
+      assert.equal(Number(aggregate.totalId), total * (total + 1) / 2);
+      assert.equal(sample.value, special);
+      assert.equal((await ids('odd other')).length, Math.floor(total / 97));
+      console.log('通过：生产 worker 合并跨批 50,000 行、交替表和特殊字面量保真');
+    }
 
-  const [[row]] = await conn.query(
-    'SELECT COUNT(*) n FROM `' + targetDb + '`.`' + table + '`',
-  );
-  return { rows: row.n, executed, failed, realAffected, errors };
+    for (const atBoundary of [false, true]) {
+      const first = atBoundary ? 'boundary_first' : 'tail_first';
+      const next = atBoundary ? 'boundary_next' : 'tail_next';
+      for (const table of [first, next]) await admin.query(`CREATE TABLE ${mysql.escapeId(table)} (id INT PRIMARY KEY) ENGINE=InnoDB`);
+      await admin.query(insert(next, 9));
+      const take = atBoundary ? 48 : 1;
+      const statements = [insert(first, 1), insert(next, 9), ...Array.from({ length: take }, (_, i) => insert(next, i + 10))];
+      if (atBoundary) statements.push(insert(first, 2));
+      const result = await run(statements);
+      resultFields(result, { type: 'done', aborted: true, executed: 1, committed: 0, rolledBack: 1,
+        failed: take + 1, unknown: 0, affectedRows: 0 });
+      assert.equal(result.errors[0]?.no, 2);
+      assert.equal(result.errors[0]?.errno, 1062);
+      assert.deepEqual(await ids(first), []);
+      assert.deepEqual(await ids(next), [9]);
+      console.log(`通过：${atBoundary ? '批次提交点' : '文件末尾'}合批失败后回滚且停止`);
+    }
+
+    await admin.query('CREATE TABLE continue_rows (id INT PRIMARY KEY) ENGINE=InnoDB');
+    const continued = await run([1, 1, 2].map((id) => insert('continue_rows', id)), { onError: 'continue' });
+    resultFields(continued, { type: 'done', aborted: false, executed: 2, committed: 2, failed: 1, affectedRows: 2 });
+    assert.deepEqual(await ids('continue_rows'), [1, 2]);
+    console.log('通过：继续模式跳过失败语句，保留前后成功写入');
+
+    const transaction = await run(['START TRANSACTION', insert('continue_rows', 3), 'COMMIT AND CHAIN', insert('continue_rows', 4), 'ROLLBACK']);
+    resultFields(transaction, { type: 'done', executed: 5, committed: 1, rolledBack: 1, unknown: 0, affectedRows: 1 });
+    assert.deepEqual(await ids('continue_rows'), [1, 2, 3]);
+    console.log('通过：尊重脚本的事务边界，回滚写入不计入提交');
+
+    await admin.query('CREATE TABLE script_parent (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(20)) ENGINE=InnoDB');
+    await admin.query('CREATE TABLE script_observed (label VARCHAR(20) PRIMARY KEY, observed INT) ENGINE=InnoDB');
+    const sessionDependent = await run([
+      "INSERT INTO script_parent (name) VALUES ('first')",
+      "INSERT INTO script_parent (name) VALUES ('second')",
+      "INSERT INTO script_observed (label, observed) VALUES ('parent', LAST_INSERT_ID())",
+      "INSERT INTO script_parent (name) VALUES ('third')",
+      "INSERT INTO script_parent (name) VALUES ('fourth')",
+      "INSERT INTO script_observed (label, observed) VALUES ('count', ROW_COUNT())",
+    ]);
+    resultFields(sessionDependent, { type: 'done', executed: 6, committed: 6, failed: 0, affectedRows: 6 });
+    const [[parent]] = await admin.query("SELECT p.name FROM script_parent p JOIN script_observed o ON p.id = o.observed WHERE o.label = 'parent'");
+    const [[count]] = await admin.query("SELECT observed FROM script_observed WHERE label = 'count'");
+    assert.equal(parent.name, 'second');
+    assert.equal(count.observed, 1);
+    console.log('通过：回读确认 LAST_INSERT_ID() 对应第二条 INSERT，ROW_COUNT() 保留上一条的行数');
+
+    const guarded = await run([['DROP', '/*!80000 SCHEMA */', schema].join(' ')], {
+      afterScan: (_file, stats) => assert.equal(stats.hasDropDatabase, true),
+      cancelAfterScan: true,
+    });
+    resultFields(guarded, { type: 'cancelled' });
+    assert.deepEqual(await ids('continue_rows'), [1, 2, 3]);
+    console.log('通过：内嵌版本注释触发删库确认，扫描后取消且表仍可读取');
+
+    const changed = await run([insert('continue_rows', 7)], {
+      afterScan: (file) => writeFileSync(file, insert('continue_rows', 8) + ';\n'),
+    });
+    resultFields(changed, { type: 'error', code: 'SOURCE_CHANGED' });
+    assert.deepEqual(await ids('continue_rows'), [1, 2, 3]);
+    console.log('通过：同大小文件改写后要求重新扫描，库内无新增数据');
+
+    const cancelled = await run([insert('continue_rows', 9)], {
+      afterScan: () => assert.equal(readdirSync(cwd).some((name) => name.startsWith('dbstudio-import-')), false),
+      cancelAfterScan: true,
+    });
+    resultFields(cancelled, { type: 'cancelled' });
+    assert.equal(readdirSync(cwd).some((name) => name.startsWith('dbstudio-import-')), false);
+    assert.deepEqual(await ids('continue_rows'), [1, 2, 3]);
+    console.log('通过：扫描后终止 utilityProcess，快照无磁盘残留且未写入数据库');
+  } finally {
+    try {
+      if (created) await admin.query('DROP DATABASE ' + schema);
+    } finally {
+      await admin.end();
+    }
+  }
 }
 
-const tmp = mkdtempSync(join(tmpdir(), 'dbstudio-scriptdata-'));
-const conn = await mysql.createConnection(CFG);
-const DB = 'e2e_scriptdata';
-
-try {
-  await conn.query(`DROP DATABASE IF EXISTS \`${DB}\``);
-  await conn.query(`CREATE DATABASE \`${DB}\``);
-
-  // ---- 用例 1：50000 行连续 INSERT（用户报告的原始形态）----
-  {
-    const N = 50000;
-    const lines = [
-      `USE \`${DB}\`;`,
-      `CREATE TABLE \`big\` (id INT PRIMARY KEY, v VARCHAR(64)) ENGINE=InnoDB;`,
-    ];
-    for (let i = 1; i <= N; i++) lines.push(`INSERT INTO \`big\` (id, v) VALUES (${i}, 'row_${i}');`);
-    const f = join(tmp, 'big.sql');
-    writeFileSync(f, lines.join('\n') + '\n', 'utf8');
-
-    const r = await runScript(conn, f, DB, 'big');
-    ok('🔴 50000 行连续 INSERT 完整落库', r.rows === N, `实际 ${r.rows} / 期望 ${N}`);
-    // affectedRows 是 MySQL 亲口说的写入行数 —— 比"逻辑 executed"可靠得多
-    ok('affectedRows 与实际行数一致', r.realAffected === N, `affectedRows=${r.realAffected}`);
-    ok('无失败语句', r.failed === 0, `failed=${r.failed} ${r.errors[0] ?? ''}`);
+if (!process.versions.electron) {
+  const electron = join(root, 'node_modules/electron/dist/Electron.app/Contents/MacOS/Electron');
+  if (!existsSync(worker)) throw new Error('SQL 脚本 worker 尚未构建，请先运行 npm run build');
+  if (!existsSync(electron) || !await fixtureAvailable()) {
+    console.log('跳过：未找到 Electron 或本机 MySQL fixture');
+    process.exit(0);
   }
 
-  // ---- 用例 2：值里含逗号/括号/中文/转义单引号（切分逻辑最易崩）----
-  {
-    const N = 2000;
-    const lines = [
-      `USE \`${DB}\`;`,
-      `CREATE TABLE \`tricky\` (id INT PRIMARY KEY, v VARCHAR(128)) ENGINE=InnoDB;`,
-    ];
-    /**
-     * ⚠️ 必须是**合法 MySQL 转义**：单引号写成 \\' 或 ''。
-     * 这里用反斜杠转义（mysqldump 常见形态），值里同时含逗号、括号、中文、
-     * 转义单引号与 VALUES 字面量 —— 专打合并切分逻辑的软肋。
-     * （第一版这里直接写了裸单引号，SQL 本身非法 → 测的是"我的数据错"不是产品对错。）
-     */
-    const raw = "a,b)c'd中文VALUES ef";
-    const v = raw.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-    for (let i = 1; i <= N; i++) {
-      lines.push(`INSERT INTO \`tricky\` (id, v) VALUES (${i}, '${v}');`);
-    }
-    const f = join(tmp, 'tricky.sql');
-    writeFileSync(f, lines.join('\n') + '\n', 'utf8');
-
-    const r = await runScript(conn, f, DB, 'tricky');
-    ok('值含逗号/括号/转义引号 2000 行完整落库', r.rows === N,
-      `实际 ${r.rows} / 期望 ${N} ${r.errors[0] ?? ''}`);
-    // 数据保真：不能只是"行数对"，值本身也得原样
-    const [[sample]] = await conn.query(
-      `SELECT v FROM \`${DB}\`.\`tricky\` WHERE id = 1`,
-    );
-    ok('含特殊字符的值原样保真', sample.v === raw,
-      `读回 ${JSON.stringify(sample.v)}`);
+  const workDir = mkdtempSync(join(tmpdir(), 'dbstudio-script-data-'));
+  const mainScript = join(workDir, 'main.cjs');
+  writeFileSync(mainScript, `
+const { app, utilityProcess } = require('node:module').createRequire(${JSON.stringify(join(root, 'package.json'))})('electron');
+app.whenReady()
+  .then(() => import(${JSON.stringify(import.meta.url)}))
+  .then((test) => test.run(utilityProcess, ${JSON.stringify(workDir)}))
+  .then(() => app.exit(0), (error) => { console.error(error); app.exit(1); });
+`);
+  const proc = spawn(electron, [mainScript, '--user-data-dir=' + join(workDir, 'profile'), '--disable-gpu'], {
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '', TMPDIR: workDir, DB_STUDIO_E2E_USER_DATA: join(workDir, 'profile') },
+    stdio: 'inherit',
+  });
+  const watchdog = setTimeout(() => {
+    console.error('SQL 脚本真库验证超过 120 秒');
+    proc.kill('SIGKILL');
+  }, 120_000);
+  try {
+    process.exitCode = await new Promise((resolveCode, reject) => {
+      proc.once('error', reject);
+      proc.once('exit', (code) => resolveCode(code ?? 1));
+    });
+  } finally {
+    clearTimeout(watchdog);
+    rmSync(workDir, { recursive: true, force: true });
   }
-
-  // ---- 用例 3：多表交替（每次切表触发 flush）+ 用例 3b：反引号标识符 ----
-  {
-    const per = 800;
-    const lines = [`USE \`${DB}\`;`];
-    const tables = ['t_1', '`odd name`', '`my.db`'];
-    for (const t of tables) {
-      lines.push(`CREATE TABLE ${t} (id INT PRIMARY KEY) ENGINE=InnoDB;`);
-    }
-    // 三张表交替 INSERT：每次从 A 切到 B 时 canMergeWith=false → 走 flush 路径
-    for (let i = 1; i <= per; i++) {
-      for (const t of tables) lines.push(`INSERT INTO ${t} (id) VALUES (${i});`);
-    }
-    const f = join(tmp, 'multi.sql');
-    writeFileSync(f, lines.join('\n') + '\n', 'utf8');
-
-    const r = await runScript(conn, f, DB, 't_1');
-    // 一次执行，三张表都要完整 —— 切表时的 flush 最容易丢数据
-    for (const t of tables) {
-      const name = t.replace(/`/g, '');
-      const [[row]] = await conn.query(
-        `SELECT COUNT(*) n FROM \`${DB}\`.\`${name}\``,
-      );
-      ok(`多表交替（${name}）${per} 行完整落库`, row.n === per, `实际 ${row.n} / 期望 ${per}`);
-    }
-    ok('多表交替无失败语句', r.failed === 0, `failed=${r.failed} ${r.errors[0] ?? ''}`);
-  }
-
-  // ---- 用例 4：跨合并阈值（>500）不丢 ----
-  {
-    const N = 1234; // 非 500 整数倍，确保尾批也不丢
-    const lines = [`USE \`${DB}\`;`, `CREATE TABLE \`cross\` (id INT PRIMARY KEY) ENGINE=InnoDB;`];
-    for (let i = 1; i <= N; i++) lines.push(`INSERT INTO \`cross\` (id) VALUES (${i});`);
-    const f = join(tmp, 'cross.sql');
-    writeFileSync(f, lines.join('\n') + '\n', 'utf8');
-
-    const r = await runScript(conn, f, DB, 'cross');
-    ok('跨合并阈值（1234 行）不丢', r.rows === N, `实际 ${r.rows} / 期望 ${N}`);
-  }
-} finally {
-  try { await conn.query(`DROP DATABASE IF EXISTS \`${DB}\``); } catch {}
-  try { await conn.close(); } catch {}
-  rmSync(tmp, { recursive: true, force: true });
 }
-
-const failed = results.filter((r) => !r.pass);
-console.log(`\n通过 ${results.length - failed.length}/${results.length}`);
-if (failed.length) {
-  console.log('失败项：');
-  for (const f of failed) console.log(`  - ${f.name}  ${f.detail}`);
-}
-process.exit(failed.length ? 1 : 0);

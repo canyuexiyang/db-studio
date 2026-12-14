@@ -35,7 +35,7 @@ export function QueryHistoryDialog({ connections, initialConnection, canInsert, 
   const [groupError, setGroupError] = useState(false);
   const [rows, setRows] = useState<HistoryEntry[] | string | null>(null);
   const [selected, setSelected] = useState<number>();
-  useEscapeClose(onClose);
+  useEscapeClose(onClose, true, ':has(> .query-history)');
 
   useEffect(() => {
     let active = true;

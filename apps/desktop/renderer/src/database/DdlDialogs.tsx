@@ -13,7 +13,8 @@
  *     而且"点了确认就消失、结果不知道成没成"是最难自查的形态。
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
+import { useEscapeClose } from '../ui/useEscapeClose';
 import {
   CHARSET_PRESETS,
   buildCopyTableSql,
@@ -21,17 +22,6 @@ import {
   collationsOf,
   validateNewName,
 } from './ddlTemplates';
-
-/** Esc 关闭（与 DangerConfirmModal 同口径：挂 window，输入框内也能退） */
-function useEscapeClose(onClose: () => void) {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
-}
 
 function SqlPreview({ statements, testId }: { statements: string[]; testId: string }) {
   if (statements.length === 0) return null;
@@ -83,7 +73,7 @@ export function NamePromptModal({
 }: NamePromptModalProps) {
   const [value, setValue] = useState(initial);
   const [touched, setTouched] = useState(false);
-  useEscapeClose(onCancel);
+  useEscapeClose(onCancel, true, `:has(> [data-testid="${testId}"])`);
 
   const error = validate(value);
   // 初次进来不报错（用户还没动手），改动过之后才实时提示
@@ -170,7 +160,7 @@ export function CreateDatabaseModal({
   const [charset, setCharset] = useState(defaultCharset || 'utf8mb4');
   const [collation, setCollation] = useState(defaultCollation);
   const [touched, setTouched] = useState(false);
-  useEscapeClose(busy ? () => undefined : onCancel);
+  useEscapeClose(onCancel, !busy, ':has(> [data-testid="create-db-modal"])');
 
   const check = validateNewName(name, {
     label: '库名',
@@ -317,7 +307,7 @@ export function CopyTableModal({
   const [name, setName] = useState(`${table}_copy`);
   const [withData, setWithData] = useState(true);
   const [touched, setTouched] = useState(false);
-  useEscapeClose(busy ? () => undefined : onCancel);
+  useEscapeClose(onCancel, !busy, ':has(> [data-testid="copy-table-modal"])');
 
   const check = validateNewName(name, {
     label: '新表名',

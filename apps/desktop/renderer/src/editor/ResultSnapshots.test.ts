@@ -20,6 +20,12 @@ describe('结果快照比较', () => {
     expect(compareResultSnapshot(first, reordered)).toBeNull();
   });
 
+  it('同名结果列保留精确下标供定位使用', () => {
+    const before = encodeColumnar([['a', 'old']], ['内容', '内容']);
+    const after = encodeColumnar([['a', 'new']], ['内容', '内容']);
+    expect(compareResultSnapshot(before, after)?.changes).toMatchObject([{ row: 1, column: '内容', columnIndex: 1 }]);
+  });
+
   it('用完整复合键匹配重排的行，保真并区分两侧独有的键', () => {
     const columns = ['租户', '主键', '值'];
     const first = encodeColumnar([['a', '9007199254740993', null], ['b', '9007199254740993', 'b'], ['c', '2', 'c']], columns);

@@ -58,26 +58,26 @@ function validateCellText(raw, col, opts) {
   if (text === '' && !opts?.emptyAsString) {
     return col.nullable ? null : `列 ${col.name} 不允许为 NULL（NOT NULL），但值为空`;
   }
-  return validateImportValue(isNullLiteral(text.trim()) ? null : text, col);
+  return validateImportValue(isNullLiteral(text.trim()) ? null : text, col)?.reason ?? null;
 }
 
 function validateImportValue(text, col) {
-  if (text === null) return col.nullable ? null : `列 ${col.name} 不允许为 NULL（NOT NULL）`;
+  if (text === null) return col.nullable ? null : { reasonCode: 'not-null', reason: `列 ${col.name} 不允许为 NULL（NOT NULL）` };
   const type = baseType(col.dataType);
   if (text === '') {
     // 数值、日期和布尔列拒绝空串，避免 MySQL 静默转换为 0。
     if (isNumericType(col.dataType) || isTemporalType(col.dataType) || type === 'bool' || type === 'boolean') {
-      return `列 ${col.name} 是 ${type}，不能填空串（请选择 NULL 或填合法值）`;
+      return { reasonCode: 'empty', reason: `列 ${col.name} 是 ${type}，不能填空串（请选择 NULL 或填合法值）` };
     }
     return null;
   }
 
   if (isNumericType(col.dataType)) {
     if (!/^-?\d+(\.\d+)?$/.test(text.trim())) {
-      return `列 ${col.name} 是 ${type}，但值 "${text}" 不是合法数值`;
+      return { reasonCode: 'number', reason: `列 ${col.name} 是 ${type}，但值 "${text}" 不是合法数值` };
     }
     if (isIntegerType(col.dataType) && /\./.test(text.trim())) {
-      return `列 ${col.name} 是整数类型 ${type}，不接受小数 "${text}"`;
+      return { reasonCode: 'integer', reason: `列 ${col.name} 是整数类型 ${type}，不接受小数 "${text}"` };
     }
     return null;
   }
@@ -85,25 +85,25 @@ function validateImportValue(text, col) {
   if (isTemporalType(col.dataType)) {
     if (/^(NOW\(\)|CURRENT_TIMESTAMP(?:\(\))?)$/i.test(text.trim())) return null;
     const m = DATETIME_RE.exec(text.trim());
-    if (!m) return `列 ${col.name} 是 ${type}，但值 "${text}" 不是合法日期时间`;
+    if (!m) return { reasonCode: 'datetime', reason: `列 ${col.name} 是 ${type}，但值 "${text}" 不是合法日期时间` };
     const [, y, mo, d, h, mi, s] = m;
     const dt = new Date(Number(y), Number(mo) - 1, Number(d), Number(h || 0), Number(mi || 0), Number(s || 0));
     if (dt.getFullYear() !== Number(y) || dt.getMonth() !== Number(mo) - 1 || dt.getDate() !== Number(d)) {
-      return `列 ${col.name} 的日期 "${text}" 不存在（如 2026-02-30）`;
+      return { reasonCode: 'datetime', reason: `列 ${col.name} 的日期 "${text}" 不存在（如 2026-02-30）` };
     }
   }
 
   if (type === 'enum') {
     const vals = enumValues(col.dataType);
     if (vals.length > 0 && !vals.includes(text)) {
-      return `列 ${col.name} 是 ENUM，可选值：${vals.join(' / ')}`;
+      return { reasonCode: 'enum', reason: `列 ${col.name} 是 ENUM，可选值：${vals.join(' / ')}` };
     }
   }
 
   if (/^(char|varchar|text|tinytext|mediumtext|longtext)$/.test(type)) {
     const max = charMaxLength(col.dataType);
     if (max != null && Array.from(text).length > max) {
-      return `列 ${col.name} 超长：${Array.from(text).length} > ${max} 字符`;
+      return { reasonCode: 'length', reason: `列 ${col.name} 超长：${Array.from(text).length} > ${max} 字符` };
     }
   }
 
@@ -284,10 +284,10 @@ function createRowPreparer(cols, opts) {
       const raw = row[c.fileIdx];
       const value = normalizeImportCell(raw, parsers[c.fileIdx], emptyAsNull, opts.json);
       normalized.push(value);
-      const reason = validateImportValue(value, c.col);
-      if (reason) {
+      const issue = validateImportValue(value, c.col);
+      if (issue) {
         valid = false;
-        onIssue({ fileRow, column: c.col.name, raw: raw ?? '', reason });
+        onIssue({ fileRow, column: c.col.name, raw: raw ?? '', ...issue });
       }
     }
     return valid ? normalized : null;

@@ -8,7 +8,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -86,6 +86,56 @@ afterEach(() => {
 });
 
 describe('连接配置持久化', () => {
+  it('数据库账号切换时丢弃旧数据库密码，保留同一跳板机凭据', async () => {
+    const config = baseCfg();
+    config.ssh = { ...config.ssh, enabled: true, host: 'jump', user: 'ssh-user', authType: 'password' };
+    const saved = await store.save({ config, password: 'old-db', sshPassword: 'same-jump' });
+    const changed = await store.save({ config: { ...saved, user: 'new-user' }, promptEveryTime: false });
+    expect(changed).toMatchObject({ passwordEnc: null, promptEveryTime: true });
+    expect(await store.passwordFor(saved.id)).toBeNull();
+    expect((await store.sshCredentialsFor(changed)).password).toBe('same-jump');
+  });
+
+  it('跳板地址改动时丢弃旧隧道认证和经旧隧道访问的数据库密码', async () => {
+    const config = baseCfg();
+    config.ssh = { ...config.ssh, enabled: true, host: 'old-jump', user: 'ssh-user', authType: 'password' };
+    const original = await store.save({ config, password: 'old-db', sshPassword: 'old-ssh' });
+    const changedConfig = { ...original, ssh: { ...original.ssh, host: 'new-jump' } };
+    const changed = await store.save({ config: changedConfig });
+    expect(changed).toMatchObject({ passwordEnc: null, promptEveryTime: true,
+      ssh: { passwordEnc: null, passphraseEnc: null, promptEveryTime: true } });
+    expect(await store.sshCredentialsFor(changed)).toEqual({ password: null, passphrase: null });
+
+    const reentered = await store.save({ config: changed, password: 'new-db', sshPassword: 'new-ssh' });
+    expect(await store.passwordFor(reentered.id)).toBe('new-db');
+    expect((await store.sshCredentialsFor(reentered)).password).toBe('new-ssh');
+  });
+
+  it('连接目标写盘失败时保留正在使用的配置', async () => {
+    const first = await store.save({ config: baseCfg(), password: 'pwd' });
+    mkdirSync(join(dir, 'connections.json.tmp'));
+    await expect(store.save({ config: { ...first, host: 'other-host' } })).rejects.toThrow();
+    expect(store.get(first.id)?.host).toBe(first.host);
+    expect(JSON.parse(rawFile()).connections[0].host).toBe(first.host);
+  });
+
+  it.each([true, false])('SSH 密码与数据库密码独立处理（加密可用 %s）', async (available) => {
+    if (!available) store = new ConnectionStore(dir, new SecretStore(unavailableStorage()));
+    const config = baseCfg();
+    config.ssh = { ...config.ssh, enabled: true, host: 'jump', user: 'ssh-user', authType: 'password' };
+    const saved = await store.save({ config, password: 'db-secret', sshPassword: 'jump-secret' });
+    expect(await store.passwordFor(saved.id)).toBe(available ? 'db-secret' : null);
+    expect(await store.sshCredentialsFor(saved)).toEqual({ password: available ? 'jump-secret' : null, passphrase: null });
+    expect(saved.promptEveryTime).toBe(!available);
+    expect(Boolean(saved.ssh.promptEveryTime)).toBe(!available);
+    expect(rawFile()).not.toMatch(/db-secret|jump-secret/);
+    if (available) {
+      const edited = await store.save({ config: { ...saved, name: '新名字' }, promptEveryTime: true });
+      expect(await store.passwordFor(edited.id)).toBeNull();
+      expect((await store.sshCredentialsFor(edited)).password).toBe('jump-secret');
+    }
+  });
+
   it('新目录没有连接，不该报错也不该造文件', () => {
     expect(store.listConnections()).toEqual([]);
     expect(existsSync(join(dir, 'connections.json'))).toBe(false);

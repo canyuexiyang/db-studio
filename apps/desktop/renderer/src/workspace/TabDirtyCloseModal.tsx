@@ -13,7 +13,7 @@
 
 import { useEffect, useState } from 'react';
 import { IconAlert } from '../ui/icons';
-import { isImeComposing } from '../ui/imeGuard';
+import { useEscapeClose } from '../ui/useEscapeClose';
 import type { BatchClosePlan } from './tabContextMenuModel';
 
 export interface TabDirtyCloseModalProps {
@@ -22,9 +22,10 @@ export interface TabDirtyCloseModalProps {
   /** 用户确认后要真正关闭的 id（已剔除"保留"的脏标签） */
   onConfirm: (ids: string[]) => void;
   wholeWindow?: boolean;
+  activeTasks?: string[];
 }
 
-export function TabDirtyCloseModal({ plan, onCancel, onConfirm, wholeWindow = false }: TabDirtyCloseModalProps) {
+export function TabDirtyCloseModal({ plan, onCancel, onConfirm, wholeWindow = false, activeTasks = [] }: TabDirtyCloseModalProps) {
   /** 用户选择**保留**的脏标签 id（默认空 = 全部丢弃并关闭） */
   const [kept, setKept] = useState<Set<string>>(() => new Set());
 
@@ -34,14 +35,7 @@ export function TabDirtyCloseModal({ plan, onCancel, onConfirm, wholeWindow = fa
   }, [plan]);
 
   // 与 DangerConfirmModal 同口径：Esc 必须能退出（挂 window，输入框内也不会漏）
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent): void => {
-      if (isImeComposing(e)) return;
-      if (e.key === 'Escape') onCancel();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onCancel]);
+  useEscapeClose(onCancel, true, '[data-testid="tab-dirty-close-modal"]');
 
   const discardIds = plan.dirty.filter((d) => !kept.has(d.id)).map((d) => d.id);
   const closeIds = [...plan.cleanIds, ...discardIds];
@@ -55,14 +49,20 @@ export function TabDirtyCloseModal({ plan, onCancel, onConfirm, wholeWindow = fa
           <span className="ic">
             <IconAlert />
           </span>
-          有 {plan.dirty.length} 个标签存在未保存改动
+          {plan.dirty.length ? `有 ${plan.dirty.length} 个标签存在未保存改动` : '有传输任务尚未结束'}
         </header>
         <div className="body">
-          <p className="tab-dirty-summary">
+          {activeTasks.length > 0 && (
+            <div role="alert" data-testid="close-active-tasks">
+              关闭将中断 {activeTasks.length} 个任务，已提交的写入不会撤销。请在任务中心核对进度。
+              <ul>{activeTasks.map((name, i) => <li key={i}>{name}</li>)}</ul>
+            </div>
+          )}
+          {plan.dirty.length > 0 && <p className="tab-dirty-summary">
             {!wholeWindow ? `共 ${dirtyTotal} 处未保存改动。取消勾选可保留对应标签。`
               : !hasQueryDraft || window.dbStudioInitialTab ? `关闭窗口会丢弃这 ${dirtyTotal} 处未保存改动。`
                 : '关闭窗口会丢弃未提交的表格改动。SQL 草稿可随会话恢复，但不会写入文件，重要内容请先保存。'}
-          </p>
+          </p>}
           <ul className="tab-dirty-list">
             {plan.dirty.map((d) => (
               <li
@@ -102,10 +102,10 @@ export function TabDirtyCloseModal({ plan, onCancel, onConfirm, wholeWindow = fa
           </button>
           <button
             className="primary"
-            disabled={closeIds.length === 0}
+            disabled={!wholeWindow && closeIds.length === 0}
             onClick={() => onConfirm(closeIds)}
             title={
-              closeIds.length === 0
+              wholeWindow ? '确认关闭当前窗口' : closeIds.length === 0
                 ? '所有脏标签都已选择保留，没有可关闭的标签'
                 : `丢弃勾选中的未保存改动并关闭 ${closeIds.length} 个标签`
             }

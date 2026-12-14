@@ -39,7 +39,7 @@ const FIXTURE = {
 };
 
 /** 专用库：跑完就删，不污染 fixture 的 bench / app_db */
-const DB = 'dbstudio_e2e_affected';
+const DB = `dbstudio_e2e_affected_${crypto.randomUUID().slice(0, 8)}`;
 
 const results = [];
 function check(name, cond, detail = '') {
@@ -96,8 +96,9 @@ const workDir = mkdtempSync(join(tmpdir(), 'dbstudio-affected-'));
 const cache = new SchemaCache(workDir);
 const t0 = Date.now();
 
+const reg = new SessionRegistry(cache, realDriverFactory);
+let owner;
 try {
-  const reg = new SessionRegistry(cache, realDriverFactory);
   const cfg = defaultConnectionConfig({
     id: 'e2e-affected',
     name: 'e2e affected rows',
@@ -110,8 +111,8 @@ try {
   check('前置：连接 fixture 成功', reg.stateOf(cfg.id) === 'connected' && !!conn.serverVersion, conn.serverVersion ?? '');
 
   // ---------- 建一张可控的小表 ----------
-  await reg.runQuery(cfg.id, `DROP DATABASE IF EXISTS \`${DB}\``);
   await reg.runQuery(cfg.id, `CREATE DATABASE \`${DB}\``);
+  owner = cfg.id;
   const created = await reg.runQuery(
     cfg.id,
     `CREATE TABLE \`${DB}\`.t (id INT PRIMARY KEY AUTO_INCREMENT, v VARCHAR(32) NULL)`,
@@ -202,11 +203,12 @@ try {
     setStmt.statementKind === 'other' && textOf(setStmt).title === '执行完成', `kind=${setStmt.statementKind}`);
 
   // ---------- 收尾 ----------
-  await reg.runQuery(cfg.id, `DROP DATABASE IF EXISTS \`${DB}\``);
-  await reg.closeAll();
+
 } catch (e) {
   check('未捕获异常', false, e instanceof Error ? `${e.message}` : String(e));
 } finally {
+  if (owner) await reg.runQuery(owner, `DROP DATABASE IF EXISTS \`${DB}\``);
+  await reg.closeAll();
   rmSync(workDir, { recursive: true, force: true });
 }
 

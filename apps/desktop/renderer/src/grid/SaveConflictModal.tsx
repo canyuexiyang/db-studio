@@ -12,11 +12,11 @@
  *     盲目覆盖等于把别人的改动无声抹掉。
  */
 
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { IconRefresh, IconX } from '../ui/icons';
 import { buildDiff, type DiffCell, type RowProbe } from './conflictProbe';
 import type { CellValue } from '@dbstudio/core-ipc-codec';
-import { isImeComposing } from '../ui/imeGuard';
+import { useEscapeClose } from '../ui/useEscapeClose';
 
 /** 一条冲突在 UI 里的完整视图（主进程给的部分 + 渲染层补的定位信息） */
 export interface ConflictView {
@@ -140,18 +140,7 @@ function ConflictCard({ c, onProbe }: { c: ConflictView; onProbe: SaveConflictMo
 
 export function SaveConflictModal({ conflicts, totalStatements, pendingCount, onProbe, onClose }: SaveConflictModalProps) {
   /** Esc 关闭（与既有弹窗同族） */
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent): void => {
-      // T13：输入法组合期一律放行（Enter/Esc 是确认/取消候选词，不是提交/关闭）
-      if (isImeComposing(e)) return;
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [onClose]);
+  useEscapeClose(onClose, true, ':has(> .conflict-modal)');
 
   return (
     <div className="modal-mask" onClick={onClose}>

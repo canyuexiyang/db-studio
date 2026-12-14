@@ -23,10 +23,19 @@ webPreferences: {
 
 | 路径 | 责任与边界 |
 |---|---|
+| [认证目标](src/shared/connection-target.ts)与[连接存储](src/main/connection-store.ts) | 区分数据库和 SSH 认证目标。目标变化时对应凭据不复用。更换连接前检查窗口、会话与传输占用 |
 | [查询会话](src/main/session-registry.ts) | 主进程检查当前只读权限和目标库。只读 SELECT 按行收集，用户取消、预算截断和断线分别处理 |
-| [IPC 处理](src/main/ipc-handlers.ts) | 预览只发送给发起窗口。查询面板按语句标识筛选，完成后退订 |
-| [传输管理](src/main/transfer-manager.ts) | 快照写入校验所属窗口与批次偏移。worker 应答后再发送下一批。CSV 与 TSV 按块解析 |
+| [IPC 处理](src/main/ipc-handlers.ts) | 预览只发送给发起窗口。查询面板按语句标识筛选，完成后退订。文件选择框也归属发起窗口 |
+| [传输管理](src/main/transfer-manager.ts) | 快照写入校验所属窗口与批次偏移。worker 应答后再发送下一批。凭据按需询问，任务启动阶段也参与关闭保护 |
 | [窗口结果缓存](renderer/src/workspace/resultMemory.ts) | 以列式载荷的对象身份去重，按最近使用时间回收后台数据。预算和保留规则见[数据流](../../README.md#数据流) |
+
+### 结构、批次和文件
+
+`schemaGet` 成功时返回 `{ databases, capturedAt }`。树结构与采集时间按连接保存，同一结构再次回源可只更新采集时间。结构过期或结果列与定义不符时，先刷新核实再提交修改。
+
+多语句执行读取每句返回的 `currentDatabase`，后续语句与失败续跑沿用实际会话库。[批次执行](renderer/src/editor/queryBatch.ts)保留原始 SQL 和先前结果。后台结果被释放后，切回标签不会自动重新执行。
+
+[导入源校验](src/main/workers/import-source.cjs)用于限定预检和后续写入对应的文件版本。[脚本进程](src/main/workers/sql-script-worker.cjs)区分已执行、已提交、已回滚及结果未知。核对测试时用独立连接回读目标库。
 
 ## 窗口配置
 
@@ -75,13 +84,15 @@ sw_vers → ProductVersion 27.0, BuildVersion 26A428
 
 ## FPS 保护降级
 
-`onLowFps(fps)`：原生模式下测得 FPS < 50 时自动降级为 CSS 并说明原因。本机 S1 未触发（120.5 FPS），作为**跨机型保险**保留。
+[`onLowFps(fps)`](src/main/window.ts) 在原生模式下收到低于 50 FPS 的值时更新玻璃状态，返回是否需要重绘。当前未接入网格滚动采样。单测仅验证函数行为。
 
 ## 测试
 
 ```bash
 npm test              # 包含窗口、IPC、会话、传输和渲染层逻辑
 npm run verify        # 源码验收，包含真库与 Electron 测试
+npm run build         # 单独测脚本前生成最新 worker
+npm run e2e:script:data # 生产 worker 与独立 MySQL 连接回读
 ```
 
 `window.test.ts` 用 `vi.mock` 拦掉 `electron`（无 GUI 环境无法构造 BrowserWindow），只测纯逻辑：Darwin 版本解析、玻璃支持判定、**四条降级路径不抛异常**、FPS 保护。

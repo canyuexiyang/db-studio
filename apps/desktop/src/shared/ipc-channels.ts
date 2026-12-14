@@ -175,6 +175,7 @@ export function err<T>(code: string, message: string): IpcResult<T> {
 /** 标准错误码 —— 渲染层据此决定提示文案与是否可重试 */
 export const ERROR_CODES = {
   NOT_CONNECTED: 'NOT_CONNECTED',
+  SOURCE_CHANGED: 'SOURCE_CHANGED',
   CONNECT_FAILED: 'CONNECT_FAILED',
   /** SSH 隧道建立失败（超时 / 认证失败 / 端口转发被拒） */
   SSH_FAILED: 'SSH_FAILED',
@@ -199,6 +200,8 @@ export interface ConnListResult {
   states: Record<string, { state: ConnectionState; lastError: string | null }>;
   /** 可立即渲染的 schema 快照（磁盘缓存），没有的不出现在 key 里 */
   schemas: Record<string, DatabaseMeta[]>;
+  /** 已持有的结构快照各自的采集时间。 */
+  capturedAt?: Record<string, number>;
   /** 快照是否过期（UI 提示"可能过期，建议刷新"） */
   stale: Record<string, boolean>;
   secret: { available: boolean; reason: string | null };
@@ -209,10 +212,21 @@ export interface ConnListResult {
   loadProblem?: { kind: string; backupPath: string | null; message: string } | null;
 }
 
+export interface SchemaRefreshResult {
+  databases: DatabaseMeta[];
+  capturedAt: number;
+}
+
 export interface ConnectResult {
   state: ConnectionState;
   serverVersion: string | null;
   elapsedMs: number;
+}
+
+export interface ConnectionCredentials {
+  password?: string | null;
+  sshPassword?: string | null;
+  passphrase?: string | null;
 }
 
 export interface CountTableRequest {
@@ -268,8 +282,10 @@ export interface QueryOutcomeDto {
   warnings: number;
   /** 是否因取消提前返回（mysql2 被 KILL 是 resolve 不是 reject） */
   cancelled: boolean;
-  /** 行数达到 limit，很可能还有更多 */
+  /** 达到主进程行数或字节预算，结果不完整。 */
   truncated: boolean;
+  /** 仅表浏览返回。已读到额外一行，下一页可用。 */
+  hasMore?: boolean;
   /**
    * 查询句柄 id —— 取消执行要用它。
    *
@@ -278,6 +294,8 @@ export interface QueryOutcomeDto {
    * 但那是竞态的（查询可能刚好跑完，句柄消失，取消静默失效）。
    */
   queryId: string | null;
+  /** 执行后数据库会话实际选中的库。 */
+  currentDatabase?: string | null;
   /**
    * 查询结果的可写回来源（A12 查询结果写回）。
    *
@@ -413,10 +431,8 @@ export interface SecretStateDto {
 }
 
 /** 保存连接时的入参（明文密码只在这一次 IPC 调用中出现，不落盘） */
-export interface SaveConnectionRequest {
+export interface SaveConnectionRequest extends ConnectionCredentials {
   config: ConnectionConfig;
-  password?: string | null;
-  passphrase?: string | null;
   promptEveryTime?: boolean;
   /**
    * P1-8 创建副本：源连接 id。
@@ -609,7 +625,7 @@ export interface ExportOptions {
   includeHeader?: boolean | null;
 }
 
-export interface ExportStartRequest {
+export interface ExportStartRequest extends ConnectionCredentials {
   connId: string;
   format: ExportFormat;
   /** 主进程弹保存框后由渲染层回填的绝对路径 */
@@ -664,7 +680,7 @@ export interface ImportPeekOptions {
   delimiter?: string | null;
 }
 
-export interface ImportStartRequest {
+export interface ImportStartRequest extends ConnectionCredentials {
   connId: string;
   filePath: string;
   format: 'csv' | 'tsv' | 'xlsx' | 'json';
@@ -684,6 +700,8 @@ export interface ImportStartRequest {
   batchSize?: number;
   /** E5 失败行重跑：只导这些 0 基数据行。缺省 = 全部行，空数组 = 不导入 */
   retryRows?: number[] | null;
+  /** 重试所依据的源文件版本。 */
+  sourceVersion?: string;
   /**
    * true 将空字段写为 NULL。缺省时 JSON 保留空字符串，其他格式写 NULL。
    * 数值、日期和布尔列的空字符串会在校验阶段被拒绝。
@@ -697,6 +715,7 @@ export interface ImportDoneDetail {
   fileRow: number;
   column: string;
   reason: string;
+  reasonCode?: string;
 }
 
 export interface ImportDoneResult {
@@ -707,6 +726,7 @@ export interface ImportDoneResult {
   invalidDetail: ImportDoneDetail[];
   invalidDetailsTruncated: boolean;
   totalRows: number;
+  sourceVersion?: string;
 }
 
 // ---------- 运行 SQL 脚本（库/表级别，utilityProcess 流式执行） ----------
@@ -726,7 +746,7 @@ export interface ScriptScanStats {
   fileBytes: number;
 }
 
-export interface ScriptStartRequest {
+export interface ScriptStartRequest extends ConnectionCredentials {
   connId: string;
   filePath: string;
   /** 脚本执行的默认库上下文（树节点所在库） */
@@ -741,6 +761,7 @@ export interface ScriptErrorDetail {
   /** 语句序号（1 基，按执行顺序） */
   no: number;
   message: string;
+  errno?: number;
   /** 失败语句预览（压缩空白，≤200 字符） */
   sql: string;
 }
@@ -748,6 +769,10 @@ export interface ScriptErrorDetail {
 export interface ScriptDoneResult {
   executed: number;
   failed: number;
+  committed: number;
+  rolledBack: number;
+  unknown: number;
+  pending?: number;
   /**
    * v0.6.0-hotfix：MySQL **亲口报告**的写入行数（affectedRows 之和）。
    *
@@ -763,6 +788,7 @@ export interface ScriptDoneResult {
   affectedRows?: number;
   elapsedMs: number;
   errors: ScriptErrorDetail[];
+  errorsTruncated?: boolean;
   /** true = 停止模式下中途失败退出 */
   aborted: boolean;
   /** aborted 时的最后一条错误 */
@@ -778,13 +804,13 @@ export interface DbStudioApi {
   connCreate(input: SaveConnectionRequest): Promise<IpcResult<ConnectionConfig>>;
   connUpdate(input: SaveConnectionRequest): Promise<IpcResult<ConnectionConfig>>;
   connDelete(id: string): Promise<IpcResult<boolean>>;
-  connConnect(id: string, password?: string | null): Promise<IpcResult<ConnectResult>>;
+  connConnect(id: string, password?: string | null, sshPassword?: string | null, passphrase?: string | null): Promise<IpcResult<ConnectResult>>;
   connDisconnect(id: string): Promise<IpcResult<null>>;
   connTest(input: SaveConnectionRequest): Promise<IpcResult<{ ok: boolean; serverVersion: string | null; elapsedMs: number; message: string | null }>>;
 
   // ---- Schema ----
-  schemaGet(connId: string): Promise<IpcResult<DatabaseMeta[]>>;
-  schemaRefresh(connId: string): Promise<IpcResult<DatabaseMeta[]>>;
+  schemaGet(connId: string): Promise<IpcResult<SchemaRefreshResult>>;
+  schemaRefresh(connId: string): Promise<IpcResult<SchemaRefreshResult>>;
   schemaGetTable(connId: string, database: string, table: string, options?: TableLookupOptions): Promise<IpcResult<TableBundle>>;
   schemaSearchColumn(connId: string, column: string): Promise<IpcResult<string[]>>;
   /** 对象定义查看（C2）：视图/存储过程/函数/触发器/事件/表的 SHOW CREATE */
@@ -841,7 +867,7 @@ export interface DbStudioApi {
   // ---- 历史 ----
   historyList(connId: string | null, limit?: number, options?: HistoryListOptions): Promise<IpcResult<HistoryEntry[]>>;
   historySearch(keyword: string, limit?: number): Promise<IpcResult<HistoryEntry[]>>;
-  historyClear(connId?: string | null): Promise<IpcResult<number>>;
+  historyClear(connId?: string | null, includeStarred?: boolean): Promise<IpcResult<number>>;
   /** V6：删单条历史（返回是否命中） */
   historyDelete(id: number): Promise<IpcResult<boolean>>;
   /** V6：星标/取消星标（返回是否命中） */

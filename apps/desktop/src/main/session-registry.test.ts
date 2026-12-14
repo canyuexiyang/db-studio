@@ -426,6 +426,29 @@ describe('🔴 只读拦截（唯一安全层）', () => {
 });
 
 describe('查询', () => {
+  it('快照启动的后台回源给同一轮事件的前台查询让路', async () => {
+    cache.save('c1', SCHEMA);
+    driver.handler = () => ({ rows: [[1]], fields: [{ name: 'id', type: 8 }], affectedRows: 0, insertId: null, info: null, warnings: 0, elapsedMs: 1 });
+    await registry.getSchema('c1');
+    await expect(registry.runQuery('c1', 'SELECT 1')).resolves.toMatchObject({ rowCount: 1 });
+  });
+
+  it('后台回源已经占用连接时，让前台查询等待回源完成', async () => {
+    cache.save('c1', SCHEMA);
+    let began!: () => void;
+    let finish!: () => void;
+    const started = new Promise<void>((resolve) => { began = resolve; });
+    vi.spyOn(driver, 'introspect').mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve(SCHEMA);
+      began();
+    }));
+    await registry.getSchema('c1');
+    await started;
+    const expectation = expect(registry.runQuery('c1', 'SELECT 1')).resolves.toMatchObject({ cancelled: false });
+    finish();
+    await expectation;
+  });
+
   beforeEach(async () => {
     await registry.connect(cfg(), 'pwd');
   });
@@ -566,16 +589,19 @@ describe('查询', () => {
     expect(sql).toContain('LIMIT ?');
   });
 
-  it('行数达到 limit → truncated=true（UI 提示还有更多）', async () => {
+  it.each([5, 6])('页容量 5 且库返回 %s 行时，仅额外一行可证明还有下一页', async (rows) => {
     driver.handler = () => ({
-      rows: Array.from({ length: 5 }, (_, i) => [i]),
+      rows: Array.from({ length: rows }, (_, i) => [i]),
       fields: [{ name: 'id', type: 8 }],
       affectedRows: 0,
       insertId: null, info: null, warnings: 0,
       elapsedMs: 1,
     });
     const out = await registry.openTable('c1', { database: 'app_db', table: 'order', limit: 5 });
-    expect(out.truncated).toBe(true);
+    expect(driver.calls.at(-1)?.values).toEqual([6]);
+    expect(out.payload.rowCount).toBe(5);
+    expect(out.truncated).toBe(false);
+    expect(out.hasMore).toBe(rows > 5);
   });
 
   it('openTable 传列定义 dataType（把 R10 字符串化的数值还原成真数值）', async () => {
@@ -824,7 +850,7 @@ describe('Schema', () => {
     driver.introspectResult = [db('app_db', [table('order'), table('payment')])];
 
     const r = new SessionRegistry(cache, () => driver);
-    const pushed: { id: string; dbs: DatabaseMeta[] }[] = [];
+    const pushed: { id: string; dbs: DatabaseMeta[] | undefined }[] = [];
     r.setOnSchemaChange((id, dbs) => pushed.push({ id, dbs }));
     await r.connect(cfg(), 'pwd');
 
@@ -836,18 +862,29 @@ describe('Schema', () => {
     // 等后台回源落地
     await vi.waitFor(() => expect(pushed).toHaveLength(1));
     expect(pushed[0].id).toBe('c1');
-    expect(pushed[0].dbs[0].tables.map((t) => t.name)).toEqual(['order', 'payment']);
+    expect(pushed[0].dbs?.[0].tables.map((t) => t.name)).toEqual(['order', 'payment']);
 
     // 之后再取就是新结构了
     const second = await r.getSchema('c1');
     expect(second[0].tables.map((t) => t.name)).toEqual(['order', 'payment']);
   });
 
-  it('🔴 错误输入：回源结构没变时不推送（否则每次回源都重建上千节点的树）', async () => {
+  it('快照回源后结构相同也应更新时间，不能再次发送整棵树', async () => {
+    cache.save('c1', SCHEMA, Date.now() - 60_000);
+    driver.introspectResult = structuredClone(SCHEMA);
+    const r = new SessionRegistry(cache, () => driver);
+    const received = vi.fn();
+    r.setOnSchemaChange(received);
+    await r.connect(cfg(), 'pwd');
+    await r.getSchema('c1');
+    await vi.waitFor(() => expect(received).toHaveBeenCalledExactlyOnceWith('c1', undefined, r.snapshotInfo('c1')?.capturedAt));
+  });
+
+  it('🔴 错误输入：回源结构没变时不推送库表（否则每次回源都重建上千节点的树）', async () => {
     cache.save('c1', SCHEMA);
     const r = new SessionRegistry(cache, () => driver);
     const pushed: DatabaseMeta[][] = [];
-    r.setOnSchemaChange((_id, dbs) => pushed.push(dbs));
+    r.setOnSchemaChange((_id, dbs) => { if (dbs) pushed.push(dbs); });
     await r.connect(cfg(), 'pwd');
 
     // introspectResult 与快照同形 → 不该推

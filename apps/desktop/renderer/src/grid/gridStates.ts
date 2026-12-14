@@ -22,7 +22,7 @@
  * `disconnected > 其余`：连接没了，零行/未查询都是次生现象。
  */
 
-export type GridStateKind = 'disconnected' | 'loading' | 'error' | 'idle' | 'empty' | 'ready';
+export type GridStateKind = 'disconnected' | 'loading' | 'error' | 'idle' | 'empty' | 'truncated' | 'schema-changed' | 'ready';
 
 export interface GridStateInput {
   /** 连接当前不可用（未连接 / 已断开 / 握手失败） */
@@ -33,6 +33,8 @@ export interface GridStateInput {
   /** 是否已经有载荷（null payload 且没在加载 = 尚未查询） */
   hasPayload: boolean;
   rowCount: number;
+  truncated?: boolean;
+  schemaMismatch?: boolean;
   /**
    * 草稿新增行数（source.extraRows）。
    * 🔴 空表下用户点了「新增空白行」时 payload.rowCount 仍是 0，若继续判 empty
@@ -99,7 +101,19 @@ export function resolveGridState(input: GridStateInput): GridState {
   }
   if (input.disconnected) return DISCONNECTED;
   if (!input.hasPayload) return IDLE;
+  if (input.schemaMismatch) return {
+    kind: 'schema-changed',
+    title: '表结构已变更',
+    hint: '列定义和已加载数据不一致，请刷新后再编辑。',
+    tone: 'warn',
+  };
   if (input.rowCount === 0) {
+    if (input.truncated) return {
+      kind: 'truncated',
+      title: '首行超过结果大小上限',
+      hint: '请在查询编辑器中选择需要的列。',
+      tone: 'warn',
+    };
     if ((input.extraRows ?? 0) > 0) {
       return { kind: 'ready', title: '', hint: '', tone: 'normal' };
     }
@@ -113,7 +127,7 @@ export function needsStateBlock(state: GridState): boolean {
   return state.kind !== 'ready';
 }
 
-export type RowCountBasis = 'none' | 'exact' | 'estimated' | 'truncated';
+export type RowCountBasis = 'none' | 'exact' | 'estimated' | 'truncated' | 'loaded';
 
 export interface RowCountInfo {
   basis: RowCountBasis;
@@ -126,7 +140,7 @@ export interface RowCountInfo {
 /**
  * 行数口径。
  *
- * 报告 §8.2 第 4 条：行数状态要区分**精确 / 估算 / 截断**。
+ * 报告 §8.2 第 4 条：行数状态要区分**精确 / 估算 / 可继续加载 / 截断**。
  * 过去状态栏只有一个「约 N 行」，三类数字混在一起，用户会拿估算值去做
  * 「导出的是不是全量」这种判断。
  */
@@ -135,6 +149,7 @@ export function rowCountBasis(input: {
   /** information_schema 估算值（不做全表 COUNT） */
   estimated: number | null | undefined;
   truncated: boolean;
+  hasMore?: boolean;
   /** 是否已查询（未查询时不给任何数字） */
   hasPayload: boolean;
 }): RowCountInfo {
@@ -150,6 +165,16 @@ export function rowCountBasis(input: {
       exact: false,
     };
   }
+  if (input.hasMore) {
+    const base = `已加载 ${loaded.toLocaleString('zh-CN')} 行`;
+    const estimated = input.estimated;
+    return {
+      basis: 'loaded',
+      label: estimated != null && estimated > loaded ? `${base}（约 ${estimated.toLocaleString('zh-CN')} 行）` : base,
+      exact: false,
+    };
+  }
+  if (input.hasMore === false) return { basis: 'exact', label: `${loaded.toLocaleString('zh-CN')} 行`, exact: true };
   if (input.estimated != null && input.estimated > loaded) {
     return {
       basis: 'estimated',

@@ -16,6 +16,7 @@ import {
   closeRightIds,
   dirtyEntriesOf,
   planBatchClose,
+  planWindowClose,
   objectIdentityOf,
   formatObjectIdentity,
   parseObjectIdentity,
@@ -339,4 +340,10 @@ describe('菜单项可用性（禁用必须带中文原因）', () => {
     expect(item(itemsFor('a'), 'close').shortcut).toBe('⌘W');
     expect(item(itemsFor('b', { activeId: 'a' }), 'close').shortcut).toBeUndefined();
   });
+});
+
+it('空工作区也必须确认中断传输，普通关标签不应停止任务', () => {
+  expect(planWindowClose([], 1).needsConfirm).toBe(true);
+  expect(planWindowClose([], 0).needsConfirm).toBe(false);
+  expect(planBatchClose([], []).needsConfirm).toBe(false);
 });

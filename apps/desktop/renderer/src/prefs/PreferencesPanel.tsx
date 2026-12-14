@@ -6,21 +6,19 @@
  *    否则懒加载间隙会布局塌陷。
  *
  * 分区（PRD v1.2 §一 V5）：
- *  ① 外观三态  ② 字体缩放档位  ③ 网格默认项  ④ 快捷键一览（只读）  ⑤ 使用统计开关
+ *  外观、字体缩放、网格默认行高、快捷键一览。
  *
- * 与 App 的分工：本组件只渲染 + 回调，状态全部由 App 持有（外观/字体在 App，
- * 网格默认项/关闭确认/使用统计走 preferences.ts 持久化）。
+ * 状态由 App 持有，网格默认行高由 preferences.ts 持久化。
  */
 
-import { useEffect } from 'react';
-import { IconX, IconInfo } from '../ui/icons';
+import { IconX } from '../ui/icons';
 import {
   SHORTCUT_HINTS,
   type Preferences,
   type PrefsRowHeight,
 } from './preferences';
 import { FONT_ZOOM_STEPS, type FontZoomDir } from '../workspace/fontZoom';
-import { isImeComposing } from '../ui/imeGuard';
+import { useEscapeClose } from '../ui/useEscapeClose';
 
 /** 外观三态。与 App.tsx 的 ThemeMode 同口径（此处独立定义避免环形依赖） */
 export type PrefsThemeMode = 'system' | 'light' | 'dark';
@@ -32,7 +30,7 @@ export interface PreferencesPanelProps {
   /** 当前字体档位（倍率） */
   fontZoom: number;
   onFontZoom: (dir: FontZoomDir) => void;
-  /** 网格默认项 + 使用统计（持久化在 preferences.ts） */
+  /** 网格默认行高（持久化在 preferences.ts） */
   prefs: Preferences;
   onPrefs: (patch: Partial<Preferences>) => void;
   onClose: () => void;
@@ -53,19 +51,7 @@ export function PreferencesPanel({
   onPrefs,
   onClose,
 }: PreferencesPanelProps) {
-  // Esc 关闭（与其它弹窗一致）
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      // T13：输入法组合期一律放行（Enter/Esc 是确认/取消候选词，不是提交/关闭）
-      if (isImeComposing(e)) return;
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [onClose]);
+  useEscapeClose(onClose, true, ':has(> [data-testid="prefs-panel"])');
 
   const zoomIdx = FONT_ZOOM_STEPS.findIndex((s) => Math.abs(s - fontZoom) < 1e-9);
 
@@ -156,15 +142,6 @@ export function PreferencesPanel({
                 ))}
               </select>
             </div>
-            <label className="prefs-row prefs-check-row">
-              <input
-                type="checkbox"
-                checked={prefs.confirmCloseDirty}
-                onChange={(e) => onPrefs({ confirmCloseDirty: e.target.checked })}
-                data-testid="prefs-confirm-close"
-              />
-              <span>关闭有未保存改动的标签前二次确认</span>
-            </label>
           </section>
 
           {/* ④ 快捷键一览（只读） */}
@@ -180,23 +157,6 @@ export function PreferencesPanel({
             </div>
           </section>
 
-          {/* ⑤ 使用统计开关（默认关闭；只写本地日志，无网络上报 PRD §2.2） */}
-          <section className="prefs-section">
-            <div className="prefs-section-title">隐私</div>
-            <label className="prefs-row prefs-check-row">
-              <input
-                type="checkbox"
-                checked={prefs.telemetryEnabled}
-                onChange={(e) => onPrefs({ telemetryEnabled: e.target.checked })}
-                data-testid="prefs-telemetry"
-              />
-              <span>记录本地使用统计（仅写入本机日志，绝不上报网络）</span>
-            </label>
-            <div className="prefs-note">
-              <IconInfo size={12} />
-              <span>开启后数据只写本机 Application Support 目录，不包含任何 SQL 内容与连接凭据。</span>
-            </div>
-          </section>
         </div>
 
         <footer>

@@ -79,6 +79,7 @@ export interface ActionEntry {
     | 'palette'
     | 'toolbar'
     | 'grid-toolbar'
+    | 'tree-keyboard'
     | 'tree-context'
     | 'grid-context'
     | 'cell-context'
@@ -128,7 +129,7 @@ const RAW: Raw[] = [
 
   // ===== 视图 / 数据 =====
   { id: 'save', target: 'table', label: '保存修改…', accelerator: 'CmdOrCtrl+S', surfaces: ['menu', 'palette', 'toolbar'], scope: 'global', availableWhen: '表标签预演待提交改动，查询标签保存 SQL 文件', localDraftOnly: false, requiresSqlConfirm: true, note: '未绑定文件时另存为。保存片段仍有独立入口' },
-  { id: 'filter', target: 'table', label: '筛选…', accelerator: 'Shift+CmdOrCtrl+F', surfaces: ['menu', 'palette', 'toolbar', 'column-context'], scope: 'global', availableWhen: '表标签', localDraftOnly: false, requiresSqlConfirm: false },
+  { id: 'filter', target: 'table', label: '筛选…', accelerator: 'Shift+CmdOrCtrl+F', aliases: ['Shift+CmdOrCtrl+L'], surfaces: ['menu', 'palette', 'toolbar', 'column-context'], scope: 'global', availableWhen: '表标签', localDraftOnly: false, requiresSqlConfirm: false },
   { id: 'export', target: 'table', label: '导出数据…', accelerator: 'Shift+CmdOrCtrl+E', surfaces: ['menu', 'palette', 'toolbar', 'tree-context', 'sql-toolbar'], scope: 'global', availableWhen: '表标签 / 查询结果', localDraftOnly: false, requiresSqlConfirm: false, note: '裁定：⇧⌘E 唯归导出。SQL 的 EXPLAIN 与网格的表达式模式必须让位' },
   { id: 'import', target: 'table', label: '导入数据…', accelerator: 'Shift+CmdOrCtrl+I', surfaces: ['menu', 'palette', 'toolbar', 'tree-context'], scope: 'global', availableWhen: '表标签；只读连接禁用', localDraftOnly: false, requiresSqlConfirm: true },
   { id: 'design-table', target: 'table', label: '设计表…', accelerator: 'Shift+CmdOrCtrl+D', surfaces: ['menu', 'palette', 'toolbar', 'tree-context'], scope: 'global', availableWhen: '表标签 / 树表对象；只读连接禁用', localDraftOnly: false, requiresSqlConfirm: true },
@@ -166,17 +167,17 @@ const RAW: Raw[] = [
   { id: 'open-shortcuts', target: 'app', label: '快捷键一览…', accelerator: 'Shift+CmdOrCtrl+/', surfaces: ['menu', 'palette'], scope: 'global', availableWhen: '始终可用', localDraftOnly: true, requiresSqlConfirm: false },
   { id: 'check-update', target: 'app', label: '检查更新…', accelerator: null, surfaces: ['menu', 'palette'], scope: 'global', availableWhen: '始终可用', localDraftOnly: true, requiresSqlConfirm: false },
 
-  { id: 'open-history', target: 'sql', label: '查询历史…', accelerator: null, surfaces: ['palette', 'sql-toolbar'], scope: 'global', availableWhen: '始终可用', localDraftOnly: true, requiresSqlConfirm: false },
-  { id: 'transfer-tasks', target: 'window', label: '查看传输任务', accelerator: null, surfaces: ['palette', 'toolbar'], scope: 'global', availableWhen: '本窗口的导入、导出与脚本任务', localDraftOnly: true, requiresSqlConfirm: false },
+  { id: 'open-history', target: 'sql', label: '查询历史…', accelerator: 'Shift+CmdOrCtrl+H', surfaces: ['palette', 'sql-toolbar'], scope: 'global', availableWhen: '始终可用', localDraftOnly: true, requiresSqlConfirm: false },
+  { id: 'transfer-tasks', target: 'window', label: '查看传输任务', accelerator: 'Alt+CmdOrCtrl+T', surfaces: ['palette', 'toolbar'], scope: 'global', availableWhen: '本窗口的导入、导出与脚本任务', localDraftOnly: true, requiresSqlConfirm: false },
   { id: 'data-back', target: 'table', label: '后退到上一个数据视图', accelerator: 'CmdOrCtrl+[', surfaces: ['palette', 'toolbar'], scope: 'global', availableWhen: '表标签有可用的浏览记录', localDraftOnly: true, requiresSqlConfirm: false },
   { id: 'data-forward', target: 'table', label: '前进到下一个数据视图', accelerator: 'CmdOrCtrl+]', surfaces: ['palette', 'toolbar'], scope: 'global', availableWhen: '表标签有可用的浏览记录', localDraftOnly: true, requiresSqlConfirm: false },
   { id: 'open-object', target: 'window', label: '快速打开对象', accelerator: 'CmdOrCtrl+P', surfaces: ['palette', 'toolbar'], scope: 'global', availableWhen: '搜索对象，空输入优先显示最近打开', localDraftOnly: true, requiresSqlConfirm: false },
   { id: 'toggle-sidebar', target: 'window', label: '显示或隐藏对象树', accelerator: 'CmdOrCtrl+B', surfaces: ['palette', 'toolbar'], scope: 'global', availableWhen: '工作区', localDraftOnly: true, requiresSqlConfirm: false },
-  { id: 'toggle-detail', target: 'window', label: '显示或隐藏详情', accelerator: 'Alt+CmdOrCtrl+B', surfaces: ['palette'], scope: 'global', availableWhen: '工作区', localDraftOnly: true, requiresSqlConfirm: false },
+  { id: 'toggle-detail', target: 'window', label: '显示或隐藏详情', accelerator: 'Alt+CmdOrCtrl+B', aliases: ['CmdOrCtrl+J'], surfaces: ['palette'], scope: 'global', availableWhen: '工作区', localDraftOnly: true, requiresSqlConfirm: false },
   { id: 'maximize-workspace', target: 'window', label: '最大化或还原工作区', accelerator: 'CmdOrCtrl+\\', surfaces: ['palette', 'toolbar'], scope: 'global', availableWhen: '保留此前的侧栏与详情状态', localDraftOnly: true, requiresSqlConfirm: false },
   { id: 'cycle-focus', target: 'window', label: '下一个工作区域', accelerator: 'F6', surfaces: ['palette'], scope: 'global', availableWhen: '跳过当前不可见区域', localDraftOnly: true, requiresSqlConfirm: false },
   { id: 'cycle-focus-back', target: 'window', label: '上一个工作区域', accelerator: 'Shift+F6', surfaces: ['palette'], scope: 'global', availableWhen: '跳过当前不可见区域', localDraftOnly: true, requiresSqlConfirm: false },
-  { id: 'pending-changes', target: 'table', label: '待提交修改', accelerator: null, surfaces: ['palette', 'toolbar'], scope: 'global', availableWhen: '按表预演和撤销', localDraftOnly: true, requiresSqlConfirm: false },
+  { id: 'pending-changes', target: 'table', label: '待提交修改', accelerator: 'Shift+CmdOrCtrl+M', surfaces: ['palette', 'toolbar'], scope: 'global', availableWhen: '按表预演和撤销', localDraftOnly: true, requiresSqlConfirm: false },
   { id: 'next-change', target: 'cell', label: '下一处修改', accelerator: 'F4', surfaces: ['palette'], scope: 'global', availableWhen: '工作区有待提交修改', localDraftOnly: true, requiresSqlConfirm: false },
   { id: 'prev-change', target: 'cell', label: '上一处修改', accelerator: 'Shift+F4', surfaces: ['palette'], scope: 'global', availableWhen: '工作区有待提交修改', localDraftOnly: true, requiresSqlConfirm: false },
   { id: 'refresh-data', target: 'table', label: '刷新当前表数据', accelerator: 'Alt+CmdOrCtrl+R', surfaces: ['palette', 'toolbar'], scope: 'global', availableWhen: '表标签，保留已应用的筛选和排序', localDraftOnly: true, requiresSqlConfirm: false },
@@ -244,10 +245,15 @@ const RAW: Raw[] = [
    */
   { id: 'grid-add-row', target: 'row', label: '新增空白行', accelerator: 'Alt+CmdOrCtrl+N', surfaces: ['menu', 'palette', 'grid-toolbar', 'grid-context', 'cell-context'], scope: 'global', availableWhen: '表标签且表可编辑；只读连接禁用', localDraftOnly: true, requiresSqlConfirm: false },
   { id: 'grid-expr-mode', target: 'cell', label: '切换 SQL 表达式模式', accelerator: 'CmdOrCtrl+E', surfaces: ['cell-context'], scope: 'grid', availableWhen: '仅单元格编辑态', localDraftOnly: true, requiresSqlConfirm: false, note: '🔴 裁定：原 ⇧⌘E 与「导出数据」同键且被菜单吃掉 ⇒ 编辑态改 ⌘E' },
+  { id: 'grid-find-next', target: 'table', label: '下一个匹配', accelerator: 'CmdOrCtrl+G', surfaces: ['grid-toolbar'], scope: 'grid', availableWhen: '网格内已查找', localDraftOnly: true, requiresSqlConfirm: false },
+  { id: 'grid-find-previous', target: 'table', label: '上一个匹配', accelerator: 'Shift+CmdOrCtrl+G', surfaces: ['grid-toolbar'], scope: 'grid', availableWhen: '网格内已查找', localDraftOnly: true, requiresSqlConfirm: false },
+  { id: 'grid-find-referencing-rows', target: 'row', label: '查看引用行', accelerator: 'Shift+CmdOrCtrl+J', surfaces: ['grid-context', 'cell-context'], scope: 'grid', availableWhen: '已有记录且有可查的引用关系', localDraftOnly: true, requiresSqlConfirm: false },
   { id: 'grid-search', target: 'table', label: '查找本页（本地）', accelerator: 'CmdOrCtrl+F', surfaces: ['grid-toolbar'], scope: 'grid', availableWhen: '表标签', localDraftOnly: true, requiresSqlConfirm: false, note: '范围明确为「本页已加载行」，不是服务端检索' },
   { id: 'grid-column-finder', target: 'table', label: '列快速定位', accelerator: 'F12', surfaces: ['grid-toolbar', 'palette'], scope: 'global', availableWhen: '表或查询结果网格', localDraftOnly: true, requiresSqlConfirm: false, note: '实现在 App 全局 keydown（无原生菜单 accelerator，不抢键）；scope 标 global 以对齐实现位置 —— 标 grid 会让「目录说网格内、实际全局生效」长期漂移' },
 
   // ===== 树（scope: tree）=====
+  { id: 'tree-preview', target: 'table', label: '临时预览表', accelerator: 'Space', surfaces: ['tree-keyboard'], scope: 'tree', availableWhen: '对象树选中表，首次编辑转为固定标签', localDraftOnly: true, requiresSqlConfirm: false },
+  { id: 'tree-open', target: 'tab', label: '打开或展开对象', accelerator: 'Enter', surfaces: ['tree-keyboard'], scope: 'tree', availableWhen: '对象树选中节点，打开表时固定标签', localDraftOnly: true, requiresSqlConfirm: false },
   {
     id: 'tree-design-table',
     target: 'table',

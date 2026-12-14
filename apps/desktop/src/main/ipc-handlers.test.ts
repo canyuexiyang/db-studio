@@ -34,9 +34,10 @@ vi.mock('electron', () => ({
     showSaveDialog: vi.fn(async () => ({ canceled: true, filePath: undefined })),
     showMessageBox: vi.fn(async () => ({ response: 0 })),
   },
-  BrowserWindow: { fromWebContents: () => null },
+  BrowserWindow: { fromWebContents: (contents: { owner?: unknown }) => contents.owner ?? null },
 }));
 
+import { dialog } from 'electron';
 import { registerIpcHandlers } from './ipc-handlers.js';
 import { ConnectionStore } from './connection-store.js';
 import { SessionRegistry, type DriverLike, type DriverFactory } from './session-registry.js';
@@ -361,6 +362,47 @@ describe('IPC handler 契约', () => {
 // ---------- 连接 ----------
 
 describe('连接 handler', () => {
+  it('多窗口时连接可改名，但不可切换到不同目标', async () => {
+    await connections.save({ config: cfg(), password: 'pwd' });
+    windows.register(new FakeWin() as any);
+    windows.register(new FakeWin() as any);
+    expect((await ipc.call(IPC.CONN_UPDATE, { config: cfg({ name: '新名字' }) })).ok).toBe(true);
+    expect(await ipc.call(IPC.CONN_UPDATE, { config: cfg({ host: 'db.example.com' }) })).toMatchObject({ ok: false, error: { code: ERROR_CODES.BUSY } });
+    expect(connections.get('c1')).toMatchObject({ host: '127.0.0.1', name: '新名字' });
+  });
+
+  it('换目标后断开驱动并丢弃旧快照，改名称保留当前会话', async () => {
+    await connections.save({ config: cfg(), password: 'pwd' });
+    expect((await ipc.call(IPC.CONN_CONNECT, { id: 'c1' })).ok).toBe(true);
+    expect((await ipc.call(IPC.SCHEMA_REFRESH, 'c1')).ok).toBe(true);
+    expect(sessions.snapshotInfo('c1')).not.toBeNull();
+    expect((await ipc.call(IPC.CONN_UPDATE, { config: cfg({ name: '新名字' }) })).ok).toBe(true);
+    expect(sessions.isLive('c1')).toBe(true);
+    expect((await ipc.call(IPC.CONN_UPDATE, { config: cfg({ host: 'db.example.com' }) })).ok).toBe(true);
+    expect(connections.get('c1')?.host).toBe('db.example.com');
+    expect(sessions.isLive('c1')).toBe(false);
+    expect(driver.serverVersion).toBeNull();
+    expect(sessions.snapshotInfo('c1')).toBeNull();
+  });
+
+  it('旧快照删除失败时保留原目标、会话和磁盘快照', async () => {
+    await connections.save({ config: cfg(), password: 'pwd' });
+    expect((await ipc.call(IPC.CONN_CONNECT, { id: 'c1' })).ok).toBe(true);
+    expect((await ipc.call(IPC.SCHEMA_REFRESH, 'c1')).ok).toBe(true);
+    const cached = sessions.snapshotInfo('c1');
+    expect(cached).not.toBeNull();
+    const remove = vi.spyOn(SchemaCache.prototype, 'remove').mockImplementationOnce(() => { throw new Error('缓存目录不可写'); });
+    try {
+      expect(await ipc.call(IPC.CONN_UPDATE, { config: cfg({ host: 'db.example.com' }) })).toMatchObject({ ok: false });
+      expect(connections.get('c1')?.host).toBe('127.0.0.1');
+      expect(JSON.parse(readFileSync(connections.filePath, 'utf8')).connections[0].host).toBe('127.0.0.1');
+      expect(sessions.isLive('c1')).toBe(true);
+      expect(sessions.snapshotInfo('c1')).toEqual(cached);
+    } finally {
+      remove.mockRestore();
+    }
+  });
+
   it('connList 返回连接与状态', async () => {
     await connections.save({ config: cfg(), password: 'pwd' });
     const r = await ipc.call(IPC.CONN_LIST);
@@ -432,6 +474,29 @@ describe('连接 handler', () => {
     expect(r.data.serverVersion).toBe('8.4.0-fake');
   });
 
+  it('测试连接不会把旧凭据自动发送给编辑后的数据库地址或 SSH 跳板', async () => {
+    const config = cfg();
+    config.ssh = { ...config.ssh, enabled: true, host: 'old-jump', user: 'ssh-user', authType: 'password' };
+    await connections.save({ config, password: 'old-db', sshPassword: 'old-ssh' });
+    const dial = vi.spyOn(sessions, 'makeTestDriver');
+    const sameTarget = await ipc.call(IPC.CONN_TEST, { config });
+    expect(sameTarget).toMatchObject({ ok: true, data: { ok: true } });
+    expect(dial.mock.calls.at(-1)?.slice(1)).toEqual(['old-db', { sshPassword: 'old-ssh', passphrase: null }]);
+    dial.mockClear();
+
+    const changed = { ...config, ssh: { ...config.ssh, host: 'new-jump' } };
+    const missingSsh = await ipc.call(IPC.CONN_TEST, { config: changed, password: 'new-db' });
+    expect(missingSsh).toMatchObject({ ok: true, data: { ok: false } });
+    expect(dial).not.toHaveBeenCalled();
+    const missingDb = await ipc.call(IPC.CONN_TEST, { config: { ...config, host: 'other-db' } });
+    expect(missingDb).toMatchObject({ ok: true, data: { ok: false } });
+    expect(dial).not.toHaveBeenCalled();
+
+    expect(await ipc.call(IPC.CONN_TEST, { config: changed, password: 'new-db', sshPassword: 'new-ssh' }))
+      .toMatchObject({ ok: true, data: { ok: true } });
+    expect(dial.mock.calls.at(-1)?.slice(1)).toEqual(['new-db', { sshPassword: 'new-ssh', passphrase: null }]);
+  });
+
   it('connDelete 会先断开活动连接', async () => {
     await connections.save({ config: cfg(), password: 'pwd' });
     await ipc.call(IPC.CONN_CONNECT, { id: 'c1' });
@@ -440,6 +505,39 @@ describe('连接 handler', () => {
     expect(r.data).toBe(true);
     expect(connections.get('c1')).toBeNull();
   });
+});
+
+it('文件选择跟随发起 IPC 的窗口', async () => {
+  vi.mocked(dialog.showOpenDialog).mockClear();
+  const owner = new FakeWin();
+  const result = await ipc.handlers.get(IPC.SQL_FILE_PICK)?.({ sender: { owner } });
+  expect(result).toEqual({ ok: true, data: null });
+  expect(dialog.showOpenDialog).toHaveBeenCalledWith(owner, expect.objectContaining({ title: '打开 SQL 文件' }));
+});
+
+it('默认清空查询历史时保留星标，明确指定后可清空全部', async () => {
+  const row = { connectionId: 'c1', database: null, success: true, error: null, durationMs: 1, rowCount: 1, executedAt: Date.now() };
+  history.addHistory({ ...row, sql: 'SELECT 1' });
+  history.addHistory({ ...row, sql: 'SELECT 2' });
+  const favorite = history.listHistory('c1').find((entry) => entry.sql === 'SELECT 2')!;
+  history.setStarred(favorite.id!, true);
+  expect(await ipc.call(IPC.HISTORY_CLEAR, { connId: 'c1' })).toEqual({ ok: true, data: 1 });
+  expect(history.listHistory('c1').map((entry) => entry.sql)).toEqual(['SELECT 2']);
+  expect(await ipc.call(IPC.HISTORY_CLEAR, { connId: 'c1', includeStarred: true })).toEqual({ ok: true, data: 1 });
+  expect(history.listHistory('c1')).toEqual([]);
+});
+
+it('表维护回执的 Error 行让执行和历史一起标记失败', async () => {
+  await connections.save({ config: cfg(), password: 'pwd' });
+  await ipc.call(IPC.CONN_CONNECT, { id: 'c1' });
+  driver.handler = () => ({
+    rows: [['app_db.order', 'check', 'Error', 'Table is corrupt']],
+    fields: ['Table', 'Op', 'Msg_type', 'Msg_text'].map((name) => ({ name, type: 253 })),
+    affectedRows: 0, insertId: null, info: null, warnings: 0, elapsedMs: 1,
+  });
+  const reply = await ipc.call(IPC.QUERY_RUN, { connId: 'c1', sql: 'CHECK TABLE `app_db`.`order`' });
+  expect(reply).toMatchObject({ ok: false, error: { message: 'Table is corrupt' } });
+  expect(history.listHistory('c1')[0]).toMatchObject({ success: false, error: 'Table is corrupt' });
 });
 
 // ---------- 查询与历史 ----------
@@ -878,6 +976,14 @@ describe('V9 外键导航 handler', () => {
     expect(result.data).toEqual([{ database: 'child_db', table: 'child', constraintName: 'fk_parent', columns: ['parent_id'], referencedColumns: ['id'] }]);
     expect((await ipc.call(IPC.SCHEMA_GET_REFERENCING_FOREIGN_KEYS, { ...req, connId: 'missing' })).ok).toBe(false);
     expect(driver.foreignKeysCalls).toEqual([{ database: 'app_db', table: 'parent' }]);
+  });
+
+  it('首次拉取结构返回对应快照的采集时间，命中内存不虚报当前时间', async () => {
+    const first = await ipc.call(IPC.SCHEMA_GET, 'c1');
+    const capturedAt = sessions.snapshotInfo('c1')?.capturedAt;
+    expect(capturedAt).toBeGreaterThan(0);
+    expect(first).toMatchObject({ ok: true, data: { databases: driver.introspectResult, capturedAt } });
+    expect(await ipc.call(IPC.SCHEMA_GET, 'c1')).toEqual(first);
   });
 
   it('只读连接可读取反向关系及精确单表元数据', async () => {

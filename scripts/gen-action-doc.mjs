@@ -37,6 +37,7 @@ const SURFACE_LABEL = {
   palette: '命令面板',
   toolbar: '顶部工具栏',
   'grid-toolbar': '网格工具栏',
+  'tree-keyboard': '对象树键盘',
   'tree-context': '树右键',
   'grid-context': '网格右键',
   'cell-context': '单元格右键',

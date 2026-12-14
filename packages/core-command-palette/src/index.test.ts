@@ -233,3 +233,11 @@ describe('使用记录与键盘导航', () => {
     expect(moveSelection(0, 1, 0)).toBe(0);
   });
 });
+
+it('空命令列表优先当前上下文，明确搜索仍可发现其它命令', () => {
+  const commands = [
+    { id: 'a', title: 'A', action: 'a' }, { id: 'b', title: 'B', action: 'b', preferred: true },
+  ];
+  expect(queryPalette(':', { commands, items: [] }).results[0].item.id).toBe('b');
+  expect(queryPalette(':A', { commands, items: [] }).results[0].item.id).toBe('a');
+});

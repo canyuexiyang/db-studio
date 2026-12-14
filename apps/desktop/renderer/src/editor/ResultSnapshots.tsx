@@ -2,7 +2,7 @@ import type { ResultMemory } from '../workspace/resultMemory';
 import { useLayoutEffect, useEffect, useState } from 'react';
 import { ColumnarReader, columnarByteLength, type CellValue, type ColumnarPayload } from '@dbstudio/core-ipc-codec';
 import { cellToDisplay } from '@dbstudio/core-clipboard';
-import { useEscapeClose } from '../ui/useEscapeClose';
+import { QueryDialog } from './QueryDialog';
 
 const MAX_SNAPSHOTS = 2;
 const MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024;
@@ -26,7 +26,7 @@ function matchingColumns(left: ColumnarPayload, right: ColumnarPayload): boolean
 
 function compareRows(previous: ColumnarReader, next: ColumnarReader, pairs: readonly [number, number][]) {
   let changedCells = 0;
-  const changes: { row: number; column: string; before: string; after: string }[] = [];
+  const changes: { row: number; column: string; columnIndex: number; before: string; after: string }[] = [];
   for (const [left, right] of pairs) {
     for (let column = 0; column < previous.columnCount; column++) {
       const before = previous.decodeCell(left, column);
@@ -34,7 +34,7 @@ function compareRows(previous: ColumnarReader, next: ColumnarReader, pairs: read
       if (equalValues(before, after)) continue;
       changedCells++;
       if (changes.length < MAX_SHOWN_CHANGES) {
-        changes.push({ row: right + 1, column: next.columnName(column), before: cellToDisplay(before), after: cellToDisplay(after) });
+        changes.push({ row: right + 1, column: next.columnName(column), columnIndex: column, before: cellToDisplay(before), after: cellToDisplay(after) });
       }
     }
   }
@@ -120,9 +120,10 @@ interface ResultSnapshotsProps {
   payload: ColumnarPayload | null;
   truncated?: boolean;
   onToast?: (message: string) => void;
+  onLocate?: (row: number, col: number) => boolean;
 }
 
-export function ResultSnapshots({ memory, owner, payload, truncated = false, onToast }: ResultSnapshotsProps) {
+export function ResultSnapshots({ memory, owner, payload, truncated = false, onToast, onLocate }: ResultSnapshotsProps) {
   const [snapshots, setSnapshots] = useState<{ payload: ColumnarPayload; truncated: boolean }[]>([]);
   useLayoutEffect(() => {
     if (!memory || !owner) return;
@@ -138,7 +139,6 @@ export function ResultSnapshots({ memory, owner, payload, truncated = false, onT
   const [keys, setKeys] = useState<number[]>([]);
   const clear = () => { setResult(undefined); setKeyResult(undefined); };
   const close = () => setOpen(false);
-  useEscapeClose(close, open);
   useEffect(() => {
     setKeys([]);
     setResult(undefined);
@@ -162,9 +162,8 @@ export function ResultSnapshots({ memory, owner, payload, truncated = false, onT
     <>
       <button className="sql-mini-btn" disabled={!payload} onClick={() => { clear(); setKeys([]); setOpen(true); }}>结果快照</button>
       {open ? (
-        <div className="modal-mask" onClick={close}>
-          <section className="modal result-snapshots" role="dialog" aria-modal="true" aria-labelledby="result-snapshot-title" onClick={(e) => e.stopPropagation()}>
-            <header id="result-snapshot-title">结果快照</header>
+        <QueryDialog className="result-snapshots" label="结果快照" onClose={close}>
+            <header>结果快照</header>
             <div className="body">
               {snapshots.length ? (
                 <div className="result-snapshot-controls">
@@ -212,12 +211,19 @@ export function ResultSnapshots({ memory, owner, payload, truncated = false, onT
               ) : null}
               <div className="result-snapshot-changes">
                 {(keyResult?.kind === 'ok' ? keyResult.changes : result?.changes)?.map((change, index) => (
-                  <div key={index}>当前第 {change.row} 行 · {change.column} · {change.before} → {change.after}</div>
+                  <div key={index}>
+                    {onLocate ? (
+                      <button type="button" className="sql-locate-link" onClick={() => {
+                        if (onLocate(change.row - 1, change.columnIndex)) close();
+                      }}>当前第 {change.row} 行 · {change.column}</button>
+                    ) : <>当前第 {change.row} 行 · {change.column}</>}
+                    {' · '}{change.before} → {change.after}
+                  </div>
                 ))}
               </div>
             </div>
             <footer>
-              <button autoFocus onClick={close}>关闭</button>
+              <button data-dialog-initial-focus onClick={close}>关闭</button>
               <button disabled={!payload} onClick={save}>保存当前结果</button>
               <button className="primary" disabled={!payload || snapshots.length === 0} onClick={() => {
                 const previous = snapshots[selected];
@@ -227,8 +233,7 @@ export function ResultSnapshots({ memory, owner, payload, truncated = false, onT
                 }
               }}>与当前结果对比</button>
             </footer>
-          </section>
-        </div>
+        </QueryDialog>
       ) : null}
     </>
   );

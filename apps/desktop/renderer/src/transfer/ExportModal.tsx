@@ -36,7 +36,7 @@ import {
   type ScopeFacts,
 } from './exportScope';
 import type { GridSnapshotSource } from '../grid/exportSnapshot';
-import type { TransferTasks } from './transferTasks';
+import { startTransferTask, type TransferTasks } from './transferTasks';
 import { IconCheck, IconGear, IconX } from '../ui/icons';
 import { useEscapeClose } from '../ui/useEscapeClose';
 
@@ -99,6 +99,7 @@ export interface ExportModalProps {
    *    范围才物化 —— 否则打开导出弹窗就要解 5 万行（一卡一卡的白屏）。
    */
   snapshot?: GridSnapshotSource | null;
+  locallyFiltered?: boolean;
   tasks?: TransferTasks;
   onClose: () => void;
   onToast: (msg: string) => void;
@@ -113,6 +114,7 @@ export function ExportModal({
   sql,
   columns,
   snapshot,
+  locallyFiltered = false,
   tasks,
   onClose,
   onToast,
@@ -124,10 +126,11 @@ export function ExportModal({
   // 默认「全部匹配」= 改造前的「当前表」口径（重查），老用户的操作路径不变。
   const [scope, setScope] = useState<ExportScopeId>(() => {
     if (dbOnly) return 'database';
+    if (locallyFiltered) return 'loaded';
     if (queryDatabaseMissing) return snapshot && !snapshot.loadedRowCount && snapshot.selectedRowCount ? 'selection' : 'loaded';
     return 'matched';
   });
-  const [onlyVisibleColumns, setOnlyVisibleColumns] = useState(false);
+  const [onlyVisibleColumns, setOnlyVisibleColumns] = useState(locallyFiltered);
   const [advOpen, setAdvOpen] = useState(false);
   const [delimiter, setDelimiter] = useState<string>(',');
   const [encoding, setEncoding] = useState<'utf8' | 'utf8-bom'>('utf8');
@@ -155,6 +158,7 @@ export function ExportModal({
   const facts: ScopeFacts = {
     hasSql,
     queryDatabaseMissing,
+    locallyFiltered,
     hasTable: Boolean(table),
     // 0.7.3（P1-24）：库级入口 = 有库、没表、没 SQL ——「整库」才该可用
     hasDatabase: dbOnly,
@@ -247,7 +251,7 @@ export function ExportModal({
       setTableProgress(null);
       setError(null);
 
-      const r = await backend.exportStart({
+      const started = await startTransferTask(tasks, { kind: 'export', title: targetName }, () => backend.exportStart({
         connId,
         format,
         outputPath: path,
@@ -266,11 +270,10 @@ export function ExportModal({
         snapshotRowCount: snapshotScope ? rowCount : undefined,
         scope: snapshotScope ? 'snapshot' : dbScope ? 'database' : 'table',
         options: { delimiter, encoding, nullText, includeHeader },
-      });
-      jobId = jobIdRef.current = r.jobId;
+      }));
+      jobId = jobIdRef.current = started.jobId;
       setJobReady(true);
-      const early = tasks?.register({ jobId, kind: 'export', title: targetName });
-      if (early) receiveEvent(early as ExportMsg);
+      if (started.early) receiveEvent(started.early as ExportMsg);
       if (snapshotScope && snapshot && rowCount) {
         for (let offset = 0; offset < rowCount;) {
           const batch = snapshot.readBatch(snapshotScope, offset, indexes);
@@ -300,7 +303,7 @@ export function ExportModal({
   }, [backend, tasks]);
 
   // Esc 关闭退路：与遮罩点击 /「取消」按钮共用 onClose；running 阶段遮罩都不关，Esc 同样不绕过。
-  useEscapeClose(onClose, phase !== 'running');
+  useEscapeClose(onClose, phase !== 'running', ':has(> .export-modal)');
 
   const fmtBytes = (n: number) => (n > 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n > 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`);
 

@@ -3,17 +3,19 @@
 const { createReadStream } = require('node:fs');
 const { stat } = require('node:fs/promises');
 const { createDelimitedParser, normalizeEncoding, sniffDelimiter, sniffEncoding, utf8BomLength } = require('@dbstudio/core-import');
+const { sourceStream } = require('./import-source.cjs');
 
 const READ_CHUNK_BYTES = 64 * 1024;
 const PREVIEW_BYTES = 4 * 1024 * 1024;
 
 /** 同一条字节流先看前缀再继续消费，既不重新读取前缀，也不等待全文件。 */
 async function openDelimitedReader(filePath, {
-  encoding: requestedEncoding, delimiter: requestedDelimiter, preview = false, chunkBytes = READ_CHUNK_BYTES,
+  encoding: requestedEncoding, delimiter: requestedDelimiter, preview = false, chunkBytes = READ_CHUNK_BYTES, source,
 }) {
-  const { size: totalBytes } = await stat(filePath);
+  const { size: totalBytes } = source ?? await stat(filePath);
   const limited = preview && totalBytes > PREVIEW_BYTES;
-  const stream = createReadStream(filePath, { highWaterMark: chunkBytes, ...(limited ? { end: PREVIEW_BYTES - 1 } : {}) });
+  const options = { highWaterMark: chunkBytes, ...(limited ? { end: PREVIEW_BYTES - 1 } : {}) };
+  const stream = source ? sourceStream(source, options) : createReadStream(filePath, options);
   const blocks = stream[Symbol.asyncIterator]();
   try {
     let part = await blocks.next();

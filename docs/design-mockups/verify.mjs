@@ -65,7 +65,8 @@ await expandUntil('order_db', /表\s*\d/);
 const grpText = (await page.locator('.tree-row').filter({ hasText: /表\s*\d/ }).first().textContent()) ?? '';
 await expandUntil(grpText.trim().slice(0, 2), 'order_item');
 console.log('tree:', JSON.stringify(await page.locator('.tree-row').allTextContents()));
-await page.locator('.tree-row', { hasText: 'order_item' }).first().dblclick();
+const orderItem = page.locator('.tree-row[data-node-key="obj:c1:order_db:order_item"]');
+await orderItem.dblclick();
 await page.waitForSelector('.grid-row', { timeout: 15000 });
 await page.waitForTimeout(600);
 console.log('tabs:', JSON.stringify(await page.locator('.ws-tab').allTextContents()));
@@ -117,11 +118,12 @@ async function shotFilterBuilder(themeTag) {
   const groupCount = await page.locator('.filter-group').count();
   if (groupCount < 2) throw new Error(`条件组未新增（实际 ${groupCount} 组）—— 截图会失真，先修选择器`);
 
-  // 填上值，避免满屏「未填完」暖色标记干扰观感（保留一条空值以展示该状态）
-  const inputs = page.locator('.filter-cond .fb-input');
-  if ((await inputs.count()) > 0) {
-    await inputs.first().fill('1000');
-    await page.waitForTimeout(200);
+  // 只填值而未选字段会产生错误样例。用真实的三列并检查最终 WHERE。
+  const cases = [['user_id', '1000'], ['order_no', 'NO100000'], ['id', '1']];
+  for (const [index, [column, value]] of cases.entries()) {
+    const row = page.locator('.filter-cond').nth(index);
+    await row.locator('select.fb-col').selectOption(column);
+    await row.locator('input.fb-input').fill(value);
   }
 
   /**
@@ -144,6 +146,9 @@ async function shotFilterBuilder(themeTag) {
       preview: document.querySelector('[data-testid="fb-preview"]')?.textContent?.trim() ?? '',
     };
   });
+  if (cases.some(([column, value]) => !fbEvidence.preview.includes(column) || !fbEvidence.preview.includes(value))) {
+    throw new Error(`筛选预览未包含示例条件：${fbEvidence.preview}`);
+  }
   if (!fbEvidence.isGrid) throw new Error('筛选条件行不是 grid 布局 —— 截到的是旧版样式');
   if (fbEvidence.condRows < 2 || fbEvidence.alignSpread !== 0) {
     throw new Error(`对齐证据不足：条件行 ${fbEvidence.condRows}，字段列左缘差 ${fbEvidence.alignSpread}px`);
@@ -166,7 +171,7 @@ async function shotFilterBuilder(themeTag) {
  *    scripts/shot-real-ddl.mjs。
  */
 async function shotDetailPanel(themeTag) {
-  await page.locator('.tree-row', { hasText: /^order$/ }).first().click();
+  await page.locator('.tree-row[data-node-key="obj:c1:order_db:order"]').click();
   await page.waitForTimeout(600);
   const panel = page.locator('.detail-panel');
   if ((await panel.count()) === 0) throw new Error('详情面板未渲染 —— 无图可截');
@@ -197,6 +202,9 @@ await shotConnectionEditor('light');
 await shotScriptModal('light');
 await shotFilterBuilder('light');
 await shotDetailPanel('light');
+// 详情样例会单独选中 order，主界面对照图要与浅色图选中同一张表。
+await orderItem.click();
+await page.locator('.detail-panel').getByText('order_db.order_item', { exact: true }).first().waitFor({ timeout: 5000 });
 
 // 切深色:App 挂载时 data-theme 已写死,直接改属性并等一帧
 await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });

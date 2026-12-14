@@ -809,7 +809,7 @@ try {
     const opTexts = await page.locator('.filter-cond select.fb-op').first().locator('option').allTextContents();
     ok('数值列不含「包含」操作符', !opTexts.includes('包含'), `操作符：${opTexts.join('/')}`);
   } else {
-    ok('数值列不含「包含」操作符', true, `（demo 无 amount 列，selectedVal=${selectedVal}，跳过）`);
+    ok('数值列不含「包含」操作符', false, `（demo 无 amount 列，selectedVal=${selectedVal}，跳过）`);
   }
 
   // 预览区应显示参数化后的可读条件，且值不拼进 SQL
@@ -1305,7 +1305,7 @@ try {
       await page.waitForTimeout(200);
       ok('设计器可关闭', (await page.locator('.designer-modal').count()) === 0);
     } else {
-      ok('⏭️ 表设计器（当前无打开的表，跳过）', true);
+      skip('表设计器', '当前无打开的表');
     }
   }
 
@@ -1351,7 +1351,7 @@ try {
         const confirmEnabled = !(await modal.locator('[data-testid="danger-confirm-btn"]').isDisabled());
         ok('生产环境第三层：输入正确表名后可确认', confirmEnabled, '');
       } else {
-        ok('⏭️ 非生产连接：无第三层输入（二次确认即可）', true);
+        ok('生产演示连接必须要求输入表名', false);
       }
 
       // 取消 → 不执行（toast 显示已取消）
@@ -1360,7 +1360,7 @@ try {
       const appText = await page.locator('.app').innerText();
       ok('取消后不执行（有取消提示）', /已取消/.test(appText), '');
     } else {
-      ok('⏭️ 危险确认（执行按钮不可用，跳过）', true);
+      skip('危险确认', '执行按钮不可用');
     }
     // 切回表 tab
     await page.locator('.ws-tab').first().click();
@@ -1609,6 +1609,9 @@ try {
     ok('V4 偏好面板可关闭', (await page.locator('[data-testid="prefs-panel"]').count()) === 0);
 
     // ---- V5：⌘, 打开偏好设置 + 改动落盘 ----
+    const gridBeforePrefs = page.locator('.ws-tab-pane:not(.hidden) .grid-viewport:visible');
+    await gridBeforePrefs.focus();
+    ok('V5 打开偏好前焦点在网格', await page.evaluate(() => document.activeElement?.classList.contains('grid-viewport')));
     await page.keyboard.press('Meta+,');
     await page.waitForTimeout(700);
     ok('V5 ⌘, 打开偏好设置面板（此前全仓无组件）',
@@ -1617,17 +1620,33 @@ try {
     ok('V5 面板含 外观/字体缩放/快捷键 分区',
       /外观/.test(prefsText) && /字体缩放/.test(prefsText) && /快捷键/.test(prefsText));
     ok('V5 快捷键一览含 ⌘,', /⌘,/.test(prefsText));
-    await page.locator('[data-testid="prefs-telemetry"]').check();
-    await page.waitForTimeout(300);
+    const prefsDone = page.getByTestId('prefs-done');
+    await prefsDone.focus();
+    await page.keyboard.press('Tab');
+    const wrappedForward = await page.evaluate(() => document.activeElement?.getAttribute('data-testid') === 'prefs-close');
+    await page.keyboard.press('Shift+Tab');
+    const wrappedBackward = await page.evaluate(() => document.activeElement?.getAttribute('data-testid') === 'prefs-done');
+    ok('V5 Tab 和 Shift+Tab 在偏好设置内循环', wrappedForward && wrappedBackward);
+    const rowHeightSelect = page.getByTestId('prefs-rowheight');
+    const initialRowHeight = await rowHeightSelect.inputValue();
+    const nextRowHeight = initialRowHeight === 'loose' ? 'compact' : 'loose';
+    const nextRowPixels = nextRowHeight === 'loose' ? 36 : 28;
+    await rowHeightSelect.selectOption(nextRowHeight);
+    const rowHeightApplied = await page.waitForFunction((height) =>
+      document.querySelector('.ws-tab-pane:not(.hidden) .grid-row')?.getBoundingClientRect().height === height, nextRowPixels,
+      { timeout: 4000 }).then(() => true, () => false);
+    ok('V5 网格实时应用新的默认行高', rowHeightApplied, `${nextRowPixels}px`);
     const prefsRaw = await page.evaluate(() => localStorage.getItem('dbstudio.preferences.v1'));
     let prefsPersistOk = false;
     try {
-      prefsPersistOk = JSON.parse(prefsRaw ?? '{}').telemetryEnabled === true;
+      prefsPersistOk = JSON.parse(prefsRaw ?? '{}').rowHeight === nextRowHeight;
     } catch {}
     ok('V5 偏好改动落盘 localStorage（重启仍生效）', prefsPersistOk, (prefsRaw ?? 'null').slice(0, 80));
-    await page.locator('[data-testid="prefs-done"]').click();
+    await rowHeightSelect.selectOption(initialRowHeight);
+    await prefsDone.click();
     await page.waitForTimeout(300);
     ok('V5 偏好面板可关闭', (await page.locator('[data-testid="prefs-panel"]').count()) === 0);
+    ok('V5 关闭偏好后恢复原网格焦点', await page.evaluate(() => document.activeElement?.classList.contains('grid-viewport')));
 
     // ---- V6：查询历史增强（⌘S 星标 / ⌘⌫ 删单条）----
     await page.keyboard.press('Meta+k');
@@ -3232,7 +3251,7 @@ try {
    *  - T46 保存按钮**无改动时不报数量、有改动时报 N 项** —— 两条都断，否则
    *    「显示数量」可能根本没接上而断言仍然绿；
    *  - T46 刷新数据 / 刷新结构必须是两个入口且 title 语义不同（报告 §8.2 第 2 条）；
-   *  - T47 行数口径必须有 data-basis，且取值在 exact/estimated/truncated 里；
+   *  - T47 可继续加载的首批数据必须标明 loaded，不能误报硬截断或总数；
    *  - T38 ⌘Z 撤销后脏格归零、⇧⌘Z 重做后脏格回来（只断一次的话，
    *    把 undo 实现成 clearAll 也能过）。
    */
@@ -3309,9 +3328,12 @@ try {
           (await page.locator('[data-testid="btn-import"]').count()) === 1);
     }
 
-    const basis = await page.locator('[data-testid="status-row-count"]').getAttribute('data-basis').catch(() => null);
-    ok('T47 行数口径显式标注（exact / estimated / truncated）',
-      ['exact', 'estimated', 'truncated'].includes(basis ?? ''), String(basis));
+    const rowCount = page.getByTestId('status-row-count');
+    const basis = await rowCount.getAttribute('data-basis');
+    const countLabel = await rowCount.innerText();
+    ok('T47 首批 3,000 行为可继续加载的分页，不能标成截断或精确总数',
+      basis === 'loaded' && await rowCount.getAttribute('data-truncated') === '0' &&
+      /已加载 3,?000 行/.test(countLabel) && !countLabel.includes('截断'), `${basis} / ${countLabel}`);
 
     // T38：改一格 → 撤销 → 重做
     await paneX.locator('.grid-row').nth(1).locator('.grid-cell').nth(7).dblclick();

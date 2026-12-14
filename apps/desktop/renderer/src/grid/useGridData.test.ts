@@ -15,6 +15,7 @@ import {
   SHOW_COLUMN_TYPES_KEY,
   columnTypeText,
   columnValues,
+  gridColumnsMatchTable,
   loadMoreState,
   loadShowColumnTypes,
   matchColumnDescriptor,
@@ -253,11 +254,18 @@ describe('V19 columnValues（分组条纹的取值）', () => {
 });
 
 describe('V22 loadMoreState', () => {
-  it('满页且没有估算 → 认为还有更多', () => {
-    const s = loadMoreState({ loaded: 3000, estimated: null });
+  it('满页或估算行数较多不能推断下一页，硬截断也不允许加载更多', () => {
+    expect(loadMoreState({ loaded: 3000, estimated: 5000 }).hasMore).toBe(false);
+    const s = loadMoreState({ loaded: 3, estimated: null, truncated: true });
+    expect(s.hasMore).toBe(false);
+    expect(s.visible).toBe(true);
+    expect(s.loadedText).toContain('已截断');
+  });
+  it('服务端确认下一批且没有估算 → 给出加载更多', () => {
+    const s = loadMoreState({ loaded: 3000, estimated: null, hasMore: true });
     expect(s.hasMore).toBe(true);
     expect(s.visible).toBe(true);
-    expect(s.loadedText).toBe('已加载 3,000 行，可能还有更多');
+    expect(s.loadedText).toBe('已加载 3,000 行，还有更多');
     expect(s.estimateText).toBeNull();
   });
 
@@ -267,15 +275,15 @@ describe('V22 loadMoreState', () => {
     expect(s.visible).toBe(false);
   });
 
-  it('truncated 为真时无论行数都认为还有更多', () => {
-    const s = loadMoreState({ loaded: 3, estimated: null, truncated: true });
-    expect(s.hasMore).toBe(true);
+  it('硬截断优先于分页标记', () => {
+    const s = loadMoreState({ loaded: 3, estimated: null, truncated: true, hasMore: true });
+    expect(s.hasMore).toBe(false);
     expect(s.visible).toBe(true);
-    expect(s.loadedText).toBe('已加载 3 行，可能还有更多');
+    expect(s.loadedText).toBe('已加载 3 行（已达大小上限，结果已截断）');
   });
 
-  it('有估算值 → 以估算为准（已加载 < 估算）', () => {
-    const s = loadMoreState({ loaded: 3000, estimated: 5000 });
+  it('确认有下一批时同时展示估算说明', () => {
+    const s = loadMoreState({ loaded: 3000, estimated: 5000, hasMore: true });
     expect(s.hasMore).toBe(true);
     expect(s.estimateText).toBe('约 5,000 行（InnoDB 估算）');
   });
@@ -289,7 +297,7 @@ describe('V22 loadMoreState', () => {
   it('大表警告：估算超过阈值才给警告文案', () => {
     const big = loadMoreState({ loaded: 3000, estimated: 100_001 });
     expect(big.warnText).toContain('超过 100,000 行');
-    expect(big.warnText).toContain('拉全表');
+    expect(big.warnText).toContain('建议先筛选');
     expect(big.visible).toBe(true);
 
     const edge = loadMoreState({ loaded: 3000, estimated: 100_000 });
@@ -309,14 +317,23 @@ describe('V22 loadMoreState', () => {
     expect(s.warnText).toBeNull();
   });
 
-  it('limit 可覆盖（宿主自定义分页大小）', () => {
-    expect(loadMoreState({ loaded: 500, estimated: null, limit: 500 }).hasMore).toBe(true);
-    expect(loadMoreState({ loaded: 499, estimated: null, limit: 500 }).hasMore).toBe(false);
+  it('估算小于已加载也不能隐藏明确的下一批', () => {
+    expect(loadMoreState({ loaded: 500, estimated: 499, hasMore: true }).hasMore).toBe(true);
   });
 
   it('畸形输入不炸：负数/小数被 loadState 收敛', () => {
     const s = loadMoreState({ loaded: -5, estimated: null });
-    expect(s.loadedText).toBe('已加载 0 行，可能还有更多');
+    expect(s.loadedText).toBe('已加载 0 行');
     expect(loadMoreState({ loaded: 10, estimated: Number.NaN }).estimateText).toBeNull();
   });
+});
+
+it('比较实际列式载荷与表结构的完整列顺序', () => {
+  const payload = encodeColumnar([[1, 'a']], [{ name: 'id', typeCode: 1 }, { name: 'name', typeCode: 3 }]);
+  const id = { name: 'id' } as Parameters<typeof gridColumnsMatchTable>[0]['columns'][number];
+  const name = { ...id, name: 'name' };
+  expect(gridColumnsMatchTable({ columns: [id, name] }, payload)).toBe(true);
+  expect(gridColumnsMatchTable({ columns: [name, id] }, payload)).toBe(false);
+  expect(gridColumnsMatchTable({ columns: [id] }, payload)).toBe(false);
+  expect(gridColumnsMatchTable({ columns: [id, { ...name, name: 'renamed' }] }, payload)).toBe(false);
 });

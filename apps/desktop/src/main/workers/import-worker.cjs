@@ -27,9 +27,11 @@
  */
 
 const { connectWorker } = require('./worker-connection.cjs');
-const { JSON_MAX_BYTES, readJsonRows, readXlsxWorkbookRows } = require('./import-file.cjs');
+const { readFileSync } = require('node:fs');
+const { JSON_MAX_BYTES, importFileExtension, readJsonRows, readXlsxWorkbookRows } = require('./import-file.cjs');
 const { decodeBytes, buildInsertBatches, createImportBatchBuilder, filterRetryRows } = require('@dbstudio/core-import');
 const { openDelimitedReader } = require('./import-delimited.cjs');
+const { assertUnchanged, openSource, snapshotSource, sourceChanged, sourceStream } = require('./import-source.cjs');
 const parentPort = process.parentPort;
 const MAX_BATCH_CHARS = 4 * 1024 * 1024;
 const MAX_INVALID_DETAILS = 1000;
@@ -40,7 +42,7 @@ function send(msg) {
   } catch {}
 }
 
-async function importDelimited(job, startedAt) {
+async function importDelimited(job, startedAt, source, snapshot) {
   const { jobId, filePath, format, delimiter, encoding, database, tableName, mapping, columns, connection } = job;
   const batchSize = Math.max(1, Math.trunc(job.batchSize || 1000));
   // 只需事先筛掉无效整数。超过 EOF 的下标自然不会被读到，无须为此预扫描文件。
@@ -57,9 +59,9 @@ async function importDelimited(job, startedAt) {
   let batch = [];
   let batchChars = 0;
   const invalidDetail = [];
-  const collectIssue = ({ fileRow, column, reason }) => {
+  const collectIssue = ({ fileRow, column, reason, reasonCode }) => {
     issueCount++;
-    if (invalidDetail.length < MAX_INVALID_DETAILS) invalidDetail.push({ fileRow, column, reason });
+    if (invalidDetail.length < MAX_INVALID_DETAILS) invalidDetail.push({ fileRow, column, reason, reasonCode });
   };
   const progress = () => send({ type: 'progress', jobId, rowsRead, rowsDone, bytesRead: input.bytesRead,
     totalBytes: input.totalBytes, elapsedMs: Date.now() - startedAt });
@@ -73,6 +75,7 @@ async function importDelimited(job, startedAt) {
       }
     }
     const statement = buildStatement(batch);
+    if (!snapshot) assertUnchanged(source);
     try {
       await connected.connection.query(statement.sql, statement.params);
     } catch (error) {
@@ -87,7 +90,8 @@ async function importDelimited(job, startedAt) {
 
   try {
     const { prepareRow, buildStatement } = createImportBatchBuilder(database, tableName, mapping, columns, job);
-    input = await openDelimitedReader(filePath, { encoding: encoding ?? 'utf8', delimiter: delimiter || (format === 'tsv' ? '\t' : ',') });
+    input = await openDelimitedReader(filePath, { source: snapshot ?? source, encoding: encoding ?? 'utf8',
+      delimiter: delimiter || (format === 'tsv' ? '\t' : ',') });
     for await (const row of input.rows) {
       fileRow++;
       if (hasHeader && fileRow === 1) continue;
@@ -106,23 +110,20 @@ async function importDelimited(job, startedAt) {
       if (batch.length >= batchSize || batchChars >= MAX_BATCH_CHARS) await flush(buildStatement);
     }
     if (fileRow === 0) throw new Error('文件为空或没有可导入的行');
+    if (!snapshot) assertUnchanged(source);
     await flush(buildStatement);
     send({ type: 'done', jobId, rowsDone, batches, totalRows: rowsRead, invalidRows, invalidDetail,
-      invalidDetailsTruncated: issueCount > invalidDetail.length, elapsedMs: Date.now() - startedAt });
+      invalidDetailsTruncated: issueCount > invalidDetail.length, sourceVersion: source.version, elapsedMs: Date.now() - startedAt });
   } catch (error) {
-    send({ type: 'error', jobId, rowsDone, rowsRead, message: error instanceof Error ? error.message : String(error) });
+    send({ type: 'error', jobId, rowsDone, rowsRead, code: error.code, message: error instanceof Error ? error.message : String(error) });
   } finally {
     if (connected) await connected.close();
   }
 }
 
-async function main() {
-  const job = await new Promise((resolve) => {
-    parentPort.once('message', (e) => resolve(e.data));
-  });
+async function importWorkbookOrJson(job, startedAt, source, snapshot) {
   const {
     jobId,
-    filePath,
     format,
     encoding,
     hasHeader,
@@ -137,30 +138,21 @@ async function main() {
     parsers,
   } = job;
 
-  const startedAt = Date.now();
-  if (format === 'csv' || format === 'tsv') {
-    await importDelimited(job, startedAt);
-    return;
-  }
-  const fs = require('node:fs');
-
   // ---- 1. 读文件 ----
   let rows;
+  const input = snapshot ?? source;
   try {
     if (format === 'xlsx') {
-      rows = await readXlsxWorkbookRows(filePath);
+      rows = await readXlsxWorkbookRows(sourceStream(input));
     } else if (format === 'json') {
-      // E3 JSON 导入：数组（或单对象包成单行）→ 行。护栏必须放在 parse 之前。
-      const stat = fs.statSync(filePath);
-      if (stat.size > JSON_MAX_BYTES) {
+      if (input.size > JSON_MAX_BYTES) {
         throw new Error('JSON 文件超过 100MB，暂不支持导入（请先拆分文件）');
       }
-      // P1-10：编码由用户定（默认 utf8）；decodeBytes 已剥掉 UTF-8 BOM，
-      // 否则 JSON.parse 会抛 "Unexpected token"（旧系统导出的 JSON 常带 BOM）
-      rows = readJsonRows(decodeBytes(fs.readFileSync(filePath), encoding)).values;
+      rows = readJsonRows(decodeBytes(readFileSync(input.fd), encoding)).values;
     }
+    if (!snapshot) assertUnchanged(source);
   } catch (e) {
-    send({ type: 'error', jobId, message: '读取文件失败：' + String((e && e.message) || e) });
+    send({ type: 'error', jobId, code: e.code, message: '读取文件失败：' + String((e && e.message) || e) });
     return;
   }
 
@@ -184,11 +176,12 @@ async function main() {
   });
 
   // 明细按单元格报告，失败计数按原始行号去重。截断必须让完成页明确展示。
-  const invalidDetail = plan.invalidRows.slice(0, 1000);
+  const invalidDetail = plan.invalidRows.slice(0, MAX_INVALID_DETAILS).map(({ fileRow, column, reason, reasonCode }) =>
+    ({ fileRow, column, reason, reasonCode }));
   const done = (rowsDone) => send({
     type: 'done', jobId, rowsDone, elapsedMs: Date.now() - startedAt,
     batches: plan.statements.length, totalRows: plan.totalRows, invalidRows: plan.invalidRowCount, invalidDetail,
-    invalidDetailsTruncated: invalidDetail.length < plan.invalidRows.length,
+    invalidDetailsTruncated: invalidDetail.length < plan.invalidRows.length, sourceVersion: source.version,
   });
   if (plan.insertableRows === 0) {
     done(0);
@@ -231,6 +224,25 @@ async function main() {
   }
 }
 
-main().catch((e) => {
-  send({ type: 'error', jobId: 'unknown', message: String((e && e.stack) || e) });
+parentPort.once('message', async ({ data: job }) => {
+  const { jobId, filePath, format, retryRows } = job;
+  const startedAt = Date.now();
+  let source;
+  let snapshot;
+  try {
+    importFileExtension(filePath);
+    source = openSource(filePath);
+    if (retryRows != null) {
+      if (source.version !== job.sourceVersion) throw sourceChanged();
+      snapshot = snapshotSource(source);
+    }
+    if (format === 'csv' || format === 'tsv') await importDelimited(job, startedAt, source, snapshot);
+    else await importWorkbookOrJson(job, startedAt, source, snapshot);
+  } catch (error) {
+    const stale = retryRows != null && error.code === 'ENOENT' ? sourceChanged() : error;
+    send({ type: 'error', jobId, rowsDone: 0, code: stale.code, message: String(stale.message ?? stale) });
+  } finally {
+    snapshot?.close();
+    source?.close();
+  }
 });

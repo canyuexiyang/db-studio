@@ -21,6 +21,11 @@ const TABLE_FACTS: ScopeFacts = {
 const COLUMNS = [{ name: 'id' }, { name: 'name' }, { name: 'flag' }, { name: 'note' }];
 
 describe('describeScopeOptions · 四种范围口径与快照/重查标记', () => {
+  it('查询结果有本地筛选时，标明快照筛选范围与重查忽略筛选', () => {
+    const options = describeScopeOptions({ ...TABLE_FACTS, hasSql: true, hasTable: false, locallyFiltered: true });
+    expect(options.find(({ id }) => id === 'loaded')?.hint).toContain('本地筛选');
+    expect(options.find(({ id }) => id === 'matched')?.hint).toContain('忽略本地筛选');
+  });
   it('选项顺序固定，来源判定为 选区/已加载=快照、全部匹配/整库=重查', () => {
     const opts = describeScopeOptions(TABLE_FACTS);
     expect(opts.map((o) => o.id)).toEqual(['selection', 'loaded', 'matched', 'database']);

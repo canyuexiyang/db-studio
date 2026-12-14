@@ -15,6 +15,17 @@ export class FilteredResultRows extends GridDataSource {
     return this.indexes[row];
   }
 
+  viewRowOf(original: number): number | undefined {
+    let lo = 0;
+    let hi = this.indexes.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (this.indexes[mid] < original) lo = mid + 1;
+      else hi = mid;
+    }
+    return this.indexes[lo] === original ? lo : undefined;
+  }
+
   override raw(row: number, col: number): CellValue {
     const original = this.originalRow(row);
     return original === undefined ? null : super.raw(original, col);

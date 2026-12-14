@@ -35,6 +35,7 @@ export interface ScopeFacts {
   hasSql: boolean;
   /** 结果没有明确的查询库上下文，只能导出快照 */
   queryDatabaseMissing?: boolean;
+  locallyFiltered?: boolean;
   /** 有表上下文（表 tab / 树右键的表） */
   hasTable: boolean;
   /**
@@ -93,12 +94,16 @@ export function describeScopeOptions(facts: ScopeFacts): ScopeOption[] {
     selectionRowCount != null && selectionRowCount > 0
       ? `快照：只导出网格里选中的 ${selectionRowCount.toLocaleString()} 行，不再查库。`
       : '快照：只导出网格里选中的行，不再查库。';
-  const loadedHint =
+  const loadedHint = facts.locallyFiltered
+    ? `快照：按本地筛选导出当前可见的 ${loadedRowCount?.toLocaleString() ?? 0} 行。`
+    :
     loadedRowCount != null && loadedRowCount > 0
       ? `快照：导出网格当前已加载的 ${loadedRowCount.toLocaleString()} 行，不再查库。`
       : '快照：导出网格当前已加载的行，不再查库。';
 
-  const matchedHint = hasSql
+  const matchedHint = hasSql && facts.locallyFiltered
+    ? '重查：重新执行原 SQL，忽略本地筛选，导出数据库当前结果。'
+    : hasSql
     ? '重查：重新执行上面这条 SQL 导出全部结果行 —— 不是屏幕上这份结果的快照，NOW()/RAND() 与期间的数据变化都会进文件。'
     : filterActive
       ? '重查：按当前筛选条件重新查询整表 —— 不是当前已加载内容的快照，导出期间的数据变化会进文件。'
@@ -122,7 +127,7 @@ export function describeScopeOptions(facts: ScopeFacts): ScopeOption[] {
     },
     {
       id: 'loaded',
-      label: '当前已加载',
+      label: facts.locallyFiltered ? '当前筛选结果' : '当前已加载',
       hint: loadedHint,
       source: 'snapshot',
       enabled: loadedRowCount != null && loadedRowCount > 0,

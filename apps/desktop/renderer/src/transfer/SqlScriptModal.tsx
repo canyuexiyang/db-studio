@@ -12,16 +12,16 @@
  *
  * 边界：
  *  - 只读连接在入口就拒绝（主进程还会再兜一次）
- *  - 中途取消 / 失败时已执行语句不回滚（D3 语义，UI 明确提示）
+ *  - 已确认提交的写入会保留，脚本结果另列已回滚和无法确认的写入
  *  - 关闭弹窗即取消未完成任务（scanning/confirm 阶段 worker 在等确认，必须清掉）
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Backend } from '../backend';
-import type { ScriptScanStats, ScriptErrorDetail } from '@dbstudio/shared-ipc';
+import type { ScriptScanStats, ScriptDoneResult } from '@dbstudio/shared-ipc';
 import { IconAlert, IconCheck, IconX } from '../ui/icons';
 import { useEscapeClose } from '../ui/useEscapeClose';
-import type { TransferTasks } from './transferTasks';
+import { scriptDispositionText, startTransferTask, type TransferTasks } from './transferTasks';
 import type { DangerConfirmRequest } from '../danger/DangerConfirmModal';
 
 export interface SqlScriptModalProps {
@@ -39,24 +39,14 @@ export interface SqlScriptModalProps {
   confirmDanger: (req: DangerConfirmRequest) => Promise<boolean>;
 }
 
-interface ScriptMsg {
+interface ScriptMsg extends Partial<ScriptDoneResult> {
   type: 'scan' | 'progress' | 'done' | 'error' | 'cancelled';
   jobId: string;
   stats?: ScriptScanStats;
-  executed?: number;
   total?: number;
-  /**
-   * v0.6.0-hotfix：MySQL 实际写入行数。
-   * 🔴 与 executed 背离 = 有数据没进去，必须显式告警而不是显示「全部成功」。
-   *   （2026-10-13 数据丢失缺陷：executed=50004 / affectedRows=2002）
-   */
-  affectedRows?: number;
-  elapsedMs?: number;
-  currentSql?: string | null;
-  failed?: number;
-  errors?: ScriptErrorDetail[];
-  aborted?: boolean;
-  lastError?: string | null;
+  pending?: number;
+  code?: string;
+  fatal?: boolean;
   message?: string;
 }
 
@@ -67,6 +57,10 @@ function fmtBytes(n: number): string {
   if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
   if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${n} B`;
+}
+
+function interruptedResult(previous: ScriptMsg | null, terminal: ScriptMsg): ScriptMsg {
+  return { ...previous, ...terminal, pending: 0, unknown: (terminal.unknown ?? previous?.unknown ?? 0) + (previous?.pending ?? 0) };
 }
 
 export function SqlScriptModal({
@@ -85,16 +79,11 @@ export function SqlScriptModal({
   const [encoding, setEncoding] = useState<'utf8' | 'gbk'>('utf8');
   const [onError, setOnError] = useState<'stop' | 'continue'>('stop');
   const [stats, setStats] = useState<ScriptScanStats | null>(null);
-  const [progress, setProgress] = useState({ executed: 0, total: 0, elapsedMs: 0 });
-  /**
-   * 执行结果。
-   *
-   * 🔴 affectedRows：MySQL 亲口报告的写入行数。executed 只是「我们发出了多少条」，
-   *    二者可以严重背离（2026-10-13 数据丢失：50004 条 vs 2002 行）——
-   *    所以必须留着做一致性核对，否则 UI 会显示「全部成功」而库里少 96% 数据。
-   */
-  const [result, setResult] = useState<{ executed: number; failed: number; affectedRows?: number; elapsedMs: number; errors: ScriptErrorDetail[]; aborted: boolean; lastError: string | null } | null>(null);
+  const [progress, setProgress] = useState<ScriptMsg | null>(null);
+  const lastProgress = useRef<ScriptMsg | null>(null);
+  const [result, setResult] = useState<ScriptMsg | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [needsRescan, setNeedsRescan] = useState(false);
   const jobIdRef = useRef<string | null>(null);
   const closedRef = useRef(false);
   /** done 时是否已经触发过 onFinished（刷新只做一次） */
@@ -107,39 +96,25 @@ export function SqlScriptModal({
         setStats(msg.stats ?? null);
         setStage('confirm');
       } else if (msg.type === 'progress') {
-        setProgress({ executed: msg.executed ?? 0, total: msg.total ?? 0, elapsedMs: msg.elapsedMs ?? 0 });
+        lastProgress.current = msg;
+        setProgress(msg);
       } else if (msg.type === 'done') {
-        setResult({
-          executed: msg.executed ?? 0,
-          failed: msg.failed ?? 0,
-          // 🔴 必须带下来：done 阶段的一致性核对靠它（executed ≠ affectedRows = 有数据没进去）
-          affectedRows: msg.affectedRows,
-          elapsedMs: msg.elapsedMs ?? 0,
-          errors: msg.errors ?? [],
-          aborted: !!msg.aborted,
-          lastError: msg.lastError ?? null,
-        });
+        setResult(msg);
         setStage('done');
-        /**
-         * 🔴 v0.6.0 缺陷修复：原来刷新只在【关弹窗】时触发（见 requestClose），
-         *   用户跑完脚本只能盯着"已完成"面板，左侧树纹丝不动 ——
-         *   这正是"脚本跑完刷新看不到新表"的直接体感。
-         *   改为 done 到达即刷新；finishedRef 保证与关弹窗那次的去重。
-         *
-         * 判据从 `executed > 0` 放宽到 `executed + failed > 0`：
-         * 全条失败时库结构**也可能**已被改动（如 DROP 成功、后续 INSERT 全失败），
-         * 那种情况恰恰最需要刷新让用户看到真实状态。
-         */
-        if (!tasks && !finishedRef.current && (msg.executed ?? 0) + (msg.failed ?? 0) > 0) {
-          finishedRef.current = true;
-          onFinished();
-        }
       } else if (msg.type === 'error') {
         setError(msg.message ?? '脚本执行失败');
+        setNeedsRescan(msg.code === 'SOURCE_CHANGED');
+        if (msg.fatal && lastProgress.current) setResult(interruptedResult(lastProgress.current, msg));
         setStage('error');
       } else if (msg.type === 'cancelled') {
         setError('已取消');
+        if (lastProgress.current) setResult(interruptedResult(lastProgress.current, msg));
         setStage('error');
+      }
+      if (!tasks && !finishedRef.current && (msg.type === 'done' || msg.type === 'cancelled' || msg.fatal) &&
+          ((msg.committed ?? lastProgress.current?.committed ?? 0) > 0 || (msg.unknown ?? 0) > 0 || (lastProgress.current?.pending ?? 0) > 0)) {
+        finishedRef.current = true;
+        onFinished();
       }
   }, [tasks, onFinished]);
   useEffect(() => backend.onTransferEvent('script', (payload) => receiveEvent(payload as ScriptMsg)), [backend, receiveEvent]);
@@ -153,7 +128,7 @@ export function SqlScriptModal({
     }
     //兜底：done 事件已触发过刷新时 finishedRef 为 true，这里不会重复触发
     if (!tasks && (stage === 'done' || stage === 'error') && !finishedRef.current && result
-      && result.executed + result.failed > 0) {
+      && ((result.committed ?? 0) > 0 || (result.unknown ?? 0) > 0)) {
       finishedRef.current = true;
       onFinished();
     }
@@ -161,36 +136,42 @@ export function SqlScriptModal({
   }, [backend, stage, result, onFinished, onClose, tasks]);
 
   // ---------- 选文件并开始扫描 ----------
-  const pickAndStart = useCallback(async () => {
-    let path: string | null = null;
-    try {
-      path = await backend.scriptPickPath();
-    } catch (e) {
-      onToast(`选择文件失败：${e instanceof Error ? e.message : String(e)}`);
-      return;
-    }
-    if (!path) return; // 用户取消
+  const scanFile = useCallback(async (path: string) => {
+    jobIdRef.current = null;
     setFilePath(path);
+    setNeedsRescan(false);
+    setStats(null);
+    setResult(null);
+    setProgress(null);
+    lastProgress.current = null;
     setStage('scanning');
     try {
-      const r = await backend.scriptStart({ connId, filePath: path, database, encoding, onError });
+      const { jobId, early } = await startTransferTask(tasks, {
+        kind: 'script', title: path.split('/').at(-1) ?? database,
+        onTerminal: (event) => {
+          if ((event.committed ?? 0) > 0 || (event.unknown ?? 0) > 0 || event.type === 'cancelled' || event.fatal) onFinished();
+        },
+      }, () => backend.scriptStart({ connId, filePath: path, database, encoding, onError }));
       if (closedRef.current) {
-        await backend.scriptCancel(r.jobId);
+        await backend.scriptCancel(jobId);
         return;
       }
-      jobIdRef.current = r.jobId;
-      const early = tasks?.register({
-        jobId: r.jobId, kind: 'script', title: path.split('/').at(-1) ?? database,
-        onTerminal: (event) => {
-          if ((event.executed ?? 0) + (event.failed ?? 0) > 0) onFinished();
-        },
-      });
+      jobIdRef.current = jobId;
       if (early) receiveEvent(early as ScriptMsg);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setStage('error');
     }
-  }, [backend, connId, database, encoding, onError, onToast, tasks, onFinished, receiveEvent]);
+  }, [backend, connId, database, encoding, onError, tasks, onFinished, receiveEvent]);
+
+  const pickAndStart = async () => {
+    try {
+      const path = await backend.scriptPickPath();
+      if (path) await scanFile(path);
+    } catch (e) {
+      onToast(`选择文件失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
 
   // ---------- 摘要确认 → 放行执行 ----------
   const confirmExecute = useCallback(async () => {
@@ -214,9 +195,10 @@ export function SqlScriptModal({
         return;
       }
     }
-    setProgress({ executed: 0, total: stats.statements, elapsedMs: 0 });
-    setStage('running');
     const jobId = jobIdRef.current;
+    lastProgress.current = { type: 'progress', jobId, executed: 0, total: stats.statements, elapsedMs: 0 };
+    setProgress(lastProgress.current);
+    setStage('running');
     try {
       if (!await backend.scriptConfirm(jobId)) throw new Error('脚本任务未能开始执行');
       tasks?.running(jobId);
@@ -239,7 +221,7 @@ export function SqlScriptModal({
 
   // Esc 关闭退路：与遮罩点击 /「取消」按钮共用 requestClose（含清 worker + 刷新 schema 守卫）；
   // running 阶段遮罩都不关，Esc 同样不绕过。
-  useEscapeClose(requestClose, stage !== 'running');
+  useEscapeClose(requestClose, stage !== 'running', ':has(> .script-modal)');
 
   // ---------- 渲染 ----------
 
@@ -255,7 +237,7 @@ export function SqlScriptModal({
             <div className="script-pick">
               <p className="export-hint">
                 将所选 <b>.sql</b> 脚本逐条执行到库 <b>{database}</b>（mysqldump / 建表 + 数据脚本同款链路）。
-                执行前会先扫描出语句摘要供确认。<b className="bad">已执行的语句不会因中途取消而回滚。</b>
+                执行前会先扫描出语句摘要供确认。<b className="bad">已确认提交的写入会保留。</b>
               </p>
               <div className="script-options">
                 <label className="script-opt">
@@ -273,9 +255,6 @@ export function SqlScriptModal({
                   </select>
                 </label>
               </div>
-              <button className="primary" onClick={() => void pickAndStart()} data-testid="script-pick-file">
-                选择脚本文件…
-              </button>
             </div>
           ) : null}
 
@@ -317,25 +296,24 @@ export function SqlScriptModal({
                 </div>
               ) : null}
               <p className="export-hint">
-                目标库 <b>{database}</b>。脚本按文件原文逐条执行，
-                <b className="bad">不回滚、不撤消</b>；请确认这是预期要导入的脚本。
+                目标库 <b>{database}</b>。请核对脚本内容再执行，已确认提交的数据会保留。
               </p>
             </div>
           ) : null}
 
-          {stage === 'running' ? (
+          {stage === 'running' && progress ? (
             <div className="export-progress" data-testid="script-progress">
               <div className="export-stat">
-                已执行 {progress.executed.toLocaleString()} 条
-                {progress.total > 0 ? ` / 共 ${progress.total.toLocaleString()} 条` : ''} ·{' '}
-                {(progress.elapsedMs / 1000).toFixed(1)}s
+                已执行 {(progress.executed ?? 0).toLocaleString()} 条
+                {progress.total ? ` / 共 ${progress.total.toLocaleString()} 条` : ''} ·{' '}
+                {((progress.elapsedMs ?? 0) / 1000).toFixed(1)}s
               </div>
               <div className="export-bar">
                 <div
                   className="export-bar-fill"
                   style={
-                    progress.total > 0
-                      ? { width: `${Math.min(100, (progress.executed / progress.total) * 100)}%` }
+                    progress.total
+                      ? { width: `${Math.min(100, ((progress.executed ?? 0) / progress.total) * 100)}%` }
                       : undefined
                   }
                 />
@@ -345,71 +323,40 @@ export function SqlScriptModal({
 
           {stage === 'done' && result ? (
             <div className="export-done" data-testid="script-done">
-              {result.executed > 0 ? (
-                <p>
-                  <IconCheck /> 已执行 {result.executed.toLocaleString()} 条（{(result.elapsedMs / 1000).toFixed(1)}s）
-                </p>
+              <p>
+                {!result.aborted && !result.failed && !result.unknown && !result.rolledBack ? <IconCheck /> : null}
+                已执行 {(result.executed ?? 0).toLocaleString()} 条（{((result.elapsedMs ?? 0) / 1000).toFixed(1)}s）
+              </p>
+              <p>{scriptDispositionText(result)}。</p>
+              {result.aborted ? <p className="bad"><IconAlert /> 中途失败已停止（{result.lastError ?? '未知错误'}）</p> : null}
+              {result.failed ? <p className="bad">{result.failed.toLocaleString()} 条执行失败</p> : null}
+              {result.errors?.length ? (
+                <ul className="script-errors">
+                  {result.errors.slice(0, 20).map((issue, i) => (
+                    <li key={i} className="bad" title={issue.sql}>第 {issue.no} 条 · {issue.message}</li>
+                  ))}
+                </ul>
               ) : null}
-              {result.aborted ? (
-                <p className="bad"><IconAlert /> 中途失败已停止（{result.lastError ?? '未知错误'}）</p>
-              ) : null}
-              {/*
-                🔴 数据完整性核对（2026-10-13 缺陷的直接对策）。
-                「已执行 N 条」是**我们认为发出了多少条**，不是数据库写进去多少行。
-                两者背离就说明有语句被静默丢弃或整体回滚 —— 那时若还显示
-                「已执行成功」，用户只会去怀疑自己的脚本，而不会怀疑工具。
-
-                口径：只在「全部成功 + 有 affectedRows + 明显少」时报警。
-                DDL 的 affectedRows 是 0，所以只在 affectedRows > 0 时才可能触发；
-                UPDATE 改0 行也会让这个数偏小，故设一个宽松阈值（少 50% 以上且差 ≥50），
-                避免正常场景误报 —— 误报的告警等于没有告警。
-              */}
-              {(() => {
-                const ar = result.affectedRows;
-                const missing = result.executed - (ar ?? result.executed);
-                const suspicious =
-                  typeof ar === 'number' &&
-                  ar > 0 &&
-                  result.failed === 0 &&
-                  !result.aborted &&
-                  missing >= 50 &&
-                  missing > result.executed * 0.5;
-                return suspicious ? (
-                  <p className="bad" data-testid="script-row-mismatch">
-                    <IconAlert /> 数据可能未完整写入：报告执行 {result.executed.toLocaleString()} 条，
-                    但数据库只确认写入 {ar.toLocaleString()} 行（差 {missing.toLocaleString()}）。
-                    请核对表内行数；这通常是脚本内的 SQL 本身有问题，而非执行中断。
-                  </p>
-                ) : null;
-              })()}
-              {result.failed > 0 ? (
-                <div>
-                  <p className="bad"><IconAlert /> {result.failed} 条执行失败：</p>
-                  <ul className="script-errors">
-                    {result.errors.slice(0, 20).map((x, i) => (
-                      <li key={i} className="bad" title={x.sql}>
-                        第 {x.no} 条：{x.message}
-                      </li>
-                    ))}
-                  </ul>
-                  {result.errors.length > 20 ? <p className="script-more">其余 {result.errors.length - 20} 条错误已省略</p> : null}
-                </div>
-              ) : null}
-              {result.executed === 0 && result.failed === 0 ? (
-                <p className="export-hint">脚本中没有可执行的语句。</p>
-              ) : null}
+              {result.errorsTruncated || (result.errors?.length ?? 0) > 20 ?
+                <p className="script-more">这里只显示部分错误样本，已收集的明细可在传输任务中查看。</p> : null}
             </div>
           ) : null}
 
           {stage === 'error' ? (
             <div className="export-error" data-testid="script-error">
               <p><IconX /> {error}</p>
+              {result ? <p>{scriptDispositionText(result)}。中断时尚未收到回执的语句，请到数据库核对。</p> : null}
             </div>
           ) : null}
         </div>
 
         <footer>
           {stage === 'pick' || stage === 'scanning' ? <button onClick={requestClose}>取消</button> : null}
+          {stage === 'pick' ? (
+            <button className="primary" onClick={() => void pickAndStart()} data-testid="script-pick-file">
+              选择脚本文件…
+            </button>
+          ) : null}
           {stage === 'confirm' ? (
             <>
               <button onClick={requestClose}>取消</button>
@@ -428,9 +375,10 @@ export function SqlScriptModal({
             </>
           ) : null}
           {stage === 'done' || stage === 'error' ? (
-            <button className="primary" onClick={finishAndClose} data-testid="script-finish">
-              完成
-            </button>
+            <>
+              <button className={needsRescan ? undefined : 'primary'} onClick={finishAndClose} data-testid="script-finish">完成</button>
+              {needsRescan && filePath ? <button className="primary" onClick={() => void scanFile(filePath)}>重新扫描</button> : null}
+            </>
           ) : null}
         </footer>
       </div>

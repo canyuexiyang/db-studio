@@ -9,8 +9,7 @@ npm run build    # 产物到 dist/
 
 ## 数据来源
 
-接的是 `src/demoData.ts`（5 万行 demo 数据）。**接真数据时只替换
-`buildDemoPayload()` 的返回值，组件不用改** —— UI 与后端可以并行推进。
+`src/backend.ts` 按运行环境选择后端。Electron 通过 preload 和 IPC 访问主进程的 MySQL 会话，纯浏览器开发与交互测试使用 `src/demoData.ts` 的演示数据。数据库写入、事务与取消需要用隔离的真库测试回读。
 
 ## 三条硬约束（改网格时不要违反）
 
@@ -26,8 +25,7 @@ npm run build    # 产物到 dist/
 
 ## 首屏体积
 
-`265 KB / gzip 85 KB`，远低于 S2 定的 1.5MB 未压缩硬约束。
-`chunkSizeWarningLimit` 设成 700 把这个约束变成构建期可见的警告。
+在仓库根目录运行 `npm run check:bundle`。首屏未压缩体积上限 1.5 MB，CodeMirror 只允许出现在懒加载分块。最新实测、各分块预算和泄漏检查以 `scripts/check-bundle.mjs` 的输出为准。
 
 ## 依赖纪律
 

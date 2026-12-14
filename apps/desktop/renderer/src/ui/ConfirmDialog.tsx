@@ -24,7 +24,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { IconAlert } from '../ui/icons';
-import { isImeComposing } from '../ui/imeGuard';
+import { useEscapeClose } from './useEscapeClose';
 
 export interface ConfirmRequest {
   /** 标题（一句说清要做什么） */
@@ -47,24 +47,10 @@ export interface ConfirmDialogProps {
 export function ConfirmDialog({ request, onResolve }: ConfirmDialogProps) {
   const confirmBtnRef = useRef<HTMLButtonElement>(null);
 
-  // 与 DangerConfirmModal / TabDirtyCloseModal 同口径：Esc 必须能退出（挂 window，
-  // 输入框内也不会漏）；Enter = 确认（焦点默认落在确认按钮上）。
   useEffect(() => {
-    confirmBtnRef.current?.focus();
-    const onKey = (e: KeyboardEvent): void => {
-      if (isImeComposing(e)) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onResolve(false);
-      } else if (e.key === 'Enter' && document.activeElement === confirmBtnRef.current) {
-        // 只在焦点确实在确认按钮上时放行 —— 否则在别的按钮上按 Enter 会误确认
-        e.preventDefault();
-        onResolve(true);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onResolve]);
+    if (!request.danger) confirmBtnRef.current?.focus();
+  }, [request.danger]);
+  useEscapeClose(() => onResolve(false), true, '[data-testid="confirm-dialog"]');
 
   return (
     <div className="modal-mask" data-testid="confirm-dialog" onClick={() => onResolve(false)}>
@@ -81,7 +67,7 @@ export function ConfirmDialog({ request, onResolve }: ConfirmDialogProps) {
           ))}
         </div>
         <footer>
-          <button onClick={() => onResolve(false)} data-testid="confirm-cancel-btn">
+          <button autoFocus={request.danger} onClick={() => onResolve(false)} data-testid="confirm-cancel-btn">
             {request.cancelLabel ?? '取消'}
           </button>
           <button

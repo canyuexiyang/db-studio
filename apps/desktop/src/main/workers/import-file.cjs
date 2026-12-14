@@ -1,5 +1,6 @@
 'use strict';
 
+const { extname } = require('node:path');
 const { stripBom, normalizeJsonRows, jsonCellText } = require('@dbstudio/core-import');
 
 // JSON.parse 无法流式，先限制文件大小，避免任意大的文件把 worker 内存顶满。
@@ -55,10 +56,17 @@ function xlsxCellText(value) {
   return String(value);
 }
 
-async function readXlsxWorkbookRows(filePath, maxRows = Infinity) {
+function importFileExtension(filePath) {
+  const extension = extname(filePath).toLowerCase();
+  if (extension === '.xls') throw new Error('不支持 .xls，请另存为 .xlsx 后再导入');
+  return extension;
+}
+
+async function readXlsxWorkbookRows(input, maxRows = Infinity) {
   const ExcelJS = require('exceljs');
   const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.readFile(filePath);
+  if (typeof input === 'string') await workbook.xlsx.readFile(input);
+  else await workbook.xlsx.read(input);
   const sheet = workbook.worksheets[0];
   if (!sheet) throw new Error('Excel 文件里没有工作表');
   const rows = [];
@@ -72,4 +80,4 @@ async function readXlsxWorkbookRows(filePath, maxRows = Infinity) {
   return rows;
 }
 
-module.exports = { JSON_MAX_BYTES, readJsonRows, xlsxCellText, readXlsxWorkbookRows };
+module.exports = { JSON_MAX_BYTES, importFileExtension, readJsonRows, xlsxCellText, readXlsxWorkbookRows };

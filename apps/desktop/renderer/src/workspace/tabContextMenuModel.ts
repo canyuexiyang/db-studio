@@ -175,6 +175,11 @@ export function planBatchClose(
   };
 }
 
+export function planWindowClose(tabs: readonly WorkspaceTab[], activeTasks: number): BatchClosePlan {
+  const plan = planBatchClose(tabs, tabs.map(t => t.id));
+  return { ...plan, needsConfirm: plan.needsConfirm || activeTasks > 0 };
+}
+
 // ---------- 完整对象身份 ----------
 
 /**

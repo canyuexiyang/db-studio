@@ -33,6 +33,7 @@ const outcomeHarness = `
   const backend = pickBackend();
   const trace = window.queryTrace = { runs: [], cancels: [], opens: [], exports: [], exportBatches: [], saves: [], mutations: [] };
   const pending = new Map();
+  let currentDatabase = null;
   const historyList = backend.historyList;
   backend.historyList = async (connId, limit, options) => window.queryHistoryFixture
     ? window.queryHistoryFixture.filter((row) =>
@@ -50,6 +51,16 @@ const outcomeHarness = `
   };
   backend.queryRun = async (req) => {
     trace.runs.push(req);
+    if (req.database) currentDatabase = req.database;
+    if (/^USE log_db$/i.test(req.sql.trim().replace(/;$/, ''))) {
+      currentDatabase = 'log_db';
+      return { cancelled: false, currentDatabase, elapsedMs: 1, rowCount: 0, payload: encodeColumnar([], []), statementKind: 'other' };
+    }
+    if (req.sql.includes('batch_wait')) await new Promise((resolve) => { window.releaseBatch = resolve; });
+    if (req.sql.includes('batch_error') && !window.batchErrorCleared) throw new Error('测试语句执行失败');
+    if (req.sql.includes('batch_database')) {
+      return { cancelled: false, currentDatabase, elapsedMs: 2, rowCount: 1, payload: encodeColumnar([[currentDatabase]], ['库名']) };
+    }
     if (req.sql.includes('151515')) {
       const payload = encodeColumnar([[12.5, true, new Uint8Array([1]), new Date(0)]], ['amount', 'enabled', 'raw', 'at']);
       return { cancelled: false, elapsedMs: 1, rowCount: 1, payload, truncated: false };
@@ -79,7 +90,8 @@ const outcomeHarness = `
     const field = (name, original = name) => ({
       name, typeCode: 0, sourceColumn: original, sourceDatabase: 'order_db', sourceTable: 'compound_key',
     });
-    const payload = req.sql.includes('snapshot_before') ? encodeColumnar([['a', '1', '甲'], ['b', '1', '乙']], ['租户', '编号', '内容']) :
+    const payload = req.sql.includes('filter_export') ? encodeColumnar([['only-match'], ['excluded']], ['内容']) :
+      req.sql.includes('snapshot_before') ? encodeColumnar([['a', '1', '甲'], ['b', '1', '乙']], ['租户', '编号', '内容']) :
       req.sql.includes('snapshot_after') ? encodeColumnar([['b', '1', '乙'], ['a', '1', '新']], ['租户', '编号', '内容']) :
       !compound ? buildDemoPayload(1) : req.sql.includes('missing_key')
       ? encodeColumnar([['1', '完整键']], [field('alias_id', 'id'), field('missing_key')])
@@ -293,6 +305,57 @@ try {
     assert.match(runs[3].sql, /^EXPLAIN FORMAT=JSON/i);
   });
 
+  await verify('SQL 批次即时发布结果，USE 和失败续跑保留实际数据库', async (context) => {
+    const first = withSql("USE log_db; SELECT DATABASE() AS batch_database; SELECT 'batch_wait'; SELECT 'batch_error'; SELECT 'batch_tail';");
+    const page = await setupPage(context, { tabs: [first, withSql('SELECT 321;')] });
+    const queryTabs = page.locator('.ws-tab[data-tab-id^="q"]');
+    await runAll(page).click();
+    await readTrace(page, 'runs', 3);
+    const visible = sqlPane(page).getByTestId('sql-result-tabs');
+    await visible.locator('.sql-tab').nth(1).click();
+    await sqlPane(page).locator('.grid-cell[data-col="0"]').getByText('log_db', { exact: true }).waitFor();
+    assert.deepEqual((await readTrace(page, 'runs', 3)).map(({ database }) => database), ['order_db', 'log_db', 'log_db']);
+    await page.evaluate(() => window.releaseBatch());
+    await sqlPane(page).getByTestId('sql-resume-banner').waitFor();
+    if (process.env.DB_STUDIO_SCREENSHOT_DIR) {
+      const log = sqlPane(page).getByTestId('sql-batch-log');
+      await log.locator('summary').click();
+      await log.locator('li[data-status="failed"]').waitFor();
+      await page.screenshot({ animations: 'disabled', path: join(process.env.DB_STUDIO_SCREENSHOT_DIR, 'batch16.png') });
+      await log.locator('summary').click();
+    }
+    await sqlPane(page).getByTestId('sql-locate-statement').click();
+    const offset = await editor(page).evaluate((editor) => {
+      const selection = window.getSelection();
+      const preceding = document.createRange();
+      preceding.setStart(editor, 0);
+      preceding.setEnd(selection.anchorNode, selection.anchorOffset);
+      return preceding.toString().length;
+    });
+    assert.equal(offset, first.initialSql.indexOf("SELECT 'batch_error'"));
+    await queryTabs.nth(1).click();
+    await runAll(page).click();
+    assert.equal((await readTrace(page, 'runs', 5))[4].database, 'order_db');
+    await queryTabs.nth(0).click();
+    await page.evaluate(() => { window.batchErrorCleared = true; });
+    await sqlPane(page).getByTestId('sql-resume-continue').click();
+    assert.deepEqual((await readTrace(page, 'runs', 7)).slice(-2).map(({ database }) => database), ['log_db', 'log_db']);
+  });
+
+  await verify('超过二十条的批次保留最后的失败和逐句执行记录', async (context) => {
+    const statements = Array.from({ length: 21 }, (_, index) => `SELECT ${index};`);
+    const page = await setupPage(context, { tabs: [withSql([...statements, "SELECT 'batch_error';", 'SELECT 999;'].join('\n'))] });
+    await runAll(page).click();
+    await sqlPane(page).getByTestId('sql-resume-banner').waitFor();
+    await sqlPane(page).getByText('测试语句执行失败', { exact: true }).waitFor();
+    const log = sqlPane(page).getByTestId('sql-batch-log');
+    await log.locator('summary').click();
+    const failure = log.locator('li[data-status="failed"]');
+    assert.match(await failure.innerText(), /第 22 条\s+失败\s+order_db\s+\d+ ms/);
+    assert.match(await log.locator('li[data-status="pending"]').innerText(), /第 23 条/);
+    assert.equal((await readTrace(page, 'runs', 22)).length, 22);
+  });
+
   await verify('结果列类型提示与列式协议一致', async context => {
     const page = await setupPage(context, { tabs: [withSql('SELECT 151515;')] });
     await runAll(page).click();
@@ -470,6 +533,37 @@ try {
     assert.match(await modal.getByRole('status').innerText(), /匹配 2 行.*1 处不同.*当前结果中 0 行/);
     await modal.getByText(/仅对比已载入的行/).waitFor();
     assert.match(await modal.locator('.result-snapshot-changes').innerText(), /当前第 2 行.*甲 → 新/);
+    await modal.getByRole('button', { name: '当前第 2 行 · 内容' }).click();
+    await modal.waitFor({ state: 'hidden' });
+    await sqlPane(page).locator('.grid-cell.focus[data-col="2"]').getByText('新', { exact: true }).waitFor();
+  });
+
+  await verify('查询可分别最大化，快捷键用当前本地筛选快照导出', async (context) => {
+    const page = await setupPage(context, { tabs: [withSql("SELECT 'filter_export';")] });
+    const layout = sqlPane(page).getByLabel('查询布局');
+    await runAll(page).click();
+    await sqlPane(page).getByText('only-match', { exact: true }).waitFor();
+    await editor(page).click();
+    await page.keyboard.press('Meta+Shift+e');
+    await page.getByTestId('export-modal').waitFor();
+    await page.keyboard.press('Escape');
+    await page.getByTestId('export-modal').waitFor({ state: 'hidden' });
+    await layout.selectOption('sql');
+    await sqlPane(page).locator('.sql-results').waitFor({ state: 'hidden' });
+    await layout.selectOption('grid');
+    await editor(page).waitFor({ state: 'hidden' });
+    const filter = sqlPane(page).getByRole('searchbox', { name: '本地筛选查询结果' });
+    await filter.fill('only-match');
+    await sqlPane(page).getByText('匹配 1 / 2 行（已加载）').waitFor();
+    await page.keyboard.press('Meta+Shift+e');
+    assert.equal(await page.getByTestId('export-scope-loaded').isChecked(), true);
+    assert.match(await page.getByTestId('export-scope-hint-matched').innerText(), /忽略本地筛选/);
+    await page.getByTestId('export-start').click();
+    const [result] = await readTrace(page, 'exports', 1);
+    assert.equal(result.scope, 'snapshot');
+    assert.equal(result.snapshotRowCount, 1);
+    const [batch] = await readTrace(page, 'exportBatches', 1);
+    assert.deepEqual(batch.rows, [['only-match']]);
   });
 
   await verify('查询收藏可按库或自定义名称分组，并支持组合搜索', async (context) => {
@@ -568,27 +662,35 @@ try {
     assert.equal(await editor(page).textContent(), 'SELECT 701;');
   });
 
-  await verify('旧会话仍在恢复时，定时保存和刷新都保留完整快照', async (context) => {
+  await verify('首张表延迟加载时仍保留有序的会话草稿，后台表到激活才请求元数据', async (context) => {
     const tabs = [
       { kind: 'table', connId: 'c1', database: 'order_db', tableName: 'user' },
       { ...withSql('SELECT 106;'), draftDirty: true },
+      { kind: 'table', connId: 'c2', database: 'order_db', tableName: 'order' },
     ];
     const readSnapshot = (page) => page.evaluate((key) => JSON.parse(localStorage.getItem(key)), sessionKey);
-    const slow = await setupPage(context, { tabs, activeIndex: 1, pauseSchema: true });
-    await readTrace(slow, 'opens', 1);
-    // 必须跨过 800ms 的会话落盘窗口，测试的是挂起时的行为。
-    await slow.waitForTimeout(1000);
+    const slow = await setupPage(context, { tabs, activeIndex: 0, pauseSchema: true });
+    const started = (await readSnapshot(slow)).savedAt;
+    await slow.waitForFunction(({ key, started }) => JSON.parse(localStorage.getItem(key))?.savedAt > started, { key: sessionKey, started });
     const afterTimer = await readSnapshot(slow);
-    const refreshed = await setupPage(context, { tabs, activeIndex: 1, pauseSchema: true });
+    const initialRequest = { connId: 'c1', database: 'order_db', table: 'user' };
+    assert.deepEqual(await readTrace(slow, 'opens', 1), [initialRequest]);
+    const refreshed = await setupPage(context, { tabs, activeIndex: 0, pauseSchema: true });
     await readTrace(refreshed, 'opens', 1);
     await refreshed.reload();
     await refreshed.locator('.tree-row').first().waitFor();
     const afterRefresh = await readSnapshot(refreshed);
     assert.deepEqual([afterTimer?.tabs ?? null, afterRefresh?.tabs ?? null], [tabs, tabs]);
-    await readTrace(refreshed, 'opens', 1);
+    assert.deepEqual([afterTimer?.activeIndex, afterRefresh?.activeIndex], [0, 0]);
+    assert.deepEqual(await readTrace(refreshed, 'opens', 1), [initialRequest]);
     await refreshed.evaluate(() => window.releaseQuerySchema());
+    await refreshed.locator('.ws-tab[data-tab-id^="q"]').click();
     await editor(refreshed).waitFor();
     assert.equal(await editor(refreshed).textContent(), 'SELECT 106;');
+    assert.deepEqual(await readTrace(refreshed, 'opens', 1), [initialRequest]);
+    await refreshed.getByTestId('ws-tab-order').click();
+    assert.deepEqual((await readTrace(refreshed, 'opens', 2))[1], { connId: 'c2', database: 'order_db', table: 'order' });
+    await refreshed.evaluate(() => window.releaseQuerySchema());
   });
 
   await verify('草稿关闭守卫区分默认初始文本与用户输入，丢弃后不串到新查询', async (context) => {

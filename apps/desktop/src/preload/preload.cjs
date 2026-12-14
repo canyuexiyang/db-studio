@@ -61,7 +61,7 @@ contextBridge.exposeInMainWorld('dbStudio', {
   connCreate: (input) => invoke(IPC.CONN_CREATE, input),
   connUpdate: (input) => invoke(IPC.CONN_UPDATE, input),
   connDelete: (id) => invoke(IPC.CONN_DELETE, id),
-  connConnect: (id, password) => invoke(IPC.CONN_CONNECT, { id, password: password ?? null }),
+  connConnect: (id, password, sshPassword, passphrase) => invoke(IPC.CONN_CONNECT, { id, password, sshPassword, passphrase }),
   connDisconnect: (id) => invoke(IPC.CONN_DISCONNECT, id),
   connTest: (input) => invoke(IPC.CONN_TEST, input),
 
@@ -116,7 +116,7 @@ contextBridge.exposeInMainWorld('dbStudio', {
   // ---- 历史与片段 ----
   historyList: (connId, limit, options) => invoke(IPC.HISTORY_LIST, { connId: connId ?? null, limit: limit ?? 200, options }),
   historySearch: (keyword, limit) => invoke(IPC.HISTORY_SEARCH, { keyword, limit: limit ?? 100 }),
-  historyClear: (connId) => invoke(IPC.HISTORY_CLEAR, { connId: connId ?? null }),
+  historyClear: (connId, includeStarred) => invoke(IPC.HISTORY_CLEAR, { connId: connId ?? null, includeStarred }),
   historyDelete: (id) => invoke(IPC.HISTORY_DELETE, { id }),
   historyStar: (id, starred) => invoke(IPC.HISTORY_STAR, { id, starred }),
   snippetList: () => invoke(IPC.SNIPPET_LIST, null),

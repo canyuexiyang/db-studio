@@ -64,6 +64,13 @@ describe('T42 新查询不覆盖固定结果', () => {
     const next = mergeResults([tab('old1'), tab('old2')], [tab('n1'), tab('n2')], 20);
     expect(ids(next)).toEqual(['n1', 'n2', 'old1', 'old2']);
   });
+
+  it('同批结果超过容量时保留最后一条及执行顺序', () => {
+    const incoming = Array.from({ length: 22 }, (_, i) => tab(`n${i + 1}`));
+    expect(ids(mergeResults([tab('pinned', true)], incoming, 20))).toEqual([
+      ...incoming.slice(-19).map(({ id }) => id), 'pinned',
+    ]);
+  });
 });
 
 describe('T42 固定与展示顺序', () => {

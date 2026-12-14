@@ -41,7 +41,7 @@ const CFG = {
   password: process.env.DB_STUDIO_E2E_PWD ?? 'dbstudio_local_2026',
 };
 
-const DB = 'e2e_conflict_t10';
+const DB = `e2e_conflict_t10_${crypto.randomUUID().slice(0, 8)}`;
 const TABLE = 't_conflict';
 
 async function main() {
@@ -85,11 +85,16 @@ async function main() {
     ],
   });
 
+  let created = false;
   const seed = async (rows) => {
-    await admin.query(`DROP DATABASE IF EXISTS \`${DB}\``);
-    await admin.query(`CREATE DATABASE \`${DB}\``);
-    await admin.query(`USE \`${DB}\``);
-    await admin.query(`CREATE TABLE \`${TABLE}\` (id INT PRIMARY KEY, v VARCHAR(20), w VARCHAR(20))`);
+    if (!created) {
+      await admin.query(`CREATE DATABASE \`${DB}\``);
+      created = true;
+      await admin.query(`USE \`${DB}\``);
+      await admin.query(`CREATE TABLE \`${TABLE}\` (id INT PRIMARY KEY, v VARCHAR(20), w VARCHAR(20))`);
+    } else {
+      await admin.query(`DELETE FROM \`${TABLE}\``);
+    }
     for (const [id, v, w] of rows) {
       await admin.query(`INSERT INTO \`${TABLE}\` VALUES (?, ?, ?)`, [id, v, w]);
     }
@@ -224,7 +229,7 @@ async function main() {
     }
   } finally {
     try {
-      await admin.query(`DROP DATABASE IF EXISTS \`${DB}\``);
+      if (created) await admin.query(`DROP DATABASE IF EXISTS \`${DB}\``);
       await admin.end();
       await registry.disconnect(connId);
     } catch { /* 清理尽力而为 */ }

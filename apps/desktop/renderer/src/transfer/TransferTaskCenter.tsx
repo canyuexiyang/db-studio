@@ -2,7 +2,7 @@ import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { Backend } from '../backend';
 import { IconClock } from '../ui/icons';
 import { useEscapeClose } from '../ui/useEscapeClose';
-import { createTransferTasks, isTransferActive, type TransferStatus, type TransferTask, type TransferTasks } from './transferTasks';
+import { createTransferTasks, isTransferActive, scriptDispositionText, TRANSFER_KIND, TRANSFER_STATUS, type TransferTask, type TransferTasks } from './transferTasks';
 
 export function useTransferTasks(backend: Backend): TransferTasks {
   const [tasks] = useState(() => createTransferTasks(backend));
@@ -19,15 +19,9 @@ export function TransferTaskButton({ tasks, onClick }: { tasks: TransferTasks; o
   );
 }
 
-const STATUS: Record<TransferStatus, string> = {
-  scanning: '扫描中', confirm: '等待确认', running: '进行中', done: '已完成',
-  partial: '部分成功', failed: '失败', cancelled: '已取消',
-};
-const KIND = { export: '导出', import: '导入', script: 'SQL 脚本' };
-
 export function TransferTaskCenter({ tasks, onClose }: { tasks: TransferTasks; onClose: () => void }) {
   const jobs = useSyncExternalStore(tasks.subscribe, tasks.read);
-  useEscapeClose(onClose);
+  useEscapeClose(onClose, true, ':has(> .transfer-task-center)');
   return (
     <div className="modal-mask" onMouseDown={onClose}>
       <div className="modal transfer-task-center" role="dialog" aria-modal="true" aria-label="传输任务" onMouseDown={(event) => event.stopPropagation()}>
@@ -37,15 +31,15 @@ export function TransferTaskCenter({ tasks, onClose }: { tasks: TransferTasks; o
           {jobs.map((job) => (
             <article key={job.jobId} className="transfer-task-row">
               <div className="transfer-task-head">
-                <div><strong>{job.title}</strong><span>{KIND[job.kind]} · {job.cancelling ? '正在取消' : STATUS[job.status]}</span></div>
-                {isTransferActive(job.status) ? (
+                <div><strong>{job.title}</strong><span>{TRANSFER_KIND[job.kind]} · {job.cancelling ? '正在取消' : TRANSFER_STATUS[job.status]}</span></div>
+                {isTransferActive(job.status) && job.status !== 'starting' ? (
                   <button type="button" disabled={job.cancelling} onClick={() => void tasks.cancel(job.jobId)}>取消任务</button>
                 ) : null}
               </div>
               <p>{progressText(job)}</p>
-              {job.event?.message || job.event?.lastError ? <p role="status">{job.event.message || job.event.lastError}</p> : null}
-              {job.event?.invalidDetail?.slice(0, 3).map((error, index) => <p key={index}>第 {error.fileRow} 行 · {error.reason}</p>)}
-              {job.event?.errors?.slice(0, 3).map((error, index) => <p key={index}>{error.message}</p>)}
+              {job.kind === 'script' && job.event && (job.status === 'done' || job.status === 'partial' || job.status === 'failed' || job.status === 'cancelled') ?
+                <p>{scriptDispositionText(job.event)}。{job.status === 'cancelled' || job.event.fatal ? '中断时尚未收到回执的语句，请到数据库核对。' : ''}</p> : null}
+              {job.event ? <TaskIssues task={job} tasks={tasks} /> : null}
               {job.cancelError ? <p role="alert">{job.cancelError}</p> : null}
             </article>
           ))}
@@ -53,6 +47,30 @@ export function TransferTaskCenter({ tasks, onClose }: { tasks: TransferTasks; o
         <footer><button type="button" onClick={onClose} autoFocus>关闭</button></footer>
       </div>
     </div>
+  );
+}
+
+function TaskIssues({ task, tasks }: { task: TransferTask; tasks: TransferTasks }) {
+  const [notice, setNotice] = useState('');
+  const [expanded, setExpanded] = useState(false);
+  const event = task.event!;
+  const count = (event.invalidDetail?.length ?? 0) + (event.errors?.length ?? 0);
+  const message = event.message || event.lastError;
+  if (!count && !message) return null;
+  return (
+    <details onToggle={(e) => setExpanded(e.currentTarget.open)}>
+      <summary>错误详情{count ? `（${count} 项）` : ''}</summary>
+      {expanded ? <>
+        {message ? <p>{message}</p> : null}
+        {event.invalidDetail?.map((issue, index) => <p key={`row-${index}`}>第 {issue.fileRow} 行 · {issue.reason}</p>)}
+        {event.errors?.map((issue, index) => <p key={`sql-${index}`}>第 {issue.no} 条 · {issue.message}</p>)}
+        {event.invalidDetailsTruncated || event.errorsTruncated ? <p>仅保留已收集的错误样本，明细已截断。</p> : null}
+        <button className="xf-retry" onClick={() => void tasks.saveErrorReport(task.jobId).then(
+          (saved) => setNotice(saved ? '已导出脱敏报告' : ''), () => setNotice('保存失败，请重试'),
+        )}>导出脱敏错误报告</button>
+        {notice ? <p role="status">{notice}</p> : null}
+      </> : null}
+    </details>
   );
 }
 

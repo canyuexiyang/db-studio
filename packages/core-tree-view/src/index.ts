@@ -402,9 +402,15 @@ function pinyinFirstLetters(s: string): string {
   return out;
 }
 
+export interface ColumnTarget {
+  connId: string;
+  database: string;
+  tableName: string;
+}
+
 export interface TreeSearchOptions {
   /** Q2：按字段名搜表（需要 columnIndex） */
-  columnIndex?: Record<string, string[]>;
+  columnIndex?: Record<string, ColumnTarget[]>;
   /** 结果上限，防止上万表时列表爆炸 */
   limit?: number;
 }
@@ -423,6 +429,7 @@ export interface TreeSearchHit {
    */
   kind?: TreeNodeKind;
   /** 列命中（Q2）专有：命中字段所在的库与表 —— 树里没有对应节点，由渲染层跳转 */
+  connId?: string;
   database?: string;
   tableName?: string;
 }
@@ -454,8 +461,10 @@ export function searchTree(
     hits.push({ key: n.key, label: n.label, path, matchedBy, table: n.table, kind: n.kind });
   };
 
+  const names = new Map<string, string>();
   const walk = (nodes: TreeNode[], path: string) => {
     for (const n of nodes) {
+      if (n.connection) names.set(n.connection.id, n.label);
       const lower = n.label.toLowerCase();
       const nameHit = lower.includes(q) || pinyinFirstLetters(n.label).startsWith(q);
       if (n.kind === 'object' && n.table) {
@@ -474,15 +483,14 @@ export function searchTree(
   if (opts.columnIndex) {
     for (const [colName, tables] of Object.entries(opts.columnIndex)) {
       if (!colName.toLowerCase().includes(q)) continue;
-      for (const qualified of tables) {
-        const [db, table] = qualified.split('.');
+      for (const { connId, database, tableName } of tables) {
+        if (hits.length >= limit) return hits;
         const hit: TreeSearchHit = {
-          key: `col:${db}.${table}.${colName}`,
-          label: `${table}（含字段 ${colName}）`,
-          path: db ?? '',
+          key: 'col:' + JSON.stringify([connId, database, tableName, colName]),
+          label: `${tableName}（含字段 ${colName}）`,
+          path: `${names.get(connId) ?? connId} / ${database}`,
           matchedBy: 'column',
-          database: db,
-          tableName: table,
+          connId, database, tableName,
         };
         if (seen.has(hit.key)) continue;
         seen.add(hit.key);
@@ -512,32 +520,21 @@ export function filterFlatByQuery(flat: FlatNode[], hits: TreeSearchHit[]): Flat
   return flat.filter((f) => keep.has(f.node.key));
 }
 
-/**
- * Q2 的列索引：字段名 → 命中表清单（`db.table`）。
- *
- * 由渲染层从 schema 缓存一次性建好传给 `searchTree` —— 纯内存 Map，
- * 不做模糊、不做分词，匹配规则统一走 searchTree 里的 `includes`。
- * 同一张表同一个字段名只记一次（字段名重复出现在多列时去重）。
- */
-export function buildColumnIndex(
-  schemas: Record<string, DatabaseMeta[]>,
-): Record<string, string[]> {
-  const idx = new Map<string, Set<string>>();
-  for (const dbs of Object.values(schemas)) {
+// 同表各列共享定位对象。库、表名可以包含分隔符，跳转全程使用结构化标识。
+export function buildColumnIndex(schemas: Record<string, DatabaseMeta[]>): Record<string, ColumnTarget[]> {
+  const index: Record<string, ColumnTarget[]> = Object.create(null);
+  for (const [connId, dbs] of Object.entries(schemas)) {
     for (const db of dbs) {
-      for (const t of db.tables) {
-        for (const c of t.columns) {
-          let set = idx.get(c.name);
-          if (!set) {
-            set = new Set();
-            idx.set(c.name, set);
-          }
-          set.add(`${db.name}.${t.name}`);
+      for (const table of db.tables) {
+        const target = { connId, database: db.name, tableName: table.name };
+        for (const { name } of table.columns) {
+          const matches = index[name] ??= [];
+          if (matches.at(-1) !== target) matches.push(target);
         }
       }
     }
   }
-  return Object.fromEntries([...idx].map(([k, v]) => [k, [...v]]));
+  return index;
 }
 
 // ---------- 危险操作（§6.2.2） ----------

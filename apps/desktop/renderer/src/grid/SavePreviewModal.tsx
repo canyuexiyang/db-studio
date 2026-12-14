@@ -79,10 +79,10 @@ export function SavePreviewModal({
 
   // Esc 关闭退路：与遮罩 /「取消」按钮共用 onCancel。
   // 原来只有网关输入框聚焦时按 Esc 才取消，且与全局监听会重复触发；统一由此监听接管。
-  useEscapeClose(onCancel);
+  useEscapeClose(onCancel, !submitting, '[data-testid="save-preview-mask"]');
 
   return (
-    <div className="modal-mask" onMouseDown={onCancel}>
+    <div className="modal-mask" data-testid="save-preview-mask" onMouseDown={submitting ? undefined : onCancel}>
       <div className="modal" onMouseDown={(e) => e.stopPropagation()}>
         <header>
           {rejected.length ? '暂缓执行' : '即将执行'} {statements.length} 条语句

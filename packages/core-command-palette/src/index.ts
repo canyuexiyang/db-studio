@@ -29,6 +29,8 @@ export interface PaletteItem {
 }
 
 export interface PaletteCandidate extends PaletteItem {
+  /** 仅在命令列表没有搜索词时突出当前焦点可用的动作。 */
+  preferred?: boolean;
   /** 供模糊匹配的额外关键词（如字段列表、命令别名） */
   keywords?: string[];
 }
@@ -153,7 +155,7 @@ export function scoreItem(item: PaletteCandidate, query: string, opts: ScoreOpti
   const title = item.title ?? '';
 
   if (!q) {
-    return { item, score: 1, matchedAt: [] };
+    return { item, score: item.preferred ? 2 : 1, matchedAt: [] };
   }
 
   const needle = q.toLowerCase();

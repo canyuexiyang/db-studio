@@ -336,3 +336,9 @@ describe('P2-18e：activeIndex 会话恢复', () => {
     expect(loadSessionSnapshot()?.activeIndex).toBe(0);
   });
 });
+
+it('临时预览不挤占会话恢复名额，保留普通标签的激活下标', () => {
+  const snapshot = serializeSession([tableTab({ temporary: true }), tableTab({ id: 'b', tableName: 'orders' })], 'b');
+  expect(snapshot.tabs).toHaveLength(1);
+  expect(snapshot.activeIndex).toBe(0);
+});

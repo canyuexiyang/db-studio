@@ -3,6 +3,7 @@ import { encodeColumnar } from '@dbstudio/core-ipc-codec';
 import { applyEditEntry, EditHistory } from '../grid/editHistory';
 import { GridDataSource } from '../grid/useGridData';
 import {
+  applyDraftBatch,
   adjacentPendingChange,
   collectPendingChanges,
   formatPendingChangeValue,
@@ -173,4 +174,36 @@ describe('撤销指定草稿并保留历史', () => {
     expect(source.extraRows).toBe(3);
     expect(source.dirtyCellAt(4, 0)).toEqual({ value: 'UUID()', valueKind: 'sql-expr' });
   });
+});
+
+it('粘贴与整批放弃可分别撤销，保留表达式、无效原因和新增行数', () => {
+  const source = sourceWithEdits();
+  const original = source.dirtyCells();
+  const entry = applyDraftBatch(source, [
+    { row: 1, col: 0, value: 'NULL' }, { row: 0, col: 1, value: null }, { row: 5, col: 1, value: '' },
+  ], 4);
+  expect(source.extraRows).toBe(4);
+  const pasted = source.dirtyCells();
+  const discard = applyDraftBatch(source, [{ row: 1, col: 0 }, { row: 0, col: 1 }]);
+  expect(source.dirtyCells()).toHaveLength(pasted.length - 2);
+  applyEditEntry(discard, 'undo', source);
+  expect(source.dirtyCells()).toEqual(pasted);
+  applyEditEntry(entry, 'undo', source);
+  expect(source.dirtyCells()).toEqual(original);
+  expect(source.extraRows).toBe(3);
+  applyEditEntry(entry, 'redo', source);
+  expect(source.extraRows).toBe(4);
+  expect(source.dirtyCells()).toEqual(pasted);
+});
+
+it('修改行按原定位键标记身份，编辑主键也不能把新值当成旧条件', () => {
+  const table = tableTab('t');
+  if (table.kind !== 'table') throw new Error();
+  table.table.columns = [{ name: 'id', isPrimaryKey: true }] as typeof table.table.columns;
+  const source = new GridDataSource(encodeColumnar([['9007199254740993']], ['id']));
+  source.setDirty(0, 0, '42');
+  const changes = collectPendingChanges([table], new Map([['t', source]]), id => id);
+  const result = changes.connections[0].databases[0].tables[0].rows[0];
+  expect(result.identity).toContain('id');
+  expect(result.identity).toContain('9007199254740993');
 });

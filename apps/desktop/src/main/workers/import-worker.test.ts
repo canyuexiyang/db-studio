@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm';
 import ExcelJS from 'exceljs';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 
-const testDirectory = join('.tmp', 'v0121-import');
+const testDirectory = join('.tmp', 'v016', 'import');
 mkdirSync(testDirectory, { recursive: true });
 const fixtureDirectory = mkdtempSync(join(testDirectory, 'worker-'));
 afterAll(() => rmSync(fixtureDirectory, { recursive: true, force: true }));
@@ -23,6 +23,7 @@ interface ImportJob {
   columns: Column[];
   emptyAsNull?: boolean;
   retryRows?: number[];
+  sourceVersion?: string;
   batchSize?: number;
   delimiter?: string;
   encoding?: 'utf8' | 'gbk';
@@ -40,6 +41,9 @@ interface WorkerResult {
   bytesRead?: number;
   totalBytes?: number;
   message?: string;
+  error?: string;
+  code?: string;
+  sourceVersion?: string;
 }
 
 function createFile(name: string, text: string | Uint8Array) {
@@ -90,6 +94,33 @@ const integer = (name: string): Column => ({ name, dataType: 'bigint', nullable:
 const text = (name: string): Column => ({ name, dataType: 'text', nullable: true });
 
 describe('导入 worker 保真与失败行回执', () => {
+  it('真 EOF 的未闭合引号不送入预览或 SQL，已提交批次仍可见', async () => {
+    const filePath = createFile('unterminated.csv', 'id,note\r\n1,ok\r\n2,"never closes\r\n');
+    expect(await readPreview(filePath)).toMatchObject({ error: expect.stringContaining('引号未闭合') });
+    const { result, query } = runImport({ filePath, format: 'csv', hasHeader: true, columns: [integer('id'), text('note')], batchSize: 1 });
+    expect(await result).toMatchObject({ type: 'error', rowsDone: 1, message: expect.stringContaining('引号未闭合') });
+    expect(query.mock.calls.map(([, params]) => params)).toEqual([['1', 'ok']]);
+  });
+
+  it('明确拒绝 .xls，包括扩展名大小写和直接开始导入的入口', async () => {
+    const filePath = createFile('legacy.XLS', Buffer.of(0xd0, 0xcf, 0x11, 0xe0));
+    const error = expect.stringContaining('请另存为 .xlsx');
+    expect(await readPreview(filePath)).toMatchObject({ error });
+    const { result, connectWorker } = runImport({ filePath, format: 'csv', hasHeader: false, columns: [text('id')] });
+    expect(await result).toMatchObject({ type: 'error', message: error });
+    expect(connectWorker).not.toHaveBeenCalled();
+  });
+
+  it('同样大小的文件内容变化时拒绝重试，且在连接数据库前报错', async () => {
+    const filePath = createFile('changed-retry.csv', 'id\n1\nBAD\n3\n');
+    const job = { filePath, format: 'csv' as const, hasHeader: true, columns: [integer('id')] };
+    const completion = await runImport(job).result;
+    expect(completion).toMatchObject({ type: 'done', rowsDone: 2, invalidRows: 1, sourceVersion: expect.any(String) });
+    writeFileSync(filePath, 'id\n1\n200\n3\n');
+    const { result, connectWorker } = runImport({ ...job, retryRows: [1], sourceVersion: completion.sourceVersion ?? '旧版本' });
+    expect(await result).toMatchObject({ type: 'error', code: 'SOURCE_CHANGED', rowsDone: 0 });
+    expect(connectWorker).not.toHaveBeenCalled();
+  });
   it('预览停止在所需样本，不让尾部的非法字节干扰 BOM、编码或分隔符', async () => {
     const leading = Buffer.from('\ufeffid;note\r\n1;"甲;乙\r\n丙"\r\n');
     const filePath = createFile('prefix-only.csv', Buffer.concat([leading, Buffer.alloc(128 * 1024, 0x61), Buffer.of(0xff)]));
@@ -136,16 +167,29 @@ describe('导入 worker 保真与失败行回执', () => {
     expect(query.mock.calls.map(([, params]) => params)).toEqual([['1'], ['2']]);
   });
 
+  it('普通 CSV 导入源就地改写后不再提交批次，保留已确认的行', async () => {
+    const remaining = '2,"' + '原'.repeat(75_000);
+    const filePath = createFile('changed-during-import.csv', 'id,note\n1,first\n' + remaining + '旧"\n');
+    const query = vi.fn(async (_sql: string, _params: unknown[]) => {}).mockImplementationOnce(async () => {
+      writeFileSync(filePath, 'id,note\n1,first\n' + remaining + '新"\n');
+    });
+    const { result } = runImport({ filePath, format: 'csv', encoding: 'utf8', hasHeader: true, batchSize: 1,
+      columns: [integer('id'), { name: 'note', dataType: 'longtext', nullable: true }] }, query);
+    expect(await result).toMatchObject({ type: 'error', code: 'SOURCE_CHANGED', rowsDone: 1 });
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls[0]?.[1]).toEqual(['1', 'first']);
+  });
+
   it('TSV 遵循确认过的分号，含换行的字段不会导致失败和重试记录号偏移', async () => {
     const filePath = createFile('custom-delimiter.tsv', 'id;note\r\n1;"甲\r\n乙"\r\nBAD;失败\r\n3;成功');
     const job = { filePath, format: 'tsv' as const, delimiter: ';', hasHeader: true, columns: [integer('id'), text('note')] };
     const first = runImport(job);
-    expect(await first.result).toMatchObject({ type: 'done', rowsDone: 2, totalRows: 3, invalidRows: 1, invalidDetail: [{ fileRow: 3, column: 'id' }] });
+    const { sourceVersion, ...firstResult } = await first.result;
+    expect(firstResult).toMatchObject({ type: 'done', rowsDone: 2, totalRows: 3, invalidRows: 1, invalidDetail: [{ fileRow: 3, column: 'id' }] });
     expect(first.query.mock.calls[0]?.[1]).toEqual(['1', '甲\r\n乙', '3', '成功']);
-    writeFileSync(filePath, 'id;note\r\n1;"甲\r\n乙"\r\n2;已修复\r\n3;成功');
-    const retry = runImport({ ...job, retryRows: [1, 1, 10] });
+    const retry = runImport({ ...job, columns: [text('id'), text('note')], sourceVersion, retryRows: [1, 1, 10] });
     expect(await retry.result).toMatchObject({ type: 'done', rowsDone: 1, totalRows: 3, invalidRows: 0 });
-    expect(retry.query.mock.calls[0]?.[1]).toEqual(['2', '已修复']);
+    expect(retry.query.mock.calls[0]?.[1]).toEqual(['BAD', '失败']);
   });
   it('JSON 预览和 INSERT 参数保留大整数、嵌套数字、null、空字符串与 NULL 文本', async () => {
     const filePath = createFile('fidelity.json', String.raw`[{"id":9007199254740993,"empty":"","missing":null,"literal":"NULL","slash":"\\N","spaces":"  ","nested":{"n":9007199254740993,"dec":0.1234567890123456789}}]`);
@@ -199,8 +243,10 @@ describe('导入 worker 保真与失败行回执', () => {
 
   it('重试名单同时含重复和越界行号时，只写入仍存在的唯一目标行', async () => {
     const filePath = createFile('retry-subset.csv', 'id\n1\n2\n3\n');
+    const job = { filePath, format: 'csv' as const, hasHeader: true, columns: [integer('id')] };
+    const { sourceVersion } = await runImport(job).result;
     const { result, query } = runImport({
-      filePath, format: 'csv', hasHeader: true, columns: [integer('id')], retryRows: [99, 1, 1],
+      ...job, sourceVersion, retryRows: [99, 1, 1],
     });
     expect(await result).toMatchObject({ type: 'done', rowsDone: 1 });
     expect(query.mock.calls[0]?.[1]).toEqual(['2']);
@@ -208,8 +254,10 @@ describe('导入 worker 保真与失败行回执', () => {
 
   it.each([[99], []].map((rows) => ({ rows })))('指定 $rows 无可重试的行时不会建连或导入全部', async ({ rows }) => {
     const filePath = createFile('retry.csv', 'id\n1\n2\n3\n');
+    const job = { filePath, format: 'csv' as const, hasHeader: true, columns: [integer('id')] };
+    const { sourceVersion } = await runImport(job).result;
     const { result, connectWorker } = runImport({
-      filePath, format: 'csv', hasHeader: true, columns: [integer('id')], retryRows: rows,
+      ...job, sourceVersion, retryRows: rows,
     });
     expect(await result).toMatchObject({ type: 'done', rowsDone: 0 });
     expect(connectWorker).not.toHaveBeenCalled();

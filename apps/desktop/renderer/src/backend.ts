@@ -23,6 +23,7 @@ import type {
   SqlFileReadResult,
   SqlFileSaveRequest,
   SqlFileSaveResult,
+  SchemaRefreshResult,
 } from '../../src/shared/ipc-channels.js';
 import type {
   DbStudioApi,
@@ -62,6 +63,10 @@ import type {
 import type { ConnectionConfig } from '@dbstudio/core-connection';
 import type { DatabaseMeta } from '@dbstudio/core-schema-cache';
 import type { HistoryEntry, HistoryListOptions, Snippet } from '@dbstudio/core-history';
+import { encodeColumnar } from '@dbstudio/core-ipc-codec';
+import { requestTaskCredentials } from './credentialPrompt';
+import { connectionTargetChanged, databaseAuthTargetChanged, sshAuthTargetChanged } from '../../src/shared/connection-target';
+import { databaseSelectedByUse } from '../../src/shared/sql-database';
 import {
   DEMO_DATABASES,
   DEMO_TABLE_META,
@@ -129,14 +134,14 @@ export interface Backend {
   readonly kind: 'ipc' | 'demo';
 
   connList(): Promise<ConnListResult>;
-  connConnect(id: string, password?: string | null): Promise<ConnectResult>;
+  connConnect(id: string, password?: string | null, sshPassword?: string | null, passphrase?: string | null): Promise<ConnectResult>;
   connDisconnect(id: string): Promise<void>;
   connTest(input: SaveConnectionRequest): Promise<{ ok: boolean; serverVersion: string | null; elapsedMs: number; message: string | null }>;
   connSave(input: SaveConnectionRequest): Promise<ConnectionConfig>;
   connDelete(id: string): Promise<boolean>;
 
-  schemaGet(connId: string): Promise<DatabaseMeta[]>;
-  schemaRefresh(connId: string): Promise<DatabaseMeta[]>;
+  schemaGet(connId: string): Promise<SchemaRefreshResult>;
+  schemaRefresh(connId: string): Promise<SchemaRefreshResult>;
   schemaGetTable(connId: string, database: string, table: string, options?: TableLookupOptions): Promise<TableBundle>;
   schemaSearchColumn(connId: string, column: string): Promise<string[]>;
   /** 对象定义查看（C2）：视图/存储过程/函数/触发器/事件/表的 SHOW CREATE */
@@ -223,10 +228,10 @@ export interface Backend {
   /** 订阅连接状态变化（D1 断线横幅）。返回退订函数 */
   onConnState(cb: (p: { id: string; state: string; lastError?: string | null }) => void): () => void;
   /**
-   * v0.6.0：订阅 schema 后台刷新结果（快照回源完成、且结构确有变化时推送）。
+   * v0.6.0：订阅结构回源结果。结构未变时只推送采集时间。
    * 没有它，磁盘快照会把新表永久挡在树外（刷新失效的第三处根因）。
    */
-  onSchema(cb: (p: { id: string; databases: DatabaseMeta[] }) => void): () => void;
+  onSchema(cb: (p: { id: string; databases?: DatabaseMeta[]; capturedAt: number }) => void): () => void;
 
   // ---- V21 / V23：应用维护与多窗口 ----
 
@@ -250,7 +255,7 @@ export const ipcBackend: Backend = {
   kind: 'ipc',
 
   connList: () => unwrap(api().connList()),
-  connConnect: (id, password) => unwrap(api().connConnect(id, password)),
+  connConnect: (id, password, sshPassword, passphrase) => unwrap(api().connConnect(id, password, sshPassword, passphrase)),
   connDisconnect: async (id) => {
     await unwrap(api().connDisconnect(id));
   },
@@ -263,11 +268,7 @@ export const ipcBackend: Backend = {
   connDelete: (id) => unwrap(api().connDelete(id)),
 
   schemaGet: (connId) => unwrap(api().schemaGet(connId)),
-  schemaRefresh: async (connId) => {
-    const r = await unwrap(api().schemaRefresh(connId));
-    // handler 返回 { databases, capturedAt }，这里统一成 DatabaseMeta[]
-    return (r as unknown as { databases: DatabaseMeta[] }).databases ?? (r as unknown as DatabaseMeta[]);
-  },
+  schemaRefresh: (connId) => unwrap(api().schemaRefresh(connId)),
   schemaGetTable: (connId, database, table, options) => unwrap(api().schemaGetTable(connId, database, table, options)),
   schemaSearchColumn: (connId, column) => unwrap(api().schemaSearchColumn(connId, column)),
   schemaGetObjectDdl: (req) => unwrap(api().schemaGetObjectDdl(req)),
@@ -284,15 +285,17 @@ export const ipcBackend: Backend = {
 
   mutationApply: (req) => unwrap(api().mutationApply(req)),
 
-  exportStart: (req) => unwrap(api().exportStart(req)),
+  exportStart: async (req) => unwrap(api().exportStart({ ...req,
+    ...(req.rows || req.snapshotRowCount !== undefined ? {} : await requestTaskCredentials(req.connId)),
+  })),
   exportSnapshotWrite: (batch) => unwrap(api().exportSnapshotWrite(batch)),
   exportCancel: (jobId) => unwrap(api().exportCancel(jobId)),
   exportPickPath: (table, format) => unwrap(api().exportPickPath(table, format)),
-  importStart: (req) => unwrap(api().importStart(req)),
+  importStart: async (req) => unwrap(api().importStart({ ...req, ...await requestTaskCredentials(req.connId) })),
   importCancel: (jobId) => unwrap(api().importCancel(jobId)),
   importPickPath: () => unwrap(api().importPickPath()),
   importPeek: (filePath, maxRows, opts) => unwrap(api().importPeek(filePath, maxRows, opts)),
-  scriptStart: (req) => unwrap(api().scriptStart(req)),
+  scriptStart: async (req) => unwrap(api().scriptStart({ ...req, ...await requestTaskCredentials(req.connId) })),
   scriptConfirm: (jobId) => unwrap(api().scriptConfirm(jobId)),
   scriptCancel: (jobId) => unwrap(api().scriptCancel(jobId)),
   scriptPickPath: () => unwrap(api().scriptPickPath()),
@@ -421,6 +424,17 @@ let demoFailUsed = false;
  *    "建库成功但树没反应"（正是本轮要修的那类 bug）。
  */
 let demoDatabases: DatabaseMeta[] = DEMO_DATABASES.map((d) => ({ ...d, tables: [...d.tables] }));
+const demoSchemaTimes = new Map(DEMO_CONNECTIONS.map(({ id }) => [id, Date.now()]));
+const demoDisconnected = new Set<string>();
+const demoCurrentDatabases = new Map<string, string | null>();
+
+function demoTable(database: string, table: string) {
+  return demoDatabases.find((db) => db.name === database)?.tables.find((meta) => meta.name === table);
+}
+
+function demoRowCount(database: string, table: string): number {
+  return demoTable(database, table)?.estimatedRows ?? 50_000;
+}
 
 /** 反引号里的标识符（`` 转 `` `` 的转义还原） */
 function demoUnquoteIdent(raw: string): string {
@@ -512,14 +526,18 @@ const demoBackend: Backend = {
    */
   connList: async () => ({
     connections: DEMO_CONNECTIONS.map((c) => ({ ...c })),
-    states: Object.fromEntries(DEMO_CONNECTIONS.map((c) => [c.id, { state: 'connected' as const, lastError: null }])),
-    schemas: Object.fromEntries(DEMO_CONNECTIONS.map((c) => [c.id, DEMO_DATABASES])),
+    states: Object.fromEntries(DEMO_CONNECTIONS.map((c) => [c.id, { state: demoDisconnected.has(c.id) ? 'idle' as const : 'connected' as const, lastError: null }])),
+    schemas: Object.fromEntries([...demoSchemaTimes.keys()].map((id) => [id, demoDatabases])),
+    capturedAt: Object.fromEntries(demoSchemaTimes),
     stale: {},
     secret: { available: true, reason: null },
   }),
 
-  connConnect: async () => ({ state: 'connected' as const, serverVersion: '8.4.0-demo', elapsedMs: 3 }),
-  connDisconnect: async () => {},
+  connConnect: async (id) => {
+    if (demoDisconnected.delete(id)) demoCurrentDatabases.delete(id);
+    return { state: 'connected' as const, serverVersion: '8.4.0-demo', elapsedMs: 3 };
+  },
+  connDisconnect: async (id) => { demoDisconnected.add(id); },
   connTest: async () => ({ ok: true, serverVersion: '8.4.0-demo', elapsedMs: 3, message: null }),
   /**
    * demo 下也要**真的改内存列表** —— 否则 UI 里保存完看不到新连接，
@@ -537,8 +555,21 @@ const demoBackend: Backend = {
      *    demo 后端上，P1-8（创建副本沿用密码）的断言会退化成恒假，
      *    或者反过来把坏实现放过去。demo 可以简化行为，但不能改变契约。
      */
-    cfg.passwordEnc = input.password ? '' : (input.config.passwordEnc ?? null);
     const idx = DEMO_CONNECTIONS.findIndex((c) => c.id === cfg.id);
+    const previous = DEMO_CONNECTIONS[idx];
+    const secretBase = previous ?? DEMO_CONNECTIONS.find(({ id }) => id === input.copySecretsFrom);
+    const dbChanged = secretBase && databaseAuthTargetChanged(secretBase, cfg);
+    const sshBase = secretBase && !sshAuthTargetChanged(secretBase, cfg) ? secretBase.ssh : undefined;
+    cfg.promptEveryTime = input.promptEveryTime || !!(dbChanged && !input.password);
+    cfg.passwordEnc = cfg.promptEveryTime ? null : input.password === undefined ? secretBase?.passwordEnc ?? null : input.password ? '' : null;
+    cfg.ssh = { ...cfg.ssh,
+      passwordEnc: input.sshPassword === undefined ? sshBase?.passwordEnc ?? null : input.sshPassword ? '' : null,
+      passphraseEnc: input.passphrase === undefined ? sshBase?.passphraseEnc ?? null : input.passphrase ? '' : null,
+    };
+    if (previous && connectionTargetChanged(previous, cfg)) {
+      demoDisconnected.add(cfg.id);
+      demoSchemaTimes.delete(cfg.id);
+    }
     if (idx >= 0) DEMO_CONNECTIONS[idx] = cfg;
     else DEMO_CONNECTIONS.push(cfg);
     return cfg;
@@ -546,24 +577,34 @@ const demoBackend: Backend = {
   connDelete: async (id) => {
     const idx = DEMO_CONNECTIONS.findIndex((c) => c.id === id);
     if (idx >= 0) DEMO_CONNECTIONS.splice(idx, 1);
+    demoSchemaTimes.delete(id);
+    demoDisconnected.delete(id);
+    demoCurrentDatabases.delete(id);
     return idx >= 0;
   },
 
-  schemaGet: async () => demoDatabases,
-  schemaRefresh: async () => demoDatabases,
-  schemaGetTable: async (_connId, database, table) => ({
+  schemaGet: async (connId) => {
+    // 首连也要登记快照，否则下次 connList 会把这条连接刚展开的库表清空。
+    const capturedAt = demoSchemaTimes.get(connId) ?? Date.now();
+    demoSchemaTimes.set(connId, capturedAt);
+    return { databases: demoDatabases, capturedAt };
+  },
+  schemaRefresh: async (connId) => {
+    const capturedAt = Date.now();
+    demoSchemaTimes.set(connId, capturedAt);
+    return { databases: demoDatabases, capturedAt };
+  },
+  schemaGetTable: async (connId, database, table, options) => ({
     database,
     // 🔴 宽表必须返回它自己的元数据：若退回 DEMO_TABLE_META（7 列），
     //    payload（40 列）与 TableMeta 不匹配 → columns[39] 读到空 reader，
     //    值全 null 却**不报错**（最难查的假绿）
-    table:
+    table: demoTable(database, table) ?? (
       table === DEMO_WIDE_TABLE_NAME
         ? DEMO_WIDE_TABLE_META
-        : DEMO_TABLE_META.name === table
-          ? DEMO_TABLE_META
-          : { ...DEMO_TABLE_META, name: table },
+        : { ...DEMO_TABLE_META, name: table }),
     fromCache: false,
-    capturedAt: Date.now(),
+    capturedAt: options?.scope === 'table' ? Date.now() : demoSchemaTimes.get(connId) ?? null,
   }),
   schemaSearchColumn: async () => [],
 
@@ -586,16 +627,16 @@ const demoBackend: Backend = {
         ? `CREATE ALGORITHM=UNDEFINED DEFINER=\`demo\`@\`%\` SQL SECURITY DEFINER VIEW \`${req.database}\`.\`${req.name}\` AS select 1 AS \`col1\``
         : `-- demo 模式：${req.kind} ${req.database}.${req.name} 的定义\nSHOW CREATE 在浏览器 demo 下不可用`,
   }),
-  schemaGetTableInfo: async () => ({
+  schemaGetTableInfo: async (req) => ({
     engine: 'InnoDB',
-    rowsEstimate: 50_000,
+    rowsEstimate: demoRowCount(req.database, req.table),
     dataLength: 16_777_216,
     indexLength: 1_048_576,
     charset: 'utf8mb4',
     collation: 'utf8mb4_0900_ai_ci',
     comment: null,
     createTime: new Date().toISOString(),
-    autoIncrement: 50_001,
+    autoIncrement: demoRowCount(req.database, req.table) + 1,
     indexes: [
       { name: 'PRIMARY', unique: true, kind: 'primary', type: 'BTREE', columns: ['id'] },
       { name: 'idx_name', unique: false, kind: 'index', type: 'BTREE', columns: ['name'] },
@@ -693,12 +734,16 @@ const demoBackend: Backend = {
      *    demo 只需要覆盖 e2e 用到的常见语句。
      */
     const kind = demoStatementKind(req.sql);
+    const currentDatabase = databaseSelectedByUse(req.sql) ?? req.database ?? demoCurrentDatabases.get(req.connId) ?? null;
+    demoCurrentDatabases.set(req.connId, currentDatabase);
     if (kind === 'select') {
+      const databaseOnly = /^\s*SELECT\s+DATABASE\s*\(\s*\)\s*;?\s*$/i.test(req.sql);
+      const rowCount = databaseOnly ? 1 : 2000;
       return {
-        payload: buildDemoPayload(2000),
+        payload: databaseOnly ? encodeColumnar([[currentDatabase]], ['DATABASE()']) : buildDemoPayload(rowCount),
         elapsedMs: 4,
-        rowCount: 2000,
-        affectedRows: 2000,
+        rowCount,
+        affectedRows: rowCount,
         insertId: null,
         statementKind: 'select' as const,
         info: null,
@@ -706,6 +751,7 @@ const demoBackend: Backend = {
         cancelled: false,
         truncated: false,
         queryId: 'demo-query',
+        currentDatabase,
       };
     }
     return {
@@ -720,36 +766,24 @@ const demoBackend: Backend = {
       cancelled: false,
       truncated: false,
       queryId: 'demo-query',
+      currentDatabase,
     };
   },
   queryOpenTable: async (req) => {
-    // 🔴 按表名路由 payload：宽表必须回宽表的载荷。
-    //    若一律回 buildDemoPayload(50_000)（7 列），打开 wide_metrics 时
-    //    TableMeta 有 40 列、payload 只有 7 列 → 第 8~40 列全 null 且**不报错**，
-    //    冻结列/转置的宽表断言会建立在一片空数据上（假绿）。
-    if (req.table === DEMO_WIDE_TABLE_NAME) {
-      const n = 2000;
-      return {
-        payload: buildDemoWidePayload(n),
-        elapsedMs: 8,
-        rowCount: n,
-        affectedRows: n,
-        insertId: null,
-        statementKind: 'select' as const,
-        info: null,
-        warnings: 0,
-        cancelled: false,
-        truncated: req.limit ? n >= req.limit : false,
-        queryId: 'demo-query',
-      };
-    }
     // 演示页也按外键值返回真实匹配的子记录，浏览器可断言没误开整张表。
     const byOrderNo = req.database === 'order_db' && req.table === 'order_item' && req.where === '`order_no` = ?';
     const orderNumber = byOrderNo ? /^NO(\d{6})$/.exec(String(req.whereParams?.[0] ?? '')) : null;
-    const offset = orderNumber ? Number(orderNumber[1]) - 100_000 : 0;
-    const count = byOrderNo ? Number(!!orderNumber && offset >= 0 && offset < 50_000) : 50_000;
+    const pageOffset = Math.max(0, req.offset ?? 0);
+    const sourceOffset = orderNumber ? Number(orderNumber[1]) - 100_000 : 0;
+    const rows = demoRowCount(req.database, req.table);
+    const total = byOrderNo ? Number(!!orderNumber && sourceOffset >= 0 && sourceOffset < rows) : rows;
+    const remaining = Math.max(0, total - pageOffset);
+    const count = Math.min(remaining, req.limit ?? 3000);
+    const payload = req.table === DEMO_WIDE_TABLE_NAME
+      ? buildDemoWidePayload(count, pageOffset)
+      : buildDemoPayload(count, sourceOffset + pageOffset);
     return {
-      payload: buildDemoPayload(count, offset),
+      payload,
       elapsedMs: 8,
       rowCount: count,
       affectedRows: count,
@@ -758,7 +792,8 @@ const demoBackend: Backend = {
       info: null,
       warnings: 0,
       cancelled: false,
-      truncated: req.limit ? count >= req.limit : false,
+      truncated: false,
+      hasMore: remaining > count,
       queryId: 'demo-query',
     };
   },
@@ -783,17 +818,20 @@ const demoBackend: Backend = {
   exportSnapshotWrite: async () => undefined,
   exportCancel: async () => true,
   exportPickPath: async () => null,
-  importStart: async () => ({ jobId: `demo-import-${Date.now()}` }),
+  importStart: async (req) => {
+    if (/\.xls$/i.test(req.filePath)) throw new Error('不支持 .xls，请另存为 .xlsx 或 CSV 后导入');
+    if (req.retryRows?.length && req.sourceVersion !== 'demo-source-v1') {
+      throw Object.assign(new Error('源文件版本已变化，请重新预检'), { code: 'SOURCE_CHANGED' });
+    }
+    return { jobId: `demo-import-${Date.now()}` };
+  },
   importCancel: async () => true,
   importPickPath: async () => null,
   // demo 没有文件系统：按用户选的编码/分隔符回一个空预览（UI 流程照常可走）
-  importPeek: async (_filePath, _maxRows, opts) => ({
-    rows: [],
-    delimiter: opts?.delimiter || ',',
-    format: 'csv' as const,
-    encoding: opts?.encoding ?? ('utf8' as const),
-    bom: false,
-  }),
+  importPeek: async (filePath, _maxRows, opts) => {
+    if (/\.xls$/i.test(filePath)) throw new Error('不支持 .xls，请另存为 .xlsx 或 CSV 后导入');
+    return { rows: [], delimiter: opts?.delimiter || ',', format: 'csv', encoding: opts?.encoding ?? 'utf8', bom: false };
+  },
   // 脚本执行：demo 下没有真库也没有 worker，pickPath 返回 null 走不到 start，
   // 但接口必须齐全 —— 与导入 pickPath 的降级口径一致
   scriptStart: async () => ({ jobId: `demo-script-${Date.now()}` }),

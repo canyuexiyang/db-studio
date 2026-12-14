@@ -13,7 +13,8 @@
  * DDL 执行走 backend.queryRun（只读连接会被主进程 AST 白名单拦截 —— 正确行为）。
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
+import { useEscapeClose } from '../ui/useEscapeClose';
 import type { Backend } from '../backend';
 import { IconX } from '../ui/icons';
 import type { TableMeta, DatabaseMeta } from '@dbstudio/core-schema-cache';
@@ -98,6 +99,7 @@ export function TableDesigner({
   const [failure, setFailure] = useState<AlterRunFailure | null>(null);
   /** 失败后结构是否已重新拉取成功（false = 拉取也失败，要如实告诉用户） */
   const [failureRefreshed, setFailureRefreshed] = useState(false);
+  const mustReopen = isEdit && failure !== null && !failureRefreshed;
 
   const issues = useMemo(() => validateDesign(design), [design]);
   const errors = issues.filter((i) => i.level === 'error');
@@ -196,6 +198,7 @@ export function TableDesigner({
   );
 
   const save = useCallback(async () => {
+    if (mustReopen) return;
     if (errors.length > 0) {
       onToast(`还有 ${errors.length} 个校验错误，先修正再保存`);
       return;
@@ -236,7 +239,7 @@ export function TableDesigner({
        * 重拉成功 = 基线换成真实结构，已执行的语句从 diff 里自然消失，
        * 用户再点保存只会执行剩下的 —— 这正是「防重复执行」的落点。
        * 重拉失败也不能装作没事：旧基线继续用就是重复执行风险，所以
-       * `failureRefreshed=false` 会在报告里明说「请手动刷新后重试」。
+       * `failureRefreshed=false` 时锁定保存，用户重新打开设计器后再生成差异。
        */
       const outcome = await runAlterStatements(statements, async (sql) => {
         const r = await backend.queryRun({ connId, sql, database });
@@ -249,7 +252,7 @@ export function TableDesigner({
         let refreshed = false;
         if (isEdit) {
           try {
-            const bundle = await backend.schemaGetTable(connId, database, baseMeta?.name ?? existingTable.name);
+            const bundle = await backend.schemaGetTable(connId, database, baseMeta?.name ?? existingTable.name, { scope: 'table' });
             setBaseMeta(bundle.table);
             refreshed = true;
           } catch {
@@ -273,30 +276,9 @@ export function TableDesigner({
     } finally {
       setSaving(false);
     }
-  }, [errors.length, isEdit, create.sql, alter.statements, database, design.tableName, existingTable, baseMeta, dangerConfirm, backend, connId, onToast, onSaved, onClose]);
+  }, [mustReopen, errors.length, isEdit, create.sql, alter.statements, database, design.tableName, existingTable, baseMeta, dangerConfirm, backend, connId, onToast, onSaved, onClose]);
 
-  /**
-   * Esc 关闭（0.7.3 补齐）：App 的全局快捷键闸门只拦「非 Esc」，注释里写的是
-   * "Esc 仍留给模态关闭，见各弹窗的 onKey" —— 但设计器先前没有任何 keydown，
-   * 结果它是全仓唯一「只能点遮罩 / 点取消」才能退出的模态（e2e 里 Escape 按了
-   * 没反应，残留 `.modal-mask` 把后续点击全吃掉）。
-   *
-   * 挂 window + capture：焦点可能在列名输入框、DDL 预览的 <pre>、甚至 body 上，
-   * 挂在外壳上会在这些情形漏收。saving 期间不关（正在逐条执行 ALTER，关掉就
-   * 看不到失败详情了）。
-   */
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      if (saving) return;
-      // 内层还有弹窗（依赖确认 / 危险确认）时，Esc 归内层
-      if (document.querySelectorAll('.modal-mask').length > 1) return;
-      e.stopPropagation();
-      onClose();
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [saving, onClose]);
+  useEscapeClose(onClose, !saving, ':has(> .designer-modal)');
 
   // ---------- 渲染 ----------
   const hasChanges = isEdit ? alter.statements.length > 0 : true;
@@ -393,7 +375,7 @@ export function TableDesigner({
               <div className="designer-failure-note" data-testid="designer-failure-note">
                 {failureRefreshed
                   ? `表结构已重新读取：前面 ${failure.executed} 条已生效且不可回滚，剩余 ${remainingAlterCount(failure)} 条仍在待执行列表里（再次保存只执行剩下的）。`
-                  : `未能重新读取表结构：请手动刷新后再改，否则再次保存可能重复执行已成功的 ${failure.executed} 条语句。`}
+                  : isEdit ? '未能重新读取表结构。请重新打开表设计器后再保存。' : '请检查错误后重试。'}
               </div>
             </div>
           ) : null}
@@ -770,7 +752,7 @@ export function TableDesigner({
           <button
             className="primary"
             onClick={() => void save()}
-            disabled={saving || errors.length > 0 || !hasChanges}
+            disabled={saving || mustReopen || errors.length > 0 || !hasChanges}
             data-testid="designer-save"
           >
             {saving ? '执行中…' : isEdit ? `保存（${alter.statements.length} 条变更）` : '创建表'}

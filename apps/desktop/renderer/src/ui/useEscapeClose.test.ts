@@ -81,6 +81,33 @@ describe('useEscapeClose', () => {
     cleanup();
   });
 
+  it('输入法候选或内层已处理时不能关闭外层', () => {
+    const onClose = vi.fn();
+    useEscapeClose(onClose);
+    const cleanup = mountEffect();
+    for (const fn of win.listeners) {
+      fn({ key: 'Escape', isComposing: true } as KeyboardEvent);
+      fn({ key: 'Escape', defaultPrevented: true } as KeyboardEvent);
+    }
+    expect(onClose).not.toHaveBeenCalled();
+    cleanup();
+  });
+
+  it('嵌套遮罩只关闭最上层，并标记 Escape 已处理', () => {
+    const outer = vi.fn();
+    const inner = vi.fn();
+    const mask = (name: string) => ({ matches: (selector: string) => selector === name, hidden: false });
+    vi.stubGlobal('document', { querySelectorAll: () => [mask('.outer'), mask('.inner')] });
+    vi.stubGlobal('getComputedStyle', () => ({ visibility: 'visible', display: 'block', zIndex: '100' }));
+    useEscapeClose(outer, true, '.outer');
+    mountEffect();
+    useEscapeClose(inner, true, '.inner');
+    mountEffect();
+    expect(win.press('Escape').defaultPrevented).toBe(true);
+    expect(outer).not.toHaveBeenCalled();
+    expect(inner).toHaveBeenCalledOnce();
+  });
+
   it('非 Escape 按键不触发 onClose、也不被 preventDefault 吞掉', () => {
     const onClose = vi.fn();
     useEscapeClose(onClose);

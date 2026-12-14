@@ -16,7 +16,7 @@ import { DataGrid, type DataGridHandle, type GridColumn, type GridForeignKey } f
 import type { GridSnapshotSource } from '../grid/exportSnapshot';
 import type { Backend } from '../backend';
 import { StructureTab } from './StructureTab';
-import type { GridDataSource } from '../grid/useGridData';
+import { gridColumnsMatchTable, type GridDataSource } from '../grid/useGridData';
 import { FilterBar } from '../grid/FilterBar';
 import { HeaderFilterContext, type HeaderFilterBridge, type ColumnFilterMode } from '../grid/headerFilterBridge';
 import { columnFilterCapability, removeConditionFromModel } from '../grid/filterBarModel';
@@ -52,8 +52,7 @@ export interface TablePaneHandlers {
    */
   onInspectCell?: (tabId: string, row: number, col: number, value: unknown) => void;
   /**
-   * A2：本格脏改动被清除（⌥0 幂等清除 / 右键「清除本格改动」）。
-   * App 侧刷新 dirtyCount 角标（source.clearCell 已由网格执行）。
+   * 请求清除本格改动（⌥0 幂等清除 / 右键「清除本格改动」）。App 负责登记撤销。
    */
   onCellCleared?: (tabId: string, source: GridDataSource, row: number, col: number) => void;
   /**
@@ -177,15 +176,15 @@ export interface TablePaneProps {
   readOnly?: boolean;
 
   // ---- V22 截断与「加载更多」 ----
-  /** V22：本次结果集被行上限截断（App 取自最近一次 loadTable 的返回值） */
+  /** 本次结果集被硬预算截断 */
   truncated?: boolean;
+  /** 服务端确认还有下一批数据 */
+  hasMore?: boolean;
   /**
    * V22：估算总行数（A14 的 information_schema 近似值）。
    * null / 缺省 = 未知 —— 只有激活 tab 会去算，非激活 pane 拿不到就是拿不到。
    */
   estimatedRows?: number | null;
-  /** V22：本次加载的行上限（与 App 请求时的 limit 同源） */
-  rowLimit?: number;
   /**
    * V22：点击「加载更多」（App 重拉并把 limit 加一页）。
    *
@@ -240,8 +239,8 @@ export function TablePane({
   foreignKeys,
   readOnly,
   truncated,
+  hasMore,
   estimatedRows,
-  rowLimit,
   onLoadMore,
   groupStripeColumn,
   onToggleGroupStripe,
@@ -269,6 +268,13 @@ export function TablePane({
       if (view === 'data') return dataGrid.current.focusCell(row, column);
       setView('data');
       requestAnimationFrame(() => dataGrid.current?.focusCell(row, column));
+      return true;
+    },
+    focusCellByIndex(row, col) {
+      if (!dataGrid.current) return false;
+      if (view === 'data') return dataGrid.current.focusCellByIndex(row, col);
+      setView('data');
+      requestAnimationFrame(() => dataGrid.current?.focusCellByIndex(row, col));
       return true;
     },
     captureViewport() {
@@ -337,7 +343,8 @@ export function TablePane({
    * 只读连接下的表不能再显示成「可编辑」。
    */
   const edit = useMemo(() => resolveEditability(table, !!readOnly), [table, readOnly]);
-  const writable = edit.writable;
+  const schemaMismatch = tab.staleSchema === true || (!!tab.payload && !gridColumnsMatchTable(table, tab.payload));
+  const writable = edit.writable && !schemaMismatch;
 
   // A20：UPDATE 复制的定位列 —— 判定只在 core-mutation 一处（与保存预演同源）
   const locateColumnNames = useMemo(() => mutationLocateColumns(table).map((c) => c.name), [table]);
@@ -475,6 +482,8 @@ export function TablePane({
     error: tab.loadError ?? null,
     hasPayload: !!tab.payload,
     rowCount: tab.payload?.rowCount ?? 0,
+    truncated,
+    schemaMismatch,
     // 空表下点了「新增空白行」后要让网格出现，否则草稿行看不见（P0-4）
     extraRows: source?.extraRows ?? 0,
     hasFilter,
@@ -532,7 +541,7 @@ export function TablePane({
     [handlers, tab.id],
   );
 
-  // A2：清除本格改动（网格已执行 source.clearCell，这里只让宿主刷新角标）
+  // A2：统一由宿主清除本格改动并更新撤销栈。
   const handleCellCleared = useCallback(
     (row: number, col: number) => {
       if (!source) return;
@@ -668,7 +677,7 @@ export function TablePane({
         />
       ) : null}
 
-      {!writable ? (
+      {!edit.writable && !schemaMismatch ? (
         <div className="readonly-banner" data-testid="readonly-banner" data-reason={edit.reason}>
           {edit.message}
         </div>
@@ -720,7 +729,7 @@ export function TablePane({
           onCellEdited={handleEdit}
           onCellActivated={handleActivate}
           onInspectCell={handlers.onInspectCell ? handleInspect : undefined}
-          onCellCleared={handleCellCleared}
+          onCellCleared={handlers.onCellCleared ? handleCellCleared : undefined}
           onDuplicateRow={handleDuplicateRow}
           // T19：新增空白行（工具栏 / 数据菜单 / 行号右键共用这一个入口）
           onAddBlankRow={handlers.onAddBlankRow ? handleAddBlankRow : undefined}
@@ -752,11 +761,9 @@ export function TablePane({
           onExportSnapshot={handlers.onExportSnapshot ? handleExportSnapshot : undefined}
           onSelectionSummary={active ? handleSelectionSummary : undefined}
           onActiveCellChange={active ? handleActiveCellChange : undefined}
-          // V22：截断提示条。三个数据任一缺失都不影响渲染（网格侧逐项降级），
-          // 但 rowLimit 必须与 App 实际请求的 limit 同源，否则「是否还有更多」会算错
           truncated={truncated}
-          estimatedRows={estimatedRows}
-          rowLimit={rowLimit}
+          hasMore={hasMore}
+          estimatedRows={hasFilter ? null : estimatedRows}
           onLoadMore={onLoadMore ? handleLoadMore : undefined}
           // V19：分组条纹（默认关闭；未接 onToggleGroupStripe 时列头菜单项禁用）
           groupStripeColumn={groupStripeColumn ?? null}

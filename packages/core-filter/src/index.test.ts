@@ -425,6 +425,14 @@ describe('WHERE 生成', () => {
 });
 
 describe('快捷筛选', () => {
+  it.each(['NULL', '\\N', ' NULL '])('精确快筛保留字符串 %j，不当作 SQL NULL', (value) => {
+    for (const operator of ['eq', 'ne'] as const) {
+      const condition = { ...filterByCellValue('status', value), operator };
+      const result = buildWhere(model([cond(condition)]));
+      expect(result.params).toEqual([value]);
+      expect(result.preview).toContain("'");
+    }
+  });
   it('按单元格值筛选：NULL 走 isNull', () => {
     expect(filterByCellValue('status', null)).toMatchObject({ column: 'status', operator: 'isNull' });
     expect(filterByCellValue('status', 'paid')).toMatchObject({ column: 'status', operator: 'eq', value: 'paid' });

@@ -25,9 +25,9 @@ export function GridStateBlock({ state, onRetry, onAddBlankRow }: GridStateBlock
           {state.hint}
         </div>
       ) : null}
-      {state.kind === 'error' && onRetry ? (
+      {(state.kind === 'error' || state.kind === 'schema-changed') && onRetry ? (
         <button type="button" className="gs-retry" data-testid="grid-state-retry" onClick={onRetry}>
-          重试
+          {state.kind === 'schema-changed' ? '刷新数据' : '重试'}
         </button>
       ) : null}
       {/* 空态文案原本就指向「可新增行」，但旧实现整块不渲染网格，用户无从下手 */}

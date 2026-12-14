@@ -23,7 +23,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
  */
 import { ACTIONS, type ActionEntry, type ActionScope } from '../../../src/shared/action-catalog.js';
 import { IconSearch, IconX } from './icons';
-import { isImeComposing } from './imeGuard';
+import { useEscapeClose } from './useEscapeClose';
 
 /** 不属动作目录、但用户会问的键（原生 role 与页面 keydown 专有） */
 const EXTRA_HINTS: readonly { keys: string; label: string; scope: ActionScope }[] = [
@@ -88,16 +88,8 @@ export function ShortcutPanel({ onClose, focusScope }: ShortcutPanelProps) {
 
   useEffect(() => {
     inputRef.current?.focus();
-    const onKey = (e: KeyboardEvent): void => {
-      if (isImeComposing(e)) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, []);
+  useEscapeClose(onClose, true, '[data-testid="shortcut-panel"]');
 
   const all = useMemo(() => toRows(ACTIONS), []);
 

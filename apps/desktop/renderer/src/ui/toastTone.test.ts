@@ -45,3 +45,8 @@ describe('toastClass', () => {
     }
   });
 });
+
+it('失败明细导出成功是回执，不用常驻错误遮挡下一次操作', () => {
+  expect(inferToastTone('失败明细已导出：/tmp/失败明细.csv')).toBe('ok');
+  expect(inferToastTone('失败明细导出失败：权限不足')).toBe('error');
+});

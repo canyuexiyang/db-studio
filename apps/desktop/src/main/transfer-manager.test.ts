@@ -23,7 +23,7 @@ describe('导出任务派发', () => {
         get: () => defaultConnectionConfig({ defaultDatabase: 'connection_default' }),
         passwordFor: async () => null,
       },
-      sessions: { isLive: () => true },
+      sessions: { isLive: () => true, isChangingTarget: () => false },
       getWindow: () => null,
       fork: () => Object.assign(worker, { kill: () => true, postMessage }),
     } as unknown as TransferManagerDeps);

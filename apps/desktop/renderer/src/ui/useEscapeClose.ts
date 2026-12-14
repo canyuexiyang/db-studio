@@ -9,20 +9,27 @@
  *    Esc 才能自动继承其中的未保存确认、任务取消、schema 刷新等守卫逻辑；
  *  - 运行中禁止关闭的阶段（导出 / 导入 / 脚本 running）用 `enabled=false` 关掉，
  *    与遮罩 `? undefined : onClose` 完全一致，Esc 不绕过守卫；
- *  - 只认 `Escape`，不调用 preventDefault / stopPropagation，其它按键不受影响；
+ *  - 只处理顶层遮罩的 Escape。输入法、组合键和控件已处理的键盘事件维持原行为；
  *  - 监听随组件挂载注册、卸载移除。这些模态在 App 里都是条件挂载，
  *    因此监听只在弹窗打开期间存在。
  */
 import { useEffect } from 'react';
+import { isModalEscape, topModal } from './modalFocus';
 
-export function useEscapeClose(onClose: () => void, enabled = true): void {
+export function useEscapeClose(onClose: () => void, enabled = true, maskSelector?: string): void {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (!isModalEscape(e)) return;
+      if (maskSelector) {
+        const mask = topModal();
+        if (mask ? !mask.matches(maskSelector) : !document.querySelector(maskSelector)) return;
+      }
+      e.preventDefault();
+      onClose();
     };
     // 守卫期不挂监听（与遮罩 `? undefined : onClose` 一致），但 cleanup 始终存在，
     // 保证卸载时一定 removeEventListener；单一返回路径也避免 effect 回调返回 void 的歧义。
     if (enabled) window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, enabled]);
+  }, [onClose, enabled, maskSelector]);
 }

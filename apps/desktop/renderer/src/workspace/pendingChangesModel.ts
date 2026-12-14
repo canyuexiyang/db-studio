@@ -1,3 +1,4 @@
+import { locateColumns } from '@dbstudio/core-mutation';
 import type { CellValue } from '@dbstudio/core-ipc-codec';
 import { displayValue } from '../grid/conflictProbe';
 import { applyEditEntry, type CellChange, type CellState, type CellValueKind, type EditEntry } from '../grid/editHistory';
@@ -19,6 +20,7 @@ interface PendingChangeCell extends CellState {
 interface PendingChangeRow {
   row: number;
   kind: 'update' | 'insert';
+  identity?: string;
   cells: PendingChangeCell[];
 }
 
@@ -94,6 +96,16 @@ export function collectPendingChanges(
     if (!database) {
       database = { name: tab.database, tables: [] };
       connection.databases.set(tab.database, database);
+    }
+    const keys = locateColumns(tab.table).map(key => ({
+      name: key.name, col: tab.table.columns.findIndex(c => c.name === key.name),
+    }));
+    for (const row of rows.values()) {
+      if (row.kind === 'insert' || !keys.length) continue;
+      row.identity = keys.map(({ name, col }) => {
+        const value = source.raw(row.row, col);
+        return `${name} = ${value === null ? 'NULL' : JSON.stringify(displayValue(value))}`;
+      }).join(' · ');
     }
     database.tables.push({ tabId: tab.id, name: tab.tableName, rows: [...rows.values()].sort((a, b) => a.row - b.row) });
     tableCount++;
@@ -207,6 +219,29 @@ export function revertPendingChange(source: GridDataSource, target: PendingChang
     if (marked && col === undefined) entry.blankMarks = [{ row, before: true, after: false }];
   }
 
+  applyEditEntry(entry, 'redo', source);
+  return entry;
+}
+
+/** 粘贴或清除一批草稿。仅采集受影响的坐标，保留撤销所需的校验错误和表达式类型。 */
+export function applyDraftBatch(
+  source: GridDataSource,
+  cells: readonly { row: number; col: number; value?: string | null }[],
+  appendedRows?: number,
+): EditEntry {
+  const entry: EditEntry = { label: appendedRows === undefined ? '放弃批量改动' : '粘贴数据', changes: [] };
+  if (appendedRows !== undefined && appendedRows > source.extraRows) {
+    entry.rowDelta = { before: source.extraRows, after: appendedRows };
+  }
+  for (const { row, col, value } of cells) {
+    const old = source.dirtyCellAt(row, col);
+    if (!old && value === undefined) continue;
+    entry.changes.push({
+      row, col,
+      before: old ? { row, col, ...old, valueKind: old.valueKind ?? 'literal' } : null,
+      after: value === undefined ? null : { row, col, value, valueKind: 'literal' },
+    });
+  }
   applyEditEntry(entry, 'redo', source);
   return entry;
 }

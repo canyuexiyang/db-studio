@@ -23,7 +23,7 @@
  */
 
 import { spawn } from 'node:child_process';
-import { rmSync, mkdirSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { rmSync, mkdtempSync, mkdirSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -269,9 +269,9 @@ async function main() {
     const [rows] = await admin.query('SELECT id, v FROM json_in ORDER BY id');
     check('JSON 数字原文与三种空值在真库回读一致', msg.rowsDone === 3 && rows[0].id === '9007199254740993' &&
       rows[0].v === null && rows[1].v === '' && rows[2].v === 'NULL', msg.message);
-    await runWorker(join(workersDir, 'import-worker.cjs'), { ...job, jobId: 'out-of-range', retryRows: [99] });
+    const retry = await runWorker(join(workersDir, 'import-worker.cjs'), { ...job, jobId: 'out-of-range', retryRows: [99], sourceVersion: msg.sourceVersion });
     const [count] = await admin.query('SELECT COUNT(*) AS n FROM json_in');
-    check('越界重试没有重复导入', Number(count[0].n) === 3);
+    check('越界重试没有重复导入', retry.type === 'done' && Number(count[0].n) === 3);
   }
 
   // 5. 导入闭环
@@ -355,16 +355,16 @@ async function main() {
     const invalid = 23701;
     const names = ['id', ...Array.from({ length: 11 }, (_, i) => 'c' + (i + 1))];
     const csvPath = join(workDir, 'streaming.csv');
-    const createFixture = (repair) => {
+    const createFixture = (repair = false) => {
       const fd = openSync(csvPath, 'w');
       try {
         writeSync(fd, '\\ufeff' + names.join(',') + '\\r\\n');
         for (let start = 1; start <= total; start += 1000) {
           const lines = [];
           for (let id = start; id < Math.min(total + 1, start + 1000); id++) {
-            const key = id === invalid && !repair ? '非法整数' : id;
-            const note = id === 173 ? '"中文😀,""引号""\\r\\n下一行"' : '宽字段'.repeat(14);
-            lines.push([key, note, ...Array(10).fill('汉字'.repeat(10))].join(',') + '\\r\\n');
+            const note = id === 173 ? '"中文😀,""引号""\\r\\n下一行"'
+              : id === invalid && !repair ? '宽字段'.repeat(100) : '宽字段'.repeat(14);
+            lines.push([id, note, ...Array(10).fill('汉字'.repeat(10))].join(',') + '\\r\\n');
           }
           writeSync(fd, lines.join(''));
         }
@@ -375,7 +375,7 @@ async function main() {
     await admin.query('CREATE TABLE csv_stream (id INT PRIMARY KEY, ' + names.slice(1).map(n => n + ' TEXT').join(', ') + ')');
     await admin.query('CREATE TABLE csv_cancel LIKE csv_stream');
     const job = { jobId: 'csv-stream', filePath: csvPath, format: 'csv', delimiter: ',', encoding: 'utf8', hasHeader: true,
-      batchSize: 1000, mapping: names, columns: names.map((name, i) => ({ name, dataType: i ? 'text' : 'int', nullable: !!i })),
+      batchSize: 1000, mapping: names, columns: names.map((name, i) => ({ name, dataType: i === 1 ? 'varchar(120)' : i ? 'text' : 'int', nullable: !!i })),
       connection: connInfo, database: db, tableName: 'csv_stream' };
     function observeImport(input, stopAfterFirstBatch = false) {
       return new Promise((resolve, reject) => {
@@ -411,7 +411,7 @@ async function main() {
       });
     }
 
-    createFixture(false);
+    createFixture();
     const preview = await runWorker(join(workersDir, 'import-preview-worker.cjs'), { filePath: csvPath, maxRows: 2 });
     check('大 CSV 预览只返回完整样本并识别 BOM', preview.preview?.bom === true && preview.preview.rows.length === 2 && preview.preview.rows[0].join(',') === names.join(','));
     const { result, first, peakRssKiB } = await observeImport(job);
@@ -422,10 +422,15 @@ async function main() {
     check('大 CSV 运行中采样 RSS 不超过 600 MiB', peakRssKiB > 0 && peakRssKiB <= 600 * 1024, Math.round(peakRssKiB / 1024) + ' MiB');
     const [[sentinel]] = await admin.query('SELECT c1 FROM csv_stream WHERE id=173');
     check('大 CSV 库内原样保留引号、CRLF 与多字节', sentinel?.c1 === '中文😀,"引号"\\r\\n下一行');
-    createFixture(true);
-    const retry = await runWorker(join(workersDir, 'import-worker.cjs'), { ...job, jobId: 'csv-retry', retryRows: [invalid - 1, invalid - 1, total + 10] });
+    const retryJob = { ...job, jobId: 'csv-retry', sourceVersion: result.sourceVersion, retryRows: [invalid - 1, invalid - 1, total + 10],
+      columns: job.columns.map((column) => column.name === 'c1' ? { ...column, dataType: 'text' } : column) };
+    const retry = await runWorker(join(workersDir, 'import-worker.cjs'), retryJob);
     const [[count]] = await admin.query('SELECT COUNT(*) AS n FROM csv_stream');
     check('大 CSV 重试只写一次失败记录', retry.rowsDone === 1 && Number(count.n) === total);
+    createFixture(true);
+    const stale = await runWorker(join(workersDir, 'import-worker.cjs'), { ...retryJob, jobId: 'csv-stale', tableName: 'csv_cancel' });
+    const [[untouched]] = await admin.query('SELECT COUNT(*) AS n FROM csv_cancel');
+    check('CSV 换版本后拒绝重试且不写入数据库', stale.type === 'error' && stale.code === 'SOURCE_CHANGED' && Number(untouched.n) === 0);
     const cancelled = await observeImport({ ...job, jobId: 'csv-cancel', tableName: 'csv_cancel' }, true);
     const [[partial]] = await admin.query('SELECT COUNT(*) AS n FROM csv_cancel');
     await new Promise(resolve => setTimeout(resolve, 150));
@@ -564,18 +569,19 @@ app.whenReady().then(main).catch((e) => {
 
 // 写临时 main 脚本。⚠️ 必须放在项目目录内：Electron 的 require('electron') 与
 // mysql2/exceljs 都靠 node_modules 向上解析，放 /tmp 会 MODULE_NOT_FOUND。
-// 用【固定目录】复用：mkdtemp 每次生成新目录，异常退出会堆积 → 撞宿主
-// "批量删除需确认"护栏（>50 文件）。固定名 + 每次 rmSync 重建，最多留一份。
-const workDir = join(ROOT, '.e2e-tmp');
-rmSync(workDir, { recursive: true, force: true });
-mkdirSync(workDir, { recursive: true });
+// 为每次运行分配独占目录，避免并发运行互删脚本或使用默认 Electron 配置。
+const parent = join(ROOT, '.tmp');
+mkdirSync(parent, { recursive: true });
+const workDir = mkdtempSync(join(parent, 'transfer-'));
 const mainScript = join(workDir, 'e2e-main.cjs');
 writeFileSync(mainScript, WORKER_TEST);
 
-const child = spawn(electronBin, [mainScript, '--no-sandbox', '--disable-gpu'], {
+const child = spawn(electronBin, [mainScript, '--no-sandbox', '--disable-gpu', '--user-data-dir=' + join(workDir, 'profile')], {
   env: {
     ...process.env,
     NODE_ENV: 'production',
+    TMPDIR: workDir,
+    DB_STUDIO_E2E_USER_DATA: join(workDir, 'profile'),
     // 🔴 宿主 shell 可能带着 ELECTRON_RUN_AS_NODE=1（让 Electron 退化成纯 Node，
     //    require('electron') 变 undefined）。必须显式清掉。
     ELECTRON_RUN_AS_NODE: '',

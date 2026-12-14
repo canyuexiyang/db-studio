@@ -187,6 +187,7 @@ export const WorkspaceTabsBar = memo(function WorkspaceTabsBar({
                 }`}
                 data-testid={`ws-tab-${t.title}`}
                 data-tab-id={t.id}
+                data-preview={t.kind === 'table' && t.temporary ? '1' : undefined}
                 data-pinned={t.pinned ? '1' : '0'}
                 // P1-7：HTML5 拖拽排序（不用 pointer 事件 —— 与单击/中键关闭手势会打架）
                 draggable={!!onMoveTab}
@@ -213,7 +214,8 @@ export const WorkspaceTabsBar = memo(function WorkspaceTabsBar({
                 // P1-7：双击关闭（浏览器/编辑器通例）。点关闭按钮时的双击不触发关闭
                 onDoubleClick={(e) => {
                   if ((e.target as HTMLElement).closest('.ws-tab-close')) return;
-                  onClose(t.id);
+                  if (t.kind === 'table' && t.temporary) onTogglePin?.(t.id);
+                  else onClose(t.id);
                 }}
                 onAuxClick={(e) => {
                   // 中键关闭（macOS 惯例）
@@ -239,6 +241,7 @@ export const WorkspaceTabsBar = memo(function WorkspaceTabsBar({
                 ) : null}
                 <span className="ws-tab-icon">{t.kind === 'table' ? <IconTable size={11} /> : <IconTerminal size={11} />}</span>
                 <span className="ws-tab-label">
+                  {t.kind === 'table' && t.temporary && <span className="tab-preview-label" title="双击标签或开始编辑即可固定">预览</span>}
                   {label}
                   {readOnly ? <span className="ws-tab-readonly" title="只读连接"><IconLock size={10} /></span> : null}
                   {(t.kind === 'table' ? t.dirtyCount > 0 : t.fileDirty) ? (

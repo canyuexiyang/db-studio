@@ -41,6 +41,11 @@ export interface TableTabState {
   sorts: SortSpec[];
   filter: FilterModel | null;
   truncated: boolean;
+  hasMore?: boolean;
+  /** 结构已经变化，旧结果只允许查看，成功重载后解除。 */
+  staleSchema?: boolean;
+  deferred?: boolean;
+  temporary?: boolean;
   queryMs: number | null;
   loading: boolean;
   /**
@@ -98,7 +103,7 @@ export interface WorkspaceTabsApi {
     connId: string,
     database: string,
     table: TableMeta,
-    opts?: { activate?: boolean },
+    opts?: { activate?: boolean; temporary?: boolean },
   ): { id: string; needsLoad: boolean };
   newQuery(connId: string | null, database: string | null, initialSql?: string, initialDraftDirty?: boolean): string;
   closeTab(id: string): void;
@@ -119,11 +124,16 @@ export interface WorkspaceTabsApi {
 }
 
 export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): WorkspaceTabsApi {
-  const [tabs, setTabs] = useState<WorkspaceTab[]>([]);
+  const [tabs, renderTabs] = useState<WorkspaceTab[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [draftRevision, setDraftRevision] = useState(0);
   const tabsRef = useRef(tabs);
-  tabsRef.current = tabs;
+  // 请求有可能在下一次 React 提交之前返回。同步维护最新清单，关闭或替换的标签立刻失效。
+  const setTabs = useCallback((update: (latest: WorkspaceTab[]) => WorkspaceTab[]) => {
+    const next = update(tabsRef.current);
+    tabsRef.current = next;
+    renderTabs(next);
+  }, []);
   const queryDrafts = useRef(new Map<string, QueryDraft>());
   const draftTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
@@ -139,6 +149,7 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
   const activeIdRef = useRef(activeId);
   activeIdRef.current = activeId;
   const activate = useCallback((id: string) => {
+    if (!tabsRef.current.some((tab) => tab.id === id)) return;
     const old = activeIdRef.current;
     if (old && old !== id) onLeaveTable?.(old);
     setActiveId(id);
@@ -147,10 +158,7 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
   /**
    * 打开表 tab。
    *
-   * 🔴 返回 `needsLoad` 而不是让调用方读 tabsRef：`setTabs` 是异步调度，
-   *    调用方在 openTable 之后立刻 `getTable(id)` 拿到的是【旧引用】（null），
-   *    首次打开表会因此永远不触发数据加载（真机抓到的 P0-4 集成 bug）。
-   *    needsLoad 由本函数在 setTabs 之前算好，调用方不必再读状态。
+   * `needsLoad` 同时考虑已有载荷与元数据变化。
    */
   const openTable = useCallback(
     (
@@ -163,7 +171,7 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
        * 于是"关闭前看的第 2 张表"重启后变成"第 3 张"。恢复期一律不抢，
        * 全部建完后由 App 统一激活目标标签。
        */
-      opts?: { activate?: boolean },
+      opts?: { activate?: boolean; temporary?: boolean },
     ): { id: string; needsLoad: boolean } => {
       // 复用：同连接同库同表 → 聚焦既有 tab（Navicat 习惯）
       const existing = tabsRef.current.find(
@@ -172,16 +180,23 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
       );
       const shouldActivate = opts?.activate !== false;
       if (existing) {
-        // 元数据可能刷新过（新建列等），跟上
-        setTabs((ts) => ts.map((t) => (t.id === existing.id && t.kind === 'table' ? { ...t, table } : t)));
+        // 旧结果和旧元数据必须成对保留，直到新数据成功返回。
+        const changed = existing.table !== table && JSON.stringify(existing.table.columns) !== JSON.stringify(table.columns);
+        if (changed || existing.deferred || (!opts?.temporary && existing.temporary)) {
+          // 显式开表已负责读取，激活恢复标签的 effect 不应再请求一次。
+          setTabs(ts => ts.map(t => t.id === existing.id && t.kind === 'table'
+            ? { ...t, deferred: false, staleSchema: changed || t.staleSchema, temporary: !!opts?.temporary && t.temporary }
+            : t));
+        }
         if (shouldActivate) activate(existing.id);
-        return { id: existing.id, needsLoad: existing.payload === null };
+        return { id: existing.id, needsLoad: existing.payload === null || changed || !!existing.staleSchema };
       }
       const id = nextTabId('table');
       const tab: TableTabState = {
         id,
         kind: 'table',
         title: table.name,
+        temporary: !!opts?.temporary,
         connId,
         database,
         tableName: table.name,
@@ -195,11 +210,15 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
         loadError: null,
         dirtyCount: 0,
       };
-      setTabs((ts) => [...ts, tab]);
+      setTabs(ts => {
+        // 仅替换未编辑、未固定的临时预览；编辑和手动固定都立即转为常驻。
+        const i = tab.temporary ? ts.findIndex(t => t.kind === 'table' && t.temporary && !t.pinned && !t.dirtyCount) : -1;
+        return i < 0 ? [...ts, tab] : ts.map((t, index) => index === i ? tab : t);
+      });
       if (shouldActivate) activate(id);
       return { id, needsLoad: true };
     },
-    [activate],
+    [activate, setTabs],
   );
 
   const newQuery = useCallback(
@@ -218,7 +237,7 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
       activate(id);
       return id;
     },
-    [activate],
+    [activate, setTabs],
   );
 
   const closeTab = useCallback((id: string) => {
@@ -234,7 +253,7 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
       });
       return next;
     });
-  }, []);
+  }, [setTabs]);
 
   const cycle = useCallback((delta: -1 | 1) => {
     const cur = tabsRef.current;
@@ -258,24 +277,30 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
       const next = moveTabOrder(ts, from, to);
       return next === ts ? ts : (next as WorkspaceTab[]);
     });
-  }, []);
+  }, [setTabs]);
 
   /** P1-7：固定 / 取消固定（固定时排序与左侧固定块一致，见 tabOrder.applyPin） */
   const togglePin = useCallback((id: string) => {
     setTabs((ts) => {
       const cur = ts.find((t) => t.id === id);
       if (!cur) return ts;
-      return applyPin(ts, id, !cur.pinned);
+      return applyPin(ts.map(t => t.kind === 'table' && t.id === id && t.temporary
+        ? { ...t, temporary: false } : t), id, !cur.pinned);
     });
-  }, []);
+  }, [setTabs]);
 
   const patchTable = useCallback((id: string, patch: Partial<TableTabState>) => {
-    setTabs((ts) => ts.map((t) => (t.id === id && t.kind === 'table' ? { ...t, ...patch } : t)));
-  }, []);
+    setTabs(ts => {
+      const pin = !!patch.dirtyCount && ts.some(t => t.id === id && t.kind === 'table' && t.temporary);
+      const next = ts.map(t => t.id === id && t.kind === 'table'
+        ? { ...t, ...patch, temporary: pin ? false : t.temporary } : t);
+      return pin ? applyPin(next, id, true) : next;
+    });
+  }, [setTabs]);
 
   const patchQuery = useCallback((id: string, patch: Partial<QueryTabState>) => {
     setTabs((ts) => ts.map((t) => (t.id === id && t.kind === 'query' ? { ...t, ...patch } : t)));
-  }, []);
+  }, [setTabs]);
 
   const getTable = useCallback(
     (id: string): TableTabState | null => {

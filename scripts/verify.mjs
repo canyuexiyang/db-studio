@@ -1,3 +1,4 @@
+import { detectSkip } from './verify-status.mjs';
 import { spawn } from 'node:child_process';
 
 const stages = [
@@ -23,6 +24,7 @@ const stages = [
   ['e2e:conflict'],
   ['e2e:ddl:real'],
   ['e2e:script:ui'],
+  ['e2e:transfer:ui'],
   ['e2e:app'],
   ['e2e:keys'],
   ['e2e:perf'],
@@ -33,8 +35,10 @@ for (const args of stages) {
   const stage = args[0];
   const status = await new Promise((resolve) => {
     let skipped = false;
-    const detectSkip = (line) => /^(?:⏭|⚠).*跳过/.test(line.trim());
-    const processStage = spawn('npm', ['run', ...args], { stdio: ['inherit', 'pipe', 'pipe'] });
+    const processStage = spawn('npm', ['run', ...args], {
+      stdio: ['inherit', 'pipe', 'pipe'],
+      env: { ...process.env, DB_STUDIO_USE_DIST: '1' },
+    });
     for (const name of ['stdout', 'stderr']) {
       let carry = '';
       processStage[name].setEncoding('utf8');

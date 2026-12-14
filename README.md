@@ -2,16 +2,15 @@
 
 # DB Studio
 
-**反应最快的 macOS 数据库查看器**
+**面向开发者的 macOS 数据库查看器**
 
-面向「间歇性查看/修改数据」的开发者，不是 DBA 的全功能工作台。
-MySQL 优先、单机自用、macOS 原生观感 —— 对标 Navicat Premium，但差异点不是「免费平替」，是**快**。
+连接 MySQL，按表名或字段找到数据，预览 SQL 后只提交改过的单元格。支持在本机查看查询历史、追查外键和处理导入失败。
 
 Electron 44 · React 19 · TypeScript strict · CodeMirror 6 · 列式 IPC · 虚拟滚动
 
 [![version](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcanyuexiyang%2Fdb-studio%2Fmain%2Fpackage.json&query=%24.version&label=version)](docs/RELEASES.md)
 [![platform](https://img.shields.io/badge/platform-macOS%2026%2B-blue)](#系统与环境限制)
-[![arch](https://img.shields.io/badge/arch-Apple%20Silicon%20%C2%B7%20Intel-orange)](#适配芯片)
+[![arch](https://img.shields.io/badge/arch-Apple%20Silicon-orange)](#适配芯片)
 [![license](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
 
 </div>
@@ -19,6 +18,17 @@ Electron 44 · React 19 · TypeScript strict · CodeMirror 6 · 列式 IPC · �
 ---
 
 <details open>
+<summary><b>0.16.0 操作示例（演示数据）</b></summary>
+
+| 空格预览表 | 逐句执行和失败续跑 |
+|---|---|
+| <img src="docs/design-mockups/0.16.0/preview16.png" width="440" alt="临时预览宽表"> | <img src="docs/design-mockups/0.16.0/batch16.png" width="440" alt="查询切换数据库并在失败处暂停"> |
+
+[查看迭代清单与使用边界](docs/product/PLAN-0.16.0-迭代清单.md)
+
+</details>
+
+<details>
 <summary><b>0.15.0 工作区预览（浅色 / 深色，演示数据）</b></summary>
 
 | 浅色 | 深色 |
@@ -35,10 +45,10 @@ Electron 44 · React 19 · TypeScript strict · CodeMirror 6 · 列式 IPC · �
 
 - [常用操作](#常用操作)
 - [版本变化](#版本变化)
-- [它解决什么问题](#它解决什么问题)
 - [性能实测](#性能实测)
 - [核心特性](#核心特性)
 - [整体架构](#整体架构)
+- [下载与升级](#下载与升级)
 - [快速开始](#快速开始)
 - [打包与构建](#打包与构建)
 - [适配芯片](#适配芯片)
@@ -57,13 +67,16 @@ Electron 44 · React 19 · TypeScript strict · CodeMirror 6 · 列式 IPC · �
 
 | 任务 | 操作 |
 |---|---|
+| 快速预览 | 对象树选中表后按空格，继续预览只替换临时标签。按 Enter、双击表名或开始编辑可转为普通标签。固定标签需另行操作 |
 | 找表和字段 | `⌘P` 搜索表或视图，留空查看最近访问。`F12` 在表或查询结果里按列名定位 |
-| 追查关联数据 | 右键当前行选择「查看引用行」，选择外键进入子表。`⌘[` 后退、`⌘]` 前进 |
-| 复核修改 | 打开「修改中心」，用 `F4` 和 `⇧F4` 跨表定位。表标签按 `⌘S` 预览 SQL，核对后按表提交 |
+| 追查关联数据 | 按 `⇧⌘J` 查看引用行，选择外键进入子表。`⌘[` 后退、`⌘]` 前进 |
+| 复核修改 | 按 `⇧⌘M` 打开「待提交修改」，用 `F4` 和 `⇧F4` 跨表定位。表标签按 `⌘S` 预览 SQL，核对后按表提交 |
 | 刷新 | `⌥⌘R` 刷新当前表数据，保留筛选与排序。`⇧⌘R` 刷新表结构 |
-| 执行 SQL | `⌘Enter` 执行当前语句或选区，`⌘R` 执行全部，`⌘.` 取消。查询标签按 `⌘S` 保存 SQL 文件 |
+| 执行 SQL | `⌘Enter` 执行当前语句或选区，`⌘R` 执行全部，`⌘.` 取消。查询标签按 `⌘S` 保存文件，`⇧⌘S` 另存为 |
+| 继续执行 | 多句执行失败后，在执行记录中定位失败语句。续跑沿用原批次和实际选中的数据库，跳过先前成功的语句。改写后的 SQL 需要重新执行 |
+| 导出查询结果 | 按 `⇧⌘E`，核对结果范围与列。使用本地筛选后，默认导出筛选后的结果 |
 | 比较结果 | 先保存「结果快照」，再执行第二次查询。顺序可能变化时，选择无重复且不含 NULL 的键列进行比对 |
-| 跟踪传输 | 导入、导出和脚本开始执行后可转到后台。在「传输任务」中核对进度、失败记录和已确认的写入数 |
+| 跟踪传输 | 导入、导出和脚本开始执行后可转到后台。按 `⌥⌘T` 核对进度、失败记录和已确认的写入数 |
 
 用 `⌘K` 搜索命令，`⇧⌘/` 查看快捷键。完整入口和焦点限制见[动作目录](docs/product/ACTION-CATALOG-自动生成.md)。
 
@@ -71,6 +84,7 @@ Electron 44 · React 19 · TypeScript strict · CodeMirror 6 · 列式 IPC · �
 
 | 版本 | 适合解决的问题 | 迭代记录 |
 |---|---|---|
+| 0.16.0 | 定位和预览表、复核修改、追踪 SQL 批次与导入失败 | [查改与执行反馈](docs/product/PLAN-0.16.0-迭代清单.md) |
 | 0.15.0 | 慢查询先看预览，大文件分批传输，控制多标签结果缓存 | [大数据体验](docs/product/PLAN-0.15.0-迭代清单.md) |
 | 0.14.0 | 从主记录追查引用数据，按键比较两次结果，复用筛选和列布局 | [数据探索](docs/product/PLAN-0.14.0-迭代清单.md) |
 | 0.13.0 | 跨标签核对修改、快速定位列、调整工作区 | [工作区效率](docs/product/PLAN-0.13.0-迭代清单.md) |
@@ -78,31 +92,17 @@ Electron 44 · React 19 · TypeScript strict · CodeMirror 6 · 列式 IPC · �
 
 [下载正式版](https://github.com/canyuexiyang/db-studio/releases/latest) · [查看全部发布记录与校验信息](docs/RELEASES.md) · [从源码运行](#快速开始)
 
-## 它解决什么问题
-
-开发者经常需要「连上库 → 找到那张表 → 看几眼数据 → 改两三个字段」，这个动作一天可能重复很多次，但**每次都要等**。Navicat 功能全但重、启动慢；命令行快但改数据要手写 SQL、没有安全网。
-
-DB Studio 只押一件事：**把「连接 → 定位表 → 查改数据」这条核心链路做到最快、最跟手**，其余功能克制。
-
-北极星指标是「单日完成核心闭环的次数」。性能不是口号，是**写进代码的验收门槛**（见下）。
-
 ## 性能实测
 
-Spike 阶段用 **1000 万行 fixture**（MySQL 8.0，Docker）在 M5 Pro / 120Hz 上的实测，全部远优于预算：
+0.16.0 源码构建的两种计时覆盖不同阶段。首行可见时间包含绘制，查询解码时间只计算到渲染层拿到可视区的值。
 
-| 指标 | 实测 P50 | 预算 |
-|---|---|---|
-| 冷启动 | **217 ms** | ≤ 1500 ms |
-| 表首屏（连接→看到数据） | **8.4 ms** | ≤ 1000 ms |
-| 首行渲染 | **12.9 ms** | — |
-| 带索引排序 | **6.9 ms** | ≤ 1500 ms |
-| 网格滚动帧率 | **120.5 FPS** | ≥ 55 FPS |
-| 100 万行 xlsx 导出 | **6.26 s** | ≤ 30 s |
-| 常驻内存 | 远低于预算 | ≤ 250 MB |
+| 场景 | 测量结果 |
+|---|---|
+| 已连接窗口中双击 5,000 行表，首批 3,000 行 | 单次从双击到首行可见 30.7 ms，列式载荷 0.25 MiB |
+| 约 993 万行表，首批 3,000 行 | 查询到可视区解码共测 5 次，中位数 7.4 ms |
+| 全新用户目录、单个空窗口、空闲 5 分钟 | Electron 各进程工作集合计 335.5 MiB，超过 250 MB 目标。同期 macOS `top` 的 MEM 列合计约 202 MiB |
 
-关键机制：**列式 ArrayBuffer IPC**（主进程拉数据 → 列式编码 → 渲染层**只解码可视区**，恒定 0.029ms，与结果集大小无关；对照 JSON 全量解析 50 万行需 338ms）+ **虚拟滚动**（只渲染可视区 + 缓冲，滚动热路径零对象分配）。
-
-> 详细数据与论证见 [`docs/engineering/SPIKE-REPORT-v1.0.md`](docs/engineering/SPIKE-REPORT-v1.0.md)。
+两种内存统计不能直接换算，单次采样也不足以判断版本趋势。详见[采样条件与 0.15.0 对照](docs/product/PLAN-0.16.0-迭代清单.md#性能采样)。原型阶段的冷启动、滚动和导出数据单列在[早期实测报告](docs/engineering/SPIKE-REPORT-v1.0.md)。
 
 ## 核心特性
 
@@ -149,7 +149,8 @@ Spike 阶段用 **1000 万行 fixture**（MySQL 8.0，Docker）在 M5 Pro / 120H
 - 连接 CRUD + 8 色标签 + 嵌套分组；SSH 隧道（密码/私钥）+ SSL/TLS
 - **连接配置导入/导出**：导出走白名单（密码/私钥/证书路径一律不带），导入整体校验 + 重名自动改名 + 强制回手输密码
 - **右键测试连接**：不用进编辑弹窗就能验证连通性（返回服务端版本与往返耗时）
-- 密码经 macOS **safeStorage** 加密落盘（绝不明文，保存前扫描自检）
+- 更换认证目标前先关闭关联标签，并确认其他窗口和传输任务已释放连接。数据库密码、SSH 密码和私钥口令分别处理，认证目标变化后需重新提供相应凭据
+- 记住的密码由 macOS `safeStorage` 加密。加密服务不可用时每次询问，传输任务按需单次询问
 - 连接级只读模式：写语句被 **SQL AST 白名单**拦截（node-sql-parser，解析失败 fail-closed）
 - 断线检测 + 自动重连横幅；三级危险操作确认（二次确认/输对象名/生产红标自动升级）
 
@@ -170,6 +171,8 @@ Spike 阶段用 **1000 万行 fixture**（MySQL 8.0，Docker）在 M5 Pro / 120H
 - 导出 5 格式（xlsx/csv/json/sql/markdown）。整库逐张重查基础表，不含视图，支持 SQL 和 Markdown，默认 SQL。
 - **导出四范围**（选区 / 已加载 / 全部匹配 / 整库），每项标注是「快照」还是「重查」
 - CSV 和 TSV 最多读取开头 4 MiB 做预览，按确认的编码与分隔符分批写入。取消会停止后续批次，已提交的数据仍保留
+- 文件内容变动后重新预检或扫描。失败明细不完整时无法自动重试，可在任务中心导出脱敏错误报告
+- 脚本回执区分已执行、已提交、已回滚和结果未知。结果未知时先核对目标数据，避免重复写入
 - **工具栏身份条**：连接 / 环境 / 库 / 对象四段常显，缺数据时如实写「未命名连接」而非拿 connId 顶替；按**可用宽度**在 full/compact 间切换（导出/导入/设计/粘贴收进「更多」菜单，保存与筛选永不折叠）
 - **更新检查四态**：`unconfigured` / `failed` / `update` / `latest` —— 没配发布通道不会谎报「已是最新」
 - **欢迎页 URL 粘贴（0.10.0）**：`mysql://` / `mariadb://` 解析后预填新建连接；**拖拽文件**：`.sql` 打开查询（不执行），`.csv/.tsv/.xlsx/.json` 进当前表导入向导
@@ -258,26 +261,26 @@ MySQL ──mysql2──▶ 主进程拉取 ──列式编码──▶ ArrayBuf
 
 ## 快速开始
 
-### 直接装（不想编译的话）
+### 下载与升级
 
-从 [Releases](https://github.com/canyuexiyang/db-studio/releases/latest) 下 `DB-Studio-<版本>-arm64.dmg`（Apple Silicon，macOS 26+）。仅 ad-hoc 签名、未做公证，首次打开请右键 →「打开」，或：
+从 [GitHub Releases](https://github.com/canyuexiyang/db-studio/releases/latest) 下载同版的 arm64 DMG 和 `SHA256SUMS-<版本>.txt`。面向 Apple Silicon 和 macOS 26+，使用 ad-hoc 签名，未经 Apple 公证。
 
-```bash
-xattr -dr com.apple.quarantine "/Applications/DB Studio.app"
-```
-
-校验下载时，将同版 `SHA256SUMS-<版本>.txt` 和 DMG 放在同一目录。以 0.15.0 为例，运行以下命令并确认文件名后显示 `OK`。
+把两份文件放在同一目录。以 0.16.0 为例，在该目录执行以下命令，确认 DMG 文件名后显示 `OK`。文件缺失或校验失败时请停止安装。
 
 ```bash
-grep '  DB-Studio-0\.15\.0-arm64\.dmg$' SHA256SUMS-0.15.0.txt | shasum -a 256 -c -
+grep '  DB-Studio-0\.16\.0-arm64\.dmg$' SHA256SUMS-0.16.0.txt | shasum -a 256 -c -
 ```
+
+升级前先保存查询文件、处理待提交修改并等待后台任务结束。退出旧版，保留原应用副本，再把 DMG 内的 DB Studio 拖到「应用程序」。初次启动如遇系统拦截，请先确认下载来源及本机安全策略。
+
+[升级后要核对的操作](docs/product/PLAN-0.16.0-迭代清单.md#升级后核对) · [安装包验收与历史版本](docs/RELEASES.md)
 
 ### 环境要求
 
 | 项 | 要求 |
 |---|---|
 | macOS | **26.0+**（Liquid Glass 需要；低版本自动降级为 CSS 毛玻璃，见[环境限制](#系统与环境限制)） |
-| Node.js | 根项目要求 ≥ 22.13，建议用 Node 24。0.15.0 单测已在 24.24.0 通过 |
+| Node.js | 根项目要求 ≥ 22.13。本轮源码验证使用 Node 25.9.0 |
 | 数据库 | MySQL 8.0+（跑 e2e/性能测试需要本地 fixture） |
 
 ### 安装与运行
@@ -327,19 +330,20 @@ npm run dist:dir        # 构建 + 只打 .app 目录 + ad-hoc 重签 + 自检�
 
 **唯一来源是根 `package.json` 的 `version`**（electron-builder 写入 `Info.plist`，子包版本不参与）。变更后同步根锁文件。发布记录见 [`docs/RELEASES.md`](docs/RELEASES.md)。
 
-### 安装到本机
+### 单独验收候选包
+
+在仓库根目录运行。使用新目录存放候选包和测试配置，可以保留当前安装和工作区。执行涉及真库的测试前先核对测试库与授权范围。
 
 ```bash
-npm run dist:dir
-# 🔴 覆盖安装前先把旧包挪走留回滚（下面这步别省）
-mv "/Applications/DB Studio.app" "apps/desktop/release/.prev-installed-<旧版本>.app"
-ditto "apps/desktop/release/mac-arm64/DB Studio.app" "/Applications/DB Studio.app"
-xattr -dr com.apple.quarantine "/Applications/DB Studio.app"   # 去掉隔离属性（ad-hoc 签名）
-node scripts/verify-installed.mjs                              # 22 项安装后真机验收（含版本一致性断言）
+mkdir -p .tmp
+candidate="$(mktemp -d "$PWD/.tmp/verify-release.XXXXXX")"
+DB_STUDIO_PACK_DIR="$candidate/app" npm run dist:dir
+app="$candidate/app/mac-arm64/DB Studio.app"
+codesign --verify --deep --strict "$app"
+DB_STUDIO_INSTALLED_APP="$app" DB_STUDIO_VERIFY_PROFILE="$candidate/profile" npm run verify:installed
 ```
 
-> ⚠️ 装完新包**第一次**跑 `verify-installed` 可能撞上 CDP 的冷启动窗口（端点已打印、`/json/version` 已 200，但 ws 握手还没就绪）。
-> 脚本已加固（探活 + 重试 3 次）；若仍失败，重跑一次即可 —— **别误判成新包有缺陷**。
+验收脚本包含 CDP 冷启动探活与重试。若启动失败，请先检查应用路径、版本、签名及启动日志。传输界面回归另按[验证说明](#验证)执行。
 
 ### 打包关键点（`electron-builder.yml`）
 
@@ -400,7 +404,8 @@ DB Studio 是**桌面客户端应用**，本身不是服务端。这里的「客
 | Darwin < 26 | `css` | 系统版本不足，CSS 毛玻璃降级 |
 | 用户在设置中关闭 | `css` | 尊重用户选择 |
 | 原生模块加载失败 | `css` | 异常兜底（截断到 120 字符） |
-| 网格滚动 FPS < 50 | `css` | FPS 保护，自动关原生玻璃 |
+
+`onLowFps()` 提供低帧率降级判断，当前未接入网格滚动采样。
 
 ### 开发/构建环境注意
 
@@ -415,18 +420,20 @@ DB Studio 是**桌面客户端应用**，本身不是服务端。这里的「客
 ```bash
 npm run typecheck       # 两套 tsconfig，0 error
 npm test                # vitest 全部单测
+npm run check:bundle    # 构建渲染层，首屏 ≤ 1.5 MB，编辑器 ≤ 150 KiB gzip
 npm run e2e:workspace   # 工作区生产构建回归，先运行 check:bundle
 npm run e2e:query       # Chromium 查询与草稿回归，无需 MySQL
+npm run build           # 生成当前桌面端及生产 worker
+npm run e2e:script:data # 在本机 MySQL 回读生产脚本 worker 的执行结果
 npm run e2e:transfer    # 流式导入导出和真库回读
-npm run e2e:transfer:ui # 指定 DB_STUDIO_INSTALLED_APP 验证打包后的传输与查询预览
-npm run check:bundle    # 体积预算门卫（首屏 ≤1.5MB、编辑器 lazy chunk ≤150KB gzip）
+DB_STUDIO_USE_DIST=1 npm run e2e:transfer:ui # 验证本次构建的传输与查询预览
 npm run check:resources # 先运行 build，核对应用文件清单并报告未打包的构建残留
 npm run verify          # 类型、动作目录、单测、体积、运行时构建、资源核对与端到端回归
 npm run verify:installed # 已安装 .app 的真机验收（22 项，含版本一致性断言）
 npm run verify:traffic-lights # 原生交通灯像素级门禁（6 项，渲染层之外验证）
 ```
 
-`verify:installed`、`verify:traffic-lights` 和 `e2e:transfer:ui` 独立于 `verify`。原生菜单、真实输入法、系统剪贴板及完整焦点矩阵另行人工验收。各版本的实测结果与发版门禁基线见[版本总览](docs/RELEASES.md#版本总览)。
+`verify` 在本次桌面构建上运行 `e2e:transfer:ui`。独立验包时不设 `DB_STUDIO_USE_DIST`，用 `DB_STUDIO_INSTALLED_APP` 指定应用。`verify:installed` 和 `verify:traffic-lights` 仍须单独运行。原生菜单、真实输入法、系统剪贴板及完整焦点矩阵另行人工验收。各版本的实测结果与发版门禁基线见[版本总览](docs/RELEASES.md#版本总览)。
 
 > 🔴 **不跑 `npm run verify` 不许宣告完成**（AGENTS.md §五）。
 > 🔴 **门禁必须能证伪**（AGENTS.md 红线 14）：改 DDL/对象生命周期必跑 `e2e:ddl:real`——`e2e:ui` 那层的 demo 后端 `mutationApply` 恒返回 `committed:true`，**测不出 SQL 拼错**。

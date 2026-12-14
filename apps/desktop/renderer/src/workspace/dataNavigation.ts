@@ -22,6 +22,14 @@ export class DataNavigation {
 
   get current() { return this.visits[this.index]; }
 
+  entries() {
+    return this.visits.map((visit, i) => {
+      const sort = visit.sorts.map(s => s.column + (s.direction === 'ASC' ? ' ↑' : ' ↓')).join('、');
+      const summary = [openTableSqlPreview(visit.filter).label, sort].filter(Boolean).join(' · ');
+      return { current: i === this.index, visit, summary: summary || '无筛选或排序' };
+    }).reverse();
+  }
+
   target(step: 1 | -1) { return this.visits[this.index + step]; }
 
   restore(target: Visit) {

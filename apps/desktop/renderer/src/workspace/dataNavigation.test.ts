@@ -40,3 +40,16 @@ describe('数据浏览历史', () => {
     expect(total).toBe(60);
   });
 });
+
+it('浏览菜单可跨多条记录恢复，带筛选摘要和当前项', () => {
+  const history = new DataNavigation();
+  history.record(view('A', 'name1'));
+  history.record(view('B'));
+  history.record(view('A', 'name2'));
+  const [last, , first] = history.entries();
+  expect(last.current).toBe(true);
+  expect(first.summary).toContain('name1');
+  expect(history.restore(first.visit)).toBe(true);
+  expect(history.current).toBe(first.visit);
+  expect(history.entries()[2].current).toBe(true);
+});

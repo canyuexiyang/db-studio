@@ -83,7 +83,7 @@ const QUERY_COLUMNS: GridColumn[] = [
 interface ExtraProps {
   truncated?: boolean;
   estimatedRows?: number | null;
-  rowLimit?: number;
+  hasMore?: boolean;
   onLoadMore?: () => void | Promise<void>;
   groupStripeColumn?: string | null;
   onToggleGroupStripe?: (col: string | null) => void;
@@ -250,38 +250,37 @@ describe('V22 加载更多提示条', () => {
     expect(html).not.toContain('load-more-bar');
   });
 
-  it('被截断 + 接了 onLoadMore → 提示条 + 按钮', () => {
-    const html = render({ truncated: true, onLoadMore: () => undefined });
+  it('存在下一批且接了 onLoadMore → 提示条和按钮', () => {
+    const html = render({ hasMore: true, onLoadMore: () => undefined });
     expect(html).toContain('data-testid="load-more-bar"');
-    expect(html).toContain('已加载 3 行，可能还有更多');
+    expect(html).toContain('已加载 3 行，还有更多');
     expect(html).toContain('data-testid="btn-load-more"');
     expect(html).toContain('>加载更多<');
   });
 
-  it('没接 onLoadMore → 只有提示文案，绝不画点了没反应的按钮', () => {
-    const html = render({ truncated: true });
+  it('硬截断且宿主可加载更多 → 只显示硬截断提示', () => {
+    const html = render({ truncated: true, onLoadMore: () => undefined });
     expect(html).toContain('data-testid="load-more-bar"');
     expect(html).not.toContain('btn-load-more');
     expect(html).not.toContain('加载更多');
   });
 
-  it('行数达到 limit 且有估算 → 显示估算文案', () => {
-    const html = render({ rowLimit: 3, estimatedRows: 5000, onLoadMore: () => undefined });
+  it('服务端确认下一批且有估算 → 在提示条显示估算', () => {
+    const html = render({ hasMore: true, estimatedRows: 5000, onLoadMore: () => undefined });
     expect(html).toContain('data-testid="load-more-bar"');
     expect(html).toContain('约 5,000 行（InnoDB 估算）');
     expect(html).toContain('data-testid="btn-load-more"');
   });
 
   it('已加载完（估算 ≤ 已加载）→ 不提示、不画按钮', () => {
-    const html = render({ rowLimit: 3, estimatedRows: 3, onLoadMore: () => undefined });
+    const html = render({ hasMore: false, estimatedRows: 3, onLoadMore: () => undefined });
     expect(html).not.toContain('load-more-bar');
   });
 
-  it('大表警告：估算超阈值 → 警告文案出现（说明会拉全表、可能很慢）', () => {
-    const html = render({ estimatedRows: 250_000, rowLimit: 3, onLoadMore: () => undefined });
+  it('大表警告：估算超阈值 → 警告文案出现', () => {
+    const html = render({ estimatedRows: 250_000, onLoadMore: () => undefined });
     expect(html).toContain('data-testid="large-table-warn"');
     expect(html).toContain('超过 100,000 行');
-    expect(html).toContain('拉全表');
     expect(html).toContain('建议先筛选');
   });
 

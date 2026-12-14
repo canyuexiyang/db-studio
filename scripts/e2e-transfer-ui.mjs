@@ -10,6 +10,7 @@
  *
  * 用法：node scripts/e2e-transfer-ui.mjs
  *   DB_STUDIO_INSTALLED_APP=... 可指定被测 .app（默认 /Applications/DB Studio.app）
+ *   DB_STUDIO_USE_DIST=1 使用 npm run build 构建的桌面端
  */
 
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -20,12 +21,16 @@ import { fileURLToPath } from 'node:url';
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const APP = process.env.DB_STUDIO_INSTALLED_APP ?? '/Applications/DB Studio.app';
 const BIN = join(APP, 'Contents/MacOS/DB Studio');
-const DB_NAME = 'transfer_ui';
+const USE_DIST = process.env.DB_STUDIO_USE_DIST === '1';
+const executablePath = USE_DIST ? join(ROOT, 'node_modules/electron/dist/Electron.app/Contents/MacOS/Electron') : BIN;
+const main = join(ROOT, 'apps/desktop/dist/main/main.cjs');
+const DB_NAME = `transfer_ui_${crypto.randomUUID().slice(0, 8)}`;
 const TBL = 'items';
 const CONN_NAME = '导出导入自测';
 
-if (!existsSync(BIN)) {
-  console.log(`⏭️  跳过：找不到被测应用 ${BIN}`);
+if (USE_DIST && !existsSync(main)) throw new Error('桌面主进程尚未构建，请先运行 npm run build');
+if (!existsSync(executablePath)) {
+  console.log(`⏭️  跳过：找不到被测应用 ${executablePath}`);
   process.exit(0);
 }
 
@@ -47,7 +52,6 @@ const admin = new MySqlDriver(FIXTURE, {});
 let csvPath;
 try {
   await admin.connect();
-  await admin.query(`DROP DATABASE IF EXISTS \`${DB_NAME}\``);
   await admin.query(`CREATE DATABASE \`${DB_NAME}\` CHARACTER SET utf8mb4`);
   await admin.query(`USE \`${DB_NAME}\``);
   await admin.query(`CREATE TABLE \`${TBL}\` (
@@ -99,8 +103,8 @@ childEnv.DB_STUDIO_E2E_IMPORT_FILE = csvPath;
 childEnv.DB_STUDIO_NO_SINGLE_LOCK = '1';
 
 const electronApp = await electron.launch({
-  executablePath: BIN,
-  args: ['--no-sandbox', '--user-data-dir=' + userData],
+  executablePath,
+  args: ['--no-sandbox', '--user-data-dir=' + userData, ...(USE_DIST ? [main] : [])],
   env: childEnv,
   timeout: 60_000,
 });
@@ -273,14 +277,7 @@ try {
   const mappingText = await page.locator('[data-testid="import-mapping"]').innerText();
   ok('列映射自动对齐', /name/.test(mappingText) && /amount/.test(mappingText), '');
 
-  /**
-   * P1-10：编码 / 分隔符控件。
-   *
-   * 关键不是"控件在"，而是**改了真的会重新解析**：只验存在性的话，
-   * 一个 onChange 什么都没干的 <select> 也能过。所以这里改一次分隔符，
-   * 断言列数从 4 塌成 1，再改回来 —— 而且映射必须**原样保留**
-   * （用户手调过的对应关系不能因为换个分隔符就被清空）。
-   */
+  // 分隔符改变后，检查 UI、校验和实际预演 SQL 中都没有已消失的源列。
   {
     const encSel = page.locator('[data-testid="import-encoding"]');
     const delimSel = page.locator('[data-testid="import-delimiter"]');
@@ -289,29 +286,27 @@ try {
     const hint = await page.locator('[data-testid="import-encoding-hint"]').innerText().catch(() => '');
     ok('无 BOM 的 CSV 明示按样本探测到 UTF-8', hint.trim() === '样本探测：UTF-8', hint.replace(/\n/g, ' ').slice(0, 40));
 
-    const colCount = () => page.locator('[data-testid="import-mapping"] tbody tr').count();
-    const before = await colCount();
+    const columnRows = page.locator('[data-testid="import-mapping"] tbody tr');
+    const before = await columnRows.count();
+    const targetColumns = () => columnRows.locator('td:nth-child(2) select');
     await delimSel.selectOption(';');
-    await page.waitForTimeout(800);
-    const after = await colCount();
+    await columnRows.nth(1).waitFor({ state: 'detached' });
+    const after = await columnRows.count();
     ok('🔴 改分隔符 → 真的重新解析（列数 4 → 1）', before === 4 && after === 1, `${before} → ${after}`);
+    await targetColumns().first().selectOption('note');
+    await page.getByTestId('import-next-3').click();
+    await page.getByTestId('import-preview-sql').click();
+    const sql = await page.getByTestId('import-sql-preview').locator('pre').innerText();
+    ok('🔴 不可见列已清除，预演 SQL 只映射唯一可见列', /\(\x60note\x60\) VALUES/.test(sql));
+    await page.getByTestId('import-modal').getByRole('button', { name: '上一步' }).click();
 
     await delimSel.selectOption(',');
-    await page.waitForTimeout(800);
-    const back = await colCount();
-    // 🔴 只数「导入到表列」那一列的 select（第 2 个 td）。
-    // 0.10.0 起每行有**两个** select：「导入到表列」+「解析为」，后者默认 `auto`
-    // 永远非空 —— 早先按 `select` 全量计数会把 4 行算成 8，把正确行为判成红。
-    // 断言原意是「映射没丢」，所以口径必须是「有映射目标的行数」。
-    const mapped = await page.evaluate(
-      () =>
-        [...document.querySelectorAll('[data-testid="import-mapping"] tbody tr')].filter(
-          (tr) => tr.querySelector('td:nth-child(2) select')?.value,
-        ).length,
-    );
-    ok('改回逗号 → 列数恢复且映射原样保留', back === 4 && mapped === 4, `列 ${back} / 已映射 ${mapped}`);
+    await columnRows.nth(3).waitFor();
+    const mapped = await targetColumns().evaluateAll((controls) => controls.map((control) => control.value));
+    ok('改回逗号 → 列数恢复且按新结构正确映射', mapped.join(',') === 'name,amount,note,created_at', mapped.join(','));
   }
   await page.locator('[data-testid="import-next-3"]').click();
+  await page.getByTestId('import-preview-rows').click();
   await page.waitForTimeout(300);
   const previewText = await page.locator('[data-testid="import-preview"]').innerText().catch(() => '');
   ok('Step3 预览渲染', previewText.length > 0, '');
@@ -343,7 +338,15 @@ try {
       ok('坏行的物理行号与原因都在', lines.length === 2 && lines[1].startsWith('5,'), lines[1]?.slice(0, 60) ?? '(无)');
     }
   }
-  await page.locator('.import-modal footer button', { hasText: '关闭' }).click();
+  // 文件修复后旧行号不能直接用于重试，应返回正式预检并保留上一批数据。
+  writeFileSync(csvPath, readFileSync(csvPath, 'utf8').replace(',abc,', ',456,'));
+  await page.getByTestId('import-retry').click();
+  const stale = page.getByTestId('import-error');
+  await stale.waitFor();
+  ok('🔴 编辑源文件后按旧版本重试被拒绝', /源文件已变化/.test(await stale.innerText()));
+  await stale.getByRole('button', { name: '重新预检' }).click();
+  await page.getByTestId('import-mapping').waitFor();
+  await page.locator('.import-modal footer').getByRole('button', { name: '取消' }).click();
 
   // ---------- 6. 回读真库核对 ----------
   // ⚠️ MySqlDriver 的 rows 是【数组形态】（rowsAsArray，R10 列式口径），按列下标取值
@@ -368,6 +371,15 @@ try {
   const transfers = await center.locator('.transfer-task-row').allInnerTexts();
   ok('传输任务保留完成的导出', transfers.filter(line => /导出.*已完成/.test(line)).length >= 4);
   ok('已写入有效行且存在无效行时显示部分成功', transfers.some(line => /导入.*部分成功/.test(line)));
+  const partial = center.locator('.transfer-task-row', { hasText: '部分成功' });
+  await partial.locator('summary').click();
+  await partial.getByText(/第 5 行/).waitFor();
+  ok('任务中心能展开失败位置与原因', /第 5 行.*合法数值/.test(await partial.innerText()));
+  await partial.getByRole('button', { name: '导出脱敏错误报告' }).click();
+  await partial.getByText('已导出脱敏报告').waitFor();
+  const privateReport = readFileSync(join(saveDir, '传输错误报告.csv'), 'utf8');
+  ok('任务中心报告有原始行号和分类原因，省略原始值、路径与任务名',
+    /5,,数值格式不正确/.test(privateReport) && !privateReport.includes('abc') && !privateReport.includes(csvPath) && !privateReport.includes(DB_NAME));
   if (process.env.DB_STUDIO_SCREENSHOT_DIR) {
     await page.screenshot({ path: join(process.env.DB_STUDIO_SCREENSHOT_DIR, 'tasks15.png') });
   }

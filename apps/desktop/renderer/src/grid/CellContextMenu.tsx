@@ -138,6 +138,7 @@ export interface CellContextMenuProps {
   onQuickFilter: (op: QuickFilterOp) => void;
   /** V9：跳转到引用表的那一行 */
   onFollowForeignKey: () => void;
+  rowForeignKeys?: readonly { label: string; target: string; open: () => void }[];
   onFindReferencingRows?: () => void;
   /** V10：以 SQL 表达式模式编辑本格 */
   onExprEdit: () => void;
@@ -215,6 +216,7 @@ export function CellContextMenu({
   onCopyInList,
   onQuickFilter,
   onFollowForeignKey,
+  rowForeignKeys,
   onFindReferencingRows,
   onExprEdit,
   onBatchEdit,
@@ -238,7 +240,7 @@ export function CellContextMenu({
    *  - 就地换页天然继承既有的 Esc / ↑↓ / Home / End / 点外面关闭，零新交互代码。
    * 代价是多一次点击，换来的是顶层菜单从十几个项缩回一屏内。
    */
-  const [section, setSection] = useState<'root' | 'copy'>('root');
+  const [section, setSection] = useState<'root' | 'copy' | 'relations'>('root');
   // T18：边界钳制 + 键盘巡航（↑↓/Home/End）+ Esc 返回原焦点 —— 四类菜单共用一套
   // reclampKey=section：换页后菜单高度变了，必须重新收敛，否则底部会被裁掉
   const pos = useMenuBehavior({ rootRef, x: menu.x, y: menu.y, onClose, reclampKey: section });
@@ -264,6 +266,25 @@ export function CellContextMenu({
    * 行号右键正是最自然的入口。
    */
   const isGutter = menu.column === '';
+
+  if (section === 'relations') {
+    return (
+      <div className="gd-ctx-menu gd-ctx-relations" ref={rootRef} role="menu" style={{ left: pos.x, top: pos.y }}>
+        <div className="gd-ctx-title">第 {menu.row + 1} 行的外键</div>
+        <button type="button" className="gd-ctx-item" role="menuitem" onClick={() => setSection('root')}>
+          <span className="gd-ctx-label">← 返回</span>
+        </button>
+        {rowForeignKeys?.map(({ label, target, open }) => (
+          <button type="button" className="gd-ctx-item" role="menuitem" title={target}
+            key={`${label}:${target}`} data-testid="ctx-follow-row-fk" onClick={open}>
+            <span className="gd-ctx-ico"><IconLink size={11} /></span>
+            <span className="gd-ctx-label">{label}</span>
+            <span className="gd-ctx-hint">{target}</span>
+          </button>
+        ))}
+      </div>
+    );
+  }
 
   /**
    * T22：复制二级面板。
@@ -467,10 +488,18 @@ export function CellContextMenu({
         </>
       ) : null}
 
+      {rowForeignKeys?.length ? (
+        <button type="button" className="gd-ctx-item" role="menuitem" data-testid="ctx-row-foreign-keys"
+          onClick={() => setSection('relations')}>
+          <span className="gd-ctx-ico"><IconLink size={11} /></span>
+          <span className="gd-ctx-label">跳转到关联行…</span>
+        </button>
+      ) : null}
       {onFindReferencingRows ? (
         <button type="button" className="gd-ctx-item" role="menuitem" data-testid="ctx-find-referencing-rows" onClick={onFindReferencingRows}>
           <span className="gd-ctx-ico"><IconLink size={11} /></span>
           <span className="gd-ctx-label">查看引用行…</span>
+          <span className="gd-ctx-kbd">{displayOf('grid-find-referencing-rows') ?? '⇧⌘J'}</span>
         </button>
       ) : null}
 

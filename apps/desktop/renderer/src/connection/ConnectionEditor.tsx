@@ -47,6 +47,7 @@ import {
 import { duplicateSaveConfig, hasStoredSecret } from './duplicate';
 import { useEscapeClose } from '../ui/useEscapeClose';
 import { useConfirm } from '../ui/ConfirmDialog';
+import { databaseAuthTargetChanged, sshAuthTargetChanged } from '../../../src/shared/connection-target';
 
 export interface ConnectionEditorProps {
   /** null = 新建；否则预填这条已有连接（创建副本时传的是源连接） */
@@ -73,6 +74,7 @@ export interface ConnectionEditorProps {
   onSave: (input: {
     config: ConnectionConfig;
     password?: string | null;
+    sshPassword?: string | null;
     passphrase?: string | null;
     promptEveryTime?: boolean;
     /** 创建副本：密文来源连接 id（真密文只在主进程里，渲染层无法代为提交） */
@@ -82,6 +84,7 @@ export interface ConnectionEditorProps {
   onTest: (input: {
     config: ConnectionConfig;
     password?: string | null;
+    sshPassword?: string | null;
     passphrase?: string | null;
   }) => Promise<{ ok: boolean; serverVersion: string | null; elapsedMs: number; message: string | null }>;
   /** 弹私钥匙文件的绝对路径（走主进程 dialog，渲染层无 fs） */
@@ -210,40 +213,27 @@ export function ConnectionEditor({
   const [touched, setTouched] = useState(false);
   const markTouched = useCallback(() => setTouched(true), []);
 
-  const patch = useCallback((next: Partial<ConnectionConfig>) => {
-    setForm((f) => ({ ...f, ...next }));
+  const updateForm = useCallback((next: ConnectionConfig) => {
+    if (databaseAuthTargetChanged(form, next)) setPassword('');
+    if (sshAuthTargetChanged(form, next)) {
+      setSshPassword('');
+      setPassphrase('');
+    }
+    setForm(next);
     setTestResult(null);
     setTouched(true);
-  }, []);
+  }, [form]);
+
+  const patch = (next: Partial<ConnectionConfig>) => updateForm({ ...form, ...next });
 
   /**
    * 切换数据库类型：端口还是旧类型的默认值时跟随切换（TablePlus/Navicat 惯例），
    * 用户已改过端口则不动 —— 不覆盖手工输入。
    */
-  const patchType = useCallback(
-    (type: DbType) => {
-      setForm((f) => ({
-        ...f,
-        type,
-        port: f.port === DEFAULT_PORTS[f.type] ? DEFAULT_PORTS[type] : f.port,
-      }));
-      setTestResult(null);
-      setTouched(true);
-    },
-    [],
-  );
-
-  const patchSsh = useCallback((next: Partial<ConnectionConfig['ssh']>) => {
-    setForm((f) => ({ ...f, ssh: { ...f.ssh, ...next } }));
-    setTestResult(null);
-    setTouched(true);
-  }, []);
-
-  const patchSsl = useCallback((next: Partial<ConnectionConfig['ssl']>) => {
-    setForm((f) => ({ ...f, ssl: { ...f.ssl, ...next } }));
-    setTestResult(null);
-    setTouched(true);
-  }, []);
+  const patchType = (type: DbType) => patch({ type, port: form.port === DEFAULT_PORTS[form.type] ? DEFAULT_PORTS[type] : form.port });
+  const patchSsh = useCallback((next: Partial<ConnectionConfig['ssh']>) => updateForm({ ...form, ssh: { ...form.ssh, ...next } }),
+    [form, updateForm]);
+  const patchSsl = (next: Partial<ConnectionConfig['ssl']>) => patch({ ssl: { ...form.ssl, ...next } });
 
   // ---------- 校验 ----------
 
@@ -252,20 +242,24 @@ export function ConnectionEditor({
    * 于是这里用"已存密文 / 本次输入"合成一个影子配置再交给校验器，
    * 否则新建连接会因为"还没有密文"而永远报"未保存密码"。
    */
+  const dbTargetChanged = !!editing && databaseAuthTargetChanged(editing, form);
+  const sshTargetChanged = !!editing && sshAuthTargetChanged(editing, form);
+  const storedPassword = !dbTargetChanged && hasStoredSecret(form.passwordEnc);
+  const storedSshPassword = !sshTargetChanged && hasStoredSecret(form.ssh.passwordEnc);
+  const storedPassphrase = !sshTargetChanged && hasStoredSecret(form.ssh.passphraseEnc);
   const effective: ConnectionConfig = useMemo(() => {
-    const storedPassword = hasStoredSecret(form.passwordEnc);
-    const storedSshPassword = hasStoredSecret(form.ssh.passwordEnc);
-    const storedPassphrase = hasStoredSecret(form.ssh.passphraseEnc);
     return {
       ...form,
       passwordEnc: storedPassword || password ? 'CIPHER' : null,
+      promptEveryTime: form.promptEveryTime || (dbTargetChanged && !password),
       ssh: {
         ...form.ssh,
         passwordEnc: storedSshPassword || sshPassword ? 'CIPHER' : null,
         passphraseEnc: storedPassphrase || passphrase ? 'CIPHER' : null,
+        promptEveryTime: form.ssh.promptEveryTime || (sshTargetChanged && form.ssh.authType === 'password' && !sshPassword),
       },
     };
-  }, [form, password, sshPassword, passphrase]);
+  }, [form, password, sshPassword, passphrase, storedPassword, storedSshPassword, storedPassphrase, dbTargetChanged, sshTargetChanged]);
 
   const issues = useMemo(() => validateConnectionConfig(effective), [effective]);
   const blocking = hasBlockingError(issues);
@@ -283,9 +277,10 @@ export function ConnectionEditor({
   const secretInput = useMemo(
     () => ({
       password: password === '' ? undefined : password,
+      sshPassword: sshPassword === '' ? undefined : sshPassword,
       passphrase: passphrase === '' ? undefined : passphrase,
     }),
-    [password, passphrase],
+    [password, sshPassword, passphrase],
   );
 
   const doTest = useCallback(async () => {
@@ -295,12 +290,10 @@ export function ConnectionEditor({
       const r = await onTest({
         /**
          * 带上 form.id 是有意的：用户没重输密码时（密文读不回来），
-         * 主进程会按这个 id 退回**已存密码**去试连。副本沿用源的 id，
-         * 于是「测试连接」验证的正是它将要继承的那份密码 —— 与保存后一致。
+         * 主进程按这个 id 查询旧配置，只在认证目标一致时沿用已存凭据。
          */
         config: { ...form, id: form.id || 'unsaved' },
-        password: secretInput.password,
-        passphrase: secretInput.passphrase,
+        ...secretInput,
       });
       // 测试失败要展示【原始错误原文】，不做翻译（PRD §6.1.1 明确要求）
       setTestResult({
@@ -339,7 +332,7 @@ export function ConnectionEditor({
   }, [touched, onCancel, confirm]);
 
   // Esc 关闭退路：与遮罩点击 /「取消」按钮共用 requestClose，未保存确认守卫原样继承。
-  useEscapeClose(requestClose);
+  useEscapeClose(requestClose, true, ':has(> .connection-editor)');
 
   const doSave = useCallback(
     async (connectAfterSave = false) => {
@@ -350,14 +343,13 @@ export function ConnectionEditor({
         const saved = await onSave({
           // 副本：清 id（走新建）+ 清密文占位（'' 不是密文），真密文由主进程复制
           config: isDuplicate ? duplicateSaveConfig(form) : form,
-          password: password === '' ? undefined : password,
-          passphrase: passphrase === '' ? undefined : passphrase,
+          ...secretInput,
           promptEveryTime: form.promptEveryTime,
           copySecretsFrom: isDuplicate ? duplicateOf : null,
         });
         if (saved) {
           // 保存并连接：宿主发起握手（promptEveryTime 会弹密码框，由宿主处理）
-          if (connectAfterSave && onConnect) onConnect({ ...form, id: saved.id });
+          if (connectAfterSave && onConnect) onConnect(saved);
           onCancel();
         }
       } catch (e) {
@@ -367,7 +359,7 @@ export function ConnectionEditor({
         setBusy(false);
       }
     },
-    [blocking, onSave, form, password, passphrase, onConnect, onCancel, isDuplicate, duplicateOf],
+    [blocking, onSave, form, secretInput, onConnect, onCancel, isDuplicate, duplicateOf],
   );
 
   // ---------- 渲染辅助 ----------
@@ -397,8 +389,13 @@ export function ConnectionEditor({
         <div className="body">
           {isDuplicate ? (
             <div className="ce-note" data-testid="ce-duplicate-note">
-              正在复制「{editing?.name}」：除密码外的字段已预填。密码经系统钥匙串加密保存、
-              读不回来，副本会<strong>沿用原连接已保存的密码</strong>；要换密码请在下方直接输入新密码。
+              正在复制「{editing?.name}」。数据库认证目标相同时，可沿用原连接已保存的密码。
+            </div>
+          ) : null}
+          {dbTargetChanged || (sshTargetChanged && form.ssh.enabled) ? (
+            <div className="ce-note">
+              {dbTargetChanged ? '数据库认证目标已变更，请输入新密码。留空保存后，连接时会询问。' : ''}
+              {sshTargetChanged && form.ssh.enabled ? ' SSH 认证目标已变更，请填写新凭据。有口令的私钥需重新输入口令。' : ''}
             </div>
           ) : null}
           {tab === 'basic' ? (
@@ -452,7 +449,7 @@ export function ConnectionEditor({
                           markTouched();
                         }}
                         placeholder={
-                          hasStoredSecret(form.passwordEnc)
+                          storedPassword
                             ? isDuplicate
                               ? '沿用原连接已保存的密码（留空即可）'
                               : '已保存，留空表示不修改'
@@ -503,7 +500,7 @@ export function ConnectionEditor({
                 <div className="ce-grid">
                   <label className="ce-check">
                     <input type="checkbox" checked={form.readOnly} onChange={(e) => patch({ readOnly: e.target.checked })} />
-                    <span>只读模式（D6）：禁止一切写操作</span>
+                    <span>只读模式，禁止写入</span>
                   </label>
                   <label className="ce-check">
                     <input
@@ -602,7 +599,7 @@ export function ConnectionEditor({
                                 setTestResult(null);
                                 markTouched();
                               }}
-                              placeholder={hasStoredSecret(form.ssh.passphraseEnc) ? '已保存，留空表示不修改' : ''}
+                              placeholder={storedPassphrase ? '已保存，留空表示不修改' : ''}
                             />
                           </Field>
                         </>
@@ -617,7 +614,7 @@ export function ConnectionEditor({
                                 setTestResult(null);
                                 markTouched();
                               }}
-                              placeholder={hasStoredSecret(form.ssh.passwordEnc) ? '已保存，留空表示不修改' : ''}
+                              placeholder={storedSshPassword ? '已保存，留空表示不修改' : effective.ssh.promptEveryTime ? '连接时输入' : ''}
                             />
                             <button type="button" onClick={() => setShowPassword((v) => !v)}>
                               {showPassword ? '隐藏' : '显示'}

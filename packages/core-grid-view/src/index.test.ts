@@ -539,6 +539,16 @@ describe('toColumnRanges：列下标压成连续区间', () => {
 });
 
 describe('SelectionModel 整列选择', () => {
+  it('跳过隐藏列，并用首末可见列作为 Cmd 方向键边界', () => {
+    const s = new SelectionModel(4, 6);
+    const visible = [1, 3, 4];
+    s.selectCell({ row: 2, col: 1 });
+    expect(s.navigate('right', { shift: true }, visible)).toEqual({ row: 2, col: 3 });
+    expect(s.primaryRange).toEqual({ r0: 2, c0: 1, r1: 2, c1: 3 });
+    expect(s.navigate('right', { cmd: true }, visible).col).toBe(4);
+    expect(s.navigate('left', { cmd: true }, visible).col).toBe(1);
+  });
+
   const mk = (rows = 5, cols = 6) => new SelectionModel(rows, cols);
 
   it('默认单选：替换为仅这一列', () => {

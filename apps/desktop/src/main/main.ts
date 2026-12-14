@@ -99,7 +99,7 @@ async function boot(): Promise<void> {
    * （评审 §5.1）。没开隧道的用户永远不为 SSH 付启动成本。
    */
   const tunnels = new SshTunnelManager({
-    credentials: (cfg) => connections.sshCredentialsFor(cfg),
+    credentials: (cfg, input) => connections.sshCredentialsFor(cfg, input),
   });
   const sessions = new SessionRegistry(cache, undefined, tunnels);
 
@@ -185,8 +185,8 @@ async function boot(): Promise<void> {
   //    「刷新失效」的第三处根因：命中磁盘快照时旧实现喂完快照就返回，
   //    承诺过的「先渲染快照再后台刷新」从未实现，7 天 TTL 内的快照
   //    会把新表永久挡在树外。有了这条推送，刷新不再依赖用户手动点。
-  sessions.setOnSchemaChange((id, databases) => {
-    windows.broadcast(EVENT_SCHEMA_CHANNEL, { id, databases });
+  sessions.setOnSchemaChange((id, databases, capturedAt) => {
+    windows.broadcast(EVENT_SCHEMA_CHANNEL, { id, databases, capturedAt });
   });
 
   // ---- 窗口 ----

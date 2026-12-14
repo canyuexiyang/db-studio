@@ -1,12 +1,7 @@
 /**
  * 偏好设置（V5）—— 纯逻辑，无 React/Electron 依赖，可离线单测。
  *
- * 定位：把散落各处的「用户偏好」收拢到一个可持久化的键值仓（localStorage）。
- * 目前只有三项需要真正落盘的（外观三态与字体缩放已在各自模块内落盘，见
- * themeMode / fontZoom.ts，本模块不重复持有）：
- *  - 网格默认行高（RowHeightMode）
- *  - 关闭标签前是否二次确认
- *  - 使用统计开关（默认关闭；PRD §2.2：只写本地日志，绝不上报网络）
+ * 网格默认行高写入 localStorage。外观和字体缩放由各自的模块保存。
  *
  * 🔴 键值读写全部 try/catch 静默降级：偏好的持久化失败只影响"下次启动的默认值"，
  *    不值得为它打断用户（与树展开记忆 / 字体缩放同口径）。
@@ -27,16 +22,10 @@ export type PrefsRowHeight = 'compact' | 'standard' | 'loose';
 export interface Preferences {
   /** 网格默认行高 */
   rowHeight: PrefsRowHeight;
-  /** 关闭有脏改动的标签前是否二次确认 */
-  confirmCloseDirty: boolean;
-  /** 使用统计开关（默认关闭）。开启后只写本地日志，无任何网络上报 */
-  telemetryEnabled: boolean;
 }
 
 export const DEFAULT_PREFERENCES: Preferences = {
   rowHeight: 'standard',
-  confirmCloseDirty: true,
-  telemetryEnabled: false,
 };
 
 export const PREFS_STORAGE_KEY = 'dbstudio.preferences.v1';
@@ -50,8 +39,7 @@ function isRowHeight(v: unknown): v is PrefsRowHeight {
 /**
  * 读取持久化偏好。
  *
- * 逐字段校验：localStorage 里可能残留旧版本/被手改的畸形值，任一项不合法
- * 就回退该项默认值（不是整份丢弃 —— 保住其它仍有效的字段）。
+ * localStorage 可能包含旧版偏好。读取时只取有效的当前字段。
  */
 export function loadPreferences(): Preferences {
   try {
@@ -61,14 +49,6 @@ export function loadPreferences(): Preferences {
     if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_PREFERENCES };
     return {
       rowHeight: isRowHeight(parsed.rowHeight) ? parsed.rowHeight : DEFAULT_PREFERENCES.rowHeight,
-      confirmCloseDirty:
-        typeof parsed.confirmCloseDirty === 'boolean'
-          ? parsed.confirmCloseDirty
-          : DEFAULT_PREFERENCES.confirmCloseDirty,
-      telemetryEnabled:
-        typeof parsed.telemetryEnabled === 'boolean'
-          ? parsed.telemetryEnabled
-          : DEFAULT_PREFERENCES.telemetryEnabled,
     };
   } catch {
     return { ...DEFAULT_PREFERENCES };
@@ -78,7 +58,7 @@ export function loadPreferences(): Preferences {
 /** 持久化偏好；写失败静默（只影响下次启动的默认值） */
 export function savePreferences(prefs: Preferences): void {
   try {
-    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ rowHeight: prefs.rowHeight }));
   } catch {
     // 静默降级：隐私模式 / 配额满时偏好不落盘
   }
@@ -126,7 +106,7 @@ const HINT_SEEDS: readonly HintSeed[] = [
   { action: 'filter', label: '筛选当前表' },
   { action: 'open-preferences', label: '偏好设置' },
   { action: 'refresh-schema', label: '刷新表结构' },
-  { action: 'save', label: '表格预演 / 查询保存片段' },
+  { action: 'save', label: '表格预演 / 保存 SQL 文件' },
   { action: 'new-query', label: '新建查询标签' },
   { action: 'close-tab', label: '关闭当前标签' },
   // 原生「编辑」菜单的 role（undo/redo/cut/copy/paste/selectAll），不属动作目录

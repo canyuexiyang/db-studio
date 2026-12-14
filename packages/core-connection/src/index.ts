@@ -53,6 +53,8 @@ export interface SshConfig {
   authType: 'password' | 'privateKey';
   /** 密文 base64；由 SecretStore 解密 */
   passwordEnc: string | null;
+  /** SSH 凭据需要按次输入，独立于数据库密码。 */
+  promptEveryTime?: boolean;
   privateKeyPath: string | null;
   /** 私钥 passphrase 密文 base64 */
   passphraseEnc: string | null;
@@ -231,7 +233,7 @@ export function validateConnectionConfig(
           );
         }
       }
-    } else if (!cfg.ssh.passwordEnc) {
+    } else if (!cfg.ssh.passwordEnc && !cfg.ssh.promptEveryTime) {
       err('ssh.passwordEnc', 'SSH 密码认证必须提供密码');
     }
   }

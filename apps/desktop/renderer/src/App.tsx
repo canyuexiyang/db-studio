@@ -20,8 +20,8 @@ import { ResultMemory } from './workspace/resultMemory';
 import { ResultMemoryUsage } from './workspace/ResultMemoryUsage';
 import { DataNavigation } from './workspace/dataNavigation';
 import { useDataNavigation } from './workspace/useDataNavigation';
-import { IconChevronLeft, IconChevronRight } from './ui/icons';
-import { GridDataSource } from './grid/useGridData';
+import { IconClock, IconChevronLeft, IconChevronRight } from './ui/icons';
+import { GridDataSource, gridColumnsMatchTable } from './grid/useGridData';
 import { SavePreviewModal } from './grid/SavePreviewModal';
 import { ColumnarReader, columnarByteLength, type CellValue } from '@dbstudio/core-ipc-codec';
 import { buildRowProbeSql } from './grid/conflictProbe';
@@ -48,6 +48,8 @@ import { RequestGate } from './workspace/requestGate';
 import { QueryCancelGate } from './editor/queryCancelGate';
 // 0.8.0（#79）：单槽位模态（脏改动守卫）的并发收口
 import { SingleModalGate } from './workspace/singleModalGate';
+import { useCredentialPrompt } from './credentialPrompt';
+import { connectionTargetChanged } from '../../src/shared/connection-target';
 import { useWorkspaceClose } from './workspace/useWorkspaceClose';
 import { cycleWorkspaceFocus, workspaceActionForKey, workspaceCommands, type WorkspaceAction, focusWorkspaceTarget, workspaceFocusCommands, workspaceFocusHotkey, WORKSPACE_TARGETS, type WorkspaceTarget } from './workspace/workspaceFocus';
 import { WorkspaceTabsBar } from './workspace/WorkspaceTabsBar';
@@ -60,7 +62,7 @@ import type { SqlFileActionsHandle } from './editor/SqlEditorPanel';
 import { resolveResultLocation } from './editor/resultCell';
 import { PendingChangesModal } from './workspace/PendingChangesModal';
 import {
-  adjacentPendingChange, collectPendingChanges, revertPendingChange, type PendingChangeTarget,
+  applyDraftBatch, adjacentPendingChange, collectPendingChanges, revertPendingChange, type PendingChangeTarget,
 } from './workspace/pendingChangesModel';
 // V7 目标库选择：组件很小，静态引入（避免弹窗加载间隙布局塌陷，不进 lazy）
 import { useTransferTasks, TransferTaskButton, TransferTaskCenter } from './transfer/TransferTaskCenter';
@@ -248,24 +250,9 @@ const TableDesigner = lazy(() =>
   import('./designer/TableDesigner').then((m) => ({ default: m.TableDesigner })),
 );
 
-/**
- * 危险确认弹窗很小，但同样走 lazy —— 热路径（网格/编辑器）不该为它付首屏字节。
- * 真正调用它的只有 onRunSql 与设计器保存，都是低频动作。
- */
-const DangerConfirmModal = lazy(() =>
-  import('./danger/DangerConfirmModal').then((m) => ({ default: m.DangerConfirmModal })),
-);
-import type { DangerConfirmRequest } from './danger/DangerConfirmModal';
-
-/**
- * T01 / R01：重载前未提交改动守卫。
- * 与 DangerConfirmModal 同策略 lazy —— 只有「带着脏格去排序/筛选/刷新」才出现，
- * 绝不能为它付首屏字节；外壳样式复用 .modal-mask/.modal，首屏已就位（红线 9）。
- */
-const DirtyReloadModal = lazy(() =>
-  import('./grid/DirtyReloadModal').then((m) => ({ default: m.DirtyReloadModal })),
-);
-import type { DirtyGuardDecision } from './grid/DirtyReloadModal';
+// 危险确认与未保存守卫必须在触发的同一帧接管焦点，避免加载间隙的重复按键。
+import { DangerConfirmModal, type DangerConfirmRequest } from './danger/DangerConfirmModal';
+import { DirtyReloadModal, type DirtyGuardDecision } from './grid/DirtyReloadModal';
 
 /**
  * T09 / R15：提交冲突处理弹窗。同样 lazy —— 只在真的撞上并发冲突时才出现。
@@ -509,62 +496,15 @@ const PanelResizer = memo(function PanelResizer({
   );
 });
 
-/**
- * promptEveryTime 连接的密码输入弹窗。
- * 明文只在内存里活到这次 connConnect 调用（红线 3：绝不落盘/不进状态树持久位置）。
- */
-function PasswordPromptModal({
-  cfg,
-  onCancel,
-  onSubmit,
-}: {
-  cfg: ConnectionConfig;
-  onCancel: () => void;
-  onSubmit: (password: string) => void;
-}) {
-  const [pwd, setPwd] = useState('');
-  return (
-    <div className="modal-mask" onClick={onCancel}>
-      <div className="modal password-modal" onClick={(e) => e.stopPropagation()}>
-        <header>输入密码 — {cfg.name}</header>
-        <div className="body">
-          <label className="ce-field" data-field="connect-password">
-            <span className="ce-label">密码</span>
-            <div className="ce-input">
-              <input
-                type="password"
-                value={pwd}
-                autoFocus
-                onChange={(e) => setPwd(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && pwd) onSubmit(pwd);
-                  if (e.key === 'Escape') onCancel();
-                }}
-                placeholder="该连接要求每次手动输入密码"
-              />
-            </div>
-          </label>
-        </div>
-        <footer>
-          <button onClick={onCancel}>取消</button>
-          <button className="primary" disabled={!pwd} onClick={() => onSubmit(pwd)}>
-            连接
-          </button>
-        </footer>
-      </div>
-    </div>
-  );
-}
-
 export function App() {
   // ---- 连接与树 ----
   const [connections, setConnections] = useState<ConnectionConfig[]>([]);
   const [schemas, setSchemas] = useState<Record<string, DatabaseMeta[]>>({});
-  /** 0.10.0 P2-10：本地 schema 缓存年龄（详情面板显示；任何刷新都更新） */
-  const [schemasLoadedAt, setSchemasLoadedAt] = useState<number | null>(null);
-  useEffect(() => {
-    if (Object.keys(schemas).length > 0) setSchemasLoadedAt(Date.now());
-  }, [schemas]);
+  const [captureTimes, setCaptureTimes] = useState<Record<string, number>>({});
+  const updateSchema = useCallback((id: string, value: { databases: DatabaseMeta[]; capturedAt: number }) => {
+    setSchemas(prev => ({ ...prev, [id]: value.databases }));
+    setCaptureTimes(prev => ({ ...prev, [id]: value.capturedAt }));
+  }, []);
   const [connStates, setConnStates] = useState<Record<string, { state: string; lastError: string | null }>>({});
   /** onConnectNode 的守卫要同步读最新状态，不经 state 闭包（setState 异步） */
   const connStatesRef = useRef(connStates);
@@ -639,6 +579,7 @@ export function App() {
    * 只要 tab 不被关闭，Map 就不重建 —— DataGrid 的 scrollTop 与选择模型
    * 同理（它们活在未被卸载的 DOM 里）。
    */
+  const editHistoryRef = useRef(new Map<string, EditHistory>());
   const sourcesRef = useRef(new Map<string, { payload: unknown; source: GridDataSource }>());
   const sources = useMemo(() => {
     const next = new Map<string, GridDataSource>();
@@ -648,6 +589,7 @@ export function App() {
       if (cached && cached.payload === t.payload) {
         next.set(t.id, cached.source);
       } else {
+        editHistoryRef.current.delete(t.id);
         const ds = new GridDataSource(t.payload);
         sourcesRef.current.set(t.id, { payload: t.payload, source: ds });
         next.set(t.id, ds);
@@ -656,7 +598,10 @@ export function App() {
     // 清理已关闭 tab 的引用（payload 随之可回收 —— R8 内存有界）
     const live = new Set(next.keys());
     for (const id of [...sourcesRef.current.keys()]) {
-      if (!live.has(id)) sourcesRef.current.delete(id);
+      if (!live.has(id)) {
+        sourcesRef.current.delete(id);
+        editHistoryRef.current.delete(id);
+      }
     }
     return next;
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -678,7 +623,10 @@ export function App() {
   }, [memory, ws.tabs, ws.activeId, sources, ws.getTable, ws.patchTable]);
 
   const [rowHeightMode, setRowHeightMode] = useState<RowHeightMode>(() => loadPreferences().rowHeight);
+  type ReloadOptions = { keepSort?: boolean; sorts?: SortSpec[]; filter?: FilterModel | null; limit?: number };
+  type SaveContinuation = { options: ReloadOptions; resolve: (rows: number | null) => void };
   const [preview, setPreview] = useState<{
+    afterSave?: ReloadOptions;
     tabId: string;
     source: GridDataSource;
     statements: {
@@ -700,6 +648,16 @@ export function App() {
     }[];
     rejected: { row: number; column: string; reason: string }[];
   } | null>(null);
+  const previewGateRef = useRef(new SingleModalGate<number | null>());
+  const openSavePreview = useCallback((next: NonNullable<typeof preview>, resolve = (_rows: number | null) => {}) => {
+    if (!previewGateRef.current.tryAcquire(resolve)) return false;
+    setPreview(next);
+    return true;
+  }, []);
+  const finishSavePreview = useCallback((rows: number | null = null) => {
+    setPreview(null);
+    previewGateRef.current.release()?.(rows);
+  }, []);
   /**
    * T09/R15：提交冲突状态。
    *
@@ -723,18 +681,6 @@ export function App() {
    * 「await 用户点哪个按钮」。同一时刻最多一个守卫（重载是串行的）。
    */
   const [dirtyGuard, setDirtyGuard] = useState<{ tabId: string; title: string; count: number } | null>(null);
-  /**
-   * ⚠️ 0.8.0（#79）：resolver 不再用单个裸 ref —— 见下方 `dirtyGuardGateRef`
-   * 与 `requestDirtyDecision` 的说明。裸 ref 会被「truncate 后批量重载」覆盖。
-   */
-  /**
-   * 乐观写入的回滚闭包。
-   *
-   * 排序 / 快速筛选 / 加载更多 都是「先 patch 状态、再由 effect 触发重拉」，
-   * 取消重载时必须把这次的乐观写入撤回，否则列头箭头变了、数据却没重排
-   * ——那是一个比原来的丢数据更难察觉的假状态。
-   */
-  const dirtyGuardRollbackRef = useRef<{ tabId: string; run: () => void } | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [quickObjects, setQuickObjects] = useState(false);
   useEffect(() => { if (!paletteOpen) setQuickObjects(false); }, [paletteOpen]);
@@ -876,11 +822,7 @@ export function App() {
     | { config: ConnectionConfig; duplicateOf: string | null };
   const [editorState, setEditorState] = useState<EditorState>('closed');
 
-  // ---- promptEveryTime 连接的密码弹窗（§6.1.1：每次手动输入密码） ----
-  const [pwdPrompt, setPwdPrompt] = useState<ConnectionConfig | null>(null);
-  /** SQL 执行路径的「等待密码」续跑 resolver：拿到密码后原地继续执行，
-   *  让真实结果回到结果 Tab，而不是像旧实现那样 Void 重放、结果无人接收 */
-  const pwdPromptResolverRef = useRef<((pwd: string | null) => void) | null>(null);
+  const { prompt: promptCredentials, dialog: credentialDialog } = useCredentialPrompt(connections);
   /** 剪贴板不可用时给用户一个可全选复制的退路 */
   const [manualCopy, setManualCopy] = useState<string | null>(null);
 
@@ -937,6 +879,7 @@ export function App() {
      * 从注册表按标签现取（见 exportSnapshotFor），避免在 5 个入口各写一遍。
      */
     snapshot?: GridSnapshotSource | null;
+    locallyFiltered?: boolean;
   } | null>(null);
   /**
    * P0-1：网格快照注册表（tabId → 读快照）。
@@ -997,12 +940,11 @@ export function App() {
   } | null>(null);
 
   // ---- 表设计器（§6.5） ----
-  const [designer, setDesigner] = useState<{
+  const [designer, setDesignerState] = useState<{
     mode: 'new' | 'edit';
     database: string;
     table: TableMeta | null;
-    /** 树右键打开时显式带上连接（否则按库反查/当前 tab 兜底） */
-    connId?: string;
+    connId: string;
   } | null>(null);
 
   // ---- 危险操作确认（P0-3，§8.5） ----
@@ -1033,6 +975,7 @@ export function App() {
     (CellSelection & {
       /** 弹窗来自哪个 tab（onCommitDraft 要按它写脏格） */
       tabId: string;
+      source: GridDataSource | null;
       table: TableMeta | null;
       database: string | null;
       pending?: { value: string | null; provided: boolean };
@@ -1145,6 +1088,7 @@ export function App() {
         setConnections(r.connections);
         setConnStates(r.states);
         setSchemas(r.schemas);
+        setCaptureTimes(r.capturedAt ?? {});
         // 0.8.0（P1-8）：配置文件损坏/版本不符 → 如实告知（含备份路径），不静默清空
         if (r.loadProblem) setLoadProblem(r.loadProblem);
       } catch (e) {
@@ -1197,13 +1141,9 @@ export function App() {
    */
   useEffect(() => {
     const unsub = backend.onSchema((ev) => {
-      if (!ev || typeof ev.id !== 'string' || !Array.isArray(ev.databases)) return;
-      setSchemas((prev) => {
-        const next = ev.databases as DatabaseMeta[];
-        // 引用相同就不写回，避免无谓的重渲染（树上千节点，重建代价不小）
-        if (prev[ev.id] === next) return prev;
-        return { ...prev, [ev.id]: next };
-      });
+      if (!ev || typeof ev.id !== 'string' || !Number.isFinite(ev.capturedAt)) return;
+      if (ev.databases) updateSchema(ev.id, { databases: ev.databases, capturedAt: ev.capturedAt });
+      else setCaptureTimes(prev => ({ ...prev, [ev.id]: ev.capturedAt }));
     });
     return unsub;
   }, []);
@@ -1344,20 +1284,11 @@ export function App() {
     // 0.8.0（#79）：从 gate 交还并清空占用（幂等；无占用时为 null）
     const resolve = dirtyGuardGateRef.current.release();
     setDirtyGuard(null);
-    if (d === 'cancel') {
-      // 取消：把这次入口做的乐观写入撤回（列头箭头 / 筛选徽标 / 行上限）
-      dirtyGuardRollbackRef.current?.run();
-      dirtyGuardRollbackRef.current = null;
-    } else if (d === 'discard') {
-      // 明确放弃 → 乐观写入保留（用户本来就要排序/筛选），无需求回滚
-      dirtyGuardRollbackRef.current = null;
-    }
-    // d === 'save'：回滚闭包**继续挂着** —— 预演被取消时要靠它还原列头/筛选
     resolve?.(d);
   }, []);
 
   /** onRequestSave 的 ref 桥：它定义在 loadTable 之后，直接引用会踩 TDZ */
-  const onRequestSaveRef = useRef<((tabId: string, source: GridDataSource) => void) | null>(null);
+  const onRequestSaveRef = useRef<((tabId: string, source: GridDataSource, afterSave?: SaveContinuation) => boolean) | null>(null);
 
   /**
    * 0.8.0（P1-2 / #46）：表数据拉取的并发闸门（tabId 维度请求序号）。
@@ -1383,7 +1314,7 @@ export function App() {
     async (
       tabId: string,
       ctx: { connId: string; database: string; tableName: string; table: TableMeta },
-      opts: { keepSort?: boolean; sorts?: SortSpec[]; filter?: FilterModel | null; limit?: number } = {},
+      opts: ReloadOptions = {},
     ) => {
       /**
        * 🔴 查询前必须确保会话可用（2026-09-29 真机缺陷：表格空白、"无法编辑"）。
@@ -1420,10 +1351,17 @@ export function App() {
       const guardSource = sourcesRef.current.get(tabId)?.source;
       if (guardSource && guardSource.dirtyCount > 0) {
         const decision = await requestDirtyDecision(tabId, guardSource.dirtyCount);
-        if (decision === 'cancel') return null;
+        if (decision === 'cancel' || !ws.getTable(tabId) || sourcesRef.current.get(tabId)?.source !== guardSource) return null;
         if (decision === 'save') {
-          onRequestSaveRef.current?.(tabId, guardSource);
-          return null;
+          // 历史导航和外键跳转都要等待用户确认、保存与应用原条件后的重查结果。
+          return new Promise<number | null>((resolve) => {
+            try {
+              if (!onRequestSaveRef.current?.(tabId, guardSource, { options: opts, resolve })) resolve(null);
+            } catch (error) {
+              setToast(`无法预演改动：${error instanceof Error ? error.message : String(error)}`);
+              resolve(null);
+            }
+          });
         }
         // discard：清掉脏标记（含状态栏/标签角标），再按调用方意图继续重载
         guardSource.clearAll();
@@ -1433,34 +1371,28 @@ export function App() {
         rerender();
       }
 
-      const ensure = await ensureConnectionRef.current?.(ctx.connId);
-      if (ensure === 'need-password') {
-        // 没有存储密码 → 弹密码框；输完由 pendingAfterConnectRef 重放本次拉取
-        const cfg = connectionsRef.current.find((c) => c.id === ctx.connId);
-        if (cfg) setPwdPrompt(cfg);
-        pendingAfterConnectRef.current = () => void loadTableRef.current?.(tabId, ctx, opts);
-        setToast('该连接要求手动输入密码，输入后将重新载入表格数据');
-        return null;
-      }
-      if (ensure === 'failed') {
-        // 失败原因已由 onConnectNode toast（带原始错误）。这里只把 loading 收掉，
-        // 否则标签会永久停在「加载中…」—— 一个转不停的假状态比错误提示更糟。
-        ws.patchTable(tabId, { loading: false, loadError: '连接不可用，无法加载数据（原因见连接提示）' });
-        return null;
-      }
-
-      ws.patchTable(tabId, { loading: true });
-      // 0.8.0（#46）：为本次拉取领一个序号。await 回来后只有仍是最新序号才写入，
-      // 否则（用户已再次排序/筛选/刷新）丢弃本次结果，让最新那次负责收尾。
       const gate = loadGateRef.current;
       const seq = gate.begin(tabId);
+      const isCurrent = () => gate.isCurrent(tabId, seq) && ws.getTable(tabId) !== null;
       try {
+        const ensure = await ensureConnectionRef.current?.(ctx.connId);
+        if (!isCurrent()) return null;
+        if (ensure === 'failed') {
+          ws.patchTable(tabId, { loading: false, loadError: '连接不可用，无法加载数据（原因见连接提示）' });
+          return null;
+        }
+        ws.patchTable(tabId, { loading: true });
         /**
          * 🔴 参数顺序是 `[...whereParams, ...limitParams]` —— 反了报的错
          *    完全指向别处（`syntax error near ''30''`，把值喂给了 LIMIT）。
          *    这个顺序由 core-driver-mysql 的 buildOpenTableSql 保证，
          *    这里只负责把筛选参数交给它，不自己拼 SQL。
          */
+        const current = ws.getTable(tabId);
+        const table = current?.staleSchema || !ctx.table.columns.length
+          ? (await backend.schemaGetTable(ctx.connId, ctx.database, ctx.tableName, { scope: 'table' })).table
+          : ctx.table;
+        if (!isCurrent()) return null;
         const sortsForQuery = opts.keepSort ? (opts.sorts ?? []) : [];
         const f = opts.filter === undefined ? null : opts.filter;
         const built = f ? toOpenTableFilter(f) : null;
@@ -1480,9 +1412,22 @@ export function App() {
         // 🔴 #46：过期响应直接丢弃 —— 不 patchTable（否则旧条件结果会覆盖新条件、
         //    还会替最新那次把 loading 关掉），不写视图记忆，静默返回。
         //    收尾（loading:false / loadError）由最新序号的那次拉取负责。
-        if (!gate.isCurrent(tabId, seq)) return null;
+        if (!isCurrent()) return null;
+        // 等待网络期间用户可能再次编辑。尚未确认的改动优先于这次响应。
+        if (sourcesRef.current.get(tabId)?.source.dirtyCount) {
+          ws.patchTable(tabId, { loading: false });
+          setToast('加载期间有新改动，已保留当前数据');
+          return null;
+        }
+        if (!gridColumnsMatchTable(table, out.payload)) {
+          ws.patchTable(tabId, { loading: false, staleSchema: true, loadError: '字段已变化，请刷新表结构后重试' });
+          return null;
+        }
+        if (opts.limit) setRowLimits(prev => ({ ...prev, [tabId]: opts.limit! }));
         ws.patchTable(tabId, {
-          table: ctx.table,
+          staleSchema: false,
+          hasMore: out.hasMore,
+          table,
           payload: out.payload,
           released: false,
           queryMs: out.elapsedMs,
@@ -1503,23 +1448,16 @@ export function App() {
           sorts: sortsForQuery,
           filter: stripPlaceholderConditions(f),
         });
-        /**
-         * V9：把行数返回给调用方。
-         * 🔴 不能靠调用方去读 sources/ws —— 那两处都要等 React 重渲染才更新，
-         *    `await loadTable()` 之后立刻读会拿到旧值（外键跳转就会把
-         *    「刚打开的表」误判成 0 行 → 误报"引用行不存在"）。
-         */
+        // 外键跳转使用这次响应自己的行数，无需等新网格挂载。
         return out.rowCount;
       } catch (e) {
+        if (!isCurrent()) return null;
         const msg = e instanceof Error ? e.message : String(e);
         setToast(`打开表失败：${msg}`);
-        // 🔴 #46：过期请求的失败也不写入 tab 状态 —— 否则慢的旧请求报错会把最新
-        //    请求已写入的正常结果覆盖成红块。toast 仍照报（用户该知道有请求失败），
-        //    但 loading/loadError 的收尾交给最新序号那次。
-        if (!gate.isCurrent(tabId, seq)) return null;
-        // T47：错误同时落进 tab 状态 —— 空白区要能说出「查挂了」而不是只说零行
         ws.patchTable(tabId, { loading: false, loadError: msg });
         return null;
+      } finally {
+        if (!ws.getTable(tabId)) gate.clear(tabId);
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1542,7 +1480,7 @@ export function App() {
   const connectionsRef = useRef(connections);
   connectionsRef.current = connections;
   /** ensureConnection 的 ref 桥（赋值在 ensureConnection 定义之后，见下方） */
-  const ensureConnectionRef = useRef<((connId: string) => Promise<'ready' | 'failed' | 'need-password'>) | null>(null);
+  const ensureConnectionRef = useRef<((connId: string) => Promise<'ready' | 'failed'>) | null>(null);
 
   /**
    * V22：底部提示条的「加载更多」—— 把该 tab 的行上限加一页后重拉。
@@ -1558,15 +1496,6 @@ export function App() {
       const t = ws.getTable(tabId);
       if (!t) return;
       const next = (rowLimits[tabId] ?? TABLE_PAGE_LIMIT) + TABLE_PAGE_LIMIT;
-      // T01：行上限也是乐观写入，取消重载时要退回上一页的量级
-      if ((sourcesRef.current.get(tabId)?.source.dirtyCount ?? 0) > 0) {
-        const prevLimit = rowLimits[tabId] ?? TABLE_PAGE_LIMIT;
-        dirtyGuardRollbackRef.current = {
-          tabId,
-          run: () => setRowLimits((prev) => ({ ...prev, [tabId]: prevLimit })),
-        };
-      }
-      setRowLimits((prev) => ({ ...prev, [tabId]: next }));
       // keepSort + 沿用当前筛选：加载更多是同一批数据的延伸，换条件就不再是"更多"
       await loadTable(
         tabId,
@@ -1625,13 +1554,15 @@ export function App() {
    * 成功后自动展开该连接节点（conn:<id>）—— 用户单击连接的本意就是看库，
    * 连上了还要再手动展开一次是纯摩擦（2026-09-26 真机反馈）。
    */
-  const onConnectNode = useCallback(async (cfg: ConnectionConfig, password?: string | null): Promise<boolean> => {
+  const onConnectNode = useCallback(async (cfg: ConnectionConfig): Promise<boolean> => {
     if (!cfg) return false;
     // 连接中不接受重复触发（双击会连发 click + dblclick 两次握手意图）
     if (connStatesRef.current[cfg.id]?.state === 'connecting') return false;
+    const credentials = await promptCredentials(cfg);
+    if (!credentials) return false;
     setConnStates((s) => ({ ...s, [cfg.id]: { state: 'connecting', lastError: null } }));
     try {
-      const r = await backend.connConnect(cfg.id, password ?? undefined);
+      const r = await backend.connConnect(cfg.id, credentials.password, credentials.sshPassword, credentials.passphrase);
       setConnStates((s) => ({ ...s, [cfg.id]: { state: r.state, lastError: null } }));
       setToast(`已连接 ${cfg.name}：${r.serverVersion ?? ''}（${r.elapsedMs}ms）`);
       /**
@@ -1642,8 +1573,7 @@ export function App() {
        *    树结构可在节点右键「刷新」重试。
        */
       try {
-        const dbs = await backend.schemaGet(cfg.id);
-        setSchemas((prev) => ({ ...prev, [cfg.id]: dbs }));
+        updateSchema(cfg.id, await backend.schemaGet(cfg.id));
         setExpanded((prev) => {
           const key = `conn:${cfg.id}`;
           if (prev.has(key)) return prev;
@@ -1670,11 +1600,10 @@ export function App() {
    * 🔴 树与查询可能基于【磁盘快照】工作 —— connList 会带回快照 schema，
    * 用户能展开库、看到表、右键新建查询，但会话并未真正建立；此时执行/开表
    * 会撞上「连接未建立」。这里按需自动握手，而不是把错误甩给用户。
-   * promptEveryTime 连接没有存储密码，自动握手做不到 —— 弹密码框，
-   * 输完通过 pendingAfterConnectRef 继续刚才被打断的动作。
+   * 每次询问的连接等待当前弹窗结果，取消后原地终止。
    */
   const ensureConnection = useCallback(
-    async (connId: string): Promise<'ready' | 'failed' | 'need-password'> => {
+    async (connId: string): Promise<'ready' | 'failed'> => {
       const state = () => connStatesRef.current[connId]?.state;
       const st = state();
       if (st === 'connected' || st === 'busy') return 'ready';
@@ -1693,7 +1622,6 @@ export function App() {
         setToast('连接不存在或已被删除');
         return 'failed';
       }
-      if (cfg.promptEveryTime) return 'need-password';
       return (await onConnectNode(cfg)) ? 'ready' : 'failed';
     },
     [connections, onConnectNode],
@@ -1702,10 +1630,30 @@ export function App() {
   // 把 ensureConnection 灌进 ref 桥（loadTable 通过它在调用时取最新实现）
   ensureConnectionRef.current = ensureConnection;
 
-  /** promptEveryTime 连接输完密码后要继续的动作（执行 SQL / 打开表） */
-  const pendingAfterConnectRef = useRef<(() => void) | null>(null);
+  const designerRequest = useRef(0);
+  const canDesign = useCallback((target: NonNullable<typeof designer>) => {
+    const tab = tabsRef.current.find(t => t.kind === 'table' && t.connId === target.connId &&
+      t.database === target.database && t.tableName === target.table?.name);
+    if (!tab || !sourcesRef.current.get(tab.id)?.source.dirtyCount) return true;
+    setToast('请先处理该表的未提交改动，再修改表结构');
+    return false;
+  }, []);
+  const setDesigner = useCallback((target: typeof designer) => {
+    const seq = ++designerRequest.current;
+    if (!target) return setDesignerState(null);
+    const { connId, database, table } = target;
+    if (!canDesign(target)) return;
+    void (async () => {
+      if (await ensureConnectionRef.current?.(connId) !== 'ready') return;
+      const fresh = table ? await backend.schemaGetTable(connId, database, table.name, { scope: 'table' }) : null;
+      if (seq === designerRequest.current && canDesign(target)) {
+        setDesignerState({ ...target, table: fresh?.table ?? null });
+      }
+    })().catch(e => setToast(`无法读取当前表结构：${e instanceof Error ? e.message : String(e)}`));
+  }, [canDesign]);
 
   /** 树/命令面板打开表：复用既有 tab 或新开（假定会话已可用） */
+  const openIntent = useRef(0);
   const openTableTabInner = useCallback(
     async (
       connId: string,
@@ -1719,20 +1667,12 @@ export function App() {
        * —— 报告 §10 I18 明确要求「无可靠行定位键时不猜行身份」。
        */
       locate?: { column: string; value: string | null }[],
-      /**
-       * P2-18e：会话恢复专用钩子 —— 建好标签后回报 id，且**不抢焦点**。
-       * 恢复时一次建 N 张表，谁最后加载完谁抢焦点，会把用户关窗时看的那张挤掉。
-       */
-      restore?: { onCreated?: (id: string) => void },
+      previewSeq?: number,
     ) => {
       try {
         const bundle = await backend.schemaGetTable(connId, database, tableName);
-        // 🔴 needsLoad 由 openTable 自己算（setTabs 是异步调度，此刻读
-        //    tabsRef 拿不到刚建的 tab —— 首开必空白的根因）
-        const { id, needsLoad } = ws.openTable(connId, database, bundle.table, {
-          activate: !restore,
-        });
-        restore?.onCreated?.(id);
+        if (previewSeq !== undefined && previewSeq !== openIntent.current) return;
+        const { id, needsLoad } = ws.openTable(connId, database, bundle.table, { temporary: previewSeq !== undefined });
 
         /**
          * P1-14：记录「这张表刚被打开」。
@@ -1822,18 +1762,14 @@ export function App() {
       tableName: string,
       /** T39：从查询结果打开源表时带上的行定位值（列名 → 原值） */
       locate?: { column: string; value: string | null }[],
+      temporary = false,
     ) => {
+      const seq = ++openIntent.current;
       void (async () => {
         const ensure = await ensureConnection(connId);
         if (ensure === 'ready') {
-          await openTableTabInner(connId, database, tableName, locate);
+          await openTableTabInner(connId, database, tableName, locate, temporary ? seq : undefined);
           return;
-        }
-        if (ensure === 'need-password') {
-          const cfg = connections.find((c) => c.id === connId);
-          if (cfg) setPwdPrompt(cfg);
-          pendingAfterConnectRef.current = () => void openTableTabInner(connId, database, tableName, locate);
-          setToast('该连接要求手动输入密码，输入后将继续打开表');
         }
         // failed：握手失败的真实原因已由连接路径 toast
       })();
@@ -1841,9 +1777,24 @@ export function App() {
     [ensureConnection, openTableTabInner, connections],
   );
 
-  // ---- F4 会话恢复：重启后还原上次的工作区 ----
-  // query 标签带 SQL 原文直接重建；table 标签只存三元组，走 openTableTabInner 重拉
-  //（内部自带握手与静默失败 —— 快照里的表可能已被删）。
+  // 同步建轻量标签，保留原顺序。首次激活才握手、获取元数据、读数据。
+  const queueRestoredTable = (connId: string, database: string, tableName: string) => {
+    const memory = loadTableView(connId, database, tableName);
+    const { id } = ws.openTable(connId, database, {
+      name: tableName, kind: 'table', comment: null, engine: null, collation: null, estimatedRows: null, columns: [],
+    }, { activate: false });
+    ws.patchTable(id, {
+      deferred: true, staleSchema: true, sorts: memory?.sorts ?? [],
+      filter: stripPlaceholderConditions(memory?.filter ?? null),
+    });
+    return id;
+  };
+
+  useEffect(() => {
+    if (!openTab?.deferred) return;
+    ws.patchTable(openTab.id, { deferred: false });
+    void reloadTableData(openTab.id);
+  }, [openTab?.id, openTab?.deferred]);
   const restoredRef = useRef(false);
   // 阻止定时落盘和 pagehide 用尚未恢复完整的标签覆盖上一份快照。
   const [sessionReady, setSessionReady] = useState(false);
@@ -1861,7 +1812,7 @@ export function App() {
      */
     const initial = window.dbStudioInitialTab ?? null;
     if (initial) {
-      void openTableTabInner(initial.connId, initial.database, initial.table);
+      ws.activate(queueRestoredTable(initial.connId, initial.database, initial.table));
       return;
     }
 
@@ -1882,40 +1833,14 @@ export function App() {
       setSessionReady(true);
       return;
     }
-    /**
-     * P2-18e：恢复后要落回**关闭前正在看**的那个标签。
-     *
-     * 存的是下标（tab id 每次启动都重新生成）。这里把"恢复顺序 → 新 tab id"
-     * 收集起来，table 标签是异步建的（要拉 schema），所以在循环结束后
-     * 统一激活一次，期间 table 标签不抢焦点（activate:false）。
-     *
-     * 🔴 必须**串行**重建（`for` + `await`），不能 forEach 里 `void` 并发：
-     *    table 标签要等 schemaGetTable 回来才真正 `ws.openTable`，而 query 标签
-     *    是同步建的 —— 并发时 query 会先落位，恢复出来的标签顺序就与快照**相反**
-     *    （实测：快照 [表, 查询] → 恢复成 [查询, 表]）。
-     *    那不只是一次视觉漂移：下标语义整个错位，`activeIndex` 会指向另一个标签，
-     *    「落回关闭前的标签」这件事就悄悄失效了。串行的代价是启动时多几次
-     *    本地 schema 往返（≤20 个标签），换来顺序与快照严格一致。
-     */
-    const restoredIds: (string | null)[] = new Array(snapshot.tabs.length).fill(null);
-    void (async () => {
-      for (let i = 0; i < snapshot.tabs.length; i++) {
-        const t = snapshot.tabs[i];
-        if (t.kind === 'query') {
-          restoredIds[i] = ws.newQuery(t.connId ?? connections[0]?.id ?? null, t.database, t.initialSql, t.draftDirty);
-          if (t.sqlOmitted) setToast('有查询文本超出会话恢复容量，未能恢复');
-        } else {
-          await openTableTabInner(t.connId, t.database, t.tableName, undefined, {
-            onCreated: (id) => {
-              restoredIds[i] = id;
-            },
-          });
-        }
-      }
-      const target = restoredIds[snapshot.activeIndex] ?? restoredIds.find(Boolean);
-      if (target) ws.activate(target);
-      setSessionReady(true);
-    })();
+    const restoredIds = snapshot.tabs.map(t => {
+      if (t.kind === 'table') return queueRestoredTable(t.connId, t.database, t.tableName);
+      if (t.sqlOmitted) setToast('有查询文本超出会话恢复容量，未能恢复');
+      return ws.newQuery(t.connId ?? connections[0]?.id ?? null, t.database, t.initialSql, t.draftDirty);
+    });
+    const target = restoredIds[snapshot.activeIndex] ?? restoredIds[0];
+    if (target) ws.activate(target);
+    setSessionReady(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [booting]);
 
@@ -1949,9 +1874,10 @@ export function App() {
    * 默认关：绝大多数操作都在标签里，清单是"找人/找表"时才需要的另一种视角。
    */
   const [browseMode, setBrowseMode] = useState(false);
+  const [visitMenu, setVisitMenu] = useState(false);
 
   const onOpenObject = useCallback(
-    (node: TreeNode) => {
+    (node: TreeNode, temporary = false) => {
       setActiveKey(node.key);
       if (node.kind !== 'object' || !node.table || !node.database) return;
       // 从 key 反查连接 id：obj:<connId>:<db>:<table>
@@ -1959,26 +1885,15 @@ export function App() {
       if (!connId) return;
       // P1-16：从浏览视图打开表 → 自动切回标签视图，否则"双击没反应"（开着看不见）
       setBrowseMode(false);
-      openTableTab(connId, node.database, node.table.name);
+      openTableTab(connId, node.database, node.table.name, undefined, temporary);
     },
     [openTableTab],
   );
 
-  /** 列命中打开表：连接不确定（同名库表可能跨连接），用当前上下文优先解析 */
-  const onOpenTableRef = useCallback(
-    (database: string, tableName: string) => {
-      const connId =
-        activeTab?.connId ??
-        connections.find((c) => (schemas[c.id] ?? []).some((d) => d.name === database))?.id ??
-        connections[0]?.id;
-      if (!connId) {
-        setToast(`找不到 ${database} 所属的连接`);
-        return;
-      }
-      openTableTab(connId, database, tableName);
-    },
-    [activeTab, connections, schemas, openTableTab],
-  );
+  const onOpenTableRef = useCallback((connId: string, database: string, tableName: string) => {
+    setBrowseMode(false);
+    openTableTab(connId, database, tableName);
+  }, [openTableTab]);
 
   /** 新建查询 tab：连接上下文跟随当前激活 tab，其次左树选中的库（Navicat 习惯），否则第一个连接 */
   const newQueryTab = useCallback(() => {
@@ -2102,7 +2017,7 @@ export function App() {
     [],
   );
 
-  const { requestCloseTab, requestCloseTabs, workspaceCloseDialog } = useWorkspaceClose(ws);
+  const { requestCloseTab, requestCloseTabs, workspaceCloseDialog } = useWorkspaceClose(ws, transferTasks);
 
   // 删除或改名成功后原对象已不存在，此时再问是否丢弃改动就太晚了。
   const blockDirtyDdl = useCallback((targets: WorkspaceTab[]) => {
@@ -2116,8 +2031,6 @@ export function App() {
   // ---- 排序（服务端执行）：改目标 tab 的 sorts 后重拉该 tab ----
   // direction 由列头右键菜单给（A21）：'ASC'/'DESC' = 显式单列，null = 清空全部；
   // 不传 = 列头左键的三态循环（既有语义）。
-  const pendingSortRef = useRef<{ tabId: string; sorts: SortSpec[] } | null>(null);
-
   const onSortChange = useCallback(
     (tabId: string, cur: SortSpec[], column: string, additive: boolean, direction?: SortDirection | null) => {
       const next =
@@ -2126,15 +2039,10 @@ export function App() {
           : direction
             ? applySortDirection(cur, column, direction)
             : applySort(cur, column, additive);
-      // T01：排序是「先 patch 再重拉」，若守卫生效且用户取消，必须把列头状态还原，
-      // 否则箭头停在新的方向、数据却还是旧的 —— 比丢改动更难察觉的假状态。
-      if ((sourcesRef.current.get(tabId)?.source.dirtyCount ?? 0) > 0) {
-        dirtyGuardRollbackRef.current = { tabId, run: () => ws.patchTable(tabId, { sorts: cur }) };
-      }
-      pendingSortRef.current = { tabId, sorts: next };
-      ws.patchTable(tabId, { sorts: next });
+      const tab = ws.getTable(tabId);
+      if (tab) void loadTable(tabId, tab, { keepSort: true, sorts: next, filter: tab.filter });
     },
-    [ws],
+    [ws, loadTable],
   );
 
   // ---- A22：单元格右键快速筛选 —— 并进该 tab 的 FilterModel 后走既有重拉 ----
@@ -2151,21 +2059,14 @@ export function App() {
       const ids = groups.flatMap((g) => g.conditions.map((c) => c.id));
       const cond: FilterCondition =
         value === null
-          ? { id: nextId('c', ids), column, operator: 'isNull' }
-          : { id: nextId('c', ids), column, operator: op, value };
+          ? { id: nextId('c', ids), column, operator: op === 'ne' ? 'isNotNull' : 'isNull' }
+          : { id: nextId('c', ids), column, operator: op, value, exactValue: op === 'contains' ? undefined : 'literal' };
       const next: FilterModel = {
         groups: groups.map((g, i) => (i === 0 ? { ...g, conditions: [...g.conditions, cond] } : g)),
       };
       // 🔴 这里**不需要**再同步任何全局编辑态：`loadTable` 会把 filter 写回
       //    `tab.filter`，而筛选弹窗打开时是从 `openTab.filter` 取种子的 ——
       //    真值只有一处，弹开面板自然看到刚加的这条。
-      // 乐观写回：loadTable 要等查询返回才 patch，期间工具栏徽标/状态栏会显示
-      // 旧条件数（用户点了「筛选」却看不到计数变化 = 以为没生效）。
-      // T01：同理登记回滚 —— 守卫生效且取消时，筛选徽标必须退回去，不能挂着没生效的条件。
-      if ((sourcesRef.current.get(tabId)?.source.dirtyCount ?? 0) > 0) {
-        dirtyGuardRollbackRef.current = { tabId, run: () => ws.patchTable(tabId, { filter: tab.filter }) };
-      }
-      ws.patchTable(tabId, { filter: next });
       void loadTable(
         tabId,
         { connId: tab.connId, database: tab.database, tableName: tab.tableName, table: tab.table },
@@ -2177,30 +2078,20 @@ export function App() {
     [ws, loadTable],
   );
 
-  // sorts 变化 → 重拉（真实排序在服务端，必须重查）
-  useEffect(() => {
-    const pending = pendingSortRef.current;
-    if (!pending) return;
-    const tab = ws.getTable(pending.tabId);
-    if (!tab || tab.sorts !== pending.sorts) return;
-    pendingSortRef.current = null;
-    void loadTable(
-      pending.tabId,
-      { connId: tab.connId, database: tab.database, tableName: tab.tableName, table: tab.table },
-      { keepSort: true, sorts: pending.sorts, filter: tab.filter },
-    );
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ws.tabs, loadTable]);
-
   // ---- 保存：先预演（硬要求，没有"直接保存"路径） ----
-  const onRequestSave = useCallback((tabId: string, source: GridDataSource) => {
+  const onRequestSave = useCallback((tabId: string, source: GridDataSource, afterSave?: SaveContinuation): boolean => {
     const tab = ws.getTable(tabId);
-    if (!tab) return;
+    if (!tab) return false;
     const table = tab.table;
+    if (tab.staleSchema || !tab.payload || source.reader.payload !== tab.payload ||
+        !gridColumnsMatchTable(table, tab.payload) || sourcesRef.current.get(tabId)?.source !== source) {
+      setToast('表结构或数据已变化，请刷新后再编辑');
+      return false;
+    }
     const dirty = source.dirtyCells();
     if (source.dirtyCount === 0) {
       setToast('没有待保存的改动');
-      return;
+      return false;
     }
 
     const strategy = locateStrategy(table);
@@ -2283,7 +2174,8 @@ export function App() {
       });
     }
 
-    setPreview({
+    return openSavePreview({
+      afterSave: afterSave?.options,
       tabId,
       source,
       statements: plan.statements.map((s) => {
@@ -2306,9 +2198,9 @@ export function App() {
         };
       }),
       rejected: plan.rejected.map((r) => ({ row: Number(r.rowId ?? 0), column: r.column, reason: r.reason })),
-    });
+    }, afterSave?.resolve);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ws]);
+  }, [ws, openSavePreview]);
 
   // T01：把 onRequestSave 灌进 ref 桥，供 loadTable 的守卫在待保存时调用
   onRequestSaveRef.current = onRequestSave;
@@ -2321,6 +2213,14 @@ export function App() {
    */
   const savingRef = useRef(false);
   const [submitting, setSubmitting] = useState(false);
+  useEffect(() => {
+    if (dirtyGuard && !ws.getTable(dirtyGuard.tabId)) onDirtyGuardResolve('cancel');
+    if (preview && !savingRef.current && !ws.getTable(preview.tabId)) finishSavePreview();
+  }, [dirtyGuard, preview, ws.tabs, ws.getTable, onDirtyGuardResolve, finishSavePreview]);
+  useEffect(() => () => {
+    dirtyGuardGateRef.current.release()?.('cancel');
+    previewGateRef.current.release()?.(null);
+  }, []);
 
   /**
    * T12 / I04：「保存」这一刻的分流（原生菜单 ⌘S 与页面 keydown 共用同一口径）。
@@ -2358,7 +2258,12 @@ export function App() {
     }
     const { tabId, source, statements } = preview;
     const tab = ws.getTable(tabId);
-    if (!tab) return;
+    if (!tab?.payload || tab.staleSchema || source.reader.payload !== tab.payload) {
+      finishSavePreview();
+      setToast('表结构或数据已变化，请刷新后重新预演');
+      return;
+    }
+    let rows: number | null = null;
     // 提交和回读期间保持遮罩，避免新输入被上一轮保存的 clearAll 清掉。
     setSubmitting(true);
     savingRef.current = true;
@@ -2372,7 +2277,6 @@ export function App() {
       // T08/T09/R15：冲突/定位异常 → 整批已回滚。**绝不清草稿**，改为弹冲突处理弹窗。
       // 旧实现在这里无条件 clearAll()，用户被告知「影响 N 行」而其中一条根本没落库。
       if (r.outcome !== 'ok' || !r.committed) {
-        dirtyGuardRollbackRef.current = null;
         setSaveConflict({
           tabId,
           connId: tab.connId,
@@ -2402,19 +2306,19 @@ export function App() {
         return;
       }
 
-      source.clearAll();
-      // T38：保存成功后清撤销栈 —— 这些值已经进库，撤销它没有语义
-      editHistoryRef.current.get(tabId)?.clear();
-      ws.patchTable(tabId, { dirtyCount: 0 });
-      // T01：改动已落库 → 守卫登记的回滚作废（乐观写入的排序/筛选现在是真的）
-      dirtyGuardRollbackRef.current = null;
-      rerender();
+      if (ws.getTable(tabId)?.payload === source.reader.payload) {
+        source.clearAll();
+        // T38：保存成功后清撤销栈 —— 这些值已经进库，撤销它没有语义
+        editHistoryRef.current.get(tabId)?.clear();
+        ws.patchTable(tabId, { dirtyCount: 0 });
+        rerender();
+      }
       setToast(`已提交：影响 ${r.affected} 行，${r.elapsedMs}ms`);
       // 写完后重新拉，拿到服务端最新值（自增列 / 触发器改动等）
-      await loadTable(
+      rows = await loadTable(
         tabId,
         { connId: tab.connId, database: tab.database, tableName: tab.tableName, table: tab.table },
-        { keepSort: true, sorts: tab.sorts, filter: tab.filter },
+        preview.afterSave ?? { keepSort: true, sorts: tab.sorts, filter: tab.filter },
       );
     } catch (e) {
       setToast(`提交失败：${e instanceof Error ? e.message : String(e)}`);
@@ -2422,10 +2326,10 @@ export function App() {
       // 三条出口（冲突 return / 成功 / catch）都要复位，否则冲突返回后永久卡「保存中」
       savingRef.current = false;
       setSubmitting(false);
-      setPreview(null);
+      finishSavePreview(rows);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [preview, ws, loadTable]);
+  }, [preview, ws, loadTable, finishSavePreview]);
 
   /**
    * T09：冲突行重载探测 —— 按原定位键回查库中现值（只读）。
@@ -2616,8 +2520,7 @@ export function App() {
         setToast(plan.rejected);
         return;
       }
-      for (const c of plan.cells) s.setDirty(c.row, c.col, c.value);
-      if (plan.appendedRows > 0) s.setExtraRows(Math.max(s.extraRows, plan.appendedRows));
+      historyFor(tabId).push(applyDraftBatch(s, plan.cells, plan.appendedRows));
       ws.patchTable(tabId, { dirtyCount: s.dirtyCount });
       rerender();
       // 落点粘贴时顺带提示被丢弃的列，避免用户以为粘全了
@@ -2667,7 +2570,7 @@ export function App() {
         locateValues: locateCols.map((c) => source.raw(row, columns.indexOf(c.name))),
       }));
       const plan = buildMutationPlan(tab.database, table, { deletes });
-      setPreview({
+      openSavePreview({
         tabId,
         source,
         // 删除后清脏标记：被删的行连同其未保存的编辑一起消失（用户意图明确）
@@ -2688,7 +2591,7 @@ export function App() {
       }
       // eslint-disable-next-line react-hooks/exhaustive-deps
     },
-    [ws, readOnlyConns],
+    [ws, readOnlyConns, openSavePreview],
   );
 
   // ---- V13：批量编辑条（Apply / Discard） ----
@@ -2757,7 +2660,7 @@ export function App() {
   /** Discard：清掉这批格子的脏标记（回到原始值） */
   const onBatchDiscard = useCallback(
     (tabId: string, source: GridDataSource, cells: { row: number; col: number }[]) => {
-      for (const c of cells) source.clearCell(c.row, c.col);
+      historyFor(tabId).push(applyDraftBatch(source, cells));
       ws.patchTable(tabId, { dirtyCount: source.dirtyCount });
       rerender();
       setToast(`已放弃 ${cells.length} 格的批量改动`);
@@ -2799,7 +2702,7 @@ export function App() {
   /** 激活的表 tab 变化时按需拉外键（只拉一次；失败降级为空 = 不画链接） */
   useEffect(() => {
     const tab = openTab;
-    if (!tab) return;
+    if (!tab?.payload || tab.staleSchema) return;
     const key = `${tab.connId}:${tab.database}:${tab.tableName}`;
     if (key in fkCache) return;
     let alive = true;
@@ -2824,15 +2727,14 @@ export function App() {
           }));
         setFkCache((prev) => ({ ...prev, [key]: mapped }));
       } catch {
-        // 拿不到外键不该打扰用户：缓存成空数组，链接不画（下次也不再重试）
-        if (alive) setFkCache((prev) => ({ ...prev, [key]: [] }));
+        // 网络或会话忙不等于没有外键。切回标签或重载时重试。
       }
     })();
     return () => {
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openTab?.id, openTab?.tableName, openTab?.database, openTab?.connId]);
+  }, [openTab?.id, openTab?.tableName, openTab?.database, openTab?.connId, openTab?.payload]);
 
   /**
    * 点击外键值 → 跳到引用表的那一行。
@@ -2868,15 +2770,6 @@ export function App() {
     try {
       const ready = await ensureConnection(tab.connId);
       if (request !== referenceRequest.current) return;
-      if (ready === 'need-password') {
-        const cfg = connectionsRef.current.find(c => c.id === tab.connId);
-        if (cfg) {
-          closeReferences();
-          pendingAfterConnectRef.current = () => void onFindReferencingRows(tabId, source, row);
-          setPwdPrompt(cfg);
-          return;
-        }
-      }
       if (ready !== 'ready') throw new Error('连接不可用，无法查找引用关系');
       const relations = await backend.schemaGetReferencingForeignKeys(target);
       if (request !== referenceRequest.current) return;
@@ -2902,7 +2795,7 @@ export function App() {
       const { id } = ws.openTable(connId, database, bundle.table, { activate: false });
       const rows = await loadTable(id, { connId, database, tableName: table, table: bundle.table },
         { keepSort: true, sorts: [], filter: option.filter });
-      if (rows === null) return;
+      if (rows === null || !ws.getTable(id)) return;
       ws.activate(id);
       setToast(rows === 0 ? '未找到引用此行的记录' : '已打开引用表 ' + database + '.' + table);
     } catch (err) {
@@ -2924,10 +2817,7 @@ export function App() {
         try {
           // 引用表可能跨库；确保会话可用（与开表入口同一套握手回环）
           const ensure = await ensureConnection(tab.connId);
-          if (ensure !== 'ready') {
-            if (ensure === 'need-password') setToast('该连接要求手动输入密码，输入后可再次点击外键值跳转');
-            return;
-          }
+          if (ensure !== 'ready') return;
           const bundle = await backend.schemaGetTable(tab.connId, fk.referencedDatabase, fk.referencedTable);
           // 复用既有 tab 也要重拉：跳转的意义就是「带上引用列 = 本格值这个筛选」，
           // 沿用 tab 里的旧筛选会跳到错误的行集（所以不看 needsLoad，一律 loadTable）
@@ -2945,7 +2835,7 @@ export function App() {
             { keepSort: true, sorts: [], filter },
           );
           // 命中 0 行要给明确提示 —— 静默打开一张空表是最坏的体验
-          if (hit === null) return;
+          if (hit === null || !ws.getTable(id)) return;
           ws.activate(id);
           setToast(
             hit === 0
@@ -2996,7 +2886,6 @@ export function App() {
    * 边界：**保存成功后清栈**（那些值已经进库，撤销它没有语义）；
    *      重载 discard 时也清（草稿已丢，历史跟着无效）。
    */
-  const editHistoryRef = useRef(new Map<string, EditHistory>());
   const historyFor = useCallback((tabId: string): EditHistory => {
     let h = editHistoryRef.current.get(tabId);
     if (!h) {
@@ -3097,6 +2986,7 @@ export function App() {
         const dirty = s ? s.isDirty(row, col) : false;
         setCellModal({
           tabId,
+          source: s,
           row,
           col,
           column: t.table.columns[col]?.name ?? '',
@@ -3125,8 +3015,9 @@ export function App() {
           return { ...prev, [tabId]: cell };
         });
       },
-      // A2：网格就地清了脏标记，这里只刷角标
-      onCellCleared: (tabId, s) => {
+      onCellCleared: (tabId, s, row, col) => {
+        const entry = revertPendingChange(s, { tabId, row, col });
+        if (entry) historyFor(tabId).push(entry);
         ws.patchTable(tabId, { dirtyCount: s.dirtyCount });
         rerender();
       },
@@ -3180,23 +3071,20 @@ export function App() {
     [onSortChange, onRequestSave, openTab, sources, ws, onDuplicateRow, onAddBlankRow, onQuickFilter, onPasteRows, onDeleteRows, onBatchEdit, onBatchDiscard, onFindReferencingRows, onFollowForeignKey, onLookupForeignKeyValues, readOnlyConns, registerExportSnapshot],
   );
 
-  /**
-   * T32：完整值弹窗编辑器「存为待提交值」—— 与 onCellEdited 相同的 setDirty 链路
-   * （valueKind='literal'；text=null 表示写 SQL NULL）。改动只标当前格，落库仍走保存预演。
-   * 🔴 刻意放在 tablePaneHandlers 之外：那个对象的类型是 TablePaneHandlers
-   *    （workspace/TablePane.tsx，本任务不可改），而弹窗提交是 App↔CellValueModal
-   *    的直连通道，不需要网格中转。
-   */
-  const onCellModalCommitDraft = useCallback(
-    (tabId: string, row: number, col: number, text: string | null) => {
-      const s = sources.get(tabId);
-      if (!s) return;
-      s.setDirty(row, col, text, undefined, 'literal');
-      ws.patchTable(tabId, { dirtyCount: s.dirtyCount });
-      rerender();
-    },
-    [sources, ws, rerender],
-  );
+  const onCellModalCommitDraft = useCallback((text: string | null) => {
+    if (!cellModal) return;
+    const { tabId, source, row, col } = cellModal;
+    const tab = ws.getTable(tabId);
+    if (!source || !tab?.payload || tab.staleSchema || source.reader.payload !== tab.payload) {
+      setToast('表数据已变化，请关闭弹窗并重新打开该单元格');
+      return;
+    }
+    if (readOnlyConns[tab.connId] || !isEditable(tab.table)) {
+      setToast('当前表无法编辑');
+      return;
+    }
+    tablePaneHandlers.onCellEdited(tabId, source, row, col, text, 'literal');
+  }, [cellModal, ws, readOnlyConns, tablePaneHandlers, setToast]);
 
   /**
    * 0.10.0 P2-09：窗口级拖拽。
@@ -3288,15 +3176,27 @@ export function App() {
     setConnections(r.connections);
     setConnStates(r.states);
     setSchemas(r.schemas);
+    setCaptureTimes(r.capturedAt ?? {});
   }, []);
 
   const onSaveConnection: ConnectionEditorProps['onSave'] = useCallback(
     async (input) => {
+      const previous = connectionsRef.current.find(c => c.id === input.config.id);
+      const changingTarget = previous && !input.copySecretsFrom && connectionTargetChanged(previous, input.config);
+      // 目标切换会让编辑依据失效。显式关闭标签后才能迁移，同名库表也不自动复用。
+      if (changingTarget && tabsRef.current.some(tab => tab.connId === previous.id)) {
+        throw new Error('连接目标已改变，请先处理未保存改动，并关闭此连接的所有标签后重试');
+      }
       const saved = await backend.connSave(input);
+      if (changingTarget) {
+        setFkCache(cache => Object.fromEntries(Object.entries(cache).filter(([k]) => !k.startsWith(saved.id + ':'))));
+        setActiveKey(null);
+      }
       const r = await backend.connList();
       setConnections(r.connections);
       setConnStates(r.states);
       setSchemas(r.schemas);
+      setCaptureTimes(r.capturedAt ?? {});
 
       /**
        * D1 补全：保存后自动展开新连接所在的组。
@@ -3352,7 +3252,6 @@ export function App() {
   const onToggleConnectionNode = useCallback(
     (cfg: ConnectionConfig, live: boolean) => {
       if (live) void onDisconnectNode(cfg);
-      else if (cfg.promptEveryTime) setPwdPrompt(cfg);
       else void onConnectNode(cfg);
     },
     [onConnectNode, onDisconnectNode],
@@ -3400,13 +3299,7 @@ export function App() {
     }
     try {
       const results = await Promise.all(liveIds.map((id) => backend.schemaRefresh(id)));
-      setSchemas((prev) => {
-        const next = { ...prev };
-        liveIds.forEach((id, i) => {
-          next[id] = results[i];
-        });
-        return next;
-      });
+      liveIds.forEach((id, i) => updateSchema(id, results[i]));
       setToast(`已刷新 ${liveIds.length} 个连接的表结构`);
     } catch (e) {
       setToast(`刷新失败：${e instanceof Error ? e.message : String(e)}`);
@@ -3417,8 +3310,7 @@ export function App() {
   const pendingRevealRef = useRef<string | null>(null);
   const onRefreshConnSchema = useCallback(async (connId: string): Promise<boolean> => {
     try {
-      const dbs = await backend.schemaRefresh(connId);
-      setSchemas((prev) => ({ ...prev, [connId]: dbs }));
+      updateSchema(connId, await backend.schemaRefresh(connId));
       setToast('已刷新表结构');
       return true;
     } catch (e) {
@@ -3477,7 +3369,6 @@ export function App() {
    * 打开「新建数据库」对话框。
    *
    * 三道前置：只读连接直接拒（写了也是被主进程拦）、连接先握手（DDL 要有活会话）、
-   * promptEveryTime 连接先要密码（输完经 pendingAfterConnectRef 回到这里）。
    */
   const openCreateDb = useCallback(
     async (connId: string) => {
@@ -3491,12 +3382,6 @@ export function App() {
         return;
       }
       const ensure = await ensureConnection(connId);
-      if (ensure === 'need-password') {
-        setPwdPrompt(cfg);
-        pendingAfterConnectRef.current = () => void openCreateDb(connId);
-        setToast('该连接要求手动输入密码，输入后自动继续');
-        return;
-      }
       if (ensure === 'failed') {
         setToast('连接未建立，无法建库（左树单击连接节点重试）');
         return;
@@ -3950,7 +3835,8 @@ export function App() {
       setToast(`复制失败：${e instanceof Error ? e.message : String(e)}；请在弹窗中手动复制`);
     }
   }, []);
-  useEscapeClose(() => setManualCopy(null), manualCopy !== null);
+  useEscapeClose(() => setVisitMenu(false), visitMenu, '.modal-mask:has(> .visit-menu)');
+  useEscapeClose(() => setManualCopy(null), manualCopy !== null, '[data-testid="manual-copy-modal"]');
 
   /**
    * 0.7.3（P1-21）：新建视图/过程/函数/触发器/事件 —— **模板方案**。
@@ -4183,18 +4069,10 @@ export function App() {
 
   /**
    * 树右键「运行 SQL 脚本…」入口：先握手（磁盘快照节点上脚本没法跑），
-   * promptEveryTime 连接先要密码（输完经 pendingAfterConnectRef 回到此处）。
    */
   const openScriptModal = useCallback(
     async (connId: string, database: string) => {
       const ensure = await ensureConnection(connId);
-      if (ensure === 'need-password') {
-        const cfg = connections.find((c) => c.id === connId);
-        if (cfg) setPwdPrompt(cfg);
-        pendingAfterConnectRef.current = () => void openScriptModal(connId, database);
-        setToast('该连接要求手动输入密码，输入后自动继续');
-        return;
-      }
       if (ensure === 'failed') {
         setToast('连接未建立，无法执行脚本（左树单击连接节点重试）');
         return;
@@ -4209,18 +4087,10 @@ export function App() {
    *
    * 库列表来源：① 已加载的 schema（schemas[connId]）；② schema 未加载时先握手 + schemaRefresh
    * 拉一次（连接可能刚连上或来自磁盘快照）。握手走与库/表级完全相同的 ensureConnection，
-   * promptEveryTime 场景同样经 pendingAfterConnectRef 回到此处（闭环一致）。
    */
   const openConnScriptPick = useCallback(
     async (connId: string, connName: string) => {
       const ensure = await ensureConnection(connId);
-      if (ensure === 'need-password') {
-        const cfg = connections.find((c) => c.id === connId);
-        if (cfg) setPwdPrompt(cfg);
-        pendingAfterConnectRef.current = () => void openConnScriptPick(connId, connName);
-        setToast('该连接要求手动输入密码，输入后自动继续');
-        return;
-      }
       if (ensure === 'failed') {
         setToast('连接未建立，无法执行脚本（左树单击连接节点重试）');
         return;
@@ -4229,8 +4099,9 @@ export function App() {
       let dbs = schemas[connId] ?? [];
       if (dbs.length === 0) {
         try {
-          dbs = await backend.schemaRefresh(connId);
-          setSchemas((prev) => ({ ...prev, [connId]: dbs }));
+          const snapshot = await backend.schemaRefresh(connId);
+          updateSchema(connId, snapshot);
+          dbs = snapshot.databases;
         } catch {
           // 拉不到库列表也允许继续（用户可能在脚本里 CREATE DATABASE）
           dbs = [];
@@ -4258,7 +4129,7 @@ export function App() {
     (connId: string) => {
       void backend
         .schemaRefresh(connId)
-        .then((dbs) => setSchemas((prev) => ({ ...prev, [connId]: dbs })))
+        .then(snapshot => updateSchema(connId, snapshot))
         .catch((e: unknown) => {
           const msg = e instanceof Error ? e.message : String(e);
           setToast(`脚本已执行，但刷新表结构失败：${msg}（可在左侧树右键「刷新」重试）`);
@@ -4743,30 +4614,6 @@ if (table.kind === 'table') {
         // 0.8.0（#68）：每段 await 之后都检查中止 —— SSH 隧道建立（~1.5s）
         //    正是取消的主窗口，检查放在这里才能在「发给主进程之前」拦住。
         if (gate.shouldAbort(req.queryId)) return cancelledOutcome();
-        if (ensure === 'need-password') {
-          const cfg = connections.find((c) => c.id === req.connId);
-          if (!cfg) throw new Error('连接配置不存在，无法输入密码');
-          setPwdPrompt(cfg);
-          setToast('该连接要求手动输入密码，输入后自动继续执行');
-          /**
-           * 🔴 旧实现在这里返回伪造的 cancelled:true，并登记
-           *    `pendingAfterConnectRef = () => void onRunSql(req)`：密码提交后
-           *    SQL 确实重新执行了，但那个 Promise 的结果**没有任何接收方** ——
-           *    结果 Tab 一直空着/停在取消态，而数据库其实已经被改了。
-           *    现在改为原地等待密码，拿到后继续走同一条执行链，真实 outcome
-           *    直接回送给调用方的结果 Tab；用户取消才按 cancelled 返回。
-           */
-          const pwd = await new Promise<string | null>((resolve) => {
-            pwdPromptResolverRef.current = resolve;
-          });
-          if (pwd === null) {
-            return cancelledOutcome();
-          }
-          if (gate.shouldAbort(req.queryId)) return cancelledOutcome();
-          const ok = await onConnectNode(cfg, pwd);
-          if (!ok) throw new Error('自动连接失败（原因见提示；也可在左树单击连接节点重试）');
-          if (gate.shouldAbort(req.queryId)) return cancelledOutcome();
-        }
         if (ensure === 'failed') {
           // 握手失败的真实原因已由连接路径 toast；结果页给出明确结论
           throw new Error('自动连接失败（原因见提示；也可在左树单击连接节点重试）');
@@ -4910,6 +4757,12 @@ if (table.kind === 'table') {
 
   const runWorkspaceAction = useCallback((action: WorkspaceAction) => {
     switch (action) {
+      case 'open-history': setQueryHistoryOpen(true); break;
+      case 'filter': openFilter(); break;
+      case 'export':
+        if (openTab) setExportTarget({ connId: openTab.connId, database: openTab.database, table: openTab.table });
+        else if (!fileRef.current?.exportResult()) setToast('请选择一个可导出的结果');
+        break;
       case 'transfer-tasks': setTransferTasksOpen(true); break;
       case 'data-back':
       case 'data-forward': {
@@ -4948,7 +4801,7 @@ if (table.kind === 'table') {
         }
         break;
     }
-  }, [navigation, openTab, activeCellByTab, pendingChanges, revealChange, setToast, toggleDetail,
+  }, [navigation, openTab, openFilter, activeCellByTab, pendingChanges, revealChange, setToast, toggleDetail,
     reloadTableData, onRefreshSchemas, openColumnFinder, requestSaveActive]);
 
   // ---- 全局快捷键（§9.2 键盘优先）----
@@ -4995,7 +4848,7 @@ if (table.kind === 'table') {
       }
       const action = workspaceActionForKey(e);
       if (action) {
-        if (inFormField || (inEditable && ['data-back', 'data-forward', 'grid-column-finder', 'next-change', 'prev-change'].includes(action))) return;
+        if ((inFormField && action !== 'export') || (inEditable && ['data-back', 'data-forward', 'grid-column-finder', 'next-change', 'prev-change'].includes(action))) return;
         runWorkspaceAction(action);
         e.preventDefault();
         return;
@@ -5184,8 +5037,7 @@ if (table.kind === 'table') {
         setToast(`当前连接：${cfg.name}`);
         return;
       }
-      if (cfg.promptEveryTime) setPwdPrompt(cfg);
-      else await onConnectNode(cfg);
+      await onConnectNode(cfg);
     },
     [connections, onConnectNode, setToast],
   );
@@ -5278,11 +5130,14 @@ if (table.kind === 'table') {
   const paletteCommands: CommandDef[] = useMemo(
     () => {
       const nameOf = new Map(connections.map((c) => [c.id, c.name]));
-      return [
+      const preferred = new Set(openTab
+        ? ['filter', 'refresh-data', 'grid-column-finder', 'export', ...(openTab.dirtyCount ? ['pending-changes', 'save'] : [])]
+        : activeTab?.kind === 'query' ? ['open-history', 'save', 'save-sql-as', 'open-sql-file']
+          : ['newConnection', 'newQuery', 'open-object']);
+      const commands: CommandDef[] = [
         ...BUILTIN_COMMANDS,
         ...workspaceFocusCommands(),
-        ...workspaceCommands,
-        { id: 'cmd.open-history', title: '查询历史', action: 'open-history', keywords: ['history', '历史'] },
+        ...workspaceCommands.map(cmd => cmd.action === 'open-history' ? { ...cmd, keywords: ['历史', 'history'] } : cmd),
         ...snippets.map((s) => snippetToCommand(s, nameOf.get(s.connectionId))),
         /**
          * 0.7.5：给两条「有契约、无 UI」的 IPC 各补一个最小入口。
@@ -5294,7 +5149,7 @@ if (table.kind === 'table') {
           id: 'cmd.clearHistory',
           action: 'clearHistory',
           title: '清空查询历史',
-          subtitle: '删除全部已记录的 SQL 查询历史',
+          subtitle: '删除所有连接的非星标查询，保留星标记录',
           badge: '命令',
           keywords: ['history', 'clear', '历史', '清空'],
         },
@@ -5307,8 +5162,9 @@ if (table.kind === 'table') {
           keywords: ['running', 'query', '进程', '运行中'],
         },
       ];
+      return commands.map(c => preferred.has(c.action) ? { ...c, preferred: true } : c);
     },
-    [snippets, connections],
+    [snippets, connections, !!openTab, openTab?.dirtyCount, activeTab?.kind],
   );
 
   /**
@@ -5369,10 +5225,6 @@ if (table.kind === 'table') {
         requestAnimationFrame(() => runWorkspaceAction(command.action));
         return;
       }
-      if (action === 'open-history') {
-        setQueryHistoryOpen(true);
-        return;
-      }
       const focusTarget = WORKSPACE_TARGETS.find((target) => action === `focus-${target}`);
       if (focusTarget) {
         focusRegion(focusTarget);
@@ -5426,12 +5278,16 @@ if (table.kind === 'table') {
           setToast('当前是 demo 模式，没有可清空的查询历史');
           return;
         }
-        void window.dbStudio
-          .historyClear()
-          .then((r) =>
-            setToast(r.ok ? `已清空 ${r.data} 条查询历史` : `清空历史失败：${r.error.message}`),
-          )
-          .catch((e) => setToast(`清空历史失败：${e instanceof Error ? e.message : String(e)}`));
+        void confirm({
+          title: '清空非星标历史？', message: '将删除所有连接的非星标查询历史。星标记录会保留，此操作无法撤销。',
+          danger: true, confirmLabel: '清空非星标历史',
+        }).then(async accepted => {
+          if (!accepted) return;
+          const result = await window.dbStudio.historyClear(null, false);
+          if (!result.ok) throw new Error(result.error.message);
+          setHistoryReload(n => n + 1);
+          setToast(`已清空 ${result.data} 条查询历史，已保留星标`);
+        }).catch(e => setToast(`清空历史失败：${e instanceof Error ? e.message : String(e)}`));
       }
       else if (action === 'showRunningQueries') {
         if (!hasIpc()) {
@@ -5503,9 +5359,7 @@ if (table.kind === 'table') {
           break;
         }
         case 'filter': openFilter(); break;
-        case 'export':
-          if (openTab) setExportTarget({ connId: openTab.connId, database: openTab.database, table: openTab.table });
-          break;
+        case 'export': runWorkspaceAction('export'); break;
         case 'import':
           // T14：原生菜单项此刻可能还没禁用（菜单动态可用性见 T15），渲染层先兜住
           if (openTab) {
@@ -5522,7 +5376,7 @@ if (table.kind === 'table') {
               setToast('该连接已标记为只读，不允许改表结构（写语句会被主进程 AST 守卫拦截）');
               break;
             }
-            setDesigner({ mode: 'edit', database: openTab.database, table: openTab.table });
+            setDesigner({ mode: 'edit', database: openTab.database, table: openTab.table, connId: openTab.connId });
           }
           break;
         case 'refresh-schema': void onRefreshSchemas(); break;
@@ -5551,9 +5405,9 @@ if (table.kind === 'table') {
   const statusConnReadOnly = openTab ? readOnlyConns[openTab.connId] === true : false;
   const statusEdit = resolveEditability(openTab?.table ?? null, statusConnReadOnly);
   const statusLocatable = statusEdit.locatable;
-  const statusWritable = statusEdit.writable;
+  const statusWritable = statusEdit.writable && !openTab?.staleSchema;
   /** 无激活表时不显示任何原因（否则 title 会挂一句与现状无关的话） */
-  const statusReadOnlyReason = openTab ? statusEdit.message : '';
+  const statusReadOnlyReason = openTab?.staleSchema ? '结构已更改，请刷新数据' : openTab ? statusEdit.message : '';
   const statusStrategy = openTab ? locateStrategy(openTab.table) : 'none';
 
   /**
@@ -5660,7 +5514,8 @@ if (table.kind === 'table') {
    */
   const statusRowCount = rowCountBasis({
     rowCount: openTab?.payload?.rowCount ?? 0,
-    estimated: openTab?.table?.estimatedRows ?? null,
+    estimated: filterCount ? null : openTab?.table?.estimatedRows ?? null,
+    hasMore: openTab?.hasMore,
     truncated: openTab?.truncated ?? false,
     hasPayload: !!openTab?.payload,
   });
@@ -5692,13 +5547,7 @@ if (table.kind === 'table') {
    * P0-4：设计器的目标连接（危险确认必须用它，不能用 activeTab）。
    * 三重兜底：显式带 connId → 激活表标签的连接 → 含该库的第一个连接。
    */
-  const designerConnId =
-    designer?.connId ??
-    openTab?.connId ??
-    (designer
-      ? connections.find((c) => (schemas[c.id] ?? []).some((d) => d.name === designer.database))?.id
-      : undefined) ??
-    '';
+  const designerConnId = designer?.connId ??     '';
 
   /**
    * P0-5：这次保存预演是否需要「输表名」第三层。
@@ -5868,6 +5717,9 @@ if (table.kind === 'table') {
                 disabled={!navigation.back} onClick={() => void navigation.go(-1)}><IconChevronLeft /></button>
               <button type="button" data-testid="data-forward" title="前进（⌘]）" aria-label="前进"
                 disabled={!navigation.forward} onClick={() => void navigation.go(1)}><IconChevronRight /></button>
+              <button type="button" aria-label="浏览历史" data-testid="visit-menu" title="浏览历史"
+                aria-expanded={visitMenu} disabled={!navigation.back && !navigation.forward}
+                onClick={() => setVisitMenu(true)}><IconClock size={12} /></button>
             </div>
           ) : null}
           {/* T46：身份条 —— 连接 / 环境 / 库 / 对象，四段常驻，永不折叠 */}
@@ -5984,7 +5836,7 @@ if (table.kind === 'table') {
               )}
               {isCollapsed(density, 'design') ? null : (
                 <button
-                  onClick={() => setDesigner({ mode: 'edit', database: openTab.database, table: openTab.table })}
+                  onClick={() => setDesigner({ mode: 'edit', database: openTab.database, table: openTab.table, connId: openTab.connId })}
                   disabled={openTab.table.kind === 'view'}
                   title={openTab.table.kind === 'view' ? '视图不可结构编辑' : '设计表结构（字段/索引/外键）'}
                   data-testid="btn-design"
@@ -6042,7 +5894,7 @@ if (table.kind === 'table') {
                         title={openTab.table.kind === 'view' ? '视图不可结构编辑' : undefined}
                         onClick={() => {
                           setMoreOpen(false);
-                          setDesigner({ mode: 'edit', database: openTab.database, table: openTab.table });
+                          setDesigner({ mode: 'edit', database: openTab.database, table: openTab.table, connId: openTab.connId });
                         }}
                       >
                         设计表…
@@ -6073,22 +5925,11 @@ if (table.kind === 'table') {
             <IconGear size={11} />
           </button>
           {openTab ? (
-            <span style={{ color: 'var(--text-dim)' }} data-testid="toolbar-locate-strategy">
-              定位策略：
-              {statusStrategy === 'none' ? '无（只读）' : statusStrategy === 'pk' ? '主键' : '唯一键'}
+            <span style={{ color: 'var(--text-dim)' }} title="行定位策略" data-testid="toolbar-locate-strategy">
+              {statusStrategy === 'none' ? '只读' : statusStrategy === 'pk' ? '主键' : '唯一键'}
             </span>
           ) : null}
           <span className="spacer" />
-          {openTab?.queryMs != null ? (
-            <span
-              style={{ color: 'var(--text-dim)' }}
-              data-testid="toolbar-row-count"
-              data-basis={statusRowCount.basis}
-              title={statusRowCount.exact ? '精确行数' : '非精确：估算值或被行上限截断'}
-            >
-              {statusRowCount.label} / {openTab.queryMs}ms
-            </span>
-          ) : null}
           <span className="env-tag">{envTag}</span>
         </div>
 
@@ -6107,13 +5948,10 @@ if (table.kind === 'table') {
             // V9：外键清单（App 层按表缓存；未拉到 = undefined，网格不画链接）
             foreignKeys={fkCache[`${t.connId}:${t.database}:${t.tableName}`]}
             // V10/V13：连接级只读 → 表达式模式与批量条禁用并给原因
-            readOnly={readOnlyConns[t.connId] === true}
-            // V22：截断提示条。truncated 来自最近一次 loadTable 的返回；
-            // rowLimit 与实际请求的 limit 同源（见 loadTable / loadMoreRows）
+            readOnly={!!t.staleSchema || readOnlyConns[t.connId] === true}
             truncated={t.truncated}
-            // 复用 schema 的估算值，避免和打开表争用同一连接。
-            estimatedRows={t.table?.estimatedRows ?? null}
-            rowLimit={rowLimits[t.id] ?? TABLE_PAGE_LIMIT}
+            hasMore={t.hasMore}
+            estimatedRows={t.filter && effectiveConditionCount(t.filter) ? null : t.table.estimatedRows}
             onLoadMore={loadMoreRows}
             // T47：连接不可用时空白区说「已断开」而不是「零行」
             disconnected={connDown(t.connId)}
@@ -6185,6 +6023,7 @@ if (table.kind === 'table') {
                       columns: req.columns,
                       // P0-1：结果网格的选区/已加载行（快照范围用），点击那一刻取的
                       snapshot: req.snapshot,
+                      locallyFiltered: req.locallyFiltered,
                     });
                   }}
                   // A12/T39：单表 SELECT 结果 → 打开**源表**（文案不再暗示继承查询条件）；
@@ -6280,8 +6119,7 @@ if (table.kind === 'table') {
           connections={connections}
           connStates={connStates}
           onReconnect={(cfg) => {
-            if (cfg.promptEveryTime) setPwdPrompt(cfg);
-            else void onConnectNode(cfg);
+            void onConnectNode(cfg);
           }}
           onDismiss={() => undefined}
         />
@@ -6302,7 +6140,7 @@ if (table.kind === 'table') {
            *  · 「撤销后另一格被重新标脏」→ 计数也不变。
            * 坐标能把它们分开（本次 e2e 就是靠它定性的）。
            */
-          data-dirty-cells={(statusSource?.dirtyCells() ?? []).map((c) => `${c.row}:${c.col}`).join(',')}
+          data-dirty-cells={!hasIpc() ? statusSource?.dirtyCells().map(c => `${c.row}:${c.col}`).join(',') : undefined}
         >
           <span>标签：{ws.tabs.length}</span>
           <ResultMemoryUsage memory={memory} />
@@ -6313,7 +6151,7 @@ if (table.kind === 'table') {
           </span>
           <span title={statusReadOnlyReason || undefined} data-testid="status-writable">
             可写：{openTab ? (statusWritable ? '是' : '否') : '—'}
-            {!openTab || statusWritable ? '' : `（${statusConnReadOnly ? '只读连接' : '无定位键'}）`}
+            {!openTab || statusWritable ? '' : `（${openTab.staleSchema ? '结构已变化' : statusConnReadOnly ? '只读连接' : '无定位键'}）`}
           </span>
           <span>排序：{openTab?.sorts.map((s) => `${s.column} ${s.direction}`).join(', ') || '无'}</span>
           {selectionSummary ? <span>选中 {selectionSummary.rows} 行 / {selectionSummary.cells} 格</span> : null}
@@ -6326,8 +6164,10 @@ if (table.kind === 'table') {
                 statusRowCount.exact
                   ? '精确行数；字节为当前已加载结果的列式大小，耗时为本次查询'
                   : statusRowCount.basis === 'truncated'
-                    ? '已被行上限截断：这不是全表总数'
-                    : 'information_schema 估算值，不做全表 COUNT'
+                    ? '达到行数或内存上限，结果已截断'
+                    : statusRowCount.basis === 'loaded'
+                      ? '当前只显示已加载的行，可以继续加载。约数来自表结构统计'
+                      : 'information_schema 估算值，不做全表 COUNT'
               }
             >
               {statusResultMeta}
@@ -6361,7 +6201,7 @@ if (table.kind === 'table') {
         onToggle={toggleDetail}
         onToast={setToast}
         rowInspector={rowInspector}
-        schemaLoadedAt={schemasLoadedAt}
+        schemaLoadedAt={detailConnId ? captureTimes[detailConnId] : null}
       />
 
       {cellModal ? (
@@ -6375,44 +6215,11 @@ if (table.kind === 'table') {
           pending={cellModal.pending}
           // T32：可写表才有「编辑」入口；提交走与 onCellEdited 相同的 setDirty 链路
           editable={cellModal.editable}
-          onCommitDraft={(text) => onCellModalCommitDraft(cellModal.tabId, cellModal.row, cellModal.col, text)}
+          onCommitDraft={onCellModalCommitDraft}
         />
       ) : null}
 
-      {pwdPrompt ? (
-        <PasswordPromptModal
-          cfg={pwdPrompt}
-          onCancel={() => {
-            pendingAfterConnectRef.current = null;
-            // SQL 执行路径正在 await 这个 resolver，取消要让它收到 null 才能收尾
-            const resolver = pwdPromptResolverRef.current;
-            pwdPromptResolverRef.current = null;
-            if (resolver) resolver(null);
-            setPwdPrompt(null);
-          }}
-          onSubmit={(pwd) => {
-            const resolver = pwdPromptResolverRef.current;
-            if (resolver) {
-              // 🔴 SQL 执行路径：onRunSql 会自己 await 密码、自己握手并回送结果。
-              //    这里绝不能再调 onConnectNode，否则重复握手且结果仍无人接收。
-              pwdPromptResolverRef.current = null;
-              pendingAfterConnectRef.current = null;
-              setPwdPrompt(null);
-              resolver(pwd);
-              return;
-            }
-            // 其余路径（开表 / 建库 / 脚本等）沿用原有的「连接后重放动作」
-            const cfg = pwdPrompt;
-            const after = pendingAfterConnectRef.current;
-            pendingAfterConnectRef.current = null;
-            setPwdPrompt(null);
-            void (async () => {
-              const ok = await onConnectNode(cfg, pwd);
-              if (ok && after) after();
-            })();
-          }}
-        />
-      ) : null}
+      {credentialDialog}
 
       {manualCopy !== null ? (
         <div className="modal-mask" data-testid="manual-copy-modal" onClick={() => setManualCopy(null)}>
@@ -6491,19 +6298,45 @@ if (table.kind === 'table') {
           submitting={submitting}
           onCancel={() => {
             if (savingRef.current) return;
-            // T01：预演被取消 = 保存没发生，把守卫登记的回滚补上（列头/筛选退回原样）
-            dirtyGuardRollbackRef.current?.run();
-            dirtyGuardRollbackRef.current = null;
-            setPreview(null);
+            finishSavePreview();
             focusWorkspaceTarget('grid');
           }}
           onConfirm={() => void onConfirmSave()}
         />
       ) : null}
 
+      {visitMenu && (
+        <div className="modal-mask" onClick={() => setVisitMenu(false)}>
+          <div className="modal visit-menu" role="dialog" aria-modal="true" aria-label="浏览历史" onClick={e => e.stopPropagation()}>
+            <header>浏览历史</header>
+            <div className="body">
+              {visits.entries().map(({ visit, summary, current }, i) => {
+                const table = ws.getTable(visit.id);
+                if (!table) return null;
+                const name = connections.find(c => c.id === table.connId)?.name ?? table.connId;
+                return <button key={i} type="button" disabled={current} onClick={() => {
+                  setVisitMenu(false);
+                  void navigation.go(visit);
+                }}>
+                  <strong>{current && '当前 · '}{name} / {table.database}.{table.tableName}</strong>
+                  <span title={summary}>{summary}</span>
+                </button>;
+              })}
+            </div>
+            <footer><button autoFocus onClick={() => setVisitMenu(false)}>取消</button></footer>
+          </div>
+        </div>
+      )}
+
       {filterOpen && openTab && filterDraft ? (
         <div className="modal-mask" onClick={closeFilter}>
-          <div className="modal filter-modal" onClick={(e) => e.stopPropagation()}>
+          <div className="modal filter-modal" role="dialog" aria-modal="true" aria-label="筛选"
+            onClick={e => e.stopPropagation()} onKeyDown={e => {
+              if (isImeComposing(e) || e.defaultPrevented || e.key !== 'Escape') return;
+              if (e.currentTarget.querySelector('.modal-mask')) return;
+              e.stopPropagation();
+              closeFilter();
+            }}>
             <header>
               筛选 — {openTab.database}.{openTab.tableName}
             </header>
@@ -6615,8 +6448,7 @@ if (table.kind === 'table') {
             onTest={onTestConnection}
             onPickKeyFile={onPickPrivateKey}
             onConnect={(cfg) => {
-              if (cfg.promptEveryTime) setPwdPrompt(cfg);
-              else void onConnectNode(cfg);
+              void onConnectNode(cfg);
             }}
           />
         </Suspense>
@@ -6632,6 +6464,7 @@ if (table.kind === 'table') {
             table={exportTarget.table}
             sql={exportTarget.sql ?? null}
             columns={exportTarget.columns ?? null}
+            locallyFiltered={exportTarget.locallyFiltered}
             /* P0-1：选区 / 当前已加载 / 仅可见列 都靠这只快照源；null = 没有网格上下文 */
             snapshot={exportSnapshot}
             /* 树右键导出的表可能未在网格打开（无筛选状态）；当前表 tab 正好是它时带筛选 */
@@ -6719,25 +6552,32 @@ if (table.kind === 'table') {
             connId={designerConnId}
             database={designer.database}
             existingTable={designer.table}
-            databases={Object.values(schemas).flat()}
+            databases={schemas[designerConnId] ?? []}
             onClose={() => setDesigner(null)}
             onToast={setToast}
-            confirmDanger={(opts) =>
-              confirmDanger(designerConnId || null, {
+            confirmDanger={async opts => {
+              if (!canDesign(designer) || await ensureConnection(designerConnId) !== 'ready') return false;
+              return confirmDanger(designerConnId, {
                 title: opts.title,
                 statements: opts.statements,
                 reason: '表结构变更将立即生效，删除的列/主键数据无法自动恢复',
                 requireText: opts.statements.some((s) => /DROP (COLUMN|PRIMARY KEY)/i.test(s))
                   ? (designer.table?.name ?? designer.database)
                   : null,
-              })
-            }
+              });
+            }}
             onSaved={() => {
               if (designerConnId) {
-                void backend
-                  .schemaRefresh(designerConnId)
-                  .then((dbs) => setSchemas((prev) => ({ ...prev, [designerConnId]: dbs })))
-                  .catch(() => undefined);
+                const affected = tabsRef.current.filter((t): t is TableTabState =>
+                  t.kind === 'table' && t.connId === designerConnId && t.database === designer.database &&
+                  t.tableName === designer.table?.name);
+                for (const t of affected) ws.patchTable(t.id, { staleSchema: true });
+                void backend.schemaRefresh(designerConnId).then(async snapshot => {
+                  updateSchema(designerConnId, snapshot);
+                  for (const t of affected) {
+                    if (ws.getTable(t.id) && !sourcesRef.current.get(t.id)?.source.dirtyCount) await reloadTableData(t.id);
+                  }
+                }).catch(() => setToast('表结构已改变，刷新失败，请手动刷新后重试'));
               }
             }}
           />

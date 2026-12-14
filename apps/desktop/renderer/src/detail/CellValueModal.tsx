@@ -15,13 +15,13 @@
  *  - T35 `JsonTreeView`（lazy）：JSON 折叠树 + JSON Pointer 复制 + 可取消搜索。
  */
 
-import { Suspense, lazy, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Suspense, lazy, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { TableMeta } from '@dbstudio/core-schema-cache';
 import { formatCount } from '@dbstudio/core-sql-editor/facts';
 import { pickBackend } from '../backend';
 import { IconBinary, IconCopy, IconSave, IconX } from '../ui/icons';
 import { formatCellJson, looksLikeOversizedJson } from './jsonFormat';
-import { isImeComposing } from '../ui/imeGuard';
+import { useEscapeClose } from '../ui/useEscapeClose';
 import { diffCellValues, copyTargetTitle, copyTargetLabel, pendingText, type PendingCellValue } from './cellValueSource';
 
 // 🔴 三个大组件全部 React.lazy：右键「查看完整值」才触发加载，不进首屏 bundle（红线）
@@ -186,23 +186,7 @@ export function CellValueModal({ cell, table, database, onClose, onToast, pendin
   /** 展示主体值：有待提交值时显示待提交值（与网格所见一致），否则库中原值 */
   const displayText = diff.hasPending ? pendingText(pendingInfo!) : cellValueText(cell.value);
 
-  /** Esc 关闭（与既有弹窗同族；点遮罩同样关闭）。编辑器/树视图优先吃掉 Esc */
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent): void => {
-      // T13：输入法组合期一律放行（Enter/Esc 是确认/取消候选词，不是提交/关闭）
-      if (isImeComposing(e)) return;
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        if (escHookRef.current) {
-          escHookRef.current();
-          return;
-        }
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [onClose]);
+  useEscapeClose(() => (escHookRef.current ?? onClose)(), true, ':has(> .cell-modal)');
 
   const copyText = (text: string, note?: string) => {
     void navigator.clipboard?.writeText(text).catch(() => undefined);

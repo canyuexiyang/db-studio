@@ -21,6 +21,7 @@ import {
   ERROR_CODES,
   type IpcResult,
   type ConnListResult,
+  type ConnectionCredentials,
   type QueryOutcomeDto,
   EVENT_QUERY_PROGRESS,
   type QueryProgressDto,
@@ -28,6 +29,7 @@ import {
   type ExportStartRequest,
   type ExportSnapshotBatch,
   type ImportStartRequest,
+  type ScriptStartRequest,
   type ObjectDdlRequest,
   type TableInfoRequest,
   type ForeignKeysRequest,
@@ -46,7 +48,7 @@ import type { ConnectionConfig } from '@dbstudio/core-connection';
 import type { HistoryStore } from '@dbstudio/core-history';
 import { isValidSnippetName, snippetNameTooLongMessage } from '@dbstudio/core-history/snippet-name';
 import type { SecretStore } from '@dbstudio/core-secret';
-import type { ConnectionStore, SaveConnectionInput } from './connection-store.js';
+import { normalizeConfig, type ConnectionStore, type SaveConnectionInput } from './connection-store.js';
 import type { MutationApplyRequest } from '../shared/ipc-channels.js';
 import type { SessionRegistry, QueryOutcome, DriverFactory } from './session-registry.js';
 import type { TransferManager } from './transfer-manager.js';
@@ -63,6 +65,7 @@ import { randomUUID } from 'node:crypto';
 import { getObjectDdl, getTableInfo } from './object-meta.js';
 // V21：更新检查（函数内部再动态 import electron-updater，避免拖进启动路径）
 import { checkForUpdate } from './updater.js';
+import { connectionTargetChanged, databaseAuthTargetChanged, sshAuthTargetChanged } from '../shared/connection-target.js';
 
 /** 连接状态变化的推送通道（渲染侧用 dbStudio.on 订阅） */
 export const EVENT_CONN_STATE = 'event:connState';
@@ -121,6 +124,8 @@ function wrap<T>(fn: () => Promise<T> | T): Promise<IpcResult<T>> {
 export function registerIpcHandlers(deps: HandlerDeps): void {
   const { ipcMain, connections, sessions, history, secrets, transfers, getWindow } = deps;
   sessions.setReadOnlyProvider((id) => connections.get(id)?.readOnly ?? true);
+  const dialogWindow = (e: Electron.IpcMainInvokeEvent | null): BrowserWindow | null =>
+    e?.sender ? BrowserWindow.fromWebContents(e.sender) : getWindow();
 
   const push = (channel: string, payload: unknown): void => {
     const win = getWindow();
@@ -150,6 +155,7 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
       const list = connections.listConnections();
       const states: ConnListResult['states'] = {};
       const schemas: ConnListResult['schemas'] = {};
+      const capturedAt: NonNullable<ConnListResult['capturedAt']> = {};
       const stale: ConnListResult['stale'] = {};
 
       for (const cfg of list) {
@@ -161,6 +167,7 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
         const cached = sessions.snapshotInfo(cfg.id);
         if (cached) {
           schemas[cfg.id] = cached.databases;
+          capturedAt[cfg.id] = cached.capturedAt;
           stale[cfg.id] = cached.stale;
         }
       }
@@ -172,6 +179,7 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
         connections: list.map(stripSecrets),
         states,
         schemas,
+        capturedAt,
         stale,
         secret: {
           available: secrets.canPersist,
@@ -197,7 +205,19 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
       if (!input.config?.id) {
         throw Object.assign(new Error('更新连接必须带 id'), { code: ERROR_CODES.VALIDATION });
       }
-      return stripSecrets(await connections.save(input));
+      const { id } = input.config;
+      const previous = connections.get(id);
+      if (sessions.isChangingTarget(id)) throw codedError(ERROR_CODES.BUSY, '正在更换连接目标，请稍后再试');
+      if (!previous || !connectionTargetChanged(previous, normalizeConfig(input.config))) {
+        return stripSecrets(await connections.save(input));
+      }
+      if (deps.windows.count() > 1) {
+        throw codedError(ERROR_CODES.BUSY, '更换连接目标前，请先关闭其他 DB Studio 窗口');
+      }
+      if (transfers.hasConnectionTask(id)) {
+        throw codedError(ERROR_CODES.BUSY, '请等此连接的传输任务结束后再更换目标');
+      }
+      return stripSecrets(await sessions.changeTarget(id, () => connections.save(input)));
     }),
   );
 
@@ -208,7 +228,7 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
     }),
   );
 
-  ipcMain.handle(IPC.CONN_CONNECT, (_e, input: { id: string; password?: string | null }) =>
+  ipcMain.handle(IPC.CONN_CONNECT, (_e, input: ConnectionCredentials & { id: string }) =>
     wrap(async () => {
       const cfg = connections.get(input.id);
       if (!cfg) {
@@ -219,8 +239,15 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
       if (cfg.promptEveryTime && password == null) {
         throw Object.assign(new Error('该连接设置为每次手动输入密码'), { code: ERROR_CODES.VALIDATION });
       }
-
-      const info = await sessions.connect(cfg, password);
+      const ssh = await connections.sshCredentialsFor(cfg, input);
+      if (cfg.ssh.enabled && cfg.ssh.authType === 'password' && !ssh.password) {
+        throw codedError(ERROR_CODES.VALIDATION, '请输入 SSH 密码');
+      }
+      const current = connections.get(input.id);
+      if (!current || connectionTargetChanged(cfg, current)) {
+        throw codedError(ERROR_CODES.BUSY, '连接配置已更改，请重新连接');
+      }
+      const info = await sessions.connect(current, password, { sshPassword: ssh.password, passphrase: ssh.passphrase });
       push(EVENT_CONN_STATE, { id: cfg.id, state: sessions.stateOf(cfg.id) });
       return { state: sessions.stateOf(cfg.id), serverVersion: info.serverVersion, elapsedMs: info.elapsedMs };
     }),
@@ -237,28 +264,20 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
   ipcMain.handle(IPC.CONN_TEST, (_e, input: SaveConnectionInput) =>
     wrap(async () => {
       // 测试连接：临时建连，跑完立刻关，不进注册表、不落盘任何凭据
-      const cfg = input.config as ConnectionConfig;
-      /**
-       * P1-8：没传明文密码时（= 用户没在表单里改密码）退回**已存密码**。
-       *
-       * 编辑既有连接 / 创建副本时，密文在渲染层是不可读的（只有 '' 占位符），
-       * 用户「什么都没改，点测试连接」如果拿 null 去连，结果是 Access denied ——
-       * 而随后保存并连接明明能成功。测试与真实行为必须一致，否则这个按钮
-       * 只会给人"配置坏了"的错觉。
-       *
-       * `password === undefined` 才是「未修改」；显式传 null 表示「清空」。
-       * 副本场景沿用源连接 id，因此这里取到的正是将被继承的那份密码。
-       */
-      const password =
-        input.password !== undefined
-          ? input.password
-          : cfg.id
-            ? await connections.passwordFor(cfg.id)
-            : null;
-      // ⚠️ makeTestDriver 是 async —— SSH 隧道要在建连前先开好。
-      //    测试连接必须走隧道，否则"测试通过但真连失败"最难排查。
-      const driver = await sessions.makeTestDriver({ ...cfg, id: cfg.id || randomUUID() }, password);
+      const cfg = normalizeConfig(input.config);
+      const stored = connections.get(cfg.id);
+      const dbTargetChanged = !!stored && databaseAuthTargetChanged(stored, cfg);
+      const storedSsh = stored && !sshAuthTargetChanged(stored, cfg) ? stored.ssh : undefined;
+      let driver: Awaited<ReturnType<SessionRegistry['makeTestDriver']>> | undefined;
       try {
+        if (dbTargetChanged && input.password === undefined) throw new Error('数据库认证目标已变更，请输入新密码后测试');
+        const password = input.password === undefined && stored ? await connections.passwordFor(cfg.id) : input.password ?? null;
+        const ssh = await connections.sshCredentialsFor({
+          ...cfg,
+          ssh: { ...cfg.ssh, passwordEnc: storedSsh?.passwordEnc ?? null, passphraseEnc: storedSsh?.passphraseEnc ?? null },
+        }, input);
+        if (cfg.ssh.enabled && cfg.ssh.authType === 'password' && !ssh.password) throw new Error('请输入 SSH 密码');
+        driver = await sessions.makeTestDriver({ ...cfg, id: cfg.id || randomUUID() }, password, { sshPassword: ssh.password, passphrase: ssh.passphrase });
         const info = await driver.connect();
         return { ok: true, serverVersion: info.serverVersion, elapsedMs: info.elapsedMs, message: null };
       } catch (e: any) {
@@ -266,7 +285,7 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
         return { ok: false, serverVersion: null, elapsedMs: 0, message: String(e?.message ?? e) };
       } finally {
         try {
-          await driver.close();
+          await driver?.close();
         } catch {
           /* 已断开，忽略 */
         }
@@ -277,15 +296,16 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
   // ---------- Schema ----------
 
   ipcMain.handle(IPC.SCHEMA_GET, (_e, connId: string) =>
-    wrap(async () => sessions.getSchema(connId)),
+    wrap(async () => {
+      const databases = await sessions.getSchema(connId);
+      const capturedAt = sessions.schemaCapturedAt(connId);
+      if (capturedAt == null) throw new Error('连接的结构快照已失效，请重新刷新');
+      return { databases, capturedAt };
+    }),
   );
 
   ipcMain.handle(IPC.SCHEMA_REFRESH, (_e, connId: string) =>
-    wrap(async () => {
-      const dbs = await sessions.getSchema(connId, { force: true });
-      const cached = sessions.snapshotInfo(connId);
-      return { databases: dbs, capturedAt: cached?.capturedAt ?? null };
-    }),
+    wrap(async () => sessions.refreshSchema(connId)),
   );
 
   ipcMain.handle(IPC.SCHEMA_GET_TABLE, (_e, req: { connId: string; database: string; table: string; options?: TableLookupOptions }) =>
@@ -295,12 +315,11 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
         throw Object.assign(new Error(`表 ${req.database}.${req.table} 不存在`), { code: ERROR_CODES.NOT_FOUND });
       }
       const precise = req.options?.scope === 'table';
-      const cached = precise ? null : sessions.snapshotInfo(req.connId);
       return {
         database: req.database,
         table,
         fromCache: !precise && !sessions.isSchemaLive(req.connId),
-        capturedAt: cached?.capturedAt ?? null,
+        capturedAt: precise ? Date.now() : sessions.schemaCapturedAt(req.connId),
       };
     }),
   );
@@ -427,6 +446,7 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
         cancelled: o.cancelled,
         truncated: o.truncated,
         queryId: o.queryId,
+        currentDatabase: o.currentDatabase,
         // A12 查询结果写回：source 由 session 层检测（单表 SELECT 才有）
         source: o.source ?? null,
       };
@@ -457,6 +477,7 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
         warnings: 0,
         cancelled: o.cancelled,
         truncated: o.truncated,
+        hasMore: o.hasMore,
         queryId: o.queryId,
       };
     }),
@@ -540,8 +561,8 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
     wrap(async () => history.searchHistory(req.keyword ?? '', req.limit ?? 100)),
   );
 
-  ipcMain.handle(IPC.HISTORY_CLEAR, (_e, req: { connId: string | null }) =>
-    wrap<number>(async () => history.clearHistory(req.connId ?? undefined)),
+  ipcMain.handle(IPC.HISTORY_CLEAR, (_e, req: { connId: string | null; includeStarred?: boolean }) =>
+    wrap<number>(async () => history.clearHistory(req.connId ?? undefined, req.includeStarred === true)),
   );
 
   // V6：删单条历史（区别于 clear 的整表清空 —— 危险且不可逆）
@@ -619,8 +640,8 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
   // V21：手动检查更新（菜单 / 命令面板）。启动期静默检查在 main.ts 里排期。
   // T45：手动路径带 interactive —— 未接入发布通道时要给出「打开下载页」的入口；
   //       启动期静默检查不带，避免每次开机弹框。
-  ipcMain.handle(IPC.APP_CHECK_UPDATE, () =>
-    wrap(async () => checkForUpdate(deps.getWindow(), { interactive: true })),
+  ipcMain.handle(IPC.APP_CHECK_UPDATE, (e) =>
+    wrap(async () => checkForUpdate(dialogWindow(e), { interactive: true })),
   );
 
   // V23：在新窗口打开一张表。失败原因（如超上限）直接回中文消息给渲染层展示。
@@ -640,7 +661,7 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
 
   // ---------- 文件选择（渲染层沙箱无 fs） ----------
 
-  ipcMain.handle(IPC.FILE_PICK_PRIVATE_KEY, () =>
+  ipcMain.handle(IPC.FILE_PICK_PRIVATE_KEY, (e) =>
     wrap<string | null>(async () => {
       /**
        * 弹系统文件选择框拿私钥路径。
@@ -652,7 +673,7 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
        *    甚至挂住。这里必须 try/catch 收敛成 null（等价于用户取消），
        *    否则一次调用就能把主进程拖死。
        */
-      const win = getWindow();
+      const win = dialogWindow(e);
       if (!win || win.isDestroyed()) return null;
       try {
         const res = await dialog.showOpenDialog(win, {
@@ -672,7 +693,7 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
 
   // ---------- BLOB/图片另存（A10） ----------
 
-  ipcMain.handle(IPC.FILE_SAVE_BINARY, (_e, req: { suggestedName: string; data: ArrayBuffer }) =>
+  ipcMain.handle(IPC.FILE_SAVE_BINARY, (e, req: { suggestedName: string; data: ArrayBuffer }) =>
     wrap<string | null>(async () => {
       /**
        * 渲染层把二进制（图片/BLOB）经 IPC 传过来，这里弹保存框并写盘。
@@ -687,7 +708,7 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
       if (req.data.byteLength > MAX_BYTES) {
         throw Object.assign(new Error('数据超过 256MB，请改用 SQL 导出'), { code: ERROR_CODES.VALIDATION });
       }
-      const win = getWindow();
+      const win = dialogWindow(e);
       if (!win || win.isDestroyed()) return null;
       try {
         /**
@@ -729,9 +750,9 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
    *    SCRIPT_* 是**执行**文件里的语句（要确认、要进历史、可能改数据）；
    *    本组只做**编辑** —— 打开不执行、保存不执行，一个字节的语义都不重叠。
    */
-  ipcMain.handle(IPC.SQL_FILE_PICK, () =>
+  ipcMain.handle(IPC.SQL_FILE_PICK, (e) =>
     wrap<string | null>(async () => {
-      const win = getWindow();
+      const win = dialogWindow(e);
       if (!win || win.isDestroyed()) return null;
       try {
         const res = await dialog.showOpenDialog(win, {
@@ -761,7 +782,7 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
     }),
   );
 
-  ipcMain.handle(IPC.SQL_FILE_SAVE, (_e, req: SqlFileSaveRequest) =>
+  ipcMain.handle(IPC.SQL_FILE_SAVE, (e, req: SqlFileSaveRequest) =>
     wrap<SqlFileSaveResult>(async () => {
       /**
        * 保存流程（顺序不能换）：
@@ -771,7 +792,7 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
        */
       let target = typeof req?.path === 'string' && req.path !== '' ? req.path : null;
       if (target === null) {
-        const win = getWindow();
+        const win = dialogWindow(e);
         if (!win || win.isDestroyed()) throw codedError(ERROR_CODES.VALIDATION, '当前环境弹不出保存对话框');
         let picked: string | undefined;
         try {
@@ -815,14 +836,14 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
    *    也不回读文件内容（写完只回路径）。这样即使渲染层被注入，也无法借这两个
    *    通道读任意文件或覆盖任意路径。
    */
-  ipcMain.handle(IPC.CONN_BUNDLE_PICK, () =>
+  ipcMain.handle(IPC.CONN_BUNDLE_PICK, (e) =>
     wrap<string | null>(async () => {
       // e2e 接缝：UI 自动化弹不出原生打开框。
       // 与 DB_STUDIO_E2E_IMPORT_FILE 同族，但**分开一个变量**：一次 e2e 里
       // 导入表格和导入连接可能同时用到，共用一个变量会互相顶掉。
       const e2eFile = process.env.DB_STUDIO_E2E_BUNDLE_FILE;
       if (e2eFile) return e2eFile;
-      const win = getWindow();
+      const win = dialogWindow(e);
       if (!win || win.isDestroyed()) return null;
       try {
         const res = await dialog.showOpenDialog(win, {
@@ -844,7 +865,7 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
 
   ipcMain.handle(
     IPC.CONN_BUNDLE_SAVE,
-    (_e, req: { suggestedName?: string; text?: string }) =>
+    (e, req: { suggestedName?: string; text?: string }) =>
       wrap<string | null>(async () => {
         const text = typeof req?.text === 'string' ? req.text : '';
         if (text === '') throw codedError(ERROR_CODES.VALIDATION, '没有可导出的连接配置');
@@ -866,7 +887,7 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
           return target;
         }
 
-        const win = getWindow();
+        const win = dialogWindow(e);
         if (!win || win.isDestroyed()) return null;
         try {
           const res = await dialog.showSaveDialog(win, {
@@ -904,7 +925,7 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
         const ext = req?.format === 'xlsx' ? 'xlsx' : req?.format || 'csv';
         return join(dir, `${req?.table || 'export'}.${ext}`);
       }
-      return transfers.pickExportPath(req?.table ?? 'export', req?.format ?? 'csv', _e?.sender ? BrowserWindow.fromWebContents(_e.sender) : undefined);
+      return transfers.pickExportPath(req?.table ?? 'export', req?.format ?? 'csv', dialogWindow(_e));
     }),
   );
 
@@ -924,7 +945,7 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
   ipcMain.handle(IPC.IMPORT_PICK_PATH, (_e) =>
     wrap(async () => {
       // e2e 接缝：DB_STUDIO_E2E_IMPORT_FILE 指定待导入文件，跳过原生打开框
-      return process.env.DB_STUDIO_E2E_IMPORT_FILE ?? transfers.pickImportPath(_e?.sender ? BrowserWindow.fromWebContents(_e.sender) : undefined);
+      return process.env.DB_STUDIO_E2E_IMPORT_FILE ?? transfers.pickImportPath(dialogWindow(_e));
     }),
   );
   ipcMain.handle(
@@ -940,7 +961,7 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
 
   // ---------- 运行 SQL 脚本（utilityProcess，见 transfer-manager.ts） ----------
 
-  ipcMain.handle(IPC.SCRIPT_START, (_e, req: { connId: string; filePath: string; database: string; encoding?: 'utf8' | 'gbk' | null; onError?: 'stop' | 'continue' | null }) =>
+  ipcMain.handle(IPC.SCRIPT_START, (_e, req: ScriptStartRequest) =>
     wrap(async () => {
       // 🔴 只读连接不允许执行脚本（脚本几乎必然含 DDL/DML，UI 已挡，这里纵深兜底）
       const cfg = connections.get(req.connId);
@@ -967,7 +988,7 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
           .map((s) => s.trim())
           .filter(Boolean);
       }
-      return scriptE2EQueue.shift() ?? transfers.pickScriptPath(_e?.sender ? BrowserWindow.fromWebContents(_e.sender) : undefined);
+      return scriptE2EQueue.shift() ?? transfers.pickScriptPath(dialogWindow(_e));
     }),
   );
 }

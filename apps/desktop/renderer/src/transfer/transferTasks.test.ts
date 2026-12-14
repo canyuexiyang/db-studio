@@ -5,15 +5,17 @@ import { createTransferTasks, type TransferEvent, type TransferKind } from './tr
 function fixture() {
   const listeners = new Map<TransferKind, (event: TransferEvent) => void>();
   const exportCancel = vi.fn(async () => true);
+  const saveBinary = vi.fn(async (_name: string, _data: ArrayBuffer) => 'saved');
   const tasks = createTransferTasks({
     onTransferEvent: (kind: TransferKind, receive: (event: TransferEvent) => void) => {
       listeners.set(kind, receive);
       return () => listeners.delete(kind);
     },
     exportCancel,
+    saveBinary,
   } as unknown as Backend);
   tasks.connect();
-  return { tasks, exportCancel, emit: (kind: TransferKind, event: TransferEvent) => listeners.get(kind)?.(event) };
+  return { tasks, exportCancel, saveBinary, emit: (kind: TransferKind, event: TransferEvent) => listeners.get(kind)?.(event) };
 }
 
 describe('传输任务窗口内存', () => {
@@ -40,5 +42,59 @@ describe('传输任务窗口内存', () => {
     emit('export', { jobId: 'export', type: 'cancelled', rowsWritten: 0 });
     expect(tasks.read()[0]).toMatchObject({ status: 'cancelled', event: { rowsWritten: 6 }, cancelling: false });
     expect(tasks.activeCount()).toBe(0);
+  });
+
+  it('脚本的成功应答全部回滚时不显示部分成功', () => {
+    const { tasks, emit } = fixture();
+    tasks.register({ jobId: 'script', kind: 'script', title: '例子' });
+    emit('script', { jobId: 'script', type: 'done', executed: 3, committed: 0, rolledBack: 3, failed: 1, aborted: true });
+    expect(tasks.read()[0]).toMatchObject({ status: 'failed', event: { executed: 3, rolledBack: 3 } });
+  });
+
+  it('脚本被取消时，保留已确认提交数，把尚未处置的写入归入未知', () => {
+    const { tasks, emit } = fixture();
+    tasks.register({ jobId: 'script', kind: 'script', title: '例子' });
+    emit('script', { jobId: 'script', type: 'progress', executed: 5, committed: 3, pending: 2 });
+    emit('script', { jobId: 'script', type: 'cancelled' });
+    expect(tasks.read()[0]).toMatchObject({ status: 'cancelled', event: { committed: 3, unknown: 2, pending: 0 } });
+  });
+
+  it('任务中心保存全部已收集的错误样本，包含截断与序号，只输出脱敏原因', async () => {
+    const { tasks, emit, saveBinary } = fixture();
+    const privateValue = 'private-value-x';
+    tasks.register({ jobId: 'import', kind: 'import', title: '/Users/private/path' });
+    emit('import', { jobId: 'import', type: 'done', rowsDone: 3, invalidRows: 5, invalidDetailsTruncated: true,
+      invalidDetail: [2, 3, 4, 6].map((fileRow) => ({ fileRow, reason: `非法数值 ${privateValue}`, reasonCode: 'number' })) });
+    await tasks.saveErrorReport('import');
+    const [name, bytes] = saveBinary.mock.calls[0];
+    const csv = new TextDecoder().decode(bytes);
+    expect(name).toBe('传输错误报告.csv');
+    expect(csv).toContain('数值格式不正确');
+    expect(csv).toMatch(/6,.*,数值格式不正确/);
+    expect(csv).toContain('仅包含已收集的样本');
+    expect(csv).not.toContain(privateValue);
+    expect(csv).not.toContain('/Users/private/path');
+  });
+
+  it('启动 IPC 返回前即计入活动任务，返回后原位接续早到的状态', async () => {
+    const { tasks, emit } = fixture();
+    let resolve!: (value: { jobId: string }) => void;
+    const launched = tasks.start({ kind: 'import', title: '导入目标' }, () => new Promise((done) => { resolve = done; }));
+    expect(tasks.activeCount()).toBe(1);
+    expect(tasks.read()[0]).toMatchObject({ status: 'starting', title: '导入目标' });
+    emit('import', { jobId: 'job', type: 'progress', rowsDone: 5 });
+    resolve({ jobId: 'job' });
+    expect(await launched).toMatchObject({ jobId: 'job', early: { rowsDone: 5 } });
+    expect(tasks.activeCount()).toBe(1);
+    expect(tasks.read()).toMatchObject([{ jobId: 'job', status: 'running' }]);
+  });
+
+  it('启动失败立即清掉占位，窗口关闭时不会继续提示有任务', async () => {
+    const { tasks } = fixture();
+    const started = tasks.start({ kind: 'script', title: '脚本' }, async () => { throw new Error('取消凭据'); });
+    expect(tasks.activeCount()).toBe(1);
+    await expect(started).rejects.toThrow('取消凭据');
+    expect(tasks.activeCount()).toBe(0);
+    expect(tasks.read()).toEqual([]);
   });
 });

@@ -52,41 +52,31 @@ describe('loadPreferences', () => {
     expect(loadPreferences()).toEqual(DEFAULT_PREFERENCES);
   });
 
-  it('单字段非法 → 只回退该字段，保留其它有效字段', () => {
+  it('忽略废弃开关，行高无效时回退默认值', () => {
     localStorage.setItem(
       PREFS_STORAGE_KEY,
       JSON.stringify({ rowHeight: 'huge', confirmCloseDirty: false, telemetryEnabled: true }),
     );
-    const p = loadPreferences();
-    expect(p.rowHeight).toBe('standard'); // 非法 → 回退
-    expect(p.confirmCloseDirty).toBe(false); // 有效 → 保留
-    expect(p.telemetryEnabled).toBe(true);
+    expect(loadPreferences()).toEqual({ rowHeight: 'standard' });
   });
 
-  it('类型错误的字段同样逐项回退', () => {
+  it('从旧版偏好保留设置过的行高，并且下次写入只保存当前字段', () => {
     localStorage.setItem(
       PREFS_STORAGE_KEY,
       JSON.stringify({ rowHeight: 'compact', confirmCloseDirty: 'yes', telemetryEnabled: 1 }),
     );
     const p = loadPreferences();
-    expect(p.rowHeight).toBe('compact');
-    expect(p.confirmCloseDirty).toBe(true); // 非 boolean → 回退默认
-    expect(p.telemetryEnabled).toBe(false);
+    expect(p).toEqual({ rowHeight: 'compact' });
+    expect(patchPreferences(p, { rowHeight: 'loose' })).toEqual({ rowHeight: 'loose' });
+    expect(JSON.parse(localStorage.getItem(PREFS_STORAGE_KEY)!)).toEqual({ rowHeight: 'loose' });
   });
 });
 
 describe('savePreferences / patchPreferences', () => {
   it('保存后可原样读回', () => {
-    const next = { rowHeight: 'loose' as const, confirmCloseDirty: false, telemetryEnabled: true };
+    const next = { rowHeight: 'loose' as const };
     savePreferences(next);
     expect(loadPreferences()).toEqual(next);
-  });
-
-  it('patch 只改一项，其它项保持不动', () => {
-    const base = { rowHeight: 'compact' as const, confirmCloseDirty: true, telemetryEnabled: false };
-    const merged = patchPreferences(base, { telemetryEnabled: true });
-    expect(merged).toEqual({ rowHeight: 'compact', confirmCloseDirty: true, telemetryEnabled: true });
-    expect(loadPreferences().telemetryEnabled).toBe(true); // 已落盘
   });
 
   it('localStorage 写入失败静默（不抛）', () => {
@@ -105,8 +95,8 @@ describe('savePreferences / patchPreferences', () => {
 });
 
 describe('SHORTCUT_HINTS', () => {
-  it('保存快捷键区分表数据预演与查询片段', () => {
-    expect(SHORTCUT_HINTS.find((h) => h.keys === '⌘S')?.label).toMatch(/预演.*片段/);
+  it('保存快捷键区分表数据预演与 SQL 文件保存', () => {
+    expect(SHORTCUT_HINTS.find((h) => h.keys === '⌘S')?.label).toMatch(/预演.*SQL 文件/);
   });
 
   it('快捷键一览含 V5 新增的 ⌘, 且无重复键位', () => {

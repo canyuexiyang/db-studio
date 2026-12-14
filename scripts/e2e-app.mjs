@@ -397,8 +397,8 @@ try {
   // ---------- 3. Schema ----------
   console.log('\n【3】Schema introspect（真库）');
   const schemaRes = await page.evaluate(() => window.dbStudio.schemaGet('e2e-conn'));
-  ok('schemaGet 拉到库表', schemaRes.ok === true && schemaRes.data.length > 0,
-    schemaRes.ok ? `${schemaRes.data[0].name} / ${schemaRes.data[0].tables.length} 张对象` : schemaRes.error?.message);
+  ok('schemaGet 拉到库表', schemaRes.ok === true && schemaRes.data.databases.length > 0 && schemaRes.data.capturedAt > 0,
+    schemaRes.ok ? `${schemaRes.data.databases[0].name} / ${schemaRes.data.databases[0].tables.length} 张对象` : schemaRes.error?.message);
 
   const tableRes = await page.evaluate(
     (t) => window.dbStudio.schemaGetTable('e2e-conn', t.db, 'order'),
@@ -412,13 +412,19 @@ try {
   // ---------- 4. 查询 ----------
   console.log('\n【4】查询与列式传输');
   const qRes = await page.evaluate(
-    (t) => window.dbStudio.queryOpenTable({ connId: 'e2e-conn', database: t.db, table: 'order', limit: 3000 }),
+    async (t) => {
+      const result = await window.dbStudio.queryOpenTable({ connId: 'e2e-conn', database: t.db, table: 'order', limit: 3000 });
+      if (!result.ok) return result;
+      const { payload, ...outcome } = result.data;
+      const bytes = payload.buffers.reduce((sum, buffer) => sum + buffer.byteLength, 0);
+      return { ok: true, data: { ...outcome, payload: { rowCount: payload.rowCount, bytes } } };
+    },
     { db: dbName },
   );
   ok('queryOpenTable 返回列式载荷', qRes.ok === true && qRes.data.payload.rowCount === 3000,
     qRes.ok ? `${qRes.data.payload.rowCount} 行 / ${qRes.data.elapsedMs}ms` : qRes.error?.message);
-  ok('命中 3000 行截断提示', qRes.ok && qRes.data.truncated === true,
-    qRes.ok ? `truncated=${qRes.data.truncated}（总 5000 行）` : '');
+  ok('加载 3000 行后确认还有下一页，未触发预算截断', qRes.ok && qRes.data.hasMore === true && qRes.data.truncated === false,
+    qRes.ok ? `hasMore=${qRes.data.hasMore}，truncated=${qRes.data.truncated}（总 5000 行）` : '');
 
   const exactCount = await page.evaluate((database) => window.dbStudio.queryCountTable({
     connId: 'e2e-conn', database, table: 'order', queryId: 'count-order',
@@ -1139,6 +1145,43 @@ try {
   await page.reload();
   await page.waitForFunction(() => window.dbStudioRuntime?.hasIpc === true, { timeout: 20_000 });
   await page.waitForTimeout(1500);
+
+  // F05：复用真 Electron 和隔离库，测从双击到首行实际完成绘制的时间。
+  const treeNode = (key) => page.locator(`.tree-row[data-node-key="${key}"]`);
+  for (const key of ['group:测试', 'conn:e2e-conn', `db:e2e-conn:${dbName}`, `kind:e2e-conn:${dbName}:table`]) {
+    const node = treeNode(key);
+    await node.waitFor({ state: 'visible', timeout: 10_000 });
+    const caret = node.locator('.tree-caret[title="展开"]');
+    if (await caret.isVisible()) await caret.click();
+  }
+  const workingSetMb = () => electronApp.evaluate(({ app }) => app.getAppMetrics()
+    .reduce((sum, metric) => sum + metric.memory.workingSetSize, 0) / 1024);
+  const workSetBefore = await workingSetMb();
+  const firstTableKey = `obj:e2e-conn:${dbName}:order`;
+  await page.evaluate((key) => {
+    const selector = `.tree-row[data-node-key="${key}"]`;
+    document.addEventListener('dblclick', (event) => {
+      if (!event.target?.closest(selector)) return;
+      const start = performance.now();
+      const check = () => {
+        if (document.querySelector('.grid-row[data-row="0"] .grid-cell[data-col]')) {
+          // 第二帧回调之前，包含首行的帧已经送去绘制。
+          requestAnimationFrame(() => { window.__dbstudioFirstTableMs = performance.now() - start; });
+        } else if (performance.now() - start < 5000) requestAnimationFrame(check);
+      };
+      requestAnimationFrame(check);
+    }, { capture: true, once: true });
+  }, firstTableKey);
+  await treeNode(firstTableKey).dblclick();
+  const firstTableMs = await page.waitForFunction(() => window.__dbstudioFirstTableMs, null, { timeout: 6000 })
+    .then((sample) => sample.jsonValue(), () => null);
+  ok('F05 首个表双击到首行绘制不超过 1000ms', firstTableMs !== null && firstTableMs <= 1000,
+    firstTableMs === null ? '首行未出现' : `${firstTableMs.toFixed(1)}ms，order 5000 行，首屏 3000 行`);
+  const workSetAfter = await workingSetMb();
+  const firstPayloadBytes = qRes.ok ? qRes.data.payload.bytes : 0;
+  ok('F05 首屏列式结果符合 64 MiB 单次结果预算', firstPayloadBytes > 0 && firstPayloadBytes <= 64 * 1024 * 1024,
+    `${(firstPayloadBytes / 1024 / 1024).toFixed(2)} MiB`);
+  console.log(`  Electron 各进程工作集合计 ${workSetBefore.toFixed(1)} → ${workSetAfter.toFixed(1)} MiB（即时采样）`);
 
   const connTotal =
     (await page.evaluate(() => window.dbStudio.connList())).data?.connections?.length ?? 0;

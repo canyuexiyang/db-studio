@@ -1,6 +1,6 @@
 {
   "name": "db-studio",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "private": true,
   "description": "DB Studio - 反应最快的 macOS 数据库查看器",
   "repository": {
@@ -57,7 +57,7 @@
     "spike:s4": "cd spike/s4-package-sign && npx electron-builder --mac --arm64 --dir",
     "spike:s5:seed": "node spike/s5-fixture-ipc/seed/seed.mjs",
     "spike:s5:bench": "node spike/s5-fixture-ipc/bench-ipc.mjs",
-    "check:resources": "node scripts/package-resources.mjs && node --test scripts/package-resources.test.mjs",
+    "check:resources": "node scripts/package-resources.mjs && node --test scripts/package-resources.test.mjs scripts/verify-status.test.mjs",
     "check:bundle": "node scripts/check-bundle.mjs",
     "e2e:script:data": "node scripts/e2e-script-data.mjs",
     "e2e:affected": "tsx scripts/e2e-affected.mjs",

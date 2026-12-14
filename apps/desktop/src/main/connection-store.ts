@@ -25,8 +25,9 @@ import {
   sealSecrets,
   openSecrets,
   scanForPlaintextSecrets,
-  type ConnectionSecretFields,
 } from '@dbstudio/core-secret';
+import type { ConnectionCredentials } from '../shared/ipc-channels.js';
+import { databaseAuthTargetChanged, sshAuthTargetChanged } from '../shared/connection-target.js';
 
 export const CONNECTIONS_FILE = 'connections.json';
 export const CONNECTIONS_VERSION = 1;
@@ -37,15 +38,11 @@ export interface ConnectionsFile {
 }
 
 /** 保存连接时的入参：明文密码只在内存里出现一次，绝不进磁盘 */
-export interface SaveConnectionInput {
+export interface SaveConnectionInput extends ConnectionCredentials {
   config: Omit<ConnectionConfig, 'passwordEnc' | 'promptEveryTime'> & {
     passwordEnc?: string | null;
     promptEveryTime?: boolean;
   };
-  /** 明文密码。不传表示保留原有密文不动 */
-  password?: string | null;
-  /** 明文 SSH passphrase。不传表示保留原密文 */
-  passphrase?: string | null;
   /** 显式要求"每次手输" */
   promptEveryTime?: boolean;
   /**
@@ -172,10 +169,10 @@ export class ConnectionStore {
    * 原子写：先写临时文件再 rename。
    * 防止写到一半崩溃导致连接配置全丢 —— 对自用工具来说这是最疼的事故。
    */
-  private writeToDisk(): void {
+  private writeToDisk(connections = this.list): void {
     const payload: ConnectionsFile = {
       version: CONNECTIONS_VERSION,
-      connections: this.list,
+      connections,
     };
 
     // 落盘前自检：扫到明文凭据直接抛，绝不写下去
@@ -218,36 +215,34 @@ export class ConnectionStore {
      */
     const copyFrom = existing ? undefined : this.resolveCopySource(input.copySecretsFrom);
     const secretBase = existing ?? copyFrom;
-    const prevFields: ConnectionSecretFields = secretBase
-      ? {
-          passwordEnc: secretBase.passwordEnc,
-          passphraseEnc: secretBase.ssh?.passphraseEnc ?? null,
-          promptEveryTime: secretBase.promptEveryTime,
-        }
-      : { passwordEnc: null, passphraseEnc: null, promptEveryTime: false };
-
-    let fields: ConnectionSecretFields;
-    if (input.promptEveryTime) {
-      // 用户明确要每次手输 → 清掉所有已存密文
-      fields = { passwordEnc: null, passphraseEnc: null, promptEveryTime: true };
-    } else if (input.password !== undefined || input.passphrase !== undefined) {
-      fields = await sealSecrets(this.secrets, {
-        password: input.password,
-        passphrase: input.passphrase,
-      });
-      // 只改动传进来的那一项，另一项沿用旧密文
-      if (input.password === undefined) fields.passwordEnc = prevFields.passwordEnc;
-      if (input.passphrase === undefined) fields.passphraseEnc = prevFields.passphraseEnc;
-    } else {
-      fields = prevFields;
-    }
-
     const base = normalizeConfig(input.config as ConnectionConfig);
+    const dbTargetChanged = !!secretBase && databaseAuthTargetChanged(secretBase, base);
+    const sshTargetChanged = !!secretBase && sshAuthTargetChanged(secretBase, base);
+    const previousDb = dbTargetChanged ? undefined : secretBase;
+    const previousSsh = sshTargetChanged ? undefined : secretBase?.ssh;
+    const dbPrompt = (dbTargetChanged && !input.password) ||
+      (input.promptEveryTime ?? (input.password === undefined && previousDb?.promptEveryTime === true));
+    const [dbSecrets, sshSecrets] = await Promise.all([
+      this.seal({ password: dbPrompt ? null : input.password }),
+      this.seal({ password: input.sshPassword, passphrase: input.passphrase }),
+    ]);
+    const promptEveryTime = dbPrompt || dbSecrets.promptEveryTime;
+    const sshPrompt = input.sshPassword === undefined && input.passphrase === undefined && previousSsh?.promptEveryTime;
+    const changedSshNeedsPassword = sshTargetChanged && base.ssh.enabled && base.ssh.authType === 'password' && !input.sshPassword;
+    const changedSshNeedsPassphrase = sshTargetChanged && base.ssh.enabled && base.ssh.authType === 'privateKey' &&
+      secretBase?.ssh.privateKeyPath === base.ssh.privateKeyPath && !input.passphrase &&
+      Boolean(secretBase?.ssh.passphraseEnc || secretBase?.ssh.promptEveryTime);
     const cfg: ConnectionConfig = {
       ...base,
-      passwordEnc: fields.passwordEnc,
-      promptEveryTime: fields.promptEveryTime,
-      ssh: { ...base.ssh, passphraseEnc: fields.passphraseEnc },
+      passwordEnc: promptEveryTime ? null : input.password === undefined ? previousDb?.passwordEnc ?? null : dbSecrets.passwordEnc,
+      promptEveryTime,
+      ssh: {
+        ...base.ssh,
+        passwordEnc: sshSecrets.promptEveryTime ? null : input.sshPassword === undefined ? previousSsh?.passwordEnc ?? null : sshSecrets.passwordEnc,
+        passphraseEnc: sshSecrets.promptEveryTime ? null : input.passphrase === undefined ? previousSsh?.passphraseEnc ?? null : sshSecrets.passphraseEnc,
+        promptEveryTime: sshPrompt || changedSshNeedsPassword || changedSshNeedsPassphrase ||
+          (sshSecrets.promptEveryTime && (base.ssh.authType === 'password' || Boolean(input.passphrase || previousSsh?.passphraseEnc))) || undefined,
+      },
     };
 
     // ⚠️ 校验必须放在【凭据合并之后】：校验器要求 passwordEnc 或 promptEveryTime
@@ -262,12 +257,22 @@ export class ConnectionStore {
       );
     }
 
-    const idx = this.list.findIndex((c) => c.id === cfg.id);
-    if (idx >= 0) this.list[idx] = cfg;
-    else this.list.push(cfg);
-
-    this.writeToDisk();
+    const next = [...this.list];
+    const idx = next.findIndex((c) => c.id === cfg.id);
+    if (idx >= 0) next[idx] = cfg;
+    else next.push(cfg);
+    this.writeToDisk(next);
+    this.list = next;
     return { ...cfg };
+  }
+
+  private async seal(input: { password?: string | null; passphrase?: string | null }) {
+    try {
+      return await sealSecrets(this.secrets, input);
+    } catch {
+      // 钥匙串在探测后也可能拒绝加密，此时仅允许按次输入。
+      return { passwordEnc: null, passphraseEnc: null, promptEveryTime: true };
+    }
   }
 
   remove(id: string): boolean {
@@ -284,7 +289,7 @@ export class ConnectionStore {
     if (!cfg) return null;
     const { password } = await openSecrets(this.secrets, {
       passwordEnc: cfg.passwordEnc,
-      passphraseEnc: cfg.ssh?.passphraseEnc ?? null,
+      passphraseEnc: null,
       promptEveryTime: cfg.promptEveryTime,
     });
     return password;
@@ -299,14 +304,19 @@ export class ConnectionStore {
    */
   async sshCredentialsFor(
     cfg: ConnectionConfig,
+    input: ConnectionCredentials = {},
   ): Promise<{ password: string | null; passphrase: string | null }> {
     if (!cfg.ssh?.enabled) return { password: null, passphrase: null };
-    return openSecrets(this.secrets, {
-      passwordEnc: cfg.ssh.passwordEnc ?? null,
-      passphraseEnc: cfg.ssh.passphraseEnc ?? null,
-      // 私钥认证不需要密码；passphrase 为空是合法情况（无口令私钥）
+    const isPassword = cfg.ssh.authType === 'password';
+    const stored = await openSecrets(this.secrets, {
+      passwordEnc: isPassword && input.sshPassword === undefined ? cfg.ssh.passwordEnc : null,
+      passphraseEnc: !isPassword && input.passphrase === undefined ? cfg.ssh.passphraseEnc : null,
       promptEveryTime: false,
     });
+    return {
+      password: isPassword ? input.sshPassword === undefined ? stored.password : input.sshPassword : null,
+      passphrase: !isPassword ? input.passphrase === undefined ? stored.passphrase : input.passphrase : null,
+    };
   }
 
   /**
@@ -330,6 +340,11 @@ export class ConnectionStore {
       }
       if (cfg.ssh?.passphraseEnc === oldCipherBase64) {
         cfg.ssh.passphraseEnc = newCipherBase64;
+        hits++;
+        changed = true;
+      }
+      if (cfg.ssh?.passwordEnc === oldCipherBase64) {
+        cfg.ssh.passwordEnc = newCipherBase64;
         hits++;
         changed = true;
       }

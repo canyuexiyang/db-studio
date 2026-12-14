@@ -9,9 +9,10 @@
  * 外壳样式 `.script-db-*` 已在 styles.css 首屏就位（红线 9）。
  */
 
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { IconDatabase, IconX } from '../ui/icons';
 import { isImeComposing } from '../ui/imeGuard';
+import { useEscapeClose } from '../ui/useEscapeClose';
 
 export interface ScriptDbPickerProps {
   /** 连接显示名（标题用） */
@@ -26,29 +27,16 @@ export interface ScriptDbPickerProps {
 export function ScriptDbPicker({ connName, databases, onPick, onClose }: ScriptDbPickerProps) {
   const [sel, setSel] = useState<string | null>(databases[0] ?? null);
 
-  // Esc 关闭（与其它弹窗一致）
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      // T13：输入法组合期一律放行（Enter/Esc 是确认/取消候选词，不是提交/关闭）
-      if (isImeComposing(e)) return;
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        onClose();
-      }
-      if (e.key === 'Enter' && sel) {
-        e.stopPropagation();
-        onPick(sel);
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [onClose, onPick, sel]);
+  useEscapeClose(onClose, true, ':has(> .script-db-modal)');
 
   return (
     <div className="modal-mask" onMouseDown={onClose}>
       <div
         className="modal script-db-modal"
         onMouseDown={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && isImeComposing(e.nativeEvent)) e.preventDefault();
+        }}
         data-testid="script-db-picker"
       >
         <header>
@@ -92,6 +80,7 @@ export function ScriptDbPicker({ connName, databases, onPick, onClose }: ScriptD
           <button onClick={onClose}>取消</button>
           <button
             className="primary"
+            autoFocus
             disabled={!sel}
             onClick={() => sel && onPick(sel)}
             data-testid="script-db-confirm"

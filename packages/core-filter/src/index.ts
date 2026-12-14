@@ -175,7 +175,7 @@ export interface FilterCondition {
   operator: FilterOperator;
   /** 单值 / between 的第一个值 */
   value?: string;
-  /** 由行导航从已加载的值生成，避免把字符串 NULL 当成 SQL NULL；二进制以十六进制保存。 */
+  /** 来自已加载单元格的精确值；二进制以十六进制保存。 */
   exactValue?: 'literal' | 'hex';
   /** between 的第二个值 */
   value2?: string;
@@ -345,15 +345,13 @@ function valueLiteral(v: unknown): string {
 function conditionSql(c: FilterCondition, colIdentifier: string, params: unknown[]): string | null {
   switch (c.operator) {
     case 'eq':
-      if (c.exactValue === 'literal' || c.exactValue === 'hex') {
-        params.push(c.value ?? '');
-        return c.exactValue === 'hex' ? `${colIdentifier} = UNHEX(?)` : `${colIdentifier} = ?`;
-      }
-      params.push(textToParam(c.value ?? ''));
-      return `${colIdentifier} = ?`;
-    case 'ne':
-      params.push(textToParam(c.value ?? ''));
-      return `${colIdentifier} != ?`;
+    case 'ne': {
+      const operator = c.operator === 'eq' ? '=' : '!=';
+      const value = c.value ?? '';
+      const exact = c.exactValue === 'literal' || c.exactValue === 'hex';
+      params.push(exact ? value : textToParam(value));
+      return `${colIdentifier} ${operator} ${c.exactValue === 'hex' ? 'UNHEX(?)' : '?'}`;
+    }
     case 'gt':
       params.push(textToParam(c.value ?? ''));
       return `${colIdentifier} > ?`;
@@ -433,11 +431,13 @@ function conditionPreview(c: FilterCondition, colIdentifier: string): string | n
     case 'regexp':
       return `${colIdentifier} REGEXP '${c.value ?? ''}'`;
     case 'eq':
-      if (c.exactValue === 'hex') return `${colIdentifier} = UNHEX(${valueLiteral(c.value ?? '')})`;
-      if (c.exactValue === 'literal') return `${colIdentifier} = ${valueLiteral(c.value ?? '')}`;
-      return `${colIdentifier} = ${valueLiteral(textToParam(c.value ?? ''))}`;
-    case 'ne':
-      return `${colIdentifier} != ${valueLiteral(textToParam(c.value ?? ''))}`;
+    case 'ne': {
+      const operator = c.operator === 'eq' ? '=' : '!=';
+      const value = c.value ?? '';
+      const exact = c.exactValue === 'literal' || c.exactValue === 'hex';
+      const literal = valueLiteral(exact ? value : textToParam(value));
+      return `${colIdentifier} ${operator} ${c.exactValue === 'hex' ? `UNHEX(${literal})` : literal}`;
+    }
     case 'gt':
       return `${colIdentifier} > ${valueLiteral(textToParam(c.value ?? ''))}`;
     case 'gte':
@@ -524,6 +524,7 @@ export function filterByCellValue(column: string, value: unknown): FilterConditi
     column,
     operator: isNull ? 'isNull' : 'eq',
     value: isNull ? undefined : String(value),
+    exactValue: isNull ? undefined : 'literal',
   };
 }
 

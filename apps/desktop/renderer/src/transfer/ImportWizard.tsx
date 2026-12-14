@@ -22,7 +22,7 @@ import type { TableMeta, ColumnMeta } from '@dbstudio/core-schema-cache';
 import { buildInsertBatches, filterRetryRows, guessMapping, issuesToCsv, validatePreview, type ImportCell, type ImportParseAs } from '@dbstudio/core-import/preview';
 import { IconAlert, IconCheck, IconExport, IconX } from '../ui/icons';
 import { useEscapeClose } from '../ui/useEscapeClose';
-import type { TransferTasks } from './transferTasks';
+import { startTransferTask, type TransferTasks } from './transferTasks';
 
 
 export interface ImportWizardProps {
@@ -46,6 +46,7 @@ interface ImportMsg extends Partial<ImportDoneResult> {
   bytesRead?: number;
   totalBytes?: number;
   message?: string;
+  code?: string;
 }
 
 type ImportProgress = Pick<ImportMsg, 'bytesRead' | 'totalBytes'> & { rowsDone: number; rowsRead: number; elapsedMs: number };
@@ -88,6 +89,8 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
   const [progress, setProgress] = useState<ImportProgress>({ rowsDone: 0, rowsRead: 0, elapsedMs: 0 });
   const [result, setResult] = useState<Omit<ImportDoneResult, 'batches'> | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [needsRecheck, setNeedsRecheck] = useState(false);
+  const [reviewPreviousWrites, setReviewPreviousWrites] = useState(false);
   const jobIdRef = useRef<string | null>(null);
   const [jobReady, setJobReady] = useState(false);
 
@@ -105,12 +108,14 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
           invalidDetailsTruncated: msg.invalidDetailsTruncated ?? false,
           totalRows: msg.totalRows ?? 0,
           elapsedMs: msg.elapsedMs ?? 0,
+          sourceVersion: msg.sourceVersion,
         });
         setPhase('done');
         if (!tasks) onImported();
       } else if (msg.type === 'error') {
         setProgress((prev) => ({ ...prev, rowsDone: Math.max(prev.rowsDone, msg.rowsDone ?? 0) }));
         setError(msg.message ?? '导入失败');
+        setNeedsRecheck(msg.code === 'SOURCE_CHANGED');
         setPhase('error');
       } else if (msg.type === 'cancelled') {
         setProgress((prev) => ({ ...prev, rowsDone: Math.max(prev.rowsDone, msg.rowsDone ?? 0) }));
@@ -169,13 +174,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
   }, [initialFilePath, loadPath]);
 
   // ---------- Step 2：列映射 ----------
-  /**
-   * P1-10：改编码/分隔符 → 立刻重新解析并刷新预览。
-   *
-   * 🔴 刻意**不重算映射**：用户手调过的「文件列 → 表列」不能因为换了个分隔符
-   *    就整体清空（最气人的是它悄悄变回自动猜测，而用户以为还是自己调的）。
-   *    列数变了也不会错位：mapping 是按文件列下标存的，多出来的列自然为空。
-   */
+  /** 分隔符改变字段边界，基于新列重新映射。仅改编码时保留仍可见的手工选择。 */
   const reparse = useCallback(
     async (next: { encoding?: 'utf8' | 'gbk'; delimiter?: string }) => {
       if (!filePath) return;
@@ -186,12 +185,21 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
         const peek = await backend.importPeek(filePath, 50, { encoding: enc, delimiter: delim || null });
         setEncoding(peek.encoding ?? enc);
         setDelimiter(peek.delimiter);
+        const columns = peek.rows[0] ?? [];
         if (peek.format === 'json') {
           // json 首行仍是键序伪表头：换编码后要跟着刷新，否则映射左列还是旧的
           setJsonKeys(peek.rows[0]);
           setPreviewRows(peek.rows.slice(1));
         } else {
           setPreviewRows(peek.rows);
+        }
+        if (peek.delimiter !== delimiter) {
+          const suggestion = guessMapping(hasHeader ? columns : columns.map((_, i) => `列 ${i + 1}`), table.columns);
+          setMapping(suggestion.mapping);
+          setParsers(columns.map(() => 'auto'));
+          setNotes(suggestion.notes);
+        } else {
+          setMapping((previous) => columns.map((_, i) => previous[i] ?? null));
         }
         setBom(peek.bom ?? false);
       } catch (e) {
@@ -200,7 +208,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
         setReparsing(false);
       }
     },
-    [backend, filePath, encoding, delimiter, onToast],
+    [backend, filePath, encoding, delimiter, hasHeader, table.columns, onToast],
   );
 
   const fileHeaders = useMemo(() => {
@@ -280,13 +288,21 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
   const startImport = useCallback(
     async (retryRows?: number[]) => {
       if (!filePath) return;
+      const sourceVersion = retryRows ? result?.sourceVersion : undefined;
+      if (retryRows && !sourceVersion) return;
       try {
         setJobReady(false);
         jobIdRef.current = null;
         setPhase('running');
         setError(null);
+        setNeedsRecheck(false);
         setProgress({ rowsDone: 0, rowsRead: 0, elapsedMs: 0 });
-        const r = await backend.importStart({
+        const { jobId, early } = await startTransferTask(tasks, {
+          kind: 'import', title: `${database}.${table.name}`,
+          onTerminal: (event) => {
+            if (event.type === 'done' || (event.rowsDone ?? 0) > 0) onImported();
+          },
+        }, () => backend.importStart({
           connId,
           filePath,
           format: fileFormat,
@@ -305,26 +321,30 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
             autoIncrement: c.autoIncrement,
           })),
           retryRows,
+          sourceVersion,
           // 0.10.0 P0-03：与预览同源的空值语义/逐列解析
           emptyAsNull,
           parsers,
-        });
-        jobIdRef.current = r.jobId;
+        }));
+        jobIdRef.current = jobId;
         setJobReady(true);
-        const early = tasks?.register({
-          jobId: r.jobId, kind: 'import', title: `${database}.${table.name}`,
-          onTerminal: (event) => {
-            if (event.type === 'done' || (event.rowsDone ?? 0) > 0) onImported();
-          },
-        });
         if (early) receiveEvent(early as ImportMsg);
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
+        setNeedsRecheck((e as { code?: string })?.code === 'SOURCE_CHANGED');
         setPhase('error');
       }
     },
-    [backend, connId, database, delimiter, encoding, fileFormat, filePath, previewHeader, mapping, table, emptyAsNull, parsers, tasks, onImported, receiveEvent],
+    [backend, connId, database, delimiter, encoding, fileFormat, filePath, previewHeader, mapping, table, emptyAsNull, parsers, tasks, onImported, receiveEvent, result],
   );
+
+  const recheckSource = () => {
+    setPhase('idle');
+    setStep(1);
+    setNeedsRecheck(false);
+    setReviewPreviousWrites(true);
+    if (filePath) void loadPath(filePath);
+  };
 
   const cancelImport = useCallback(async () => {
     if (!jobIdRef.current) return;
@@ -333,7 +353,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
   }, [backend, tasks]);
 
   // Esc 关闭退路：与遮罩点击 /「取消」按钮共用 onClose；running 阶段遮罩都不关，Esc 同样不绕过。
-  useEscapeClose(onClose, phase !== 'running');
+  useEscapeClose(onClose, phase !== 'running', ':has(> .import-modal)');
 
   /**
    * P1-10：把失败明细存成 CSV。
@@ -658,7 +678,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
                         ))}
                       </ul>
                       {result.invalidDetailsTruncated && <p>失败明细仅保留前 {result.invalidDetail.length} 项。</p>}
-                      {retryRows.length > 0 ? (
+                      {retryRows.length > 0 && result.sourceVersion ? (
                         <button
                           className="xf-retry"
                           onClick={() => void startImport(retryRows)}
@@ -683,8 +703,10 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
                 <div className="export-error" data-testid="import-error">
                   <p><IconX /> {error}</p>
                   {progress.rowsDone > 0 ? <p>已确认写入 {progress.rowsDone.toLocaleString()} 行，已写入的数据会保留。</p> : null}
+                  {needsRecheck ? <button className="xf-retry" onClick={recheckSource}>重新预检</button> : null}
                 </div>
               )}
+              {phase === 'idle' && reviewPreviousWrites ? <p className="bad">上次已写入的行会保留。请核对本次文件内容，避免重复导入。</p> : null}
             </div>
           ) : null}
         </div>
