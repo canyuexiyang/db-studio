@@ -10,14 +10,14 @@
  */
 
 import { useState } from 'react';
-import { parseMysqlUrl } from '@dbstudio/core-connection';
+import { parseConnectionUrl } from '@dbstudio/core-connection';
 import { IconPlug } from '../ui/icons';
 
 
 export interface EmptyStateProps {
   onNewConnection: () => void;
   /**
-   * 0.10.0 P2-08：粘贴 MySQL URL 直接进新建表单。
+   * 粘贴 MySQL 或 PostgreSQL URL 直接进新建表单。
    * URL 非法在本组件内给原因，不把用户丢进一个空表单。
    */
   onPasteUrl?: (url: string) => void;
@@ -33,8 +33,8 @@ export function EmptyState({ onNewConnection, onPasteUrl }: EmptyStateProps) {
       setError('请先粘贴连接 URL');
       return;
     }
-    if (parseMysqlUrl(text) === null) {
-      setError('无法识别：请用 mysql://user:password@host:3306/database 的格式');
+    if (parseConnectionUrl(text) === null) {
+      setError('无法识别连接 URL。请检查 MySQL 或 PostgreSQL 地址、用户名和连接参数');
       return;
     }
     setError(null);

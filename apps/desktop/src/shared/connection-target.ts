@@ -1,6 +1,6 @@
 import type { ConnectionConfig } from '@dbstudio/core-connection';
 
-type ConnectionTarget = Pick<ConnectionConfig, 'type' | 'host' | 'port' | 'user' | 'defaultDatabase' | 'ssh' | 'ssl'>;
+type ConnectionTarget = Pick<ConnectionConfig, 'type' | 'host' | 'port' | 'user' | 'defaultDatabase' | 'ssh' | 'ssl' | 'postgres'>;
 
 function sshRoute(config: ConnectionTarget) {
   return config.ssh.enabled ? [config.ssh.host, config.ssh.port, config.ssh.user] : null;
@@ -11,10 +11,23 @@ function sshAuthTarget(config: ConnectionTarget) {
   return route ? [...route, config.ssh.authType, config.ssh.authType === 'privateKey' ? config.ssh.privateKeyPath : null] : null;
 }
 
+function tlsTarget(config: ConnectionTarget) {
+  if (config.type === 'postgresql') {
+    const mode = config.postgres?.sslMode ?? 'verify-full';
+    return mode === 'disable' ? [mode] : [mode, config.ssl.caPath, config.ssl.certPath, config.ssl.keyPath];
+  }
+  return config.ssl.enabled ? [config.ssl.caPath, config.ssl.certPath, config.ssl.keyPath, config.ssl.rejectUnauthorized] : null;
+}
+
 /** 同一数据库地址经不同跳板访问，可能落到不同实例。 */
 export function databaseAuthTargetChanged(before: ConnectionTarget, after: ConnectionTarget): boolean {
   return before.type !== after.type || before.host !== after.host || before.port !== after.port ||
-    before.user !== after.user || JSON.stringify(sshRoute(before)) !== JSON.stringify(sshRoute(after));
+    before.user !== after.user || JSON.stringify(sshRoute(before)) !== JSON.stringify(sshRoute(after)) ||
+    (before.type === 'postgresql' && after.type === 'postgresql' && (
+      (before.defaultDatabase || before.user) !== (after.defaultDatabase || after.user) ||
+      JSON.stringify(tlsTarget(before)) !== JSON.stringify(tlsTarget(after)) ||
+      sshAuthTargetChanged(before, after)
+    ));
 }
 
 export function sshAuthTargetChanged(before: ConnectionTarget, after: ConnectionTarget): boolean {
@@ -23,8 +36,12 @@ export function sshAuthTargetChanged(before: ConnectionTarget, after: Connection
 
 /** 改变实际建连参数后，旧驱动和元数据不再属于这份配置。 */
 export function connectionTargetChanged(before: ConnectionTarget, after: ConnectionTarget): boolean {
-  const tls = (c: ConnectionTarget) => c.ssl.enabled ? [c.ssl.caPath, c.ssl.certPath, c.ssl.keyPath, c.ssl.rejectUnauthorized] : null;
-  return databaseAuthTargetChanged(before, after) || sshAuthTargetChanged(before, after) ||
-    (before.defaultDatabase || null) !== (after.defaultDatabase || null) ||
-    JSON.stringify(tls(before)) !== JSON.stringify(tls(after));
+  return connectionTargetIdentity(before) !== connectionTargetIdentity(after);
+}
+
+export function connectionTargetIdentity(config: ConnectionTarget): string {
+  return JSON.stringify([
+    config.type, config.host, config.port, config.user, config.defaultDatabase || null,
+    sshAuthTarget(config), tlsTarget(config), config.type === 'postgresql' ? config.postgres?.schema || null : null,
+  ]);
 }

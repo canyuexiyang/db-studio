@@ -45,6 +45,26 @@ export function auditResources(expected, packaged) {
   }
 }
 
+export function auditPgPackages(lockPackages, packaged) {
+  const archive = new Set(packaged.map(path => path.replace(/^\//, '')));
+  const paths = ['node_modules/pg', 'node_modules/pg-cursor'];
+  const checked = new Set();
+  for (const packagePath of paths) {
+    if (checked.has(packagePath)) continue;
+    checked.add(packagePath);
+    if (!lockPackages[packagePath] || !archive.has(packagePath + '/package.json')) {
+      throw new Error('PostgreSQL 运行时依赖缺失 ' + packagePath);
+    }
+    for (const dependency of Object.keys(lockPackages[packagePath].dependencies ?? {})) {
+      // npm 的锁文件记录实际嵌套结构，保留 Node 从当前包逐层向上查找的次序。
+      const candidates = packagePath.split('/node_modules/').map((_, index, ancestors) =>
+        ancestors.slice(0, ancestors.length - index).join('/node_modules/') + '/node_modules/' + dependency);
+      candidates.push('node_modules/' + dependency);
+      paths.push(candidates.find(path => lockPackages[path]) ?? candidates.at(-1));
+    }
+  }
+}
+
 export function reportResources(files) {
   const candidates = ['apps/desktop/dist', renderer].flatMap(dir =>
     readdirSync(join(root, dir), { recursive: true }).map(asset => dir + '/' + asset)
@@ -66,7 +86,10 @@ export default function createConfig() {
     afterPack(context) {
       const app = context.packager.appInfo.productFilename + '.app';
       const asar = join(context.appOutDir, app, 'Contents/Resources/app.asar');
-      auditResources(files, listPackage(asar));
+      const packaged = listPackage(asar);
+      auditResources(files, packaged);
+      const lock = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8'));
+      auditPgPackages(lock.packages, packaged);
       console.log('已逐项核对 app.asar 中的应用文件');
     },
   };

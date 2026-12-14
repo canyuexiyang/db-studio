@@ -25,6 +25,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createConnection } from 'node:net';
+import { e2eFixtureSuffix } from './e2e-fixture-suffix.mjs';
 
 import { SessionRegistry, realDriverFactory } from '../apps/desktop/src/main/session-registry.js';
 import { SchemaCache } from '../packages/core-schema-cache/src/index.js';
@@ -39,7 +40,7 @@ const FIXTURE = {
 };
 
 /** 专用库：跑完就删，不污染 fixture 的 bench / app_db */
-const DB = `dbstudio_e2e_affected_${crypto.randomUUID().slice(0, 8)}`;
+const DB = `dbstudio_e2e_affected_${e2eFixtureSuffix(() => crypto.randomUUID().slice(0, 8))}`;
 
 const results = [];
 function check(name, cond, detail = '') {

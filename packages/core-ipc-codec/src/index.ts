@@ -51,6 +51,9 @@ export interface ColumnDescriptor {
   /** MySQL 字段元数据的原始库和列名，按列下标与缓冲区对应。 */
   sourceDatabase?: string | null;
   sourceColumn?: string | null;
+  sourceSchema?: string | null;
+  /** PostgreSQL 协议字段标识，与物理编码彼此独立。 */
+  postgres?: { oid: number; tableOid: number; attributeNumber: number };
 }
 
 /**

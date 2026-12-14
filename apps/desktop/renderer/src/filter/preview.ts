@@ -6,17 +6,23 @@
  */
 
 import { buildWhere, type FilterModel } from '@dbstudio/core-filter';
+import type { ColumnMeta } from '@dbstudio/core-schema-cache';
 
 export interface OpenTablePreview {
   where: string | null;
   params: unknown[];
   /** 给用户看的可读条件（UI 展示它，不要自己拼一遍） */
   label: string;
+  error?: string;
 }
 
-export function openTableSqlPreview(model: FilterModel | null): OpenTablePreview {
+export function openTableSqlPreview(model: FilterModel | null, postgresColumns?: ColumnMeta[]): OpenTablePreview {
   if (!model) return { where: null, params: [], label: '' };
-  const built = buildWhere(model);
-  if (!built.sql) return { where: null, params: [], label: '' };
-  return { where: built.sql, params: built.params, label: built.preview };
+  try {
+    const built = buildWhere(model, postgresColumns ? { dialect: 'postgresql', columns: postgresColumns } : undefined);
+    if (!built.sql) return { where: null, params: [], label: '' };
+    return { where: built.sql, params: built.params, label: built.preview };
+  } catch (error) {
+    return { where: null, params: [], label: '', error: error instanceof Error ? error.message : String(error) };
+  }
 }

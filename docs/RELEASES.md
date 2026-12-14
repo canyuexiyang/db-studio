@@ -8,6 +8,7 @@
 
 | 版本 | 日期 | 主题 | 门禁 | 分发 |
 |---|---|---|---|---|
+| **0.17.0** | 2026-12-14 | PostgreSQL 连接、查询与数据编辑 | 发版前源码 27/27，候选包 PostgreSQL 20/20，MySQL 手输密码 22/22 和 43/43。正式包未重测 | [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.17.0) |
 | **0.16.0** | 2026-12-14 | 表格查改、SQL 续跑、连接保护和传输回执 | 源码 26/26，隔离应用 22/22，传输 43/43 | [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.16.0) |
 | **0.15.0** | 2026-12-14 | 分段预览、窗口结果缓存、增量导入导出、后台任务与包资源核对 | 源码 25/25，安装包 22/22 | [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.15.0) |
 | **0.14.0** | 2026-12-14 | 反向外键、浏览前进后退、结果来源与按键比对 | 源码 24/24，安装包 22/22 | [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.14.0) |
@@ -33,6 +34,26 @@
 
 > 0.1.0~0.3.0 只在本地打了 dmg、未发 GitHub Release，也没有留下门禁数字；
 > 主题按同期 `devlog/` 与 dmg 产物时间对应，未做追溯补录。
+
+---
+
+## v0.17.0 PostgreSQL 连接、查询与数据编辑
+
+新建连接时可选择 PostgreSQL，填写主机、账号和初始数据库。支持直连和 SSH 隧道。新连接默认只读，TLS 默认使用 `verify-full` 校验证书链和主机名。使用自建 CA 时，可在连接设置中提供对应证书。
+
+在对象树按数据库、schema、表逐层展开。可以排序、筛选，也可以在查询编辑器运行受支持的 SQL。引用数据库对象时显式写出 schema，例如 `"sales"."orders"`。查询结果只读，需要修改时打开源表。
+
+关闭连接的只读模式后，有操作权限且具备可靠定位键的普通表可在网格新增、修改和删除记录。按 `⌘S` 逐条核对 SQL、原定位键和绑定参数。保存遇到冲突时，可回读当前值，草稿会保留。
+
+PostgreSQL 首版支持将已加载的表格或查询结果导出为 CSV，也支持受限的编辑器写入预演。导入、整库导出、SQL 脚本执行和结构编辑暂未开放。
+
+发版前冻结源码通过 27/27 项自动验证，隔离 arm64 候选包通过 PostgreSQL 16 真库 20/20 项。候选包的 MySQL 保存密码验收因等待系统钥匙串超时，改用应用的「每次连接手动输入密码」后，同一组安装包与传输断言分别通过 22/22 和 43/43 项。正式包本次未重跑测试和验收。
+
+安装包适用于 Apple Silicon 和 macOS 26 或以上，使用 ad-hoc 签名，未经 Apple 公证。升级前请保存查询、处理未提交的改动并结束后台任务。下载后按 SHA-256 校验清单核对 DMG，再退出旧版并替换应用。
+
+[下载 DMG](https://github.com/canyuexiyang/db-studio/releases/download/v0.17.0/DB-Studio-0.17.0-arm64.dmg) · [SHA-256 校验清单](https://github.com/canyuexiyang/db-studio/releases/download/v0.17.0/SHA256SUMS-0.17.0.txt) · [更新清单](https://github.com/canyuexiyang/db-studio/releases/download/v0.17.0/latest-mac.yml) · [分块映射](https://github.com/canyuexiyang/db-studio/releases/download/v0.17.0/DB-Studio-0.17.0-arm64.dmg.blockmap)
+
+[迭代清单与使用边界](https://github.com/canyuexiyang/db-studio/blob/v0.17.0/docs/product/PLAN-0.17.0-%E8%BF%AD%E4%BB%A3%E6%B8%85%E5%8D%95.md)
 
 ---
 

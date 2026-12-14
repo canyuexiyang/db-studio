@@ -116,6 +116,15 @@ describe('serializeSession：只存轻量元数据', () => {
 });
 
 describe('restorePlan：损坏数据返回空', () => {
+  it('保留已知 PG schema 路径，旧版不认识的 PG 条目不影响其他标签', () => {
+    const old = { kind: 'table', connId: 'mysql', database: 'db', tableName: 'orders' };
+    const pg = { ...old, connId: 'pg', pg: { engine: 'postgresql', version: 1, schema: 'Audit.Log', target: 'target' } };
+    const newer = { ...pg, pg: { ...pg.pg, version: 2 } };
+    const unknown = { ...pg, pg: { ...pg.pg, engine: 'future' } };
+    const invalid = { ...pg, tableName: undefined };
+    expect(restorePlan({ version: 1, tabs: [old, newer, invalid, unknown, pg] })).toEqual([old, pg]);
+  });
+
   it('合法快照正常恢复', () => {
     const snap = serializeSession([tableTab(), queryTab({ connId: null, database: null })], 't1');
     const plan = restorePlan(JSON.parse(JSON.stringify(snap)));

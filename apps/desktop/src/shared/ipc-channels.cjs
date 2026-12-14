@@ -38,6 +38,16 @@ const IPC = {
 
   MUTATION_APPLY: 'mutation:apply',
 
+  PG_CATALOG: 'pg:catalog',
+  PG_SWITCH_DATABASE: 'pg:switchDatabase',
+  PG_OPEN_TABLE: 'pg:openTable',
+  PG_OBJECT_INFO: 'pg:objectInfo',
+  PG_FOREIGN_KEYS: 'pg:foreignKeys',
+  PG_RUN_QUERY: 'pg:runQuery',
+  PG_PREPARE_MUTATION: 'pg:prepareMutation',
+  PG_CONFIRM_MUTATION: 'pg:confirmMutation',
+  PG_DISCARD_MUTATION: 'pg:discardMutation',
+
   EXPORT_START: 'export:start',
   EXPORT_SNAPSHOT_WRITE: 'export:snapshotWrite',
   EXPORT_CANCEL: 'export:cancel',

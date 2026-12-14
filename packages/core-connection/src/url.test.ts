@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import * as connections from './index.js';
 import { parseMysqlUrl } from './index.js';
 
 describe('parseMysqlUrl（0.10.0 P2-08）', () => {
@@ -22,5 +23,32 @@ describe('parseMysqlUrl（0.10.0 P2-08）', () => {
   });
   it('IPv6 方括号剥掉', () => {
     expect(parseMysqlUrl('mysql://u:p@[::1]:3306/d')?.host).toBe('::1');
+  });
+});
+
+describe('PostgreSQL URI', () => {
+  it.each(['postgres', 'postgresql'])('识别 %s 、逐字段解码一次并保留 SSL 模式', (protocol) => {
+    expect(connections.parseConnectionUrl(`${protocol}://dev:p%2540@[::1]/Case%2Edb?sslmode=verify-ca`)).toMatchObject({
+      type: 'postgresql', host: '::1', port: 5432, user: 'dev', password: 'p%40',
+      database: 'Case.db', postgres: { sslMode: 'verify-ca' },
+    });
+  });
+
+  it('TLS 缺省验证主机名', () => {
+    expect(connections.parseConnectionUrl('postgres://dev@localhost')).toMatchObject({
+      database: null, password: null, postgres: { sslMode: 'verify-full' },
+    });
+  });
+
+  it.each([
+    'postgres://dev@host,other/db',
+    'postgres://dev@host%2Cother/db',
+    'postgres://host/db',
+    'postgres://dev@host/db?sslmode=prefer',
+    'postgres://dev@host/db?sslmode=disable&sslmode=require',
+    'postgres://dev@host/db?user=other',
+    'postgres://dev@host/db#other',
+  ])('拒绝不支持或含歧义的连接选项 %s', (url) => {
+    expect(connections.parseConnectionUrl(url)).toBeNull();
   });
 });

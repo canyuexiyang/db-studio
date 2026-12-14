@@ -82,6 +82,7 @@ import { describeRunResult, type RunResultText, type StatementKind } from './res
 // 0.7.1：非结果集语句的执行摘要卡（替代空网格）
 import { RunSummaryCard } from './RunSummaryCard';
 import type { ConnectionConfig } from '@dbstudio/core-connection';
+import type { PgDatabase } from '@dbstudio/core-schema-cache';
 // T28/T29：右键菜单与工具栏执行对象的纯逻辑（不依赖 React/DOM，可单测）
 import {
   buildSqlContextMenu,
@@ -104,6 +105,8 @@ import type {
   SqlFileReadResult,
   SqlFileSaveRequest,
   SqlFileSaveResult,
+  QueryOutcomeDto,
+  PgConfirmMutationResult,
 } from '../../../src/shared/ipc-channels.js';
 
 
@@ -136,6 +139,14 @@ export interface SqlEditorPanelProps {
   connId: string | null;
   connName?: string;
   database: string | null;
+  postgres?: {
+    catalog: PgDatabase | null;
+    databases: string[];
+    schema: string | null;
+    onSchemaChange(schema: string | null): void;
+    prepare(sql: string, queryId: string, isDocumentCurrent: () => boolean): Promise<PgConfirmMutationResult | null | false>;
+    record?(entry: QueryHistoryItem & { schema: string | null }): void;
+  };
   /** E4：补全数据源，只吃内存里的 schema 缓存 */
   databases: DatabaseMeta[];
   /** 0.10.0 P1-07：JOIN 后按外键补 ON；缺省 = 不补（不猜列名） */
@@ -144,7 +155,7 @@ export interface SqlEditorPanelProps {
   initialDraftDirty?: boolean;
   /** 工作区会话快照读取的最新正文；编辑时不需要重渲染工作区。 */
   onDraftChange?: (sql: string, dirty: boolean) => void;
-  onRun: (req: { connId: string; sql: string; database?: string | null; queryId?: string; progressId?: string }) => Promise<{
+  onRun: (req: { connId: string; sql: string; database?: string | null; schema?: string | null; queryId?: string; progressId?: string }) => Promise<{
     payload: ColumnarPayload;
     elapsedMs: number;
     rowCount: number;
@@ -164,7 +175,9 @@ export interface SqlEditorPanelProps {
     info?: string | null;
     warnings?: number;
     /** A12：单表 SELECT 检测结果（主进程 extractSingleTable），null/缺省 = 只读 */
-    source?: { database: string | null; table: string } | null;
+    source?: QueryOutcomeDto['source'];
+    postgres?: QueryOutcomeDto['postgres'];
+    snapshotQueryId?: string | null;
   }>;
   onCancel: (queryId: string) => Promise<boolean>;
   /**
@@ -215,6 +228,8 @@ export interface SqlEditorPanelProps {
      */
     snapshot: GridSnapshotSource | null;
     locallyFiltered: boolean;
+    truncated?: boolean;
+    queryId?: string | null;
   }) => void;
   /**
    * A12 / T39：结果集来自单表 SELECT 时提供「打开源表」入口。
@@ -229,6 +244,7 @@ export interface SqlEditorPanelProps {
     connId: string;
     database: string;
     table: string;
+    schema?: string;
     locate?: ResultRowValue[];
   }) => void;
   /**
@@ -297,7 +313,9 @@ interface ResultTab extends ResultTabMeta {
   /** 消息面板文案 */
   message: string;
   /** A12：该结果是否可定位到单表（主进程检测），决定「打开可编辑表格」按钮 */
-  source?: { database: string | null; table: string } | null;
+  source?: QueryOutcomeDto['source'];
+  schema?: string | null;
+  queryId?: string | null;
 }
 
 let tabSeq = 0;
@@ -329,20 +347,21 @@ function statementOffsets(
   docText: string,
   selection: { from: number; to: number } | null,
   target: ExecutionTarget,
+  dialect: 'mysql' | 'postgresql' = 'mysql',
 ): SqlStatementSpan[] {
   if (target.fromSelection && selection) {
     const sliced = docText.slice(selection.from, selection.to);
     const base = selection.from + (sliced.length - sliced.trimStart().length);
-    return splitStatements(target.sql).map((sp) => ({
+    return splitStatements(target.sql, dialect).map((sp) => ({
       ...sp,
       from: base + sp.from,
       to: base + sp.to,
     }));
   }
   const cursor = selection ? selection.from : 0;
-  const hit = statementAt(docText, cursor);
+  const hit = statementAt(docText, cursor, dialect);
   if (hit && hit.text === target.sql) return [hit];
-  const fallback = splitStatements(docText).find((sp) => sp.text === target.sql);
+  const fallback = splitStatements(docText, dialect).find((sp) => sp.text === target.sql);
   return fallback ? [fallback] : [];
 }
 
@@ -470,6 +489,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
     connId: string;
     connectionName: string;
     database: string | null;
+    schema?: string | null;
     scope: ResultScope;
     /** T42 来源时间：同一批语句共用一个 */
     producedAt: number;
@@ -636,6 +656,11 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
       const created = core.createSqlEditor({
         parent: hostRef.current,
         doc: propsRef.current.initialSql ?? 'SELECT * FROM ',
+        postgres: !!propsRef.current.postgres,
+        pgCatalog: () => ({
+          database: propsRef.current.postgres?.catalog ?? null,
+          schema: propsRef.current.postgres?.schema ?? null,
+        }),
         // 闭包读 ref：schema 刷新后补全源自动跟上，不重建编辑器
         get databases() {
           return databasesRef.current;
@@ -724,6 +749,8 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
     producedAt: number;
     batchId: string;
     queryId: string;
+    schema?: string | null;
+    prepared?: PgConfirmMutationResult;
   }) => {
     const { onRun } = propsRef.current;
     const summary = { elapsedMs: 0, rowCount: 0, cancelled: false, count: 0, single: null as RunResultText | null };
@@ -733,17 +760,22 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
       statements[state.index] = state;
       return { ...current, statements };
     });
-    const publish = (state: StatementExecution, detail: Pick<ResultTab, 'payload' | 'rowCount' | 'statementKind' | 'text' | 'info' | 'warnings' | 'truncated' | 'error' | 'source'>) => {
+    const publish = (state: StatementExecution, detail: Pick<ResultTab, 'payload' | 'rowCount' | 'statementKind' | 'text' | 'info' | 'warnings' | 'truncated' | 'error' | 'source' | 'queryId'>) => {
       const span = arg.spans[state.index];
       const tab: ResultTab = {
         ...detail,
         id: nextTabId(), sql: span.text, connId: arg.connId, connectionName: arg.connectionName,
-        database: state.database, scope: arg.scope, statementIndex: state.index + 1,
+        database: state.database, schema: arg.schema, scope: arg.scope, statementIndex: state.index + 1,
         statementCount: arg.spans.length, batchId: arg.batchId, createdAt: arg.producedAt,
         pinned: false, name: null, offset: span.from, elapsedMs: state.elapsedMs ?? 0,
         cancelled: state.status === 'cancelled', explain: false, message: detail.text.headline,
       };
       record(state);
+      propsRef.current.postgres?.record?.({
+        sql: span.text, connectionId: arg.connId, database: state.database, schema: arg.schema ?? null,
+        success: state.status === 'success', error: state.status === 'cancelled' ? '已取消' : detail.error,
+        durationMs: state.elapsedMs ?? 0,
+      });
       // 交给结果缓存后立刻释放本批对载荷的引用，避免执行完整批才纳入内存预算。
       setTabs((current) => {
         // 续跑生成新回执，保留上一次失败供对照。结果数量仍由 mergeResults 限制。
@@ -761,6 +793,12 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
     return runQueryBatch({
       spans: arg.spans, from: arg.startIndex, database: arg.database, before: record,
       async execute(span, index, database) {
+        if (arg.prepared) {
+          const result = arg.prepared.results[index];
+          if (!result) throw new Error(arg.prepared.outcome === 'unknown' ? '结果未知，请先回读数据' :
+            arg.prepared.error?.message ?? 'PostgreSQL 未返回该语句的执行回执');
+          return result;
+        }
         // 批内复用取消句柄，每条语句独立订阅预览。
         const progressId = arg.queryId + '/' + index;
         try {
@@ -768,7 +806,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
             if (event.progressId !== progressId || event.queryId !== arg.queryId || queryIdRef.current !== arg.queryId) return;
             setPartial({ payload: event.payload, loadedRows: event.loadedRows, index: index + 1 });
           });
-          return await onRun({ connId: arg.connId, sql: span.text, database, queryId: arg.queryId, progressId });
+          return await onRun({ connId: arg.connId, sql: span.text, database, schema: arg.schema, queryId: arg.queryId, progressId });
         } finally {
           stopProgress.current?.();
           stopProgress.current = undefined;
@@ -781,11 +819,12 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
           statementKind: kind, rowCount: result.rowCount, affectedRows: result.affectedRows ?? result.rowCount,
           insertId: result.insertId ?? null, info: result.info ?? null, warnings: result.warnings ?? 0,
           cancelled: result.cancelled, elapsedMs: result.elapsedMs,
+          postgres: result.postgres,
         });
         publish(state, {
           payload: result.payload, rowCount: result.rowCount, statementKind: kind, text,
           info: result.info ?? null, warnings: result.warnings ?? 0, truncated: result.truncated,
-          error: null, source: result.source ?? null,
+          error: null, source: result.source ?? null, queryId: result.snapshotQueryId ?? result.queryId,
         });
       },
       failed(state, error) {
@@ -799,7 +838,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
 
   const execute = useCallback(
     async (mode: 'all' | 'selection'): Promise<void> => {
-      const { connId, connName, database, onToast } = propsRef.current;
+      const { connId, connName, database, onToast, postgres } = propsRef.current;
       if (!connId) {
         onToast?.('未选中连接');
         return;
@@ -813,7 +852,8 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
 
       const docText = h.getDoc();
       const sel = h.selection();
-      const target = resolveExecution(docText, mode === 'selection' ? { from: sel.from, to: sel.to } : null);
+      const dialect = postgres ? 'postgresql' : 'mysql';
+      const target = resolveExecution(docText, mode === 'selection' ? { from: sel.from, to: sel.to } : null, dialect);
       if (!target) {
         onToast?.('没有可执行的语句');
         return;
@@ -836,8 +876,8 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
        */
       const spans =
         mode === 'all'
-          ? splitStatements(docText)
-          : statementOffsets(docText, { from: sel.from, to: sel.to }, target);
+          ? splitStatements(docText, dialect)
+          : statementOffsets(docText, { from: sel.from, to: sel.to }, target, dialect);
       if (spans.length === 0) return;
       const scope = mode === 'all' ? 'all' : target.fromSelection ? 'selection' : 'statement';
       const connectionName = connName ?? describeConnectionTarget(connectionsRef.current, connId).name;
@@ -858,12 +898,44 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
       setInterrupted(null);
       setBatch({ spans, statements: [] });
       try {
+        const prepared = postgres ? await postgres.prepare(mode === 'all' ? docText : target.sql, queryId,
+          () => handleRef.current === h && h.getDoc() === docText) : null;
+        if (prepared === false || handleRef.current !== h) return;
         const { failedIndex, database: stoppedDatabase } = await runSpans({
           spans, startIndex: 0, connId, connectionName, database, scope, producedAt, batchId: queryId, queryId,
+          schema: postgres?.schema, prepared: prepared ?? undefined,
         });
         if (failedIndex !== null) {
-          setInterrupted({ spans, from: failedIndex, connId, connectionName, database: stoppedDatabase, scope, producedAt, batchId: queryId });
+          if (!prepared) setInterrupted({ spans, from: failedIndex, connId, connectionName, database: stoppedDatabase, scope, producedAt, batchId: queryId, schema: postgres?.schema });
         }
+      } catch (error) {
+        const message = errText(error);
+        if (postgres) {
+          const offset = /位置 (\d+) 校验失败/.exec(message);
+          const base = mode === 'all' ? 0 : target.fromSelection
+            ? sel.from + docText.slice(sel.from, sel.to).length - docText.slice(sel.from, sel.to).trimStart().length
+            : spans[0].from;
+          const at = offset ? base + Number(offset[1]) - 1 : spans[0].from;
+          const index = Math.max(0, spans.findIndex((item) => item.from <= at && item.to >= at));
+          const span = spans[index];
+          const elapsedMs = Date.now() - producedAt;
+          postgres.record?.({ sql: span.text, connectionId: connId, database, schema: postgres.schema, success: false, error: message, durationMs: elapsedMs });
+          const id = nextTabId();
+          const failed: ResultTab = {
+            id, sql: span.text, connId, connectionName, database, schema: postgres.schema, scope,
+            statementIndex: index + 1, statementCount: spans.length, batchId: queryId,
+            createdAt: producedAt, pinned: false, name: null, offset: span.from,
+            payload: null, elapsedMs, rowCount: 0, statementKind: 'other',
+            text: { title: '执行失败', detail: null, headline: '执行失败', inline: '执行失败' },
+            info: null, warnings: 0, truncated: false, error: message, cancelled: false, explain: false, message: '执行未完成',
+          };
+          setTabs((current) => mergeResults(current, [failed]));
+          setActiveTab(id);
+          const statements: StatementExecution[] = [];
+          statements[index] = { index, database, elapsedMs, status: 'failed' };
+          setBatch({ spans, statements });
+        }
+        onToast?.(`执行失败：${message}`);
       } finally {
         clearTimeout(timer);
         setRunning(false);
@@ -894,7 +966,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
     try {
       const { failedIndex, database: stoppedDatabase } = await runSpans({
         spans: p.spans, startIndex: p.from, connId: p.connId, connectionName: p.connectionName,
-        database: p.database, scope: p.scope, producedAt: p.producedAt, batchId: p.batchId, queryId,
+        database: p.database, schema: p.schema, scope: p.scope, producedAt: p.producedAt, batchId: p.batchId, queryId,
       });
       if (failedIndex !== null) setInterrupted({ ...p, from: failedIndex, database: stoppedDatabase });
     } finally {
@@ -938,7 +1010,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
       onToast?.('取消未生效：查询可能已结束，或尚未真正开始（句柄未注册）');
       return;
     }
-    onToast?.('已发送取消（KILL QUERY）');
+    onToast?.(propsRef.current.postgres ? '已发送 PostgreSQL 取消请求' : '已发送取消（KILL QUERY）');
   }, []);
 
   /** 关闭单个结果页签（Navicat 式）：关掉激活页签时激活邻位（优先右） */
@@ -1148,6 +1220,10 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
 
   const runExplain = useCallback(async () => {
     const { connId, connName, database, onRun, onToast } = propsRef.current;
+    if (propsRef.current.postgres) {
+      onToast?.('PostgreSQL 暂未支持执行计划界面');
+      return;
+    }
     if (!connId) {
       onToast?.('未选中连接');
       return;
@@ -1341,7 +1417,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
     onExportResult({
       connId: active.connId, sql: active.sql, database: active.database,
       columns: active.payload.columns.map((column) => ({ name: column.name, dataType: typeCodeName(column.typeCode) })),
-      snapshot, locallyFiltered,
+      snapshot, locallyFiltered, truncated: active.truncated, queryId: active.queryId,
     });
     return true;
   }, [active, partial, resultFiltering, resultView]);
@@ -1387,7 +1463,11 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
   }, [tabs, memoryOwner, memory, props.panelActive, active?.id]);
 
   const sourceDatabase = resultDisplayDatabase(active?.source, active?.database);
-  const staleResult = active !== null && (active.connId !== connId || active.database !== database);
+  const databaseChoices = props.postgres?.databases ?? databases.map((item) => item.name);
+  const schemaChoices = props.postgres?.catalog?.schemas.map(({ name }) => name) ?? [];
+  if (props.postgres?.schema && !schemaChoices.includes(props.postgres.schema)) schemaChoices.unshift(props.postgres.schema);
+  const staleResult = active !== null && (active.connId !== connId || active.database !== database ||
+    (props.postgres && active.schema !== props.postgres.schema));
 
   return (
     <div className="sql-editor" data-focus-mode={props.focusMode ?? 'split'} onFocusCapture={(event) => {
@@ -1437,9 +1517,9 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
             </button>
             <button
               onClick={() => void runExplain()}
-              disabled={running || !connId}
+              disabled={running || !connId || !!props.postgres}
               aria-label={`${scope.explain}（${displayOf('sql-explain') ?? '⇧⌘X'}）`}
-              title={`${scope.explain}（${displayOf('sql-explain') ?? '⇧⌘X'}）：不真正执行，只看优化器打算怎么跑`}
+              title={props.postgres ? 'PostgreSQL 暂未支持执行计划界面' : `${scope.explain}（${displayOf('sql-explain') ?? '⇧⌘X'}）：不真正执行，只看优化器打算怎么跑`}
               data-testid="sql-run-explain"
             >
               <span className="sql-btn-icon"><IconInfo size={11} /></span>
@@ -1528,22 +1608,29 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
             }}
           >
             <span className="sql-toolbar-sep" aria-hidden="true" />
-            {onDatabaseChange && databases.length > 0 ? (
+            {onDatabaseChange && databaseChoices.length > 0 ? (
               <select
                 className="sql-db-select"
                 value={database ?? ''}
                 onChange={(e) => onDatabaseChange(e.target.value || null)}
-                title="查询目标库（左树选中库 / 表标签所在库；未指定库时请用库名限定表名）"
+                title={props.postgres ? '查询目标库，执行前切换连接' : '查询目标库（左树选中库 / 表标签所在库；未指定库时请用库名限定表名）'}
+                disabled={!!props.postgres && running}
                 data-testid="sql-db-select"
               >
-                <option value="">（未指定库）</option>
-                {databases.map((d) => (
-                  <option key={d.name} value={d.name}>
-                    {d.name}
+                {props.postgres ? null : <option value="">（未指定库）</option>}
+                {databaseChoices.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
                   </option>
                 ))}
               </select>
             ) : null}
+            {props.postgres ? <select className="sql-db-select" aria-label="补全 schema" title="查询须使用 schema 限定表名" value={props.postgres.schema ?? ''}
+              disabled={running} onChange={(e) => props.postgres?.onSchemaChange(e.target.value || null)}>
+              <option value="">（未指定补全 schema）</option>
+              {schemaChoices.map((name) => <option key={name} value={name}>{name}</option>)}
+            </select> : null}
+            {props.postgres ? <span className="sql-exec-target">表名须带 schema</span> : null}
             <span
               className="sql-exec-target"
               data-testid="sql-exec-target"
@@ -1567,7 +1654,8 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
             <span className="sql-toolbar-sep" aria-hidden="true" />
             <button
               onClick={() => handleRef.current?.format()}
-              title="格式化当前语句或选区（⌘I）"
+              title={props.postgres ? 'PostgreSQL 暂不支持 SQL 格式化' : '格式化当前语句或选区（⌘I）'}
+              disabled={!!props.postgres}
               aria-label="格式化（⌘I）"
               data-testid="sql-format"
             >
@@ -1709,6 +1797,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
           hasText={ctxMenu.hasText}
           connected={connId !== null}
           running={running}
+          postgres={!!props.postgres}
           onAction={runMenuAction}
           onClose={() => setCtxMenu(null)}
         />
@@ -1870,7 +1959,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
             <div className="sql-message">
               <strong className="sql-result-message">{active.message}</strong>
               <span className="sql-result-context" title={`执行于 ${active.connectionName} / ${active.database ?? '未指定库'}`}>
-                执行于 {active.connectionName} / {active.database ?? '未指定库'}
+                执行于 {active.connectionName} / {active.database ?? '未指定库'}{active.schema ? ` / ${active.schema}` : ''}
               </span>
               <span className="sql-result-scope">
                 {active.explain ? (active.scope === 'selection' ? '选中内容' : '当前语句') : runTargetLabel(active.scope).label}
@@ -1916,7 +2005,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
                       return;
                     }
                     const row = lastRowRef.current[active.id];
-                    const table = { database: sourceDatabase, table: active.source.table };
+                    const table = { database: sourceDatabase, table: active.source.table, schema: active.source.schema };
                     props.onOpenEditableResult?.({
                       connId: active.connId,
                       ...table,
@@ -1964,8 +2053,8 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
                   gridRef={setResultGrid}
                   showCopyFormats
                   payload={active.payload}
-                  database={sourceDatabase ?? undefined}
-                  tableName={active.source?.table}
+                  database={props.postgres ? undefined : sourceDatabase ?? undefined}
+                  tableName={props.postgres ? undefined : active.source?.table}
                   sortable={false}
                   onToast={onToast}
                   // T33：值查看 —— ResultGrid 内部用 source.raw 读原值（与原字节一致），
@@ -2221,7 +2310,7 @@ function ResultGrid({
         // 列定义只带 typeCode（载荷设计如此），展示成可读名即可 ——
         // 网格的 dataType 只用于 tooltip，不影响渲染
         dataType: typeCodeName(c.typeCode),
-        width: 160,
+        width: c.postgres?.oid === 1700 ? 230 : c.postgres?.oid === 20 ? 200 : 160,
       })),
     [payload],
   );
@@ -2309,6 +2398,7 @@ function EditorContextMenu({
   hasText,
   connected,
   running,
+  postgres,
   onAction,
   onClose,
 }: {
@@ -2318,6 +2408,7 @@ function EditorContextMenu({
   hasText: boolean;
   connected: boolean;
   running: boolean;
+  postgres: boolean;
   onAction: (id: SqlMenuActionId) => void;
   onClose: () => void;
 }) {
@@ -2331,7 +2422,10 @@ function EditorContextMenu({
    */
   // 剪贴板可用性在开门这一刻探测即可 —— 能力是环境属性，不会在菜单开着时变化
   const clipboardAvailable = typeof navigator !== 'undefined' && !!navigator.clipboard;
-  const items = buildSqlContextMenu({ hasSelection, hasText, connected, running, clipboardAvailable });
+  const items = buildSqlContextMenu({ hasSelection, hasText, connected, running, clipboardAvailable }).map((item) =>
+    postgres && (item.id === 'sql-explain' || item.id === 'sql-format')
+      ? { ...item, enabled: false, reason: 'PostgreSQL 暂不支持此操作' }
+      : item);
   const pos = useMenuBehavior({ rootRef, x, y, onClose, reclampKey: items.length });
 
   return (

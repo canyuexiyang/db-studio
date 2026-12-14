@@ -107,7 +107,8 @@ export function collectPendingChanges(
         return `${name} = ${value === null ? 'NULL' : JSON.stringify(displayValue(value))}`;
       }).join(' · ');
     }
-    database.tables.push({ tabId: tab.id, name: tab.tableName, rows: [...rows.values()].sort((a, b) => a.row - b.row) });
+    const name = tab.table.postgres ? `${tab.table.postgres.schema}.${tab.tableName}` : tab.tableName;
+    database.tables.push({ tabId: tab.id, name, rows: [...rows.values()].sort((a, b) => a.row - b.row) });
     tableCount++;
     rowCount += rows.size;
     itemCount += dirtyCount;

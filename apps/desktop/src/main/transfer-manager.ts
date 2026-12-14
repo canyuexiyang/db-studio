@@ -260,6 +260,7 @@ export class TransferManager {
     const { connId, database } = input;
     const cfg = this.deps.connections.get(connId);
     if (!cfg) throw Object.assign(new Error('连接不存在'), { code: 'NOT_FOUND' });
+    if (cfg.type !== 'mysql') throw Object.assign(new Error('此操作仅适用于 MySQL 连接'), { code: 'NOT_IMPLEMENTED' });
     if (!this.deps.sessions.isLive(connId)) {
       throw Object.assign(new Error('连接未建立，先连接再导出'), { code: 'NOT_CONNECTED' });
     }
@@ -292,11 +293,17 @@ export class TransferManager {
 
   // ---------- 导出 ----------
 
-  exportStart(req: ExportRequest, owner?: WebContents): Promise<{ jobId: string }> {
-    return this.startOnConnection(req.connId, () => this.startExport(req, owner));
+  exportStart(req: ExportRequest, owner?: WebContents, authorizedPgSnapshot = false): Promise<{ jobId: string }> {
+    return this.startOnConnection(req.connId, () => this.startExport(req, owner, authorizedPgSnapshot));
   }
 
-  private async startExport(req: ExportRequest, owner?: WebContents): Promise<{ jobId: string }> {
+  private async startExport(req: ExportRequest, owner?: WebContents, authorizedPgSnapshot = false): Promise<{ jobId: string }> {
+    const type = this.deps.connections.get(req.connId)?.type;
+    const postgres = type === 'postgresql';
+    if ((type && type !== 'mysql' && !postgres) || (postgres && (!authorizedPgSnapshot ||
+        req.scope !== 'snapshot' || req.format !== 'csv' || req.snapshotRowCount === undefined || req.sql != null || req.rows != null))) {
+      throw Object.assign(new Error('PostgreSQL 首版仅支持导出已加载结果为 CSV'), { code: 'NOT_IMPLEMENTED' });
+    }
     const snapshotRows = Array.isArray(req.rows) ? req.rows : null;
     const streamed = req.snapshotRowCount !== undefined;
     const snapshotRowCount = req.snapshotRowCount ?? 0;
@@ -347,6 +354,7 @@ export class TransferManager {
     const staging = join(directory, 'artifact');
     const job: ExportJob = {
       jobId,
+      ...(postgres ? { snapshotEncoding: 'postgresql' } : {}),
       format: req.format,
       outputPath: staging,
       tableName: req.table,

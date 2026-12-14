@@ -15,6 +15,7 @@
  */
 
 import type { QueryDraft, WorkspaceTab } from './useWorkspaceTabs';
+import type { PgWorkspaceTarget } from './postgresWorkspace';
 
 export const SESSION_STORAGE_KEY = 'dbstudio.session.v1';
 /** 最多记忆 20 个标签（localStorage 单键 5MB 配额下足够安全） */
@@ -32,6 +33,7 @@ export interface RestoredQueryTab {
   initialSql: string;
   draftDirty?: true;
   sqlOmitted?: true;
+  pg?: PgWorkspaceTarget;
 }
 
 export interface RestoredTableTab {
@@ -39,6 +41,7 @@ export interface RestoredTableTab {
   connId: string;
   database: string;
   tableName: string;
+  pg?: PgWorkspaceTarget;
 }
 
 export type RestoredTab = RestoredQueryTab | RestoredTableTab;
@@ -84,6 +87,7 @@ export function serializeSession(
         connId: t.connId,
         database: t.database,
         initialSql: '',
+        ...(t.pg ? { pg: t.pg } : {}),
       };
       if (encodedLength <= remaining) {
         tab.initialSql = sql;
@@ -95,21 +99,32 @@ export function serializeSession(
       out.push(tab);
     } else {
       // table tab：只记"去哪重开"，payload/table 一概不存（恢复时重拉）
-      out.push({ kind: 'table', connId: t.connId, database: t.database, tableName: t.tableName });
+      out.push({ kind: 'table', connId: t.connId, database: t.database, tableName: t.tableName, ...(t.pg ? { pg: t.pg } : {}) });
     }
   }
   // 激活项没进前 20（或 activeId 已失效）→ 落到第 0 个，恢复出的标签至少是可见的
   return { version: 1, savedAt: Date.now(), tabs: out, activeIndex: at > 0 ? at : 0 };
 }
 
-/** 逐项校验：结构对就返回规范化条目，否则 null（由 restorePlan 整体丢弃） */
-function parseTab(raw: unknown): RestoredTab | null {
+/** 旧格式沿用整体校验，版本化的 PostgreSQL 条目单独跳过。 */
+function parseTab(raw: unknown): RestoredTab | null | 'skip' {
   if (typeof raw !== 'object' || raw === null) return null;
   const r = raw as Record<string, unknown>;
+  const invalid = r.pg === undefined ? null : 'skip';
+  let pg: PgWorkspaceTarget | undefined;
+  if (r.pg !== undefined) {
+    const scope = r.pg as Partial<PgWorkspaceTarget> | null;
+    if (scope?.engine !== 'postgresql' || scope.version !== 1 || !scope.target ||
+      typeof scope.target !== 'string' || (scope.schema !== null && typeof scope.schema !== 'string') ||
+      typeof r.connId !== 'string' || !r.connId || typeof r.database !== 'string' || !r.database ||
+      (r.kind === 'table' && !scope.schema)) return 'skip';
+    pg = { engine: scope.engine, version: scope.version, schema: scope.schema, target: scope.target };
+  }
+  const target = pg ? { pg } : {};
   if (r.kind === 'query') {
     const connIdOk = typeof r.connId === 'string' || r.connId === null;
     const dbOk = typeof r.database === 'string' || r.database === null;
-    if (!connIdOk || !dbOk || typeof r.initialSql !== 'string') return null;
+    if (!connIdOk || !dbOk || typeof r.initialSql !== 'string') return invalid;
     const omitted = r.sqlOmitted === true || r.initialSql.length > SESSION_MAX_SQL_CHARS;
     return {
       kind: 'query',
@@ -117,6 +132,7 @@ function parseTab(raw: unknown): RestoredTab | null {
       database: r.database as string | null,
       initialSql: omitted ? '' : r.initialSql,
       ...(omitted ? { sqlOmitted: true } : r.draftDirty === true ? { draftDirty: true } : {}),
+      ...target,
     };
   }
   if (r.kind === 'table') {
@@ -126,11 +142,11 @@ function parseTab(raw: unknown): RestoredTab | null {
       typeof r.database !== 'string' || !r.database ||
       typeof r.tableName !== 'string' || !r.tableName
     ) {
-      return null;
+      return invalid;
     }
-    return { kind: 'table', connId: r.connId, database: r.database, tableName: r.tableName };
+    return { kind: 'table', connId: r.connId, database: r.database, tableName: r.tableName, ...target };
   }
-  return null;
+  return invalid;
 }
 
 /**
@@ -146,7 +162,7 @@ function parseTab(raw: unknown): RestoredTab | null {
  */
 export function restorePlan(
   snapshot: unknown,
-  isKnown: (connId: string) => boolean = () => true,
+  isKnown: (connId: string, tab: RestoredTab) => boolean = () => true,
 ): RestoredTab[] {
   return planWithSource(snapshot, isKnown)?.tabs ?? [];
 }
@@ -164,7 +180,7 @@ interface PlanResult {
 
 function planWithSource(
   snapshot: unknown,
-  isKnown: (connId: string) => boolean = () => true,
+  isKnown: (connId: string, tab: RestoredTab) => boolean = () => true,
 ): PlanResult | null {
   if (typeof snapshot !== 'object' || snapshot === null) return null;
   const s = snapshot as Record<string, unknown>;
@@ -174,8 +190,9 @@ function planWithSource(
   const sourceIndexes: number[] = [];
   for (let i = 0; i < s.tabs.length; i++) {
     const tab = parseTab(s.tabs[i]);
+    if (tab === 'skip') continue;
     if (!tab) return null; // 一条损坏即整体放弃：半份恢复计划比不恢复更让人困惑
-    if (tab.connId !== null && !isKnown(tab.connId)) continue;
+    if (tab.connId !== null && !isKnown(tab.connId, tab)) continue;
     tabs.push(tab);
     sourceIndexes.push(i);
     if (tabs.length >= SESSION_MAX_TABS) break;
@@ -184,7 +201,7 @@ function planWithSource(
 }
 
 /** 读取持久化的会话快照；没有/损坏返回 null */
-export function loadSessionSnapshot(isKnown?: (connId: string) => boolean): SessionSnapshot | null {
+export function loadSessionSnapshot(isKnown?: (connId: string, tab: RestoredTab) => boolean): SessionSnapshot | null {
   try {
     const raw = localStorage.getItem(SESSION_STORAGE_KEY);
     if (!raw) return null;

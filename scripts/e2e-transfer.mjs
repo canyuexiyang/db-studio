@@ -26,6 +26,7 @@ import { spawn } from 'node:child_process';
 import { rmSync, mkdtempSync, mkdirSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { e2eFixtureSuffix } from './e2e-fixture-suffix.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..');
@@ -37,6 +38,7 @@ const CRED = {
   user: 'root',
   password: process.env.DB_STUDIO_E2E_PWD ?? 'dbstudio_local_2026',
 };
+const db = `e2e_tr_${e2eFixtureSuffix(() => Date.now().toString(36))}`;
 
 const workersDir = join(DESKTOP, 'dist/main/workers');
 if (!existsSync(join(workersDir, 'export-worker.cjs'))) {
@@ -108,7 +110,7 @@ async function main() {
     supportBigNumbers: true,
     bigNumberStrings: true,
   });
-  const db = 'e2e_tr_' + Date.now().toString(36);
+  const db = ${JSON.stringify(db)};
   await admin.query('CREATE DATABASE \\\`' + db + '\\\`');
   await admin.query('USE \\\`' + db + '\\\`');
   await admin.query(\`CREATE TABLE src (

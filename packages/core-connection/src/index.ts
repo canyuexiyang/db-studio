@@ -20,8 +20,7 @@
 
 export type DbType = 'mysql' | 'postgresql' | 'redis' | 'mongodb';
 
-/** v1 仅 MySQL 可用，其余在 UI 置灰显示"即将支持" */
-export const SUPPORTED_TYPES: ReadonlySet<DbType> = new Set<DbType>(['mysql']);
+export const SUPPORTED_TYPES: ReadonlySet<DbType> = new Set<DbType>(['mysql', 'postgresql']);
 
 /** 端口按类型带默认值（§6.1.1） */
 export const DEFAULT_PORTS: Record<DbType, number> = {
@@ -69,6 +68,14 @@ export interface SslConfig {
   rejectUnauthorized: boolean;
 }
 
+export const PG_SSL_MODES = ['verify-full', 'verify-ca', 'require', 'disable'] as const;
+export type PgSslMode = (typeof PG_SSL_MODES)[number];
+
+export interface PgConnectionOptions {
+  schema?: string;
+  sslMode?: PgSslMode;
+}
+
 export interface ConnectionConfig {
   id: string;
   name: string;
@@ -80,7 +87,7 @@ export interface ConnectionConfig {
   passwordEnc: string | null;
   /** 每次手动输密码、不落盘（§6.1.1 降级模式） */
   promptEveryTime: boolean;
-  /** 留空则连接后展示全部库 */
+  /** PostgreSQL 留空时连接与用户同名的库，MySQL 留空时列出全部库。 */
   defaultDatabase: string | null;
   /** 支持"开发/测试/生产"，可嵌套，如 "生产/订单" */
   group: string | null;
@@ -90,6 +97,7 @@ export interface ConnectionConfig {
   readOnly: boolean;
   ssh: SshConfig;
   ssl: SslConfig;
+  postgres?: PgConnectionOptions;
   /**
    * 空闲多久自动断开（ms）。0 = 永不自动断开。
    *
@@ -136,6 +144,7 @@ export function defaultConnectionConfig(
   over: Partial<ConnectionConfig> = {},
 ): ConnectionConfig {
   const type = over.type ?? 'mysql';
+  const postgres = type === 'postgresql' ? { sslMode: 'verify-full' as const, ...over.postgres } : undefined;
   return {
     id: '',
     name: '',
@@ -149,11 +158,12 @@ export function defaultConnectionConfig(
     group: null,
     colorTag: null,
     note: null,
-    readOnly: false,
+    readOnly: type !== 'mysql',
     ssh: emptySsh(),
-    ssl: emptySsl(),
+    ssl: { ...emptySsl(), enabled: postgres != null && postgres.sslMode !== 'disable' },
     idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS,
     ...over,
+    ...(postgres ? { postgres } : {}),
   };
 }
 
@@ -238,8 +248,22 @@ export function validateConnectionConfig(
     }
   }
 
-  // ---- SSL（§6.1.3）：保存前校验文件存在 ----
-  if (cfg.ssl.enabled && opts.fileExists) {
+  const pgMode = cfg.type === 'postgresql' ? cfg.postgres?.sslMode ?? 'verify-full' : null;
+  if (pgMode !== null) {
+    if (!PG_SSL_MODES.includes(pgMode)) err('postgres.sslMode', 'PostgreSQL SSL 模式不受支持');
+    for (const [field, name] of [
+      ['defaultDatabase', cfg.defaultDatabase],
+      ['postgres.schema', cfg.postgres?.schema],
+    ] as const) {
+      if (name && (name.includes('\0') || new TextEncoder().encode(name).length > 63)) {
+        err(field, 'PostgreSQL 名称最多 63 个 UTF-8 字节，且不能包含 NUL');
+      }
+    }
+    if (pgMode === 'disable') warn('postgres.sslMode', '未启用 TLS，数据库连接使用明文');
+    if (pgMode === 'require') warn('postgres.sslMode', 'TLS 已加密，未验证服务器身份');
+    if (pgMode === 'verify-ca') warn('postgres.sslMode', 'TLS 校验证书链，未校验主机名');
+  }
+  if ((pgMode === null ? cfg.ssl.enabled : pgMode !== 'disable') && opts.fileExists) {
     for (const [field, path] of [
       ['ssl.caPath', cfg.ssl.caPath],
       ['ssl.certPath', cfg.ssl.certPath],
@@ -249,7 +273,7 @@ export function validateConnectionConfig(
         err(field, `文件不存在：${path}`);
       }
     }
-    if (!cfg.ssl.rejectUnauthorized) {
+    if (pgMode === null && !cfg.ssl.rejectUnauthorized) {
       warn('ssl.rejectUnauthorized', '已关闭证书校验，连接不安全');
     }
   }
@@ -699,3 +723,41 @@ export function parseMysqlUrl(raw: string): ParsedMysqlUrl | null {
     return null;
   }
 }
+
+export type ParsedConnectionUrl =
+  | (ParsedMysqlUrl & { type: 'mysql' })
+  | (ParsedMysqlUrl & { type: 'postgresql'; postgres: { sslMode: PgSslMode } });
+
+export function parseConnectionUrl(raw: string): ParsedConnectionUrl | null {
+  const text = raw.trim();
+  if (!/^postgres(?:ql)?:\/\//i.test(text)) {
+    const mysql = parseMysqlUrl(text);
+    return mysql && { ...mysql, type: 'mysql' };
+  }
+  try {
+    if (/[\u0000-\u001f\u007f]/.test(text)) return null;
+    const uri = new URL(text);
+    const rawDatabase = uri.pathname.slice(1);
+    const host = decodeURIComponent(uri.hostname).replace(/^\[|\]$/g, '');
+    const user = decodeURIComponent(uri.username);
+    const password = decodeURIComponent(uri.password) || null;
+    const database = decodeURIComponent(rawDatabase) || null;
+    const port = uri.port === '' ? DEFAULT_PORTS.postgresql : Number(uri.port);
+    if (!host || /[,\s/\\@?#]/u.test(host) || !user.trim() || !port ||
+      rawDatabase.includes('/') || text.includes('#') ||
+      [host, user, password, database].some((value) => value?.includes('\0'))) return null;
+    let sslMode: PgSslMode = 'verify-full';
+    const entries = [...uri.searchParams];
+    const option = entries[0];
+    if (option) {
+      const [key, value] = option;
+      if (entries.length !== 1 || key !== 'sslmode' || !PG_SSL_MODES.includes(value as PgSslMode)) return null;
+      sslMode = value as PgSslMode;
+    }
+    return { type: 'postgresql', host, port, user, password, database, postgres: { sslMode } };
+  } catch {
+    return null;
+  }
+}
+
+export type { DriverHandshake, SessionDriver, TunnelHandle } from './driver.js';

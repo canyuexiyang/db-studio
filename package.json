@@ -1,6 +1,6 @@
 {
   "name": "db-studio",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "private": true,
   "description": "DB Studio - 反应最快的 macOS 数据库查看器",
   "repository": {
@@ -66,11 +66,14 @@
     "gen:actions": "tsx scripts/gen-action-doc.mjs",
     "e2e:keys": "tsx scripts/e2e-keys.mjs",
     "e2e:keys:build": "npm run build && tsx scripts/e2e-keys.mjs",
+    "e2e:pg": "tsx scripts/e2e-pg.mjs",
     "shots": "tsx scripts/reshoot-shots.mjs"
   },
   "devDependencies": {
     "@electron/asar": "3.4.1",
     "@types/node": "^24.10.1",
+    "@types/pg": "8.23.1",
+    "@types/pg-cursor": "2.7.2",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@types/ssh2": "^1.15.6",
@@ -99,6 +102,8 @@
     "@lezer/highlight": "^1.2.3",
     "electron-updater": "^6.8.9",
     "exceljs": "^4.4.0",
+    "pg": "8.23.1",
+    "pg-cursor": "2.22.1",
     "ssh2": "^1.17.0"
   }
 }

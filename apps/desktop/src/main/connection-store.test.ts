@@ -7,7 +7,7 @@
  * 才是这个模块存在的意义 —— mock 掉 fs 就测不到真正的泄漏。
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, rmSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -169,6 +169,40 @@ describe('连接配置持久化', () => {
     expect(store.get('c1')?.promptEveryTime).toBe(true);
     expect(rawFile()).not.toContain('ENC:x');
     expect(await store.passwordFor('c1')).toBeNull();
+  });
+
+  it.each(['mysql', 'postgresql'] as const)('新建 %s 手输连接没有新凭据时，不探测钥匙串', async (type) => {
+    const storage = new FakeSafeStorage();
+    const probe = vi.spyOn(storage, 'isEncryptionAvailable');
+    const cold = new ConnectionStore(dir, new SecretStore(storage));
+    const config = baseCfg({ type, postgres: type === 'postgresql' ? { sslMode: 'disable' } : undefined });
+
+    const saved = await cold.save({ config, promptEveryTime: true }, 'create');
+
+    expect(saved).toMatchObject({ promptEveryTime: true, passwordEnc: null });
+    expect(JSON.parse(rawFile()).connections[0]).toMatchObject({ id: config.id, promptEveryTime: true, passwordEnc: null });
+    expect(await cold.passwordFor(config.id)).toBeNull();
+    expect(await cold.sshCredentialsFor(saved)).toEqual({ password: null, passphrase: null });
+    expect(probe).not.toHaveBeenCalled();
+  });
+
+  it('无新凭据的普通编辑保留旧的数据库和 SSH 密文，不探测钥匙串', async () => {
+    const config = baseCfg();
+    config.ssh = { ...config.ssh, enabled: true, host: 'jump', user: 'ssh-user', authType: 'password' };
+    const original = await store.save({ config, password: 'old-db', sshPassword: 'old-ssh' });
+    const storage = unavailableStorage();
+    const probe = vi.spyOn(storage, 'isEncryptionAvailable');
+    const cold = new ConnectionStore(dir, new SecretStore(storage));
+
+    const saved = await cold.save({ config: { ...original, name: 'renamed' } });
+
+    expect(probe).not.toHaveBeenCalled();
+    expect(saved.passwordEnc).toBe(original.passwordEnc);
+    expect(saved.ssh.passwordEnc).toBe(original.ssh.passwordEnc);
+    expect(saved.promptEveryTime).toBe(false);
+    expect(JSON.parse(rawFile()).connections[0]).toMatchObject({
+      name: 'renamed', passwordEnc: original.passwordEnc, ssh: { passwordEnc: original.ssh.passwordEnc },
+    });
   });
 
   it('🔴 safeStorage 不可用时：不落密文且强制每次手输（绝不明文兜底）', async () => {

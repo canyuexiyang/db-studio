@@ -20,6 +20,7 @@
 
 import type { FilterModel } from '@dbstudio/core-filter';
 import type { SortSpec } from '@dbstudio/core-grid-view';
+import { pgWorkspaceTableKey } from './postgresWorkspace';
 
 export const TABLE_VIEW_KEY = 'dbstudio.tableView.v1';
 
@@ -33,8 +34,8 @@ export interface TableView {
 type Store = Record<string, TableView>;
 
 /** 记忆键：连接 + 库 + 表，三段缺一不可 */
-export function viewKey(connId: string, database: string, tableName: string): string {
-  return `${connId}\u0000${database}\u0000${tableName}`;
+export function viewKey(connId: string, database: string, tableName: string, schema?: string): string {
+  return schema === undefined ? `${connId}\u0000${database}\u0000${tableName}` : pgWorkspaceTableKey(connId, database, schema, tableName);
 }
 
 function storage(): Storage | null {
@@ -87,8 +88,8 @@ function validateView(v: unknown): TableView | null {
 }
 
 /** 读一张表的视图记忆；没有/损坏一律 null */
-export function loadTableView(connId: string, database: string, tableName: string): TableView | null {
-  return readStore()[viewKey(connId, database, tableName)] ?? null;
+export function loadTableView(connId: string, database: string, tableName: string, schema?: string): TableView | null {
+  return readStore()[viewKey(connId, database, tableName, schema)] ?? null;
 }
 
 /**
@@ -103,10 +104,11 @@ export function saveTableView(
   database: string,
   tableName: string,
   view: { sorts: SortSpec[]; filter: FilterModel | null },
+  schema?: string,
 ): void {
   const s = storage();
   if (!s) return;
-  const key = viewKey(connId, database, tableName);
+  const key = viewKey(connId, database, tableName, schema);
   const store = readStore();
   const next = validateView({ ...view, savedAt: Date.now() });
   if (!next) delete store[key];

@@ -51,6 +51,7 @@ export interface ExportTextOptions {
 
 /** 导出任务参数（跨进程传递，必须可结构化克隆） */
 export interface ExportJob {
+  snapshotEncoding?: 'postgresql';
   jobId: string;
   format: ExportFormat;
   /** 输出文件绝对路径 */
@@ -253,6 +254,15 @@ export function makeCsvCellWriter(delimiter: string, nullText: string): (value: 
     if (value == null) return nullText;
     const text = value instanceof Date ? value.toISOString() : String(value);
     return needsQuote.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+  };
+}
+
+export function makePgCsvCellWriter(delimiter: string): (value: unknown) => string {
+  const escapeCsv = makeCsvCellWriter(delimiter, '');
+  return value => {
+    if (value == null) return escapeCsv('\\N');
+    if (value instanceof Uint8Array) return escapeCsv('\\x' + Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('hex'));
+    return escapeCsv(typeof value === 'string' && value.startsWith('\\') ? '\\' + value : value);
   };
 }
 

@@ -83,6 +83,7 @@ import {
 import { IconSearch, IconColumns, IconWrap, IconJumpDown, IconX, IconCopy, IconFreeze, IconTranspose, IconFn, IconLink, IconBatchEdit, IconPlus, IconClock, IconUndo, IconRedo, IconRowHeight } from '../ui/icons';
 // T11/T50：键位展示串的唯一来源（本文件的 ⇧⌘E / ⌘0 副本已按裁定改掉）
 import { displayOf } from '../../../src/shared/action-catalog.js';
+import { quotePgQualified } from '@dbstudio/core-sql-ident';
 import { CellContextMenu, type CellContextMenuState } from './CellContextMenu';
 import { ColumnQuickFinder } from './ColumnQuickFinder';
 import { aggregateGridRanges, createGridSearch } from './gridAnalysis';
@@ -145,6 +146,8 @@ export interface GridColumn {
   dataType: string;
   width: number;
   isPrimaryKey?: boolean;
+  readOnly?: boolean;
+  insertReadOnly?: boolean;
   /** C4：列注释，进入表头 tooltip（名称 · 类型 · 注释） */
   comment?: string;
   /**
@@ -229,6 +232,7 @@ export interface DataGridProps {
    * 无条件给空函数 → 快捷键静默失效（V1/V2 断层的成因）。
    */
   onDeleteRows: (rows: number[]) => void;
+  allowDeleteRows?: boolean;
   /**
    * ⚠️ col 是**原始列索引**（columns 全量数组的下标），不是可见列下标 ——
    * 隐藏列（A5）不渲染但仍占数据位，宿主按原始索引取列名才不会错位。
@@ -316,6 +320,7 @@ export interface DataGridProps {
    */
   showCopyFormats?: boolean;
   onExportSnapshot?: (get: (() => GridSnapshotSource) | null) => void;
+  postgres?: boolean;
   /** F5：选中统计回报（null = 无选择）；App 状态栏显示「选中 N 行 / M 格」 */
   onSelectionSummary?: (summary: { rows: number; cells: number } | null) => void;
   /**
@@ -445,6 +450,7 @@ export function DataGrid(props: DataGridProps) {
     onSave,
     onPaste,
     onDeleteRows,
+    allowDeleteRows = true,
     onCellEdited,
     onCellActivated,
     onInspectCell,
@@ -470,6 +476,7 @@ export function DataGrid(props: DataGridProps) {
     memoryKey,
     onVisibleColumnsChange,
     onExportSnapshot,
+    postgres = false,
     showCopyFormats,
     onSelectionSummary,
     onActiveCellChange,
@@ -705,18 +712,18 @@ export function DataGrid(props: DataGridProps) {
     if (!register) return;
     register(() =>
       buildGridSnapshotSource({
-        rowCount,
+        rowCount: postgres ? source.rowCount : rowCount,
         columnCount: columns.length,
         columns,
         visibleColumns: visibleColumns.map((v) => v.col.name),
         visibleColumnIndexes,
         ranges: selection.ranges,
         selectedRows: selection.selectedRows,
-        valueAt: source.snapshotValueAt(),
+        valueAt: postgres ? (row, col) => source.raw(row, col) : source.snapshotValueAt(),
       }),
     );
     return () => register(null);
-  }, [rowCount, columns, visibleColumns, visibleColumnIndexes, selection, source]);
+  }, [rowCount, columns, visibleColumns, visibleColumnIndexes, selection, source, postgres]);
 
   /** 生效列宽：用户拖拽/自适应覆盖值优先，否则用代码默认宽 */
   const widthOf = useCallback((c: GridColumn) => widths[c.name] ?? c.width, [widths]);
@@ -858,7 +865,9 @@ export function DataGrid(props: DataGridProps) {
         typeText: columnTypeText(c.dataType, d?.typeCode),
         sourceTable: table,
         sourceLabel: table && d?.sourceDatabase && d.sourceColumn
-          ? `来源列：${d.sourceDatabase}.${table}.${d.sourceColumn}`
+          ? `来源列：${d.sourceSchema
+            ? quotePgQualified([d.sourceDatabase, d.sourceSchema, table, d.sourceColumn], Number.MAX_SAFE_INTEGER)
+            : `${d.sourceDatabase}.${table}.${d.sourceColumn}`}`
           : table ? `来源表：${table}` : null,
       };
     });
@@ -1264,12 +1273,13 @@ export function DataGrid(props: DataGridProps) {
    * 判定完全走 core-grid-view 的 batchEditTarget（与复制/删除同一口径）。
    */
   const batchTarget = useMemo(
-    () =>
-      editable && onBatchEdit
-        ? batchEditTarget(selection.selectedRows, selection.ranges, selection.focus.col, rowCount)
-        : null,
+    () => {
+      if (!editable || !onBatchEdit) return null;
+      const target = batchEditTarget(selection.selectedRows, selection.ranges, selection.focus.col, rowCount);
+      return target && !columns[target.column]?.readOnly ? target : null;
+    },
     // selVersion 参与：选区变化才重算
-    [editable, onBatchEdit, selection, selVersion, rowCount],
+    [editable, onBatchEdit, selection, selVersion, rowCount, columns],
   );
 
   const batchColumn = batchTarget ? columns[batchTarget.column] : null;
@@ -1373,9 +1383,13 @@ export function DataGrid(props: DataGridProps) {
    *    撤销设 NULL」；原始值本就是 NULL 且无脏改动时是空操作（菜单项在该态禁用）。
    * 只读网格忽略（B5：可编辑判定只有 isEditable 一处，宿主传入的 editable 即其结论）。
    */
+  const cellWritable = useCallback((row: number, col: number) =>
+    editable && !(row < source.rowCount ? columns[col]?.readOnly : columns[col]?.insertReadOnly),
+  [editable, source, columns]);
+
   const setCellNull = useCallback(
     (row: number, col: number) => {
-      if (!editable) return;
+      if (!cellWritable(row, col)) return;
       const cur = source.value(row, col);
       if (cur === null || cur === undefined) {
         if (source.isDirty(row, col)) onCellCleared?.(row, col);
@@ -1384,7 +1398,7 @@ export function DataGrid(props: DataGridProps) {
       }
       bumpSelection();
     },
-    [editable, source, onCellEdited, onCellCleared, bumpSelection],
+    [cellWritable, source, onCellEdited, onCellCleared, bumpSelection],
   );
 
   /**
@@ -1677,15 +1691,15 @@ export function DataGrid(props: DataGridProps) {
       /** P1-9：打字即编辑时的初值（用户敲的那个字符，替换原值 —— Excel 习惯） */
       initial?: string,
     ) => {
-      if (!editable) {
+      if (!cellWritable(pos.row, pos.col)) {
         // P1-9：只读表上敲字符/F2 必须说明原因，否则用户只会认为「键盘坏了」
-        onNotice?.('该表只读：没有主键/唯一键，或连接已标记为只读，无法编辑');
+        onNotice?.(postgres ? '该 PostgreSQL 单元格当前不可写' : '该表只读：没有主键/唯一键，或连接已标记为只读，无法编辑');
         return;
       }
       const cur = source.value(pos.row, pos.col);
       // 已是脏的表达式格：回填表达式原文并直接进表达式模式（改表达式不用重切）
       const kind = source.valueKindOf(pos.row, pos.col);
-      const useExpr = exprMode || kind === 'sql-expr';
+      const useExpr = !postgres && (exprMode || kind === 'sql-expr');
       // P1-9：优先级 = 用户刚敲的字符 > 暂存草稿 > 库中原值
       const draft = draftRef.current.get(draftKeyOf(pos));
       setEditValue(initial ?? draft ?? (cur === null || cur === undefined ? '' : String(cur)));
@@ -1695,7 +1709,7 @@ export function DataGrid(props: DataGridProps) {
       editingRef.current = pos;
       setEditing(pos);
     },
-    [editable, source, onNotice],
+    [cellWritable, source, onNotice, postgres],
   );
 
   // ---- 键盘（§9.2：全 Cmd，不用 Ctrl） ----
@@ -1738,7 +1752,7 @@ export function DataGrid(props: DataGridProps) {
           // 🔴 T11/T12：原为 ⇧⌘E，与原生菜单「导出数据…」同键 —— macOS 菜单
           //    accelerator 先于页面 keydown，⇧⌘E 实际永远只导出、切不到表达式模式。
           //    改 ⌘E（仅编辑态，不与全局冲突，见 action-catalog.ts）。
-          toggleExprMode();
+          if (!postgres) toggleExprMode();
           e.preventDefault();
           e.stopPropagation();
         } else if (e.key === 'Enter') {
@@ -2005,6 +2019,7 @@ export function DataGrid(props: DataGridProps) {
       commitEdit,
       cancelEdit,
       toggleExprMode,
+      postgres,
       selection,
       bumpSelection,
       onCopy,
@@ -2306,7 +2321,7 @@ export function DataGrid(props: DataGridProps) {
       const c = columns[col];
       const info = columnInfos[col] ?? UNKNOWN_COLUMN_INFO;
       return {
-        editable,
+        editable: cellWritable(row, col),
         readOnly,
         isInsertRow: row >= source.rowCount,
         column,
@@ -2317,7 +2332,7 @@ export function DataGrid(props: DataGridProps) {
         defaultValue: c?.defaultValue,
       };
     },
-    [columns, columnInfos, editable, readOnly, source, selVersion],
+    [columns, columnInfos, cellWritable, readOnly, source, selVersion],
   );
 
   /** T25：四个动作的统一出口（'edit' 由调用方自己开浮层，这里不处理） */
@@ -2835,7 +2850,8 @@ export function DataGrid(props: DataGridProps) {
             type="button"
             className={`gd-batch-kind${batchExprMode ? ' gd-on' : ''}`}
             data-testid="batch-expr-toggle"
-            title="SQL 表达式模式：填入的值原样嵌进 UPDATE（如 NOW()、amount * 2），不做字符串转义"
+            disabled={postgres}
+            title={postgres ? 'PostgreSQL 网格仅支持绑定字面值' : 'SQL 表达式模式：填入的值原样嵌进 UPDATE（如 NOW()、amount * 2），不做字符串转义'}
             onClick={() => {
               setBatchExprMode((v) => !v);
               setBatchError(null);
@@ -3175,8 +3191,9 @@ export function DataGrid(props: DataGridProps) {
                               type="button"
                               className={`gd-expr-toggle${editExprMode ? ' gd-on' : ''}`}
                               data-testid="expr-toggle"
+                              disabled={postgres}
                               title={
-                                editExprMode
+                                postgres ? 'PostgreSQL 网格仅支持绑定字面值' : editExprMode
                                   ? `SQL 表达式模式：开（${EXPR_MODE_KEY} 切回字面量）`
                                   : `切到 SQL 表达式模式（${EXPR_MODE_KEY}）：NOW() 等原样嵌进 UPDATE`
                               }
@@ -3381,7 +3398,7 @@ export function DataGrid(props: DataGridProps) {
           menu={ctxMenu}
           hasSelection={selection.ranges.length > 0 || selection.selectedRows.length > 0}
           canSetNull={
-            editable &&
+            cellWritable(ctxMenu.row, ctxMenu.col) &&
             // 「已是原始 NULL」时禁用：设 NULL 是空操作（有脏改动时仍可用 —— ⌥0 的幂等清除）
             !(source.raw(ctxMenu.row, ctxMenu.col) === null && !source.isDirty(ctxMenu.row, ctxMenu.col))
           }
@@ -3398,7 +3415,7 @@ export function DataGrid(props: DataGridProps) {
               : null
           }
           rowForeignKeys={rowForeignKeys}
-          canExprEdit={editable && !readOnly && !!ctxMenu.column}
+          canExprEdit={!postgres && editable && !readOnly && !!ctxMenu.column}
           onFindReferencingRows={ctxMenu.row < source.rowCount && onFindReferencingRows ? () => {
             setCtxMenu(null);
             onFindReferencingRows(ctxMenu.row);
@@ -3425,7 +3442,9 @@ export function DataGrid(props: DataGridProps) {
           setNullDisabledReason={
             readOnly
               ? '该连接已标记为只读：写语句会被主进程 AST 守卫拦截'
-              : !editable
+              : postgres && !cellWritable(ctxMenu.row, ctxMenu.col)
+                ? '该 PostgreSQL 字段当前不可写'
+                : !editable
                 ? '该表无主键/唯一键，无法安全定位行，网格为只读'
                 : undefined
           }
@@ -3527,7 +3546,7 @@ export function DataGrid(props: DataGridProps) {
            * 不是「右键落点那一行」。用户在行号上拖选了 5 行再右键，
            * 期待的就是对这 5 行动手；拿落点那一行去删会少删 4 行。
            */
-          canDeleteRows={editable && !readOnly && ctxMenu.rows.length > 0}
+          canDeleteRows={allowDeleteRows && editable && !readOnly && ctxMenu.rows.length > 0}
           canDiscardRows={rowDirtyCellsForMenu.length > 0}
           deleteRowsLabel={ctxMenu.rows.length > 1 ? `删除选中 ${ctxMenu.rows.length} 行` : '删除这一行'}
           deleteDisabledReason={
@@ -3537,11 +3556,11 @@ export function DataGrid(props: DataGridProps) {
                 ? '该连接已标记为只读：写语句会被主进程 AST 守卫拦截'
                 : !editable
                   ? '该表无主键/唯一键（或未选中数据行），无法安全定位要删除的行'
-                  : ''
+                  : !allowDeleteRows ? '当前 PostgreSQL 角色没有此表的删除权限' : ''
           }
           onDeleteRows={() => {
             const rows = ctxMenu.rows;
-            if (!editable || readOnly || rows.length === 0) return;
+            if (!allowDeleteRows || !editable || readOnly || rows.length === 0) return;
             onDeleteRows(rows);
             closeCtxAndFocus();
           }}
@@ -3582,7 +3601,7 @@ export function DataGrid(props: DataGridProps) {
               initialValue={initial}
               isInsertRow={t.row >= source.rowCount}
               emptyState={acceptsEmptyString(ctx)}
-              canSetNull={editable && !readOnly}
+              canSetNull={ctx.editable && !readOnly}
               useDefaultState={canUseDefault(ctx)}
               useDefaultHint={describeDefaultAction(ctx)}
               originalValue={source.raw(t.row, t.col)}

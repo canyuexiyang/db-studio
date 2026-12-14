@@ -17,6 +17,7 @@ import type { ColumnarPayload } from '@dbstudio/core-ipc-codec';
 import type { SortSpec } from '@dbstudio/core-grid-view';
 import type { FilterModel } from '@dbstudio/core-filter';
 import type { TableMeta } from '@dbstudio/core-schema-cache';
+import type { PgWorkspaceTarget } from './postgresWorkspace';
 // P1-7：排序 / 固定的纯逻辑（单测在 workspace/tabOrder.test.ts）
 import { applyPin, moveTabOrder } from './tabOrder';
 
@@ -33,6 +34,8 @@ export interface TableTabState {
   connId: string;
   database: string;
   tableName: string;
+  pg?: PgWorkspaceTarget;
+  pgNodeKey?: string;
   /** 打开时取的元数据（schema 刷新后由调用方更新） */
   table: TableMeta;
   // ---- 数据状态（切换保留） ----
@@ -42,6 +45,8 @@ export interface TableTabState {
   filter: FilterModel | null;
   truncated: boolean;
   hasMore?: boolean;
+  stableOrder?: boolean;
+  snapshotQueryId?: string | null;
   /** 结构已经变化，旧结果只允许查看，成功重载后解除。 */
   staleSchema?: boolean;
   deferred?: boolean;
@@ -69,6 +74,7 @@ export interface QueryTabState {
   /** null = 未绑定连接（用户还没连过库时开的首个查询页） */
   connId: string | null;
   database: string | null;
+  pg?: PgWorkspaceTarget;
   initialSql: string;
   initialDraftDirty?: boolean;
   fileDirty?: boolean;
@@ -103,9 +109,9 @@ export interface WorkspaceTabsApi {
     connId: string,
     database: string,
     table: TableMeta,
-    opts?: { activate?: boolean; temporary?: boolean },
+    opts?: { activate?: boolean; temporary?: boolean; pg?: PgWorkspaceTarget; pgNodeKey?: string },
   ): { id: string; needsLoad: boolean };
-  newQuery(connId: string | null, database: string | null, initialSql?: string, initialDraftDirty?: boolean): string;
+  newQuery(connId: string | null, database: string | null, initialSql?: string, initialDraftDirty?: boolean, pg?: PgWorkspaceTarget): string;
   closeTab(id: string): void;
   activate(id: string): void;
   /** 切换到左/右邻 tab（⌘Shift+[ / ]） */
@@ -171,21 +177,22 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
        * 于是"关闭前看的第 2 张表"重启后变成"第 3 张"。恢复期一律不抢，
        * 全部建完后由 App 统一激活目标标签。
        */
-      opts?: { activate?: boolean; temporary?: boolean },
+      opts?: { activate?: boolean; temporary?: boolean; pg?: PgWorkspaceTarget; pgNodeKey?: string },
     ): { id: string; needsLoad: boolean } => {
       // 复用：同连接同库同表 → 聚焦既有 tab（Navicat 习惯）
       const existing = tabsRef.current.find(
         (t): t is TableTabState =>
-          t.kind === 'table' && t.connId === connId && t.database === database && t.tableName === table.name,
+          t.kind === 'table' && t.connId === connId && t.database === database && t.tableName === table.name &&
+          t.pg?.schema === opts?.pg?.schema && t.pg?.target === opts?.pg?.target,
       );
       const shouldActivate = opts?.activate !== false;
       if (existing) {
         // 旧结果和旧元数据必须成对保留，直到新数据成功返回。
         const changed = existing.table !== table && JSON.stringify(existing.table.columns) !== JSON.stringify(table.columns);
-        if (changed || existing.deferred || (!opts?.temporary && existing.temporary)) {
+        if (changed || existing.deferred || (!opts?.temporary && existing.temporary) || (opts?.pgNodeKey && existing.pgNodeKey !== opts.pgNodeKey)) {
           // 显式开表已负责读取，激活恢复标签的 effect 不应再请求一次。
           setTabs(ts => ts.map(t => t.id === existing.id && t.kind === 'table'
-            ? { ...t, deferred: false, staleSchema: changed || t.staleSchema, temporary: !!opts?.temporary && t.temporary }
+            ? { ...t, deferred: false, staleSchema: changed || t.staleSchema, temporary: !!opts?.temporary && t.temporary, pgNodeKey: opts?.pgNodeKey ?? t.pgNodeKey }
             : t));
         }
         if (shouldActivate) activate(existing.id);
@@ -195,11 +202,13 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
       const tab: TableTabState = {
         id,
         kind: 'table',
-        title: table.name,
+        title: opts?.pg?.schema ? `${opts.pg.schema}.${table.name}` : table.name,
         temporary: !!opts?.temporary,
         connId,
         database,
         tableName: table.name,
+        pg: opts?.pg,
+        pgNodeKey: opts?.pgNodeKey,
         table,
         payload: null,
         sorts: [],
@@ -227,11 +236,12 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
       database: string | null,
       initialSql = 'SELECT * FROM ',
       initialDraftDirty?: boolean,
+      pg?: PgWorkspaceTarget,
     ): string => {
       const id = nextTabId('query');
       const tab: QueryTabState = {
         id, kind: 'query', title: `查询 ${tabSeq}`, connId, database, initialSql,
-        initialDraftDirty, fileDirty: initialDraftDirty,
+        initialDraftDirty, fileDirty: initialDraftDirty, pg,
       };
       setTabs((ts) => [...ts, tab]);
       activate(id);

@@ -16,6 +16,7 @@ import { useState } from 'react';
 import { IconRefresh, IconX } from '../ui/icons';
 import { buildDiff, type DiffCell, type RowProbe } from './conflictProbe';
 import type { CellValue } from '@dbstudio/core-ipc-codec';
+import type { PgOpenTableRequest } from '@dbstudio/shared-ipc';
 import { useEscapeClose } from '../ui/useEscapeClose';
 
 /** 一条冲突在 UI 里的完整视图（主进程给的部分 + 渲染层补的定位信息） */
@@ -29,7 +30,7 @@ export interface ConflictView {
   /** 1-based 行号；null = 该语句没有行身份（如 DDL） */
   row: number | null;
   pending: { column: string; original: unknown; next: unknown }[];
-  probe: RowProbe | null;
+  probe: RowProbe | Pick<PgOpenTableRequest, 'target' | 'probe'> | null;
 }
 
 export interface ProbeOutcome {
@@ -45,6 +46,7 @@ export interface SaveConflictModalProps {
   totalStatements: number;
   /** 仍保留的未保存改动数 */
   pendingCount: number;
+  demo?: boolean;
   onProbe: (c: ConflictView) => Promise<ProbeOutcome | null>;
   onClose: () => void;
 }
@@ -138,7 +140,7 @@ function ConflictCard({ c, onProbe }: { c: ConflictView; onProbe: SaveConflictMo
   );
 }
 
-export function SaveConflictModal({ conflicts, totalStatements, pendingCount, onProbe, onClose }: SaveConflictModalProps) {
+export function SaveConflictModal({ conflicts, totalStatements, pendingCount, demo, onProbe, onClose }: SaveConflictModalProps) {
   /** Esc 关闭（与既有弹窗同族） */
   useEscapeClose(onClose, true, ':has(> .conflict-modal)');
 
@@ -159,7 +161,7 @@ export function SaveConflictModal({ conflicts, totalStatements, pendingCount, on
 
         <div className="body">
           <div className="banner warn" data-testid="conflict-rolled-back">
-            <strong>整批已回滚，数据库没有任何改动。</strong>
+            <strong>整批已回滚，{demo ? '演示数据' : '数据库'}没有任何改动。</strong>
             本轮共 {totalStatements} 条语句，其中一条未按预期影响 1 行 —— 按「一轮保存 = 单事务」
             语义整批撤销，不会出现「改了一半」。
           </div>

@@ -8,6 +8,9 @@ import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import mysql from 'mysql2/promise';
+import { e2eFixtureSuffix } from './e2e-fixture-suffix.mjs';
+
+const suffix = e2eFixtureSuffix(() => randomUUID().replaceAll('-', '').slice(0, 16));
 
 const root = resolve(import.meta.dirname, '..');
 const worker = join(root, 'apps/desktop/dist/main/workers/sql-script-worker.cjs');
@@ -71,7 +74,7 @@ function executeScript(utilityProcess, cwd, database, statements, { onError = 's
 
 export async function run(utilityProcess, cwd) {
   const admin = await mysql.createConnection(connection);
-  const database = 'e2e_scriptdata_' + randomUUID().replaceAll('-', '').slice(0, 16);
+  const database = 'e2e_scriptdata_' + suffix;
   const schema = mysql.escapeId(database);
   let created = false;
   const run = (statements, options) => executeScript(utilityProcess, cwd, database, statements, options);

@@ -27,6 +27,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import mysql from 'mysql2/promise';
+import { e2eFixtureSuffix } from './e2e-fixture-suffix.mjs';
 
 const results = [];
 const ok = (name, pass, detail = '') => {
@@ -41,7 +42,7 @@ const CFG = {
   password: process.env.DB_STUDIO_E2E_PWD ?? 'dbstudio_local_2026',
 };
 
-const DB = `e2e_conflict_t10_${crypto.randomUUID().slice(0, 8)}`;
+const DB = `e2e_conflict_t10_${e2eFixtureSuffix(() => crypto.randomUUID().slice(0, 8))}`;
 const TABLE = 't_conflict';
 
 async function main() {

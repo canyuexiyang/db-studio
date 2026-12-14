@@ -89,6 +89,15 @@ contextBridge.exposeInMainWorld('dbStudio', {
 
   // ---- 写操作 ----
   mutationApply: (req) => invoke(IPC.MUTATION_APPLY, req),
+  pgCatalog: (connId, options) => invoke(IPC.PG_CATALOG, { connId, options }),
+  pgSwitchDatabase: (connId, database, credentials) => invoke(IPC.PG_SWITCH_DATABASE, { connId, database, credentials }),
+  pgOpenTable: (req) => invoke(IPC.PG_OPEN_TABLE, req),
+  pgObjectInfo: (req) => invoke(IPC.PG_OBJECT_INFO, req),
+  pgForeignKeys: (req) => invoke(IPC.PG_FOREIGN_KEYS, req),
+  pgRunQuery: (req) => invoke(IPC.PG_RUN_QUERY, req),
+  pgPrepareMutation: (req) => invoke(IPC.PG_PREPARE_MUTATION, req),
+  pgConfirmMutation: (planId, queryId) => invoke(IPC.PG_CONFIRM_MUTATION, { planId, queryId }),
+  pgDiscardMutation: (planId) => invoke(IPC.PG_DISCARD_MUTATION, planId),
 
   // ---- 导出/导入（D3 + §6.6） ----
   exportStart: (req) => invoke(IPC.EXPORT_START, req),

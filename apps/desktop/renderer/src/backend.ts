@@ -24,11 +24,23 @@ import type {
   SqlFileSaveRequest,
   SqlFileSaveResult,
   SchemaRefreshResult,
+  ConnectionCredentials,
 } from '../../src/shared/ipc-channels.js';
 import type {
   DbStudioApi,
   ConnListResult,
   ConnectResult,
+  PgCatalogResult,
+  PgOpenTableRequest,
+  PgOpenTableResult,
+  PgTableTarget,
+  PgObjectInfoRequest,
+  PgObjectInfoResult,
+  PgForeignKeysResult,
+  PgRunQueryRequest,
+  PgPrepareMutationRequest,
+  PgPrepareMutationResult,
+  PgConfirmMutationResult,
   QueryOutcomeDto,
   QueryProgressDto,
   OpenTableRequest,
@@ -67,6 +79,7 @@ import { encodeColumnar } from '@dbstudio/core-ipc-codec';
 import { requestTaskCredentials } from './credentialPrompt';
 import { connectionTargetChanged, databaseAuthTargetChanged, sshAuthTargetChanged } from '../../src/shared/connection-target';
 import { databaseSelectedByUse } from '../../src/shared/sql-database';
+import { DEMO_PG_VERSION, postgresDemo } from './demoPostgres';
 import {
   DEMO_DATABASES,
   DEMO_TABLE_META,
@@ -139,6 +152,16 @@ export interface Backend {
   connTest(input: SaveConnectionRequest): Promise<{ ok: boolean; serverVersion: string | null; elapsedMs: number; message: string | null }>;
   connSave(input: SaveConnectionRequest): Promise<ConnectionConfig>;
   connDelete(id: string): Promise<boolean>;
+
+  pgCatalog(connId: string, options?: { refresh?: boolean }): Promise<PgCatalogResult>;
+  pgSwitchDatabase(connId: string, database: string, credentials?: ConnectionCredentials): Promise<ConnectResult>;
+  pgOpenTable(req: PgOpenTableRequest): Promise<PgOpenTableResult>;
+  pgObjectInfo(req: PgObjectInfoRequest): Promise<PgObjectInfoResult>;
+  pgForeignKeys(req: { connId: string; target: PgTableTarget }): Promise<PgForeignKeysResult>;
+  pgRunQuery(req: PgRunQueryRequest): Promise<QueryOutcomeDto>;
+  pgPrepareMutation(req: PgPrepareMutationRequest): Promise<PgPrepareMutationResult>;
+  pgConfirmMutation(planId: string, queryId?: string): Promise<PgConfirmMutationResult>;
+  pgDiscardMutation(planId: string): Promise<boolean>;
 
   schemaGet(connId: string): Promise<SchemaRefreshResult>;
   schemaRefresh(connId: string): Promise<SchemaRefreshResult>;
@@ -266,6 +289,16 @@ export const ipcBackend: Backend = {
       input.config?.id ? api().connUpdate(input) : api().connCreate(input),
     ),
   connDelete: (id) => unwrap(api().connDelete(id)),
+
+  pgCatalog: (connId, options) => unwrap(api().pgCatalog(connId, options)),
+  pgSwitchDatabase: (connId, database, credentials) => unwrap(api().pgSwitchDatabase(connId, database, credentials)),
+  pgOpenTable: (req) => unwrap(api().pgOpenTable(req)),
+  pgObjectInfo: (req) => unwrap(api().pgObjectInfo(req)),
+  pgForeignKeys: (req) => unwrap(api().pgForeignKeys(req)),
+  pgRunQuery: (req) => unwrap(api().pgRunQuery(req)),
+  pgPrepareMutation: (req) => unwrap(api().pgPrepareMutation(req)),
+  pgConfirmMutation: (planId, queryId) => unwrap(api().pgConfirmMutation(planId, queryId)),
+  pgDiscardMutation: (planId) => unwrap(api().pgDiscardMutation(planId)),
 
   schemaGet: (connId) => unwrap(api().schemaGet(connId)),
   schemaRefresh: (connId) => unwrap(api().schemaRefresh(connId)),
@@ -512,6 +545,8 @@ function demoApplyDdl(sql: string): void {
   // INSERT … SELECT / OPTIMIZE|ANALYZE|CHECK TABLE：demo 里没有数据可言，不产生结构变化
 }
 
+const demoPg = postgresDemo((id) => DEMO_CONNECTIONS.find((connection) => connection.id === id));
+
 const demoBackend: Backend = {
   kind: 'demo',
 
@@ -534,11 +569,18 @@ const demoBackend: Backend = {
   }),
 
   connConnect: async (id) => {
+    if (DEMO_CONNECTIONS.find((c) => c.id === id)?.type === 'postgresql') {
+      const result = demoPg.connect(id);
+      demoDisconnected.delete(id);
+      return result;
+    }
     if (demoDisconnected.delete(id)) demoCurrentDatabases.delete(id);
     return { state: 'connected' as const, serverVersion: '8.4.0-demo', elapsedMs: 3 };
   },
-  connDisconnect: async (id) => { demoDisconnected.add(id); },
-  connTest: async () => ({ ok: true, serverVersion: '8.4.0-demo', elapsedMs: 3, message: null }),
+  connDisconnect: async (id) => { demoPg.disconnect(id); demoDisconnected.add(id); },
+  connTest: async ({ config }) => config.type === 'postgresql'
+    ? { ok: true, serverVersion: DEMO_PG_VERSION, elapsedMs: 1, message: null }
+    : { ok: true, serverVersion: '8.4.0-demo', elapsedMs: 3, message: null },
   /**
    * demo 下也要**真的改内存列表** —— 否则 UI 里保存完看不到新连接，
    * 而这类"保存后不刷新"的 bug 恰恰是最常见的。
@@ -569,17 +611,36 @@ const demoBackend: Backend = {
     if (previous && connectionTargetChanged(previous, cfg)) {
       demoDisconnected.add(cfg.id);
       demoSchemaTimes.delete(cfg.id);
+      demoPg.disconnect(cfg.id);
+      demoPg.forget(cfg.id);
     }
+    if (previous && previous.readOnly !== cfg.readOnly) demoPg.clearPlans(cfg.id);
+    if (!previous && cfg.type === 'postgresql') demoDisconnected.add(cfg.id);
     if (idx >= 0) DEMO_CONNECTIONS[idx] = cfg;
     else DEMO_CONNECTIONS.push(cfg);
     return cfg;
   },
+
+  pgCatalog: async (id) => demoPg.catalog(id),
+  pgSwitchDatabase: async (id, database) => {
+    if (!demoPg.catalog(id).databases.includes(database)) throw new Error('找不到 PostgreSQL 演示库');
+    return demoPg.connect(id, database);
+  },
+  pgOpenTable: async (req) => demoPg.openTable(req),
+  pgObjectInfo: async (req) => demoPg.objectInfo(req),
+  pgForeignKeys: async () => ({ outgoing: [], incoming: [] }),
+  pgRunQuery: async (req) => demoPg.runQuery(req),
+  pgPrepareMutation: async (req) => demoPg.prepare(req),
+  pgConfirmMutation: async (planId) => demoPg.confirm(planId),
+  pgDiscardMutation: async (planId) => demoPg.discard(planId),
   connDelete: async (id) => {
     const idx = DEMO_CONNECTIONS.findIndex((c) => c.id === id);
     if (idx >= 0) DEMO_CONNECTIONS.splice(idx, 1);
     demoSchemaTimes.delete(id);
     demoDisconnected.delete(id);
     demoCurrentDatabases.delete(id);
+    demoPg.disconnect(id);
+    demoPg.forget(id);
     return idx >= 0;
   },
 

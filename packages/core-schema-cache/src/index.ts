@@ -11,6 +11,9 @@
 
 import { mkdirSync, readFileSync, writeFileSync, existsSync, rmSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { pgLocateColumns, type PgColumnDetails, type PgTableDetails } from './postgresql';
+
+export * from './postgresql';
 
 export const SCHEMA_CACHE_VERSION = 1;
 export const DEFAULT_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 天
@@ -42,6 +45,7 @@ export interface ColumnMeta {
   charset: string | null;
   /** 排序规则（可空） */
   collation: string | null;
+  postgres?: PgColumnDetails;
 }
 
 export interface TableMeta {
@@ -53,6 +57,7 @@ export interface TableMeta {
   engine: string | null;
   collation: string | null;
   columns: ColumnMeta[];
+  postgres?: PgTableDetails;
   /**
    * 触发器专有（kind === 'trigger'）：作用的目标表。
    * 来自 information_schema.TRIGGERS.EVENT_OBJECT_TABLE。
@@ -201,6 +206,7 @@ export class SchemaCache {
 
   /** 判断表的行定位策略 —— 决定网格能否编辑 */
   locateStrategy(table: TableMeta): 'pk' | 'unique' | 'none' {
+    if (table.postgres) return pgLocateColumns(table).length > 0 ? table.postgres.key?.kind ?? 'none' : 'none';
     const pkCols = table.columns.filter((c) => c.isPrimaryKey);
     if (pkCols.length > 0) return 'pk';
 
@@ -221,6 +227,7 @@ export class SchemaCache {
 
   /** 取用于 WHERE 定位的列 */
   locateColumns(table: TableMeta): ColumnMeta[] {
+    if (table.postgres) return pgLocateColumns(table);
     const pk = table.columns.filter((c) => c.isPrimaryKey);
     if (pk.length > 0) return pk;
     return table.columns.filter((c) => c.isUnique);

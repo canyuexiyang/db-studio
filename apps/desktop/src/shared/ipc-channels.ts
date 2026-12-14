@@ -13,10 +13,12 @@
 
 import type { ColumnarPayload } from '@dbstudio/core-ipc-codec';
 import type { ConnectionConfig, ConnectionState } from '@dbstudio/core-connection';
-import type { DatabaseMeta, TableMeta } from '@dbstudio/core-schema-cache';
+import type { DatabaseMeta, PgDatabase, TableMeta } from '@dbstudio/core-schema-cache';
+import type { PgObject } from '@dbstudio/core-schema-cache';
 import type { FilterModel } from '@dbstudio/core-filter';
 import type { HistoryEntry, HistoryListOptions, Snippet } from '@dbstudio/core-history';
 import type { ImportCell } from '@dbstudio/core-import';
+import type { PendingDelete, PendingEdit, PendingInsert, SqlStatement } from '@dbstudio/core-mutation';
 
 /** 通道名常量 —— 避免字符串散落各处 */
 export const IPC = {
@@ -53,6 +55,16 @@ export const IPC = {
 
   // 编辑保存
   MUTATION_APPLY: 'mutation:apply',
+
+  PG_CATALOG: 'pg:catalog',
+  PG_SWITCH_DATABASE: 'pg:switchDatabase',
+  PG_OPEN_TABLE: 'pg:openTable',
+  PG_OBJECT_INFO: 'pg:objectInfo',
+  PG_FOREIGN_KEYS: 'pg:foreignKeys',
+  PG_RUN_QUERY: 'pg:runQuery',
+  PG_PREPARE_MUTATION: 'pg:prepareMutation',
+  PG_CONFIRM_MUTATION: 'pg:confirmMutation',
+  PG_DISCARD_MUTATION: 'pg:discardMutation',
 
   // 导出/导入
   EXPORT_START: 'export:start',
@@ -221,12 +233,120 @@ export interface ConnectResult {
   state: ConnectionState;
   serverVersion: string | null;
   elapsedMs: number;
+  currentDatabase?: string;
 }
 
 export interface ConnectionCredentials {
   password?: string | null;
   sshPassword?: string | null;
   passphrase?: string | null;
+}
+
+export interface PgTableTarget {
+  database: string;
+  schema: string;
+  table: string;
+}
+
+export interface PgCatalogResult {
+  databases: string[];
+  activeDatabase: string | null;
+  database: PgDatabase | null;
+  capturedAt: number | null;
+  fromCache: boolean;
+}
+
+export interface PgOpenTableRequest {
+  connId: string;
+  target: PgTableTarget;
+  limit?: number;
+  offset?: number;
+  orderBy?: OpenTableRequest['orderBy'];
+  filter?: FilterModel | null;
+  probe?: PgKeyProbe;
+  queryId?: string;
+}
+
+export interface PgKeyProbe {
+  columns: string[];
+  values: unknown[];
+}
+
+export interface PgOpenTableResult extends QueryOutcomeDto {
+  table: TableMeta;
+  capturedAt: number;
+  estimatedRows: number | null;
+  stableOrder: boolean;
+}
+
+export interface PgObjectInfoRequest {
+  connId: string;
+  database: string;
+  schema: string;
+  oid: number;
+  kind: PgObject['kind'];
+}
+
+export interface PgObjectInfoResult {
+  object: PgObject;
+  definition: string | null;
+}
+
+export interface PgForeignKeyLink {
+  name: string;
+  source: PgTableTarget;
+  sourceColumns: string[];
+  referenced: PgTableTarget;
+  referencedColumns: string[];
+  onUpdate: string;
+  onDelete: string;
+}
+
+export interface PgForeignKeysResult {
+  outgoing: PgForeignKeyLink[];
+  incoming: PgForeignKeyLink[];
+}
+
+export type PgRunQueryRequest = RunQueryRequest & {
+  database: string;
+  schema?: string | null;
+};
+
+export type PgPrepareMutationRequest = { connId: string } & (
+  | { mode: 'grid'; target: PgTableTarget; edits: PendingEdit[]; inserts: PendingInsert[]; deletes: PendingDelete[] }
+  | { mode: 'editor'; database: string; schema?: string | null; sql: string }
+);
+
+export interface PgPreviewStatement {
+  sql: string;
+  params: unknown[];
+  paramTypes?: string[];
+  probe?: PgKeyProbe;
+  kind: 'select' | SqlStatement['kind'];
+  target: PgTableTarget | null;
+  start?: number;
+  end?: number;
+  refId?: string;
+  summary?: SqlStatement['summary'];
+}
+
+export interface PgPrepareMutationResult {
+  /** null 表示整批只读，已完成预检。 */
+  planId: string | null;
+  statements: PgPreviewStatement[];
+  rejected: { rowId: string | null; column: string; reason: string }[];
+  environment: Pick<ConnectionConfig, 'group' | 'colorTag'>;
+}
+
+export interface PgConfirmMutationResult {
+  outcome: 'ok' | 'conflict' | 'ambiguous' | 'failed' | 'unknown';
+  committed: boolean;
+  completed: number;
+  results: QueryOutcomeDto[];
+  returned: { refId: string; columns: string[]; values: unknown[] }[];
+  conflicts: MutationConflict[];
+  connectionId?: string;
+  error?: { code: string; message: string };
 }
 
 export interface CountTableRequest {
@@ -294,6 +414,7 @@ export interface QueryOutcomeDto {
    * 但那是竞态的（查询可能刚好跑完，句柄消失，取消静默失效）。
    */
   queryId: string | null;
+  snapshotQueryId?: string;
   /** 执行后数据库会话实际选中的库。 */
   currentDatabase?: string | null;
   /**
@@ -303,7 +424,8 @@ export interface QueryOutcomeDto {
    * 渲染层据此把结果集网格变成可编辑（写回走既有 mutationApply 链路）。
    * 检测不出（JOIN/聚合/多表/非 SELECT）时为 null —— 结果集保持只读。
    */
-  source?: { database: string | null; table: string } | null;
+  source?: { database: string | null; table: string; schema?: string } | null;
+  postgres?: { command: string | null; rowCount: number | null; schema: string | null };
 }
 
 export interface RunQueryRequest {
@@ -376,6 +498,7 @@ export interface MutationConflict {
   sql: string;
   /** 已成功执行、但随本次提交一起被回滚的语句数 */
   executedBefore: number;
+  refId?: string;
 }
 
 export interface MutationApplyResult {
@@ -651,6 +774,9 @@ export interface ExportStartRequest extends ConnectionCredentials {
   rows?: readonly (readonly unknown[])[] | null;
   /** 非空表示由渲染层分批提交快照，worker ACK 后才读下一批。 */
   snapshotRowCount?: number;
+  snapshotQueryId?: string;
+  snapshotColumnIndices?: number[];
+  snapshotSchema?: string | null;
   /** 'table'（默认）= 单表；'database' = 整库基础表（仅 sql/markdown）；'snapshot' = 写 rows */
   scope?: 'table' | 'database' | 'snapshot' | null;
   options?: ExportOptions | null;
@@ -833,6 +959,15 @@ export interface DbStudioApi {
 
   // ---- 写操作 ----
   mutationApply(req: MutationApplyRequest): Promise<IpcResult<MutationApplyResult>>;
+  pgCatalog(connId: string, options?: { refresh?: boolean }): Promise<IpcResult<PgCatalogResult>>;
+  pgSwitchDatabase(connId: string, database: string, credentials?: ConnectionCredentials): Promise<IpcResult<ConnectResult>>;
+  pgOpenTable(req: PgOpenTableRequest): Promise<IpcResult<PgOpenTableResult>>;
+  pgObjectInfo(req: PgObjectInfoRequest): Promise<IpcResult<PgObjectInfoResult>>;
+  pgForeignKeys(req: { connId: string; target: PgTableTarget }): Promise<IpcResult<PgForeignKeysResult>>;
+  pgRunQuery(req: PgRunQueryRequest): Promise<IpcResult<QueryOutcomeDto>>;
+  pgPrepareMutation(req: PgPrepareMutationRequest): Promise<IpcResult<PgPrepareMutationResult>>;
+  pgConfirmMutation(planId: string, queryId?: string): Promise<IpcResult<PgConfirmMutationResult>>;
+  pgDiscardMutation(planId: string): Promise<IpcResult<boolean>>;
 
   // ---- 导出/导入 ----
   exportStart(req: ExportStartRequest): Promise<IpcResult<{ jobId: string }>>;

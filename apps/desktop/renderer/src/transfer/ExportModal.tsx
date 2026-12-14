@@ -100,6 +100,9 @@ export interface ExportModalProps {
    */
   snapshot?: GridSnapshotSource | null;
   locallyFiltered?: boolean;
+  postgres?: boolean;
+  limited?: boolean;
+  snapshotQueryId?: string | null;
   tasks?: TransferTasks;
   onClose: () => void;
   onToast: (msg: string) => void;
@@ -115,6 +118,9 @@ export function ExportModal({
   columns,
   snapshot,
   locallyFiltered = false,
+  postgres = false,
+  limited = false,
+  snapshotQueryId,
   tasks,
   onClose,
   onToast,
@@ -122,9 +128,10 @@ export function ExportModal({
   const hasSql = Boolean(sql?.trim());
   const dbOnly = !table && !hasSql;
   const queryDatabaseMissing = hasSql && !database;
-  const [format, setFormat] = useState<ExportFormat>(dbOnly ? 'sql' : 'xlsx');
+  const [format, setFormat] = useState<ExportFormat>(postgres ? 'csv' : dbOnly ? 'sql' : 'xlsx');
   // 默认「全部匹配」= 改造前的「当前表」口径（重查），老用户的操作路径不变。
   const [scope, setScope] = useState<ExportScopeId>(() => {
+    if (postgres) return snapshot && !snapshot.loadedRowCount && snapshot.selectedRowCount ? 'selection' : 'loaded';
     if (dbOnly) return 'database';
     if (locallyFiltered) return 'loaded';
     if (queryDatabaseMissing) return snapshot && !snapshot.loadedRowCount && snapshot.selectedRowCount ? 'selection' : 'loaded';
@@ -150,7 +157,7 @@ export function ExportModal({
   const isTextFormat = format === 'csv' || format === 'markdown';
 
   // 生效的 WHERE：只有「当前表 tab + 有筛选」才重建（树右键导出未打开的表没有筛选上下文）
-  const exportFilter = table && filter ? toOpenTableFilter(filter) : null;
+  const exportFilter = !postgres && table && filter ? toOpenTableFilter(filter) : null;
   const resultColumns = hasSql ? columns ?? [] : table?.columns ?? [];
 
   // T40：范围选项的可用性完全由宿主能力决定 —— 缺什么就禁用并说清原因
@@ -168,7 +175,10 @@ export function ExportModal({
     visibleColumnCount: visibleColumns ? visibleColumns.length : null,
     columnCount: resultColumns.length,
   };
-  const scopeOptions = describeScopeOptions(facts);
+  const scopeOptions = describeScopeOptions(facts).map((option) =>
+    postgres && (option.id === 'database' || option.id === 'matched')
+      ? { ...option, enabled: false, disabledReason: 'PostgreSQL 仅导出已加载的 CSV 快照' }
+      : option);
   const selectedScope = scopeOptions.find((opt) => opt.id === scope);
   const columnScope = describeColumnScope(facts, scope);
   // 开关不可用时，之前残留的勾选不作数（切到整库 / 自定义 SQL 时不能假装在裁列）
@@ -219,6 +229,7 @@ export function ExportModal({
     let jobId: string | null = null;
     try {
       const snapshotScope = scope === 'selection' || scope === 'loaded' ? scope : null;
+      if (postgres && (!snapshotScope || format !== 'csv' || !snapshotQueryId)) throw new Error('PostgreSQL 仅导出已加载的 CSV 快照');
       if (snapshotScope && !snapshot) throw new Error('当前视图没有快照');
       const rowCount = snapshotScope === 'selection' ? snapshot?.selectedRowCount : snapshot?.loadedRowCount;
       const indexes = snapshot && snapshotScope
@@ -268,8 +279,9 @@ export function ExportModal({
             ? columns ?? null
             : resolved?.columns.map((c) => ({ name: c.name, dataType: c.dataType ?? '' })),
         snapshotRowCount: snapshotScope ? rowCount : undefined,
+        ...(postgres && snapshotQueryId ? { snapshotQueryId, snapshotSchema: table?.postgres?.schema, snapshotColumnIndices: [...indexes] } : {}),
         scope: snapshotScope ? 'snapshot' : dbScope ? 'database' : 'table',
-        options: { delimiter, encoding, nullText, includeHeader },
+        options: { delimiter, encoding, nullText: postgres ? '\\N' : nullText, includeHeader },
       }));
       jobId = jobIdRef.current = started.jobId;
       setJobReady(true);
@@ -294,7 +306,7 @@ export function ExportModal({
     } finally {
       startingRef.current = false;
     }
-  }, [backend, connId, database, format, table, sql, columns, hasSql, dbScope, delimiter, encoding, nullText, includeHeader, scope, exportFilter, resultColumns, snapshot, visibleColumns, onlyVisible, onToast, tasks, receiveEvent]);
+  }, [backend, connId, database, format, table, sql, columns, hasSql, dbScope, delimiter, encoding, nullText, includeHeader, scope, exportFilter, resultColumns, snapshot, visibleColumns, onlyVisible, onToast, tasks, receiveEvent, postgres, snapshotQueryId]);
 
   const cancel = useCallback(async () => {
     if (!jobIdRef.current) return;
@@ -380,9 +392,10 @@ export function ExportModal({
 
               <div className="export-formats" role="radiogroup" aria-label="导出格式">
                 {(Object.keys(FORMAT_LABELS) as ExportFormat[]).map((f) => {
-                  const disabled = dbScope && f !== 'sql' && f !== 'markdown';
+                  const disabled = postgres ? f !== 'csv' : dbScope && f !== 'sql' && f !== 'markdown';
                   return (
-                    <label key={f} className={`export-format${format === f ? ' active' : ''}${disabled ? ' xf-format-off' : ''}`}>
+                    <label key={f} title={postgres && disabled ? 'PostgreSQL 仅支持 CSV' : undefined}
+                      className={`export-format${format === f ? ' active' : ''}${disabled ? ' xf-format-off' : ''}`}>
                       <input
                         type="radio"
                         name="export-format"
@@ -401,9 +414,9 @@ export function ExportModal({
                 {FORMAT_LABELS[format]} · {selectedScope?.label}
                 {!dbScope && resultColumns.length > 0 ? ' · ' + (onlyVisible ? visibleColumns?.length : resultColumns.length) + ' 列' : ''}
                 {exportFilter && scope === 'matched' ? ' · 已应用筛选' : ''}
-                <br />{scopeSummary} 导出在后台执行，可随时取消。
+                <br />{scopeSummary} {postgres && limited ? '结果尚有未加载的行。' : ''}导出在后台执行，可随时取消。
               </p>
-              {isTextFormat ? (
+              {isTextFormat && !postgres ? (
                 <div className="xf-adv">
                   <button type="button" className="xf-adv-head" onClick={() => setAdvOpen((v) => !v)} data-testid="export-adv-toggle">
                     <IconGear /> 高级选项

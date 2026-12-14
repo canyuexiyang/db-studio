@@ -6,6 +6,7 @@ import {
   dateToExcelSerial,
   columnName,
   csvRow,
+  makePgCsvCellWriter,
   excelWriterOptions,
   markdownEscapeCell,
   toMarkdownTable,
@@ -126,6 +127,16 @@ describe('csvRow（RFC 4180）', () => {
   it('含逗号的 SQL 片段加引号包裹（不会被 CSV 解析器拆列）', () => {
     const evil = "1, 'x'); DROP TABLE t; --";
     expect(csvRow([evil])).toBe("\"1, 'x'); DROP TABLE t; --\"");
+  });
+});
+
+describe('PostgreSQL 快照 CSV', () => {
+  it('在 CSV 转义前区分 NULL、空串和空字节，并保持精确文本与字节切片', () => {
+    const encode = makePgCsvCellWriter(',');
+    const bytes = Uint8Array.of(42, 0, 255, 43).subarray(1, 3);
+    expect([null, '', new Uint8Array(), '\\N', '\\x00ff', bytes, '9007199254740993.123456', 'a,"b"'].map(encode)).toEqual([
+      '\\N', '', '\\x', '\\\\N', '\\\\x00ff', '\\x00ff', '9007199254740993.123456', '"a,""b"""',
+    ]);
   });
 });
 

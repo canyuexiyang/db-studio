@@ -28,6 +28,7 @@ import {
 } from '@dbstudio/core-secret';
 import type { ConnectionCredentials } from '../shared/ipc-channels.js';
 import { databaseAuthTargetChanged, sshAuthTargetChanged } from '../shared/connection-target.js';
+import { readPgTlsOptions } from './pg-driver-factory.js';
 
 export const CONNECTIONS_FILE = 'connections.json';
 export const CONNECTIONS_VERSION = 1;
@@ -203,8 +204,10 @@ export class ConnectionStore {
    * 新增或更新一条连接。
    * 明文密码在这里加密，之后就不再以明文形式存在于任何持久化路径。
    */
-  async save(input: SaveConnectionInput): Promise<ConnectionConfig> {
+  async save(input: SaveConnectionInput, intent: 'create' | 'upsert' = 'upsert'): Promise<ConnectionConfig> {
+    const duplicate = () => Object.assign(new Error('连接 ID 已存在，无法新建连接'), { code: 'VALIDATION' });
     const existing = this.list.find((c) => c.id === input.config.id);
+    if (intent === 'create' && existing) throw duplicate();
     /**
      * 密文来源：
      *  - 更新：这条连接自己（prevFields 沿用）；
@@ -257,8 +260,13 @@ export class ConnectionStore {
       );
     }
 
+    if (cfg.type === 'postgresql') await readPgTlsOptions(cfg);
+
     const next = [...this.list];
     const idx = next.findIndex((c) => c.id === cfg.id);
+    if (intent === 'create' && idx >= 0) throw duplicate();
+    // 密钥和 TLS 文件读取期间可能有另一份更新先落盘，不能覆盖已确认的新目标。
+    if (next[idx] !== existing) throw Object.assign(new Error('连接配置已变化，请重新打开后保存'), { code: 'BUSY' });
     if (idx >= 0) next[idx] = cfg;
     else next.push(cfg);
     this.writeToDisk(next);
@@ -267,6 +275,10 @@ export class ConnectionStore {
   }
 
   private async seal(input: { password?: string | null; passphrase?: string | null }) {
+    // 手输模式和仅编辑连接参数都没有新凭据需要加密，旧密文由 save 按认证目标保留。
+    if (!input.password && !input.passphrase) {
+      return { passwordEnc: null, passphraseEnc: null, promptEveryTime: false };
+    }
     try {
       return await sealSecrets(this.secrets, input);
     } catch {
@@ -365,13 +377,16 @@ export class ConnectionStore {
  * 注意：这里只补结构，不补凭据（凭据缺失 = 需要重输，这是正确行为）。
  */
 export function normalizeConfig(c: Partial<ConnectionConfig>): ConnectionConfig {
-  const base = defaultConnectionConfig();
+  const type = (Object.prototype.hasOwnProperty.call(c, 'type') ? c.type : 'mysql') as DbType;
+  const base = defaultConnectionConfig({ type });
   return {
     ...base,
     ...c,
     id: c.id ?? base.id,
     name: c.name ?? base.name,
-    type: (c.type ?? base.type) as DbType,
+    type,
+    postgres: type === 'postgresql' ? { ...base.postgres, ...c.postgres } : undefined,
+    ...(type === 'postgresql' ? { readOnly: c.readOnly !== false } : {}),
     ssh: { ...base.ssh, ...(c.ssh ?? {}) },
     ssl: { ...base.ssl, ...(c.ssl ?? {}) },
   } as ConnectionConfig;

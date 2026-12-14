@@ -53,6 +53,9 @@ import type { MutationApplyRequest } from '../shared/ipc-channels.js';
 import type { SessionRegistry, QueryOutcome, DriverFactory } from './session-registry.js';
 import type { TransferManager } from './transfer-manager.js';
 import type { WindowManager } from './window-manager.js';
+import { PgDriverError } from '@dbstudio/core-driver-postgresql/metadata';
+import { describePgError } from './pg-workspace.js';
+import { registerPgIpcHandlers } from './pg-ipc.js';
 import { getGlassState, setGlassEnabled, darwinMajor } from './window.js';
 import { buildColumnIndex } from '@dbstudio/core-schema-cache';
 import { checkReadOnly } from '@dbstudio/core-sql-guard';
@@ -110,7 +113,7 @@ function wrap<T>(fn: () => Promise<T> | T): Promise<IpcResult<T>> {
     try {
       return { ok: true, data: await fn() };
     } catch (e: any) {
-      const code = typeof e?.code === 'string' && e.code in ERROR_CODES ? e.code : ERROR_CODES.INTERNAL;
+      const code = e instanceof PgDriverError || (typeof e?.code === 'string' && e.code in ERROR_CODES) ? e.code : ERROR_CODES.INTERNAL;
       const message = String(e?.message ?? e);
       // 🔴 0.8.0（P1-8）：生产环境也留痕。渲染层只能拿到收敛后的 IpcResult，
       //    没有栈就没法排查 —— 旧实现只在 DB_STUDIO_E2E==='1' 时 console，
@@ -124,6 +127,12 @@ function wrap<T>(fn: () => Promise<T> | T): Promise<IpcResult<T>> {
 export function registerIpcHandlers(deps: HandlerDeps): void {
   const { ipcMain, connections, sessions, history, secrets, transfers, getWindow } = deps;
   sessions.setReadOnlyProvider((id) => connections.get(id)?.readOnly ?? true);
+  const pgSnapshots = registerPgIpcHandlers(deps, wrap);
+  function ensureMysql(connId: string): void {
+    const cfg = connections.get(connId);
+    if (cfg && cfg.type !== 'mysql') throw codedError(ERROR_CODES.NOT_IMPLEMENTED, '该操作只适用于 MySQL 连接');
+  }
+
   const dialogWindow = (e: Electron.IpcMainInvokeEvent | null): BrowserWindow | null =>
     e?.sender ? BrowserWindow.fromWebContents(e.sender) : getWindow();
 
@@ -164,7 +173,7 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
           lastError: sessions.lastError(cfg.id),
         };
         // 磁盘快照：树首屏靠它立刻出结构，不必等 introspect（PRD §6.2.1）
-        const cached = sessions.snapshotInfo(cfg.id);
+        const cached = cfg.type === 'mysql' ? sessions.snapshotInfo(cfg.id) : null;
         if (cached) {
           schemas[cfg.id] = cached.databases;
           capturedAt[cfg.id] = cached.capturedAt;
@@ -196,7 +205,7 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
     wrap<ConnectionConfig>(async () => {
       const cfg = input.config;
       if (!cfg.id) cfg.id = randomUUID();
-      return stripSecrets(await connections.save({ ...input, config: cfg }));
+      return stripSecrets(await connections.save({ ...input, config: cfg }, 'create'));
     }),
   );
 
@@ -209,7 +218,10 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
       const previous = connections.get(id);
       if (sessions.isChangingTarget(id)) throw codedError(ERROR_CODES.BUSY, '正在更换连接目标，请稍后再试');
       if (!previous || !connectionTargetChanged(previous, normalizeConfig(input.config))) {
-        return stripSecrets(await connections.save(input));
+        const saved = await connections.save(input);
+        if (previous?.type === 'postgresql' && (previous.readOnly !== saved.readOnly ||
+            previous.group !== saved.group || previous.colorTag !== saved.colorTag)) sessions.pgInvalidateConnection(id, saved);
+        return stripSecrets(saved);
       }
       if (deps.windows.count() > 1) {
         throw codedError(ERROR_CODES.BUSY, '更换连接目标前，请先关闭其他 DB Studio 窗口');
@@ -249,7 +261,7 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
       }
       const info = await sessions.connect(current, password, { sshPassword: ssh.password, passphrase: ssh.passphrase });
       push(EVENT_CONN_STATE, { id: cfg.id, state: sessions.stateOf(cfg.id) });
-      return { state: sessions.stateOf(cfg.id), serverVersion: info.serverVersion, elapsedMs: info.elapsedMs };
+      return { ...info, state: sessions.stateOf(cfg.id) };
     }),
   );
 
@@ -282,6 +294,10 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
         return { ok: true, serverVersion: info.serverVersion, elapsedMs: info.elapsedMs, message: null };
       } catch (e: any) {
         // 测试失败是预期内的正常结果 —— 不算 handler 异常，把原因带回给 UI
+        if (cfg.type === 'postgresql') {
+          const problem = describePgError(e);
+          return { ok: false, serverVersion: null, elapsedMs: 0, message: problem.message, code: problem.code };
+        }
         return { ok: false, serverVersion: null, elapsedMs: 0, message: String(e?.message ?? e) };
       } finally {
         try {
@@ -297,6 +313,7 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
 
   ipcMain.handle(IPC.SCHEMA_GET, (_e, connId: string) =>
     wrap(async () => {
+      ensureMysql(connId);
       const databases = await sessions.getSchema(connId);
       const capturedAt = sessions.schemaCapturedAt(connId);
       if (capturedAt == null) throw new Error('连接的结构快照已失效，请重新刷新');
@@ -305,7 +322,10 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
   );
 
   ipcMain.handle(IPC.SCHEMA_REFRESH, (_e, connId: string) =>
-    wrap(async () => sessions.refreshSchema(connId)),
+    wrap(async () => {
+      ensureMysql(connId);
+      return sessions.refreshSchema(connId);
+    }),
   );
 
   ipcMain.handle(IPC.SCHEMA_GET_TABLE, (_e, req: { connId: string; database: string; table: string; options?: TableLookupOptions }) =>
@@ -381,6 +401,7 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
 
   ipcMain.handle(IPC.QUERY_RUN, (e, req: RunQueryRequest) =>
     wrap<QueryOutcomeDto>(async () => {
+      ensureMysql(req.connId);
       const startedAt = Date.now();
       let outcome: QueryOutcome | null = null;
       let failure: string | null = null;
@@ -504,16 +525,17 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
     }),
   );
 
-  ipcMain.handle(IPC.QUERY_CANCEL, (_e, queryId: string) =>
-    wrap<boolean>(async () => sessions.cancelQuery(queryId)),
+  ipcMain.handle(IPC.QUERY_CANCEL, (e, queryId: string) =>
+    wrap<boolean>(async () => sessions.cancelQuery(queryId, e?.sender?.id ?? 0)),
   );
 
-  ipcMain.handle(IPC.QUERY_RUNNING, () => wrap(async () => sessions.listRunning()));
+  ipcMain.handle(IPC.QUERY_RUNNING, e => wrap(async () => sessions.listRunning(e?.sender?.id ?? 0)));
 
   // ---------- 写操作 ----------
 
   ipcMain.handle(IPC.MUTATION_APPLY, (_e, req: MutationApplyRequest) =>
     wrap(async () => {
+      ensureMysql(req.connId);
       // 纵深防御：即使渲染层已经预演过，这里再拦一次只读
       const cfg = connections.get(req.connId);
       if (cfg?.readOnly) {
@@ -647,6 +669,7 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
   // V23：在新窗口打开一张表。失败原因（如超上限）直接回中文消息给渲染层展示。
   ipcMain.handle(IPC.APP_OPEN_WINDOW, (_e, req: { connId: string; database: string; table: string }) =>
     wrap(async () => {
+      ensureMysql(req.connId);
       const r = await deps.windows.open({
         connId: req?.connId ?? null,
         database: req?.database ?? null,
@@ -908,7 +931,15 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
   // ---------- 导出/导入（utilityProcess，见 transfer-manager.ts） ----------
 
   ipcMain.handle(IPC.EXPORT_START, (_e, req: ExportStartRequest) =>
-    wrap(async () => transfers.exportStart(req, _e?.sender)),
+    wrap(async () => {
+      const cfg = connections.get(req?.connId);
+      if (cfg?.type === 'postgresql') {
+        pgSnapshots.assertExport(_e?.sender, cfg, req);
+        return transfers.exportStart(req, _e?.sender, true);
+      }
+      ensureMysql(req?.connId);
+      return transfers.exportStart(req, _e?.sender);
+    }),
   );
   ipcMain.handle(IPC.EXPORT_SNAPSHOT_WRITE, (_e, batch: ExportSnapshotBatch) =>
     wrap(async () => transfers.exportSnapshotWrite(batch, _e?.sender)),
@@ -931,6 +962,7 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
 
   ipcMain.handle(IPC.IMPORT_START, (_e, req: ImportStartRequest) =>
     wrap(async () => {
+      ensureMysql(req.connId);
       // 只读连接不允许导入（纵深防御：UI 已挡，这里再兜一次）
       const cfg = connections.get(req.connId);
       if (cfg?.readOnly) {
@@ -963,6 +995,7 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
 
   ipcMain.handle(IPC.SCRIPT_START, (_e, req: ScriptStartRequest) =>
     wrap(async () => {
+      ensureMysql(req.connId);
       // 🔴 只读连接不允许执行脚本（脚本几乎必然含 DDL/DML，UI 已挡，这里纵深兜底）
       const cfg = connections.get(req.connId);
       if (cfg?.readOnly) {

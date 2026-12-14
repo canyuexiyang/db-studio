@@ -3,6 +3,10 @@
   "version": "0.1.0",
   "description": "",
   "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./postgresql": "./src/postgresql.ts"
+  },
   "scripts": {
     "test": "vitest run"
   },

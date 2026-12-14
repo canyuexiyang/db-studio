@@ -6,7 +6,7 @@
  * 必须能被单测直接钉住 —— 渲染层 `.tsx` 的组件测试不在 vitest include 里。
  */
 
-import { OBJECT_KIND_ORDER, type TreeNode } from '@dbstudio/core-tree-view';
+import { OBJECT_KIND_ORDER, parsePgTreeKey, type TreeNode, type PgTreeObjectKind } from '@dbstudio/core-tree-view';
 import type { ObjectKind, TableMeta } from '@dbstudio/core-schema-cache';
 
 /** 清单里的一条对象。身份是 (connId, database, kind, name)，缺一不可。 */
@@ -18,10 +18,12 @@ export interface ListedObject {
   /** 连接名，跨连接概览时用于区分同名库（T02/R02） */
   connName: string;
   table: TableMeta;
+  schema?: string;
+  pgKind?: PgTreeObjectKind;
 }
 
 /** 清单作用域：null = 全部连接概览；否则精确到某连接的某库 */
-export type ObjectScope = { connId: string; database: string } | null;
+export type ObjectScope = { connId: string; database: string; schema?: string; pgKind?: string } | null;
 
 /** 扫描树，建立 connId → 连接名映射（连接节点 label 就是连接名） */
 export function collectConnNames(roots: TreeNode[]): Record<string, string> {
@@ -56,6 +58,15 @@ export function collectObjects(
   const out: ListedObject[] = [];
   const walk = (nodes: TreeNode[]) => {
     for (const n of nodes) {
+      if (n.kind === 'object' && n.postgres && n.table && n.database) {
+        const { connId, schema, objectKind } = n.postgres;
+        if ((!scope || (scope.connId === connId && scope.database === n.database &&
+          (!scope.schema || scope.schema === schema) && (!scope.pgKind || scope.pgKind === objectKind))) &&
+          (!onlyKind || n.table.kind === onlyKind)) out.push({
+          key: n.key, name: n.label, database: n.database, schema, pgKind: objectKind,
+          connId, connName: connNames[connId] ?? connId, table: n.table,
+        });
+      }
       // 只取 kind 节点的直接子节点：扁平遍历整棵树再过滤会重复收录
       if (n.kind === 'kind' && n.database && n.objectKind
         && (!onlyKind || n.objectKind === onlyKind)) {
@@ -89,6 +100,7 @@ export function collectObjects(
   out.sort((a, b) => {
     if (a.connName !== b.connName) return a.connName < b.connName ? -1 : 1;
     if (a.database !== b.database) return a.database < b.database ? -1 : 1;
+    if (a.schema !== b.schema) return (a.schema ?? '').localeCompare(b.schema ?? '');
     const ka = orderOf(a.table.kind);
     const kb = orderOf(b.table.kind);
     if (ka !== kb) return ka - kb;
@@ -106,8 +118,12 @@ export function connIdOfKey(key: string): string {
 /** 从 activeKey 反解清单作用域（`kind:...` / `db:...` → scope，其余 → null） */
 export function scopeFromActiveKey(
   activeKey: string | null,
-): { connId: string; database: string; onlyKind: ObjectKind | null } | null {
+): NonNullable<ObjectScope> & { onlyKind: ObjectKind | null } | null {
   if (!activeKey) return null;
+  const pg = parsePgTreeKey(activeKey);
+  if (pg && (pg.level === 'schema' || pg.level === 'kind' || pg.level === 'database')) {
+    return { connId: pg.connId, database: pg.database, schema: pg.schema, pgKind: pg.kind, onlyKind: null };
+  }
   const parts = activeKey.split(':');
   if (parts[0] === 'kind' && parts.length >= 4) {
     return { connId: parts[1], database: parts[2], onlyKind: parts[3] as ObjectKind };

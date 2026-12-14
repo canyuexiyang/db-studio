@@ -92,10 +92,12 @@ export interface ResultRowValue {
 export function resultSourceValues(
   row: readonly ResultRowValue[],
   columns: readonly ColumnDescriptor[],
-  source: { database: string; table: string },
+  source: { database: string; table: string; schema?: string },
 ): ResultRowValue[] {
   return columns.flatMap((column, index) => {
-    if (column.sourceDatabase !== source.database || column.sourceTable !== source.table || !column.sourceColumn || !row[index]) return [];
+    if (column.sourceDatabase !== source.database || column.sourceTable !== source.table ||
+      (source.schema !== undefined && (!('sourceSchema' in column) || column.sourceSchema !== source.schema)) ||
+      !column.sourceColumn || !row[index]) return [];
     return [{ column: column.sourceColumn, value: row[index].value }];
   });
 }

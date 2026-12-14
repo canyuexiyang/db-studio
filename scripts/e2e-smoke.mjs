@@ -14,6 +14,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { e2eFixtureSuffix } from './e2e-fixture-suffix.mjs';
 
 import { MySqlDriver, buildOpenTableSql, quoteIdentifier, quoteQualified } from '../packages/core-driver-mysql/src/index.js';
 import { encodeColumnar, ColumnarReader, columnarByteLength } from '../packages/core-ipc-codec/src/index.js';
@@ -30,6 +31,8 @@ const CRED = {
   user: 'root',
   password: process.env.DB_STUDIO_E2E_PWD ?? 'dbstudio_local_2026',
 };
+const db = `e2e_${e2eFixtureSuffix(() => Date.now().toString(36))}`;
+const childDb = `${db}_child`;
 
 const results = [];
 function check(name, cond, detail = '') {
@@ -53,6 +56,9 @@ const t0 = Date.now();
 const workDir = mkdtempSync(join(tmpdir(), 'dbstudio-e2e-'));
 const cache = new SchemaCache(workDir);
 let driver;
+let writeDriver;
+let ownsDatabase = false;
+let ownsChildDatabase = false;
 
 try {
   // ---------- 1. 连接 ----------
@@ -64,14 +70,17 @@ try {
 
   // ---------- 2. 建临时库（写操作隔离） ----------
   console.log('\n【2】准备临时库');
-  const db = `e2e_${Date.now().toString(36)}`;
   const admin = new MySqlDriver(CRED, {});
-  await admin.connect();
-  await admin.query(`CREATE DATABASE \`${db}\``);
-  await admin.close();
+  try {
+    await admin.connect();
+    await admin.query(`CREATE DATABASE \`${db}\``);
+    ownsDatabase = true;
+  } finally {
+    await admin.close();
+  }
   check('临时库已创建', true, db);
 
-  const writeDriver = new MySqlDriver({ ...CRED, database: db }, {});
+  writeDriver = new MySqlDriver({ ...CRED, database: db }, {});
   await writeDriver.connect();
 
   await writeDriver.query(`
@@ -204,10 +213,10 @@ try {
     Array.isArray(lookup.items) && lookup.truncated === false, `${lookup.items.length} 条`);
 
   // 反向外键使用生产筛选模型，真库确认复合列顺序、精确值及跨库时不会点开错误行。
-  const childDb = `${db}_child`;
   const parent = quoteQualified([db, 'fk_reverse_parent']);
   const child = quoteQualified([childDb, 'fk_reverse_child']);
   await writeDriver.query(`CREATE DATABASE ${quoteIdentifier(childDb)}`);
+  ownsChildDatabase = true;
   try {
     await writeDriver.query(`CREATE TABLE ${parent} (a VARCHAR(20) NOT NULL, b VARCHAR(20) NOT NULL, PRIMARY KEY (a,b))`);
     for (const database of [db, childDb]) {
@@ -238,6 +247,7 @@ try {
     check('单表元数据仅带目标表和真实列', scoped[0]?.tables.length === 1 && scoped[0]?.tables[0]?.columns.map((c) => c.name).join(',') === 'id,x,y');
   } finally {
     await writeDriver.query(`DROP DATABASE ${quoteIdentifier(childDb)}`);
+    ownsChildDatabase = false;
   }
 
   // ---------- 4. schema 快照 ----------
@@ -658,13 +668,18 @@ try {
   }
 
   await writeDriver.close();
+  writeDriver = undefined;
 
   // ---------- 13. 清理 ----------
   console.log('\n【13】清理');
   const cleanup = new MySqlDriver(CRED, {});
-  await cleanup.connect();
-  await cleanup.query(`DROP DATABASE \`${db}\``);
-  await cleanup.close();
+  try {
+    await cleanup.connect();
+    await cleanup.query(`DROP DATABASE \`${db}\``);
+    ownsDatabase = false;
+  } finally {
+    await cleanup.close();
+  }
   check('临时库已清理', true, db);
 
   // ---------- SSL：TLS 真机握手（P2-1 接线后的真库断言） ----------
@@ -729,6 +744,19 @@ try {
   check('脚本执行未抛异常', false, String(e?.message ?? e));
   console.error(e);
 } finally {
+  if (writeDriver) await writeDriver.close();
+  if (ownsDatabase || ownsChildDatabase) {
+    const cleanup = new MySqlDriver(CRED, {});
+    try {
+      await cleanup.connect();
+      if (ownsChildDatabase) await cleanup.query(`DROP DATABASE ${quoteIdentifier(childDb)}`);
+      if (ownsDatabase) await cleanup.query(`DROP DATABASE ${quoteIdentifier(db)}`);
+    } catch (e) {
+      console.error(`临时库清理失败：${e.message}`);
+    } finally {
+      await cleanup.close();
+    }
+  }
   try {
     if (driver) await driver.close();
   } catch {}

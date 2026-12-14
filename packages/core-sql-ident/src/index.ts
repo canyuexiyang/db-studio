@@ -50,6 +50,28 @@ export function quoteQualified(name: string | string[]): string {
   return parts.map(quoteIdentifier).join('.');
 }
 
+/** 目录中的 PostgreSQL 标识符保留大小写，按 UTF-8 字节数拒绝服务端截断。 */
+export function quotePgIdentifier(name: string, maxBytes = 63): string {
+  if (typeof name !== 'string' || name.length === 0) {
+    throw new IdentifierError(String(name), '不能为空');
+  }
+  if (name.includes('\0') || /[\uD800-\uDFFF]/u.test(name)) {
+    throw new IdentifierError(name, '包含 NUL 字符或无效的 Unicode 字符');
+  }
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || new TextEncoder().encode(name).length > maxBytes) {
+    throw new IdentifierError(name, `超过 PostgreSQL 标识符上限 ${maxBytes} 字节`);
+  }
+  return `"${name.replaceAll('"', '""')}"`;
+}
+
+/** 限定名逐段传入。目录原名中的点属于标识符。 */
+export function quotePgQualified(parts: readonly string[], maxBytes = 63): string {
+  if (!Array.isArray(parts) || parts.length === 0) {
+    throw new IdentifierError(String(parts), '限定名格式错误');
+  }
+  return parts.map((part) => quotePgIdentifier(part, maxBytes)).join('.');
+}
+
 /**
  * 安全地把列名列表拼进 SQL（如 SELECT 列表、WHERE 条件左侧）。
  * 值永远不要走这里 —— 值用 ? 占位。

@@ -18,7 +18,7 @@
  * 而用户点「导入」时想的是"多几条"，不是"改我现在的"。
  */
 
-import type { ConnectionConfig, SshConfig, SslConfig } from '@dbstudio/core-connection';
+import { PG_SSL_MODES, SUPPORTED_TYPES, emptySsh, emptySsl, type ConnectionConfig, type SshConfig, type SslConfig } from '@dbstudio/core-connection';
 
 /** 文件格式标识（导入时先认它，防止把别家的 JSON 当成本产品配置） */
 export const CONNECTION_BUNDLE_FORMAT = 'dbstudio.connections';
@@ -47,7 +47,7 @@ export interface ConnectionBundle {
  * 私钥**路径**本身不是秘密，但它指向的文件在另一台机器上不存在：带过去只会
  * 让编辑框"看起来配好了"、连接时才报错。宁可留空让用户重选。
  */
-function exportSsh(ssh: SshConfig): SshConfig {
+function exportSsh(ssh: SshConfig = emptySsh()): SshConfig {
   return {
     enabled: ssh.enabled,
     host: ssh.host,
@@ -61,7 +61,7 @@ function exportSsh(ssh: SshConfig): SshConfig {
 }
 
 /** SSL 同理：保留开关与校验口径，丢掉指向本机文件的三个路径 */
-function exportSsl(ssl: SslConfig): SslConfig {
+function exportSsl(ssl: SslConfig = emptySsl()): SslConfig {
   return {
     enabled: ssl.enabled,
     caPath: null,
@@ -71,6 +71,10 @@ function exportSsl(ssl: SslConfig): SslConfig {
   };
 }
 
+function exportPostgres({ schema, sslMode = 'verify-full' }: NonNullable<ConnectionConfig['postgres']> = {}) {
+  return { schema, sslMode };
+}
+
 /**
  * 把当前连接列表变成可落盘的 bundle。
  *
@@ -78,8 +82,8 @@ function exportSsl(ssl: SslConfig): SslConfig {
  *    以后给 ConnectionConfig 加任何新字段（比如未来的 token/keychain 引用），
  *    白名单会自动挡在导出之外；黑名单则会默默把它带进备份文件。
  */
-export function buildConnectionBundle(list: ConnectionConfig[], now: number): ConnectionBundle {
-  const connections: ExportedConnection[] = list.map((c) => ({
+function exportConnection(c: ExportedConnection): ExportedConnection {
+  return {
     name: c.name,
     type: c.type,
     host: c.host,
@@ -94,8 +98,13 @@ export function buildConnectionBundle(list: ConnectionConfig[], now: number): Co
     readOnly: c.readOnly,
     ssh: exportSsh(c.ssh),
     ssl: exportSsl(c.ssl),
+    ...(c.type === 'postgresql' ? { postgres: exportPostgres(c.postgres) } : {}),
     idleTimeoutMs: c.idleTimeoutMs,
-  }));
+  };
+}
+
+export function buildConnectionBundle(list: ConnectionConfig[], now: number): ConnectionBundle {
+  const connections = list.map(exportConnection);
   return {
     format: CONNECTION_BUNDLE_FORMAT,
     version: CONNECTION_BUNDLE_VERSION,
@@ -160,6 +169,16 @@ export function parseConnectionBundle(text: string): ParseBundleResult {
     else if (!isStr(c.host)) bad.push(`第 ${i + 1} 条（${c.name}）缺少 host`);
     else if (!isStr(c.user)) bad.push(`第 ${i + 1} 条（${c.name}）缺少 user`);
     else if (typeof c.port !== 'number') bad.push(`第 ${i + 1} 条（${c.name}）缺少 port`);
+    else if (c.type !== undefined && !SUPPORTED_TYPES.has(c.type as ConnectionConfig['type'])) {
+      bad.push(`第 ${i + 1} 条使用当前不支持的数据库类型`);
+    } else if (c.type === 'postgresql' && c.postgres !== undefined) {
+      const { postgres } = c as unknown as ConnectionConfig;
+      if (!postgres || typeof postgres !== 'object' || Array.isArray(postgres) ||
+        (postgres.schema !== undefined && typeof postgres.schema !== 'string') ||
+        (postgres.sslMode !== undefined && !PG_SSL_MODES.includes(postgres.sslMode))) {
+        bad.push(`第 ${i + 1} 条的 PostgreSQL 选项不合法`);
+      }
+    }
   });
   if (bad.length > 0) {
     return { ok: false, reason: `文件有 ${bad.length} 处不合法：${bad.slice(0, 3).join('；')}` };
@@ -211,10 +230,12 @@ export function planConnectionImport(
     taken.push(name); // 同一文件里的重名也要递增，否则导入后两条同名
     if (name !== src.name) renamed.push({ from: src.name, to: name });
     toCreate.push({
-      ...src,
+      ...exportConnection(src),
       // 空 id = 新建（主进程按 config.id 有无决定 create/update）
       id: '',
       name,
+      type: src.type ?? 'mysql',
+      readOnly: src.type === 'postgresql' || src.readOnly,
       // 密文不可能随文件过来：一律要求重输
       passwordEnc: null,
       promptEveryTime: true,

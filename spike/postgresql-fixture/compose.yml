@@ -1,0 +1,29 @@
+services:
+  postgres:
+    image: postgres@sha256:71e27bf60b70bded003791b5573f8b808365613f341df20ffcf0c1ed7bc13ddf
+    ports:
+      - "127.0.0.1:15432:5432"
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_fixture_password
+    secrets:
+      - pg_fixture_password
+    tmpfs:
+      - /var/lib/postgresql/data:rw,nosuid,size=512m
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        umask 077
+        openssl req -new -x509 -nodes -newkey rsa:2048 -days 2 \
+          -subj /CN=localhost \
+          -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' \
+          -addext 'basicConstraints=critical,CA:TRUE' \
+          -keyout /dev/shm/dbstudio-pg-key.pem -out /dev/shm/dbstudio-pg-ca.pem
+        chown postgres:postgres /dev/shm/dbstudio-pg-key.pem /dev/shm/dbstudio-pg-ca.pem
+        exec docker-entrypoint.sh postgres -c ssl=on \
+          -c ssl_cert_file=/dev/shm/dbstudio-pg-ca.pem \
+          -c ssl_key_file=/dev/shm/dbstudio-pg-key.pem
+
+secrets:
+  pg_fixture_password:
+    environment: DB_STUDIO_PG_PASSWORD

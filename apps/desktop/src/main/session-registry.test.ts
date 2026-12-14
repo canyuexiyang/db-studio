@@ -27,6 +27,7 @@ import { SchemaCache } from '@dbstudio/core-schema-cache';
 import { defaultConnectionConfig, type ConnectionConfig, type ConnectionState } from '@dbstudio/core-connection';
 import type { DatabaseMeta, ObjectKind, TableMeta } from '@dbstudio/core-schema-cache';
 import type { MySqlCredentials, QueryResult, QueryRowObserver, TunnelHandle, TableInfo, ForeignKeyMeta, ReferencedValueQuery, ReferencedValueLookup } from '@dbstudio/core-driver-mysql';
+import { PgDriver } from '@dbstudio/core-driver-postgresql';
 
 /** 可编程的替身驱动：想让它怎么返回就怎么返回 */
 class FakeDriver implements DriverLike {
@@ -289,6 +290,121 @@ describe('连接生命周期', () => {
     await expect(registry.runQuery('nope', 'SELECT 1')).rejects.toMatchObject({
       code: 'NOT_CONNECTED',
     });
+  });
+});
+
+describe('PostgreSQL 窗口与权限归属', () => {
+  function signal() {
+    let resolve!: () => void;
+    const promise = new Promise<void>(notify => { resolve = notify; });
+    return { promise, resolve };
+  }
+
+  function setupPg() {
+    const config = cfg({ type: 'postgresql', readOnly: false, defaultDatabase: 'fixtures' });
+    const pg = new PgDriver({
+      host: config.host, port: 5432, user: config.user, password: null, database: 'fixtures', ssl: false,
+    });
+    vi.spyOn(pg, 'connect').mockResolvedValue({ serverVersion: '16.0', elapsedMs: 1, currentDatabase: 'fixtures' });
+    return { config, pg, reg: new SessionRegistry(cache, () => pg, null, null, 0) };
+  }
+
+  function mockLiveRelation(pg: PgDriver, beforeRead?: () => Promise<void>) {
+    vi.spyOn(pg, 'query').mockImplementation(async sql => {
+      let rows: unknown[][] = [];
+      if (sql.includes('c.relkind IN')) {
+        await beforeRead?.();
+        rows = [[731, 'public', 'item', 'r', false, 8, null, false, true, true, true]];
+      } else if (sql.includes('FROM pg_attribute a')) {
+        rows = [
+          [731, 1, 'id', 20, 'b', 'bigint', true, null, null, '', '', true, true, null],
+          [731, 2, 'note', 25, 'b', 'text', false, null, null, '', '', true, true, null],
+        ];
+      } else if (sql.includes('FROM pg_index i')) {
+        rows = [[731, 'pk', true, true, true, true, true, false, 'id']];
+      }
+      return { command: 'SELECT', rowCount: rows.length, rows, fields: [], oid: 0 };
+    });
+  }
+
+  it('原 PostgreSQL 查询句柄只由发起窗口读取和取消', async () => {
+    const { config, pg, reg } = setupPg();
+    const started = signal();
+    const finish = signal();
+    vi.spyOn(pg, 'queryRows').mockImplementation(async () => {
+      started.resolve();
+      await finish.promise;
+      return { command: 'SELECT', rowCount: 0 };
+    });
+    const stop = vi.spyOn(pg, 'cancel').mockResolvedValue(true);
+    await reg.connect(config, null);
+    const query = reg.pgRunQuery({ connId: config.id, database: 'fixtures', sql: 'SELECT 1', queryId: 'pg-active' }, 10);
+    try {
+      await started.promise;
+      expect(reg.listRunning(20)).toEqual([]);
+      expect(reg.listRunning(10)).toEqual([expect.objectContaining({ queryId: 'pg-active' })]);
+      expect(await reg.cancelQuery('pg-active', 20)).toBe(false);
+      expect(stop).not.toHaveBeenCalled();
+      expect(await reg.cancelQuery('pg-active', 10)).toBe(true);
+      finish.resolve();
+      expect((await query).cancelled).toBe(true);
+    } finally {
+      finish.resolve();
+      await reg.disconnect(config.id);
+    }
+  });
+
+  it('加载活结构期间切换两次只读权限时丢弃旧预演', async () => {
+    const { config, pg, reg } = setupPg();
+    const started = signal();
+    const finish = signal();
+    mockLiveRelation(pg, async () => {
+      started.resolve();
+      await finish.promise;
+    });
+    await reg.connect(config, null);
+    const preparing = reg.pgPrepareMutation({
+      connId: config.id, mode: 'editor', database: 'fixtures',
+      sql: `UPDATE public.item SET note = 'after' WHERE id = 1`,
+    }, 10);
+    const result = expect(preparing).rejects.toMatchObject({ code: 'SOURCE_CHANGED' });
+    try {
+      await started.promise;
+      reg.pgInvalidateConnection(config.id, { ...config, readOnly: true });
+      reg.pgInvalidateConnection(config.id, config);
+      finish.resolve();
+      await result;
+    } finally {
+      finish.resolve();
+      await reg.disconnect(config.id);
+    }
+  });
+
+  it('更换 PostgreSQL 认证目标时，同窗的旧预演在落盘前后都无法提交', async () => {
+    const { config, pg, reg } = setupPg();
+    mockLiveRelation(pg);
+    const write = vi.spyOn(pg, 'queryStatement');
+    await reg.connect(config, null);
+    const request = {
+      connId: config.id, mode: 'editor' as const, database: 'fixtures',
+      sql: `UPDATE public.item SET note = 'after' WHERE id = 1`,
+    };
+    const first = (await reg.pgPrepareMutation(request, 10)).planId;
+    expect(first).toBeTruthy();
+    const finish = signal();
+    const targetChange = reg.changeTarget(config.id, async () => {
+      await finish.promise;
+      return { ...config, host: 'new-pg.example' };
+    });
+    try {
+      await expect(reg.pgConfirmMutation(first!, 10)).rejects.toMatchObject({ code: 'BUSY' });
+    } finally {
+      finish.resolve();
+      await targetChange;
+    }
+    expect(() => reg.pgConfirmMutation(first!, 10)).toThrow('预演不存在');
+    expect(write).not.toHaveBeenCalled();
+    expect(reg.isLive(config.id)).toBe(false);
   });
 });
 
@@ -1105,7 +1221,8 @@ describe('SSL 证书接线（realDriverFactory）', () => {
   }
 
   /** 白盒读取 MySqlDriver 持有的凭据（工厂的产出物就是凭据，必须盯着它断言） */
-  function credentialsOf(d: DriverLike): MySqlCredentials {
+  function credentialsOf(d: Awaited<ReturnType<typeof realDriverFactory>>): MySqlCredentials {
+    if (d.engine === 'postgresql') throw new Error('MySQL 配置意外创建了 PostgreSQL 驱动');
     return (d as unknown as { cred: MySqlCredentials }).cred;
   }
 

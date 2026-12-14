@@ -16,6 +16,11 @@
  */
 
 import pkg from 'node-sql-parser';
+import {
+  checkPgMutation, checkPgReadOnly, extractPgSingleTable, pgStatementKind, type PgReadOnlyOptions, type PgSqlTarget,
+} from './postgresql';
+
+export type { PgReadOnlyOptions, PgSqlTarget } from './postgresql';
 
 const { Parser } = pkg;
 
@@ -135,7 +140,7 @@ function normalizeBlankInsert(sql: string): string {
  */
 function parseStatements(sql: string, dialect: Dialect): { asts: any[] } | { error: string } {
   try {
-    const ast = parser.astify(normalizeBlankInsert(sql), {
+    const ast = parser.astify(dialect === 'mysql' ? normalizeBlankInsert(sql) : sql, {
       database: dialect === 'mysql' ? 'MySQL' : 'PostgreSQL',
     });
     return { asts: Array.isArray(ast) ? ast : [ast] };
@@ -234,7 +239,8 @@ function checkSet(ast: any, rawSql: string): string | null {
  * @param sql 用户输入的 SQL（可能是多语句）
  * @param dialect 数据库方言
  */
-export function checkReadOnly(sql: string, dialect: Dialect): GuardResult {
+export function checkReadOnly(sql: string, dialect: Dialect, options: PgReadOnlyOptions = {}): GuardResult {
+  if (dialect === 'postgresql') return checkPgReadOnly(sql, options);
   if (!sql || !sql.trim()) {
     return reject('empty', '空语句');
   }
@@ -333,7 +339,7 @@ export function classifyDanger(sql: string, dialect: Dialect = 'mysql'): DangerI
   if ('error' in parsed) {
     // 解析器不识别反引号包裹的库名。仅提高危险等级，不改变 DDL 执行许可。
     // 直接取原文中的标识符，避免归一化吞掉库名内部的空格。
-    const drop = DROP_DATABASE_RE.exec(sql.trim().replace(/;$/, '').trimEnd());
+    const drop = dialect === 'mysql' ? DROP_DATABASE_RE.exec(sql.trim().replace(/;$/, '').trimEnd()) : null;
     if (drop && !/\/\*!/.test(sql) && !drop[1].includes(';')) {
       const name = drop[1];
       return {
@@ -439,10 +445,13 @@ function statementText(ast: any, fullSql: string): string {
  *  - SELECT 列表里出现函数/表达式（COUNT/SUM/…）→ null
  *  - WHERE/ORDER BY/LIMIT 允许：不影响写回目标的判定
  */
+export function extractSingleTable(sql: string, dialect: 'postgresql'): { database: null; schema: string | null; table: string } | null;
+export function extractSingleTable(sql: string, dialect?: Dialect): { database: string | null; table: string } | null;
 export function extractSingleTable(
   sql: string,
   dialect: Dialect = 'mysql',
 ): { database: string | null; table: string } | null {
+  if (dialect === 'postgresql') return extractPgSingleTable(sql);
   if (!sql || !sql.trim()) return null;
   const parsed = parseStatements(sql, dialect);
   if ('error' in parsed || parsed.asts.length !== 1) return null;
@@ -509,6 +518,7 @@ const MUTATION_WHITELIST = new Set(['insert', 'update', 'delete']);
  *  4. 解析失败 → 拒绝。
  */
 export function checkMutationStatement(sql: string, dialect: Dialect = 'mysql'): GuardResult {
+  if (dialect === 'postgresql') return checkPgMutation(sql, true);
   if (!sql || !sql.trim()) return reject('empty', '空语句');
 
   const parsed = parseStatements(sql, dialect);
@@ -540,6 +550,11 @@ export function checkMutationStatement(sql: string, dialect: Dialect = 'mysql'):
   }
 
   return ok([type]);
+}
+
+/** 只允许单目标、显式 schema、字面量及受支持比较条件的编辑器 DML。 */
+export function checkPgEditorMutation(sql: string): GuardResult & { target?: PgSqlTarget } {
+  return checkPgMutation(sql, false);
 }
 
 export { STATEMENT_WHITELIST, SAFE_SET_VARS, MUTATION_WHITELIST };
@@ -578,6 +593,7 @@ const DDL_TYPES = new Set(['create', 'drop', 'alter', 'truncate', 'rename']);
  * 比显示中性的「执行完成」更糟。
  */
 export function statementKindOf(sql: string, dialect: Dialect = 'mysql'): StatementKind {
+  if (dialect === 'postgresql') return pgStatementKind(sql);
   if (!sql || !sql.trim()) return 'other';
 
   const parsed = parseStatements(sql, dialect);
@@ -689,6 +705,7 @@ function matchAdminDdlForm(sql: string): string | null {
  *  3. 解析失败的，只放行 `ADMIN_DDL_FORMS` 里那几种闭合形态（见上）。
  */
 export function checkDdlStatement(sql: string, dialect: Dialect = 'mysql'): GuardResult {
+  if (dialect === 'postgresql') return reject('not-in-ddl-whitelist', 'PostgreSQL 暂不支持此结构变更入口');
   if (!sql || !sql.trim()) return reject('empty', '空语句');
 
   const parsed = parseStatements(sql, dialect);

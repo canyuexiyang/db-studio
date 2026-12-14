@@ -29,6 +29,7 @@ import { installPowerEvents } from './power-events.js';
 import { SshTunnelManager } from './tunnel-manager.js';
 import { TransferManager } from './transfer-manager.js';
 import { SchemaCache } from '@dbstudio/core-schema-cache';
+import { PgCatalogCache } from './pg-catalog-cache.js';
 import { EVENT_SCHEMA_CHANNEL } from '../shared/ipc-channels.js';
 import { HistoryStore } from '@dbstudio/core-history';
 import { SecretStore } from '@dbstudio/core-secret';
@@ -101,7 +102,7 @@ async function boot(): Promise<void> {
   const tunnels = new SshTunnelManager({
     credentials: (cfg, input) => connections.sshCredentialsFor(cfg, input),
   });
-  const sessions = new SessionRegistry(cache, undefined, tunnels);
+  const sessions = new SessionRegistry(cache, undefined, tunnels, null, undefined, new PgCatalogCache(dataDir));
 
   /**
    * 导入导出管理器（utilityProcess worker 生命周期）。

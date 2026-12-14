@@ -44,13 +44,14 @@ import {
   type CompletionContext,
   type CompletionResult,
 } from '@codemirror/autocomplete';
-import { sql, MySQL } from '@codemirror/lang-sql';
+import { sql, MySQL, PostgreSQL, keywordCompletionSource } from '@codemirror/lang-sql';
+import { quotePgIdentifier, quotePgQualified } from '@dbstudio/core-sql-ident';
 // 0.7.5：⌘F 查找面板。search() 提供状态字段/面板/匹配高亮，searchKeymap 提供
 // Mod-f 等按键；两者都走 CodeMirror 自己的 baseTheme（随 light/dark 走），
 // 不写死颜色，也不碰既有 hotkeys（⌘R / ⌘⏎ / ⌘. / ⌘/ / ⇧⌘X）。
 import { search, searchKeymap } from '@codemirror/search';
 import { tags as t } from '@lezer/highlight';
-import { buildCompletions, wordBefore, contextTableOf, statementAt } from '@dbstudio/core-sql-editor';
+import { buildCompletions, wordBefore, contextTableOf, splitStatements, statementAt } from '@dbstudio/core-sql-editor';
 //
 // 这四个子入口统一走 `@dbstudio/core-sql-editor/*` 别名，与 renderer 的
 // tsconfig / vite 配置口径一致。
@@ -63,7 +64,6 @@ import { buildCompletions, wordBefore, contextTableOf, statementAt } from '@dbst
 import { formatSql } from '@dbstudio/core-sql-editor/formatter';
 import { lintSql, type LintContext, type SqlDiagnostic } from '@dbstudio/core-sql-editor/lint';
 import { tokenizeSql, type SqlToken } from '@dbstudio/core-sql-editor/tokens';
-import { historyAppendText } from './queryHistoryModel';
 import {
   aliasMap,
   columnFacts,
@@ -73,7 +73,7 @@ import {
   tableFactsHover,
   type ColumnFact,
 } from '@dbstudio/core-sql-editor/hints';
-import type { ColumnMeta, DatabaseMeta, TableMeta } from '@dbstudio/core-schema-cache';
+import type { ColumnMeta, DatabaseMeta, PgDatabase, TableMeta } from '@dbstudio/core-schema-cache';
 
 export interface CompletionForeignKey {
   table: string;
@@ -85,6 +85,8 @@ export interface CompletionForeignKey {
 export interface SqlEditorOptions {
   parent: HTMLElement;
   doc: string;
+  postgres?: boolean;
+  pgCatalog?: () => { database: PgDatabase | null; schema: string | null };
   /**
    * 补全数据源 —— 纯内存，来自已有的 schema 缓存（E4）。
    *
@@ -195,6 +197,19 @@ export interface ResolvedTable {
 }
 
 const isSig = (t: SqlToken): boolean => t.kind !== 'whitespace' && t.kind !== 'comment';
+
+/** 追加之前确认编辑器的字面值和注释已闭合，必要时另起一行补分号。 */
+export function historyAppendText(draft: string, sqlText: string, dialect: 'mysql' | 'postgresql' = 'mysql'): string | null {
+  if (!draft.trim()) return sqlText;
+  if (splitStatements(`${draft}\n;`, dialect).at(-1)?.terminated === false) return null;
+  if (dialect === 'postgresql') return `\n;\n\n${sqlText}`;
+  const tokens = tokenizeSql(draft);
+  const last = tokens.findLast(isSig);
+  if (!last || last.raw === ';') return `\n\n${sqlText}`;
+  const tail = tokens.at(-1);
+  const terminator = tail?.kind === 'comment' && !tail.raw.startsWith('/*') ? '\n;' : ';';
+  return `${terminator}\n\n${sqlText}`;
+}
 
 /** 单个 token 的字符串字面量是否闭合（与 lint.ts 同口径，只看 raw） */
 function isClosedLiteral(raw: string): boolean {
@@ -886,6 +901,37 @@ export function createSqlEditor(opts: SqlEditorOptions): SqlEditorHandle {
   const completionSource = (context: CompletionContext): CompletionResult | null => {
     const doc = context.state.doc.toString();
     const { from, word } = wordBefore(doc, context.pos);
+    if (opts.postgres) {
+      const catalog = opts.pgCatalog?.();
+      const schemas = catalog?.database?.schemas ?? [];
+      const stmt = statementAt(doc, context.pos, 'postgresql');
+      const textBefore = doc.slice(stmt?.from ?? 0, from);
+      const prefix = word.toLowerCase();
+      const tablePosition = /\b(?:from|join|update|into)\s+$/iu.test(textBefore);
+      const options: Completion[] = [];
+      const ordered = [...schemas].sort((a, b) => Number(b.name === catalog?.schema) - Number(a.name === catalog?.schema));
+      for (const schema of ordered) {
+        for (const obj of schema.objects) {
+          if (!('columns' in obj)) continue;
+          if (tablePosition) {
+            if (obj.name.toLowerCase().startsWith(prefix)) options.push({
+              label: quotePgQualified([schema.name, obj.name], obj.maxIdentifierLength), type: 'class',
+              boost: schema.name === catalog?.schema ? 10 : 0,
+            });
+          } else if (schema.name === catalog?.schema) {
+            for (const col of obj.columns) {
+              if (col.name.toLowerCase().startsWith(prefix)) options.push({
+                label: quotePgIdentifier(col.name, obj.maxIdentifierLength), type: 'property', detail: obj.name,
+              });
+              if (options.length >= 100) break;
+            }
+          }
+          if (options.length >= 100) break;
+        }
+        if (options.length >= 100) break;
+      }
+      return options.length ? { from, options, filter: false, validFor: /^[A-Za-z0-9_$]*$/ } : null;
+    }
     const dbName = opts.database;
 
     // 0.10.0 P1-07：JOIN <table> + 尾随空格 → 按外键建议 ON。
@@ -997,6 +1043,10 @@ export function createSqlEditor(opts: SqlEditorOptions): SqlEditorHandle {
   // ---------- S1 格式化 ----------
 
   const format = (): void => {
+    if (opts.postgres) {
+      opts.onNotice?.('PostgreSQL 暂不支持 SQL 格式化');
+      return;
+    }
     const doc = view.state.doc.toString();
     const sel = view.state.selection.main;
     const target = formatTargetOf(doc, { from: sel.from, to: sel.to });
@@ -1237,15 +1287,14 @@ export function createSqlEditor(opts: SqlEditorOptions): SqlEditorHandle {
         indentOnInput(),
         bracketMatching(),
         closeBrackets(),
-        autocompletion({ override: [completionSource], activateOnTyping: true }),
-        sql({ dialect: MySQL, upperCaseKeywords: true }),
+        autocompletion({ override: opts.postgres ? [completionSource, keywordCompletionSource(PostgreSQL, true)] : [completionSource], activateOnTyping: true }),
+        sql({ dialect: opts.postgres ? PostgreSQL : MySQL, upperCaseKeywords: true }),
         // S2：主题相关的高亮整包放在 compartment 里，`data-theme` 一变就换
         themeCompartment.of(themeExtensions(readTheme())),
         themeWatcher(() => applyTheme?.()),
         // V16：防抖诊断
         diagnosticsField,
-        sqlLinter(runLint),
-        sqlHover,
+        ...(opts.postgres ? [] : [sqlLinter(runLint), sqlHover]),
         EditorView.lineWrapping,
         hotkeys,
         // 0.7.5：searchKeymap 放最前 —— 面板打开时它的 Escape（scope=search-panel）
@@ -1306,7 +1355,7 @@ export function createSqlEditor(opts: SqlEditorOptions): SqlEditorHandle {
     },
     appendHistory(sql) {
       const doc = view.state.doc;
-      const append = historyAppendText(doc.toString(), sql);
+      const append = historyAppendText(doc.toString(), sql, opts.postgres ? 'postgresql' : 'mysql');
       if (append === null) {
         opts.onNotice?.('当前 SQL 有未闭合的引号或注释，请补全后再追加，或在新标签打开历史 SQL');
         view.focus();
@@ -1326,7 +1375,7 @@ export function createSqlEditor(opts: SqlEditorOptions): SqlEditorHandle {
       const r = view.state.selection.main;
       return { from: r.from, to: r.to };
     },
-    statementAtCursor: () => statementAt(view.state.doc.toString(), view.state.selection.main.from)?.text ?? null,
+    statementAtCursor: () => statementAt(view.state.doc.toString(), view.state.selection.main.from, opts.postgres ? 'postgresql' : 'mysql')?.text ?? null,
     format,
     cut,
     copy,

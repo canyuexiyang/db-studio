@@ -17,11 +17,12 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { e2eFixtureSuffix } from './e2e-fixture-suffix.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const APP = process.env.DB_STUDIO_INSTALLED_APP ?? '/Applications/DB Studio.app';
 const BIN = join(APP, 'Contents/MacOS/DB Studio');
-const DB_NAME = `script_ui_${crypto.randomUUID().slice(0, 8)}`;
+const DB_NAME = `script_ui_${e2eFixtureSuffix(() => crypto.randomUUID().slice(0, 8))}`;
 const CONN_NAME = '脚本自测';
 
 // DB_STUDIO_USE_DIST=1（或没有安装版）→ 用 dist 产物 + 本地 Electron 启动
@@ -47,13 +48,18 @@ const { MySqlDriver } = await import('../packages/core-driver-mysql/src/index.ts
 const FIXTURE = { host: '127.0.0.1', port: 13306, user: 'root', password: 'dbstudio_local_2026' };
 
 const admin = new MySqlDriver(FIXTURE, {});
+let ownsDatabase = false;
 try {
   await admin.connect();
   await admin.query(`CREATE DATABASE \`${DB_NAME}\` CHARACTER SET utf8mb4`);
+  ownsDatabase = true;
   await admin.query(`USE \`${DB_NAME}\``);
   await admin.query(`CREATE TABLE \`legacy\` (id INT PRIMARY KEY, tag VARCHAR(16))`);
   await admin.query(`INSERT INTO \`legacy\` VALUES (1, 'old')`);
   console.log(`【准备】fixture 库 ${DB_NAME}（含旧表 legacy，将被脚本重建）`);
+} catch (error) {
+  if (ownsDatabase) await admin.query(`DROP DATABASE IF EXISTS \`${DB_NAME}\``);
+  throw error;
 } finally {
   await admin.close().catch(() => {});
 }

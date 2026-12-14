@@ -308,9 +308,8 @@ export function normalizeError(e: unknown): DriverError {
  * 这样 core-driver-mysql 不必依赖 core-ssh-tunnel（依赖方向保持单向：
  * 隧道 → 被驱动使用，而不是驱动认识隧道）。
  */
-export interface TunnelHandle {
-  close(): Promise<void>;
-}
+export type { TunnelHandle } from '@dbstudio/core-connection';
+import type { TunnelHandle } from '@dbstudio/core-connection';
 
 export interface MySqlDriverOptions {
   /** 连接级只读：开启后执行前拦截由 sql-guard 负责，这里是纵深防御 */

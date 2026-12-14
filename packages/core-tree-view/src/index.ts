@@ -16,9 +16,45 @@
 
 import type { ConnectionConfig } from '@dbstudio/core-connection';
 import { buildGroupTree, isProduction, type GroupNode } from '@dbstudio/core-connection';
-import type { DatabaseMeta, ObjectKind, TableMeta } from '@dbstudio/core-schema-cache';
+import type { DatabaseMeta, ObjectKind, PgDatabase, PgObject, PgSchema, TableMeta } from '@dbstudio/core-schema-cache';
+import { toPgTableMeta } from '@dbstudio/core-schema-cache/postgresql';
 
-export type TreeNodeKind = 'group' | 'connection' | 'database' | 'kind' | 'object';
+export type TreeNodeKind = 'group' | 'connection' | 'database' | 'schema' | 'kind' | 'object';
+
+export type PgTreeObjectKind = PgObject['kind'] | 'extension';
+
+export interface PgTreeCatalog {
+  activeDatabase: string | null;
+  databases: string[];
+  database: PgDatabase | null;
+}
+
+export const PG_OBJECT_LABELS: Record<PgTreeObjectKind, string> = {
+  table: '表', partitionedTable: '分区表', partition: '分区', view: '视图', materializedView: '物化视图',
+  sequence: '序列', type: '类型', domain: '域', function: '函数', procedure: '存储过程', trigger: '触发器', extension: '扩展',
+};
+
+export function pgTreeKey(connId: string, ...path: string[]): string {
+  return pgNodePrefix(connId) + JSON.stringify(path);
+}
+
+export function parsePgTreeKey(key: string): { connId: string; level: string; database: string; schema?: string; kind?: string } | null {
+  if (!key.startsWith('pg:')) return null;
+  const split = key.indexOf(':', 3);
+  if (split < 0) return null;
+  try {
+    const connId = decodeURIComponent(key.slice(3, split));
+    const [level, database, schema, kind] = JSON.parse(key.slice(split + 1)) as string[];
+    if (typeof level !== 'string' || typeof database !== 'string') return null;
+    return { connId, level, database, schema: level === 'extension' ? undefined : schema, kind };
+  } catch {
+    return null;
+  }
+}
+
+function pgNodePrefix(connId: string): string {
+  return `pg:${encodeURIComponent(connId)}:`;
+}
 
 export interface TreeNode {
   /** 全局唯一 key。路径式，便于持久化与调试 */
@@ -35,6 +71,14 @@ export interface TreeNode {
   objectKind?: ObjectKind;
   /** 对象节点 */
   table?: TableMeta;
+  postgres?: {
+    connId: string;
+    schema?: string;
+    objectKind?: PgTreeObjectKind;
+    object?: PgObject;
+    version?: string;
+    active?: boolean;
+  };
   /** 计数徽章，如表数量 */
   badge?: number;
   /** 生产环境标记（危险操作加第三层确认，§6.2.2） */
@@ -76,6 +120,7 @@ export interface BuildTreeInput {
   connections: ConnectionConfig[];
   /** 连接 id → 已拉取的库元数据。没有则为"未连接/未加载" */
   schemas?: Record<string, DatabaseMeta[]>;
+  pgCatalogs?: Record<string, PgTreeCatalog>;
   /**
    * 0.7.3（P2-29）：**空分组**路径清单（`生产` / `生产/订单`）。
    *
@@ -92,14 +137,14 @@ export interface BuildTreeInput {
 export function buildTree(input: BuildTreeInput): TreeNode[] {
   const groups = buildGroupTree(input.connections ?? [], input.extraGroups ?? []);
   const schemas = input.schemas ?? {};
-  return groups.map((g) => groupNode(g, schemas));
+  return groups.map((g) => groupNode(g, schemas, input.pgCatalogs));
 }
 
-function groupNode(g: GroupNode, schemas: Record<string, DatabaseMeta[]>): TreeNode {
+function groupNode(g: GroupNode, schemas: Record<string, DatabaseMeta[]>, pgCatalogs?: Record<string, PgTreeCatalog>): TreeNode {
   const children: TreeNode[] = [];
 
-  for (const child of g.children) children.push(groupNode(child, schemas));
-  for (const cfg of g.connections) children.push(connectionNode(cfg, schemas[cfg.id]));
+  for (const child of g.children) children.push(groupNode(child, schemas, pgCatalogs));
+  for (const cfg of g.connections) children.push(connectionNode(cfg, schemas[cfg.id], pgCatalogs?.[cfg.id]));
 
   const total = countConnections(g);
   return {
@@ -123,16 +168,85 @@ function countConnections(g: GroupNode): number {
   return g.connections.length + g.children.reduce((n, c) => n + countConnections(c), 0);
 }
 
-function connectionNode(cfg: ConnectionConfig, dbs?: DatabaseMeta[]): TreeNode {
-  const children: TreeNode[] = (dbs ?? []).map((d) => databaseNode(cfg.id, d));
+function connectionNode(cfg: ConnectionConfig, dbs?: DatabaseMeta[], pg?: PgTreeCatalog): TreeNode {
+  const children = cfg.type === 'postgresql'
+    ? (pg?.databases ?? []).map((name) => pgDatabaseNode(cfg.id, name, pg))
+    : (dbs ?? []).map((d) => databaseNode(cfg.id, d));
   return {
     key: `conn:${cfg.id}`,
     kind: 'connection',
     label: cfg.name,
     connection: cfg,
     children,
-    loaded: dbs != null,
+    loaded: cfg.type === 'postgresql' ? pg != null : dbs != null,
     danger: isProduction(cfg),
+  };
+}
+
+function pgDatabaseNode(connId: string, database: string, catalog?: PgTreeCatalog): TreeNode {
+  const active = catalog?.activeDatabase === database;
+  const metadata = catalog?.database?.name === database ? catalog.database : null;
+  const children = (metadata?.schemas ?? []).map((schema) => pgSchemaNode(connId, database, schema));
+  const extensions = metadata?.extensions ?? [];
+  if (extensions.length > 0) {
+    const postgres = { connId, objectKind: 'extension' as const };
+    children.unshift({
+      key: pgTreeKey(connId, 'extensions', database), kind: 'kind', label: PG_OBJECT_LABELS.extension,
+      database, postgres, badge: extensions.length,
+      children: extensions.map((ext) => ({
+        key: pgTreeKey(connId, 'extension', database, ext.name), kind: 'object', label: ext.name, database,
+        postgres: { ...postgres, schema: ext.schema, version: ext.version },
+      })),
+    });
+  }
+  return {
+    key: pgTreeKey(connId, 'database', database), kind: 'database', label: database, database,
+    postgres: { connId, active }, children, loaded: metadata !== null,
+  };
+}
+
+function pgSchemaNode(connId: string, database: string, schema: PgSchema): TreeNode {
+  const postgres = { connId, schema: schema.name };
+  const groups = new Map<PgTreeObjectKind, TreeNode[]>();
+  const triggers = new Map<string, TreeNode[]>();
+  for (const object of schema.objects) {
+    if (object.kind === 'trigger' && object.table) {
+      const list = triggers.get(object.table) ?? [];
+      list.push(pgObjectNode(connId, database, object));
+      triggers.set(object.table, list);
+    }
+  }
+  for (const object of schema.objects) {
+    if (object.kind === 'trigger' && object.table) continue;
+    const list = groups.get(object.kind) ?? [];
+    const node = pgObjectNode(connId, database, object);
+    if (node.table) node.children = triggers.get(object.name);
+    list.push(node);
+    groups.set(object.kind, list);
+  }
+  const children: TreeNode[] = [];
+  for (const objectKind of Object.keys(PG_OBJECT_LABELS) as PgTreeObjectKind[]) {
+    const objects = groups.get(objectKind);
+    if (objects) children.push({
+      key: pgTreeKey(connId, 'kind', database, schema.name, objectKind), kind: 'kind',
+      label: PG_OBJECT_LABELS[objectKind], database, postgres: { ...postgres, objectKind },
+      badge: objects.length, children: objects,
+    });
+  }
+  return {
+    key: pgTreeKey(connId, 'schema', database, schema.name), kind: 'schema', label: schema.name,
+    database, postgres, children, loaded: true,
+  };
+}
+
+function pgObjectNode(connId: string, database: string, object: PgObject): TreeNode {
+  const signature = 'signature' in object ? object.signature : undefined;
+  const owner = 'table' in object ? object.table : undefined;
+  return {
+    key: pgTreeKey(connId, 'object', database, object.schema, object.kind, object.name, signature ?? '', owner ?? ''),
+    kind: 'object', label: signature === undefined ? object.name : `${object.name}(${signature})`,
+    database, postgres: { connId, schema: object.schema, objectKind: object.kind, object },
+    ...('columns' in object ? { table: toPgTableMeta(object) } : {}),
   };
 }
 
@@ -273,7 +387,7 @@ export function saveExpansion(
   const byConnection: Record<string, string[]> = {};
   for (const id of connectionIds) {
     const prefix = `db:${id}:`;
-    const keys = [...expanded].filter((k) => k.startsWith(prefix) || k.startsWith(`kind:${id}:`));
+    const keys = [...expanded].filter((k) => k.startsWith(prefix) || k.startsWith(`kind:${id}:`) || k.startsWith(pgNodePrefix(id)));
     if (keys.length > 0) byConnection[id] = keys;
   }
   return { ...memory, version: EXPANSION_MEMORY_VERSION, byConnection };
@@ -432,6 +546,7 @@ export interface TreeSearchHit {
   connId?: string;
   database?: string;
   tableName?: string;
+  schema?: string;
 }
 
 /**
@@ -467,13 +582,18 @@ export function searchTree(
       if (n.connection) names.set(n.connection.id, n.label);
       const lower = n.label.toLowerCase();
       const nameHit = lower.includes(q) || pinyinFirstLetters(n.label).startsWith(q);
-      if (n.kind === 'object' && n.table) {
+      if (n.kind === 'object' && (n.table || n.postgres)) {
         if (nameHit) push(n, path, 'name');
-      } else if (n.kind === 'connection' || n.kind === 'database' || n.kind === 'group') {
+        const column = n.postgres && n.table?.columns.find(({ name }) => name.toLowerCase().includes(q));
+        if (column && n.database && n.table && hits.length < limit) hits.push({
+          key: `col:${n.key}`, label: `${n.label}（含字段 ${column.name}）`, path, matchedBy: 'column',
+          connId: n.postgres?.connId, database: n.database, schema: n.postgres?.schema, tableName: n.table.name,
+        });
+      } else if (n.kind === 'connection' || n.kind === 'database' || n.kind === 'schema' || n.kind === 'group') {
         // 容器节点也参战：搜「本地测试」「order_db」必须命中
         if (nameHit) push(n, path, 'name');
       }
-      const nextPath = n.kind === 'connection' ? n.label : n.kind === 'database' ? `${path} / ${n.label}` : path;
+      const nextPath = n.kind === 'connection' ? n.label : n.kind === 'database' || n.kind === 'schema' ? `${path} / ${n.label}` : path;
       walk(n.children ?? [], nextPath);
     }
   };

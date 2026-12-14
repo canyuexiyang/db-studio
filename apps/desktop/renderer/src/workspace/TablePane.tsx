@@ -14,7 +14,10 @@
 import { useImperativeHandle, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DataGrid, type DataGridHandle, type GridColumn, type GridForeignKey } from '../grid/DataGrid';
 import type { GridSnapshotSource } from '../grid/exportSnapshot';
+import { pgWorkspaceTableKey } from './postgresWorkspace';
 import type { Backend } from '../backend';
+import type { PgRelation } from '@dbstudio/core-schema-cache';
+import type { PgTableTarget } from '@dbstudio/shared-ipc';
 import { StructureTab } from './StructureTab';
 import { gridColumnsMatchTable, type GridDataSource } from '../grid/useGridData';
 import { FilterBar } from '../grid/FilterBar';
@@ -27,7 +30,7 @@ import {
   locateStrategy,
   type LocateStrategy,
 } from '@dbstudio/core-mutation';
-import { resolveEditability } from './editability';
+import { canWritePgCell, resolveEditability } from './editability';
 import { GridStateBlock } from '../grid/GridStateBlock';
 import { needsStateBlock, resolveGridState } from '../grid/gridStates';
 import type { RowHeightMode, SortDirection, SortSpec } from '@dbstudio/core-grid-view';
@@ -162,6 +165,8 @@ export interface TablePaneProps {
   tab: TableTabState;
   active: boolean;
   source: GridDataSource | null;
+  pgRelation?: PgRelation | null;
+  onOpenPgReference?: (target: PgTableTarget) => void;
   rowHeightMode: RowHeightMode;
   handlers: TablePaneHandlers;
   /** A5：可见列变化回调（可选，宿主未接时静默降级） */
@@ -180,6 +185,7 @@ export interface TablePaneProps {
   truncated?: boolean;
   /** 服务端确认还有下一批数据 */
   hasMore?: boolean;
+  stableOrder?: boolean;
   /**
    * V22：估算总行数（A14 的 information_schema 近似值）。
    * null / 缺省 = 未知 —— 只有激活 tab 会去算，非激活 pane 拿不到就是拿不到。
@@ -233,6 +239,8 @@ export function TablePane({
   tab,
   active,
   source,
+  pgRelation,
+  onOpenPgReference,
   rowHeightMode,
   handlers,
   onVisibleColumnsChange,
@@ -240,6 +248,7 @@ export function TablePane({
   readOnly,
   truncated,
   hasMore,
+  stableOrder,
   estimatedRows,
   onLoadMore,
   groupStripeColumn,
@@ -253,6 +262,7 @@ export function TablePane({
   onRedo,
 }: TablePaneProps) {
   const table = tab.table;
+  const pg = table.postgres;
   /** 0.10.0 P1-04：数据 / 结构视图。pane 常挂 DOM，所以切回来仍停在结构页 */
   const [view, setView] = useState<'data' | 'structure'>('data');
   /** 结构页首次打开才挂载：不打开就不查 information_schema；挂载后保持，避免来回切重复请求 */
@@ -351,18 +361,21 @@ export function TablePane({
 
   const columns = useMemo<GridColumn[]>(
     () =>
-      table.columns.map((c) => ({
+      table.columns.map((c, index) => ({
         name: c.name,
         dataType: c.dataType,
-        width: c.name === 'id' ? 90 : 150,
+        width: c.postgres?.oid === 1700 ? 230 : c.postgres?.oid === 20 ? 200 : c.name === 'id' ? 90 : 150,
         isPrimaryKey: c.isPrimaryKey,
+        enumValues: c.postgres?.enumValues?.slice(),
+        readOnly: !canWritePgCell(table, index, false),
+        insertReadOnly: !canWritePgCell(table, index, true),
         // C4：列注释进表头 tooltip（名称 · 类型 · 注释）
         comment: c.comment ?? undefined,
       })),
     [table],
   );
 
-  const filterPreview = useMemo(() => openTableSqlPreview(tab.filter), [tab.filter]);
+  const filterPreview = useMemo(() => openTableSqlPreview(tab.filter, pg ? table.columns : undefined), [tab.filter, pg, table.columns]);
 
   // ---- T26：条件条 / T24：列头快筛 ----
   /**
@@ -644,8 +657,8 @@ export function TablePane({
         {view === 'data' && source ? (
           <div className="table-count-actions">
             {exactCount !== null ? <output>{BigInt(exactCount).toLocaleString('zh-CN')} 行（精确）</output> : null}
-            <button data-testid="table-count" onClick={() => void countRows()} disabled={disconnected || tab.loading}
-              title="按当前筛选向服务器发起精确计数，可取消">
+            <button data-testid="table-count" onClick={() => void countRows()} disabled={disconnected || tab.loading || !!pg}
+              title={pg ? 'PostgreSQL 使用目录行数估算' : '按当前筛选向服务器发起精确计数，可取消'}>
               {counting ? '取消计数' : '计算行数'}
             </button>
           </div>
@@ -653,6 +666,8 @@ export function TablePane({
       </div>
 
       <div className={view === 'data' ? 'ws-view' : 'ws-view-hidden'}>
+      {pg && backend.kind === 'demo' ? <div className="readonly-banner">演示数据，修改仅在当前浏览器页面有效。</div> : null}
+      {pg && hasMore && stableOrder === false ? <div className="readonly-banner">缺少稳定的排序键，页间结果可能变化。</div> : null}
       {/*
         T26：条件条。
         🔴 渲染条件刻意保持「有已生效条件才出现」—— 无筛选时不凭空多一条 bar，
@@ -677,7 +692,7 @@ export function TablePane({
         />
       ) : null}
 
-      {!edit.writable && !schemaMismatch ? (
+      {edit.message && !schemaMismatch ? (
         <div className="readonly-banner" data-testid="readonly-banner" data-reason={edit.reason}>
           {edit.message}
         </div>
@@ -693,7 +708,7 @@ export function TablePane({
         <GridStateBlock
           state={gridState}
           onRetry={onReload ? handleReload : null}
-          onAddBlankRow={writable && source && handlers.onAddBlankRow ? handleAddBlankRow : null}
+          onAddBlankRow={writable && (!pg || pg.canInsert) && source && handlers.onAddBlankRow ? handleAddBlankRow : null}
         />
       ) : null}
 
@@ -726,21 +741,23 @@ export function TablePane({
           onSave={handleSave}
           onPaste={handlePaste}
           onDeleteRows={handleDeleteRows}
+          allowDeleteRows={!pg || pg.canDelete}
           onCellEdited={handleEdit}
           onCellActivated={handleActivate}
           onInspectCell={handlers.onInspectCell ? handleInspect : undefined}
           onCellCleared={handlers.onCellCleared ? handleCellCleared : undefined}
-          onDuplicateRow={handleDuplicateRow}
+          onDuplicateRow={!pg || pg.canInsert ? handleDuplicateRow : undefined}
           // T19：新增空白行（工具栏 / 数据菜单 / 行号右键共用这一个入口）
-          onAddBlankRow={handlers.onAddBlankRow ? handleAddBlankRow : undefined}
+          onAddBlankRow={handlers.onAddBlankRow && (!pg || pg.canInsert) ? handleAddBlankRow : undefined}
           // T38：撤销/重做（栈在 App，网格只做按钮与快捷键）
           onUndo={onUndo ? handleUndo : undefined}
           onRedo={onRedo ? handleRedo : undefined}
           canUndo={canUndo}
           canRedo={canRedo}
           // A17：INSERT/UPDATE 复制格式的限定名上下文
-          database={tab.database}
-          tableName={tab.tableName}
+          database={pg ? undefined : tab.database}
+          tableName={pg ? undefined : tab.tableName}
+          postgres={!!pg}
           // A20：UPDATE 复制的定位列（主键/唯一键，core-mutation 判定）
           locateColumns={locateColumnNames}
           // A22：右键快速筛选
@@ -748,14 +765,14 @@ export function TablePane({
           // V9：外键导航与候选值下拉
           foreignKeys={foreignKeys}
           onFollowForeignKey={handlers.onFollowForeignKey ? handleFollowFk : undefined}
-          onFindReferencingRows={handlers.onFindReferencingRows ? (row) => handlers.onFindReferencingRows?.(tab.id, source, row) : undefined}
+          onFindReferencingRows={!pg && handlers.onFindReferencingRows ? (row) => handlers.onFindReferencingRows?.(tab.id, source, row) : undefined}
           onLookupForeignKeyValues={handlers.onLookupForeignKeyValues ? handleLookupFk : undefined}
           // V13：批量编辑条（Apply 只标脏，落库仍走既有保存预演）
-          onBatchEdit={handlers.onBatchEdit ? handleBatchEdit : undefined}
+          onBatchEdit={handlers.onBatchEdit && (!pg || pg.canUpdate) ? handleBatchEdit : undefined}
           onBatchDiscard={handlers.onBatchDiscard ? handleBatchDiscard : undefined}
           readOnly={readOnly}
           // A15：列宽/显隐/换行的表级记忆键（connId:database:table）
-          memoryKey={`${tab.connId}:${tab.database}:${tab.tableName}`}
+          memoryKey={pg ? pgWorkspaceTableKey(tab.connId, tab.database, pg.schema, tab.tableName) : `${tab.connId}:${tab.database}:${tab.tableName}`}
           onVisibleColumnsChange={onVisibleColumnsChange}
           // P0-1：导出快照取数口（选区/已加载行/可见列）
           onExportSnapshot={handlers.onExportSnapshot ? handleExportSnapshot : undefined}
@@ -780,6 +797,8 @@ export function TablePane({
             connId={tab.connId}
             database={tab.database}
             table={table}
+            pgRelation={pgRelation}
+            onOpenPgReference={onOpenPgReference}
             onEdit={() => handlers.onOpenDesigner?.(tab.id)}
             onToast={handlers.onNotice ? (msg) => handlers.onNotice!(tab.id, msg) : undefined}
           />

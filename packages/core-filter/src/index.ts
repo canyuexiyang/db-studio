@@ -14,7 +14,7 @@
  */
 
 import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
-import { quoteIdentifier } from '@dbstudio/core-sql-ident';
+import { quoteIdentifier, quotePgIdentifier } from '@dbstudio/core-sql-ident';
 
 // ---------- 操作符 ----------
 
@@ -118,7 +118,8 @@ function isBinaryType(dataType: string): boolean {
  * 例：数值字段不给"包含"（PRD §6.3.3 明确要求），二进制字段几乎不给操作符
  * —— 没人会对 BLOB 做 LIKE。
  */
-export function operatorsForColumn(col: ColumnMeta): FilterOperator[] {
+export function operatorsForColumn(col: ColumnMeta, dialect?: 'mysql' | 'postgresql'): FilterOperator[] {
+  if (dialect === 'postgresql' || col.postgres) return pgOperators(col);
   const common: FilterOperator[] = ['eq', 'ne', 'isNull', 'isNotNull'];
 
   if (isBinaryType(col.dataType)) {
@@ -151,12 +152,28 @@ export function operatorsForColumn(col: ColumnMeta): FilterOperator[] {
   return common;
 }
 
+const pgComparableOids = new Set([16, 17, 18, 19, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083, 1114, 1184, 1186, 1266, 1700, 2950, 3802]);
+const pgTextOids = new Set([19, 25, 1042, 1043]);
+const pgEqualityOids = new Set([16, 17, 3802]);
+
+function pgOperators(col: ColumnMeta): FilterOperator[] {
+  const ops: FilterOperator[] = ['isNull', 'isNotNull'];
+  const pg = col.postgres;
+  if (!pg || !(pg.typeKind === 'e' || (pg.typeKind === 'b' && pgComparableOids.has(pg.oid)))) return ops;
+  ops.push('eq', 'ne', 'in', 'notIn');
+  if (!pgEqualityOids.has(pg.oid)) ops.push('gt', 'gte', 'lt', 'lte', 'between');
+  if (pgTextOids.has(pg.oid)) ops.push('contains', 'notContains', 'startsWith', 'endsWith');
+  return ops;
+}
+
 /** 字段是否为"下拉多选"候选（ENUM/SET 给多选，PRD §6.3.3） */
 export function suggestMultiSelect(col: ColumnMeta): boolean {
+  if (col.postgres) return !!col.postgres.enumValues?.length;
   return /^(enum|set)$/.test(baseType(col.dataType));
 }
 
 export function enumOptions(col: ColumnMeta): string[] {
+  if (col.postgres) return col.postgres.enumValues?.slice() ?? [];
   const m = /^(?:enum|set)\((.*)\)$/i.exec((col.dataType ?? '').trim());
   if (!m) return [];
   return m[1]
@@ -336,6 +353,13 @@ export interface BuiltWhere {
   preview: string;
 }
 
+export interface PgFilterOptions {
+  dialect: 'postgresql';
+  columns: readonly ColumnMeta[];
+  startAt?: number;
+  maxIdentifierLength?: number;
+}
+
 function valueLiteral(v: unknown): string {
   if (v === null) return 'NULL';
   if (typeof v === 'number') return String(v);
@@ -451,13 +475,57 @@ function conditionPreview(c: FilterCondition, colIdentifier: string): string | n
   }
 }
 
+function pgCondition(c: FilterCondition, options: PgFilterOptions, params: unknown[]): { sql: string; preview: string } {
+  const column = options.columns.find((entry) => entry.name === c.column);
+  if (!column || !pgOperators(column).includes(c.operator)) {
+    throw new Error(`PostgreSQL 列 ${c.column} 不支持该筛选条件`);
+  }
+  if (c.exactValue === 'hex' && (column.postgres?.oid !== 17 || !/^(?:[0-9a-f]{2})*$/i.test(c.value ?? ''))) {
+    throw new Error(`PostgreSQL 列 ${c.column} 的二进制筛选值无效`);
+  }
+  const name = quotePgIdentifier(column.name, options.maxIdentifierLength);
+  const value = c.exactValue === 'hex' ? `\\x${c.value ?? ''}` : c.value ?? '';
+  const build = (bind: (value: string) => string): string => {
+    switch (c.operator) {
+      case 'isNull': return `${name} IS NULL`;
+      case 'isNotNull': return `${name} IS NOT NULL`;
+      case 'eq': return `${name} = ${bind(value)}`;
+      case 'ne': return `${name} <> ${bind(value)}`;
+      case 'gt': return `${name} > ${bind(value)}`;
+      case 'gte': return `${name} >= ${bind(value)}`;
+      case 'lt': return `${name} < ${bind(value)}`;
+      case 'lte': return `${name} <= ${bind(value)}`;
+      case 'between': return `${name} BETWEEN ${bind(value)} AND ${bind(c.value2 ?? '')}`;
+      case 'in':
+      case 'notIn':
+        return `${name} ${c.operator === 'in' ? 'IN' : 'NOT IN'} (${(c.values ?? []).map(bind).join(', ')})`;
+      case 'contains':
+      case 'notContains':
+      case 'startsWith':
+      case 'endsWith': {
+        const escaped = value.replace(/[\\%_]/g, '\\$&');
+        const pattern = `${c.operator === 'startsWith' ? '' : '%'}${escaped}${c.operator === 'endsWith' ? '' : '%'}`;
+        return `${name} ${c.operator === 'notContains' ? 'NOT LIKE' : 'LIKE'} ${bind(pattern)}`;
+      }
+      default: throw new Error('PostgreSQL 筛选操作符不受支持');
+    }
+  };
+  return {
+    sql: build((entry) => `$${(options.startAt ?? 1) + params.push(entry) - 1}`),
+    preview: build(valueLiteral),
+  };
+}
+
 /**
  * 把筛选模型编译成 WHERE。
  *
  * 不完整的条件被静默跳过（不是抛异常）—— 用户是边填边看的，
  * 半截条件不该让整个查询失败。
  */
-export function buildWhere(model: FilterModel): BuiltWhere {
+export function buildWhere(model: FilterModel, options?: PgFilterOptions): BuiltWhere {
+  if (options?.startAt !== undefined && (!Number.isSafeInteger(options.startAt) || options.startAt < 1)) {
+    throw new Error('PostgreSQL 筛选的起始参数序号无效');
+  }
   const params: unknown[] = [];
   const previewParts: string[] = [];
   const sqlParts: string[] = [];
@@ -472,13 +540,16 @@ export function buildWhere(model: FilterModel): BuiltWhere {
       const c = g.conditions[ci];
       if (!c.column || !isConditionActive(c)) continue;
 
-      const ident = quoteIdentifier(c.column);
-      const sql = conditionSql(c, ident, params);
-      const preview = conditionPreview(c, ident);
+      const ident = options ? null : quoteIdentifier(c.column);
+      const { sql, preview } = options ? pgCondition(c, options, params) : {
+        sql: conditionSql(c, ident!, params),
+        preview: conditionPreview(c, ident!),
+      };
       if (!sql || !preview) continue;
 
       if (innerSql.length > 0) {
         const logic = (ci > 0 ? c.logic : undefined) ?? g.logic ?? 'AND';
+        if (options && logic !== 'AND' && logic !== 'OR') throw new Error('PostgreSQL 筛选条件的连接符无效');
         innerSql.push(logic);
         innerPreview.push(logic);
       }
@@ -499,6 +570,7 @@ export function buildWhere(model: FilterModel): BuiltWhere {
 
     if (sqlParts.length > 0) {
       const join = g.join ?? 'AND';
+      if (options && join !== 'AND' && join !== 'OR') throw new Error('PostgreSQL 筛选分组的连接符无效');
       sqlParts.push(join);
       previewParts.push(join);
     }
@@ -540,8 +612,8 @@ export function quickFiltersForColumn(col: ColumnMeta): FilterOperator[] {
  * 把筛选条件并入打开表的 SQL 参数。
  * 返回 null 表示无有效条件（调用方直接不加 WHERE）。
  */
-export function toOpenTableFilter(model: FilterModel): { where: string; params: unknown[] } | null {
-  const built = buildWhere(model);
+export function toOpenTableFilter(model: FilterModel, options?: PgFilterOptions): { where: string; params: unknown[] } | null {
+  const built = buildWhere(model, options);
   if (!built.sql) return null;
   return { where: built.sql, params: built.params };
 }

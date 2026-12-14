@@ -21,6 +21,18 @@
 
 import { quoteIdentifier } from '@dbstudio/core-sql-ident';
 import { randomUUID } from 'node:crypto';
+import type { PgDriver } from '@dbstudio/core-driver-postgresql';
+import { PgDriverError, listPgDatabases, readPgCatalog } from '@dbstudio/core-driver-postgresql/metadata';
+import type { DriverHandshake, SessionDriver, TunnelHandle } from '@dbstudio/core-connection';
+import { splitStatements } from '@dbstudio/core-sql-editor';
+import { createPgDriver } from './pg-driver-factory.js';
+import type { PgCatalogCache } from './pg-catalog-cache.js';
+import { logger } from './logger.js';
+import { executePgPlan, preparePgPlan, type PgMutationPlan } from './pg-mutation-plan.js';
+import {
+  buildPgOpenTable, describePgError, pgConnectionLost, pgForeignKeys, pgObjectInfo,
+  requirePgDatabase, requirePgRelation, runPgRead,
+} from './pg-workspace.js';
 import { readFile } from 'node:fs/promises';
 import {
   MySqlDriver,
@@ -30,7 +42,6 @@ import {
   type QueryRowObserver,
   type MySqlSslOptions,
   type QueryResult,
-  type TunnelHandle,
   type TableInfo,
   type ForeignKeyMeta,
   type ReferencingForeignKeyMeta,
@@ -66,6 +77,18 @@ import type {
   MutationApplyRequest,
   MutationApplyResult,
   MutationConflict,
+  PgCatalogResult,
+  PgConfirmMutationResult,
+  PgForeignKeysResult,
+  PgObjectInfoRequest,
+  PgObjectInfoResult,
+  PgOpenTableRequest,
+  PgOpenTableResult,
+  PgPrepareMutationRequest,
+  PgPrepareMutationResult,
+  PgRunQueryRequest,
+  PgTableTarget,
+  QueryOutcomeDto,
 } from '../shared/ipc-channels.js';
 import { schemaShapeChanged } from './schema-shape.js';
 import { databaseSelectedByUse } from '../shared/sql-database.js';
@@ -100,6 +123,7 @@ export interface RunningQuery {
   connectionId: string;
   sql: string;
   startedAt: number;
+  ownerId?: number;
   cancel(): Promise<boolean>;
   /** 是否被取消（判定成功与否要看这个，不是看有没有抛异常） */
   cancelled: boolean;
@@ -166,11 +190,10 @@ export interface QueryOutcome {
  * 之前漏了 introspect，只能在 introspect() 里 `as unknown as MySqlDriver`
  * 强转绕过类型检查 —— 结果是替身驱动一跑就炸，而编译器毫无察觉。
  */
-export interface DriverLike {
-  connect(): Promise<{ serverVersion: string; elapsedMs: number }>;
+export interface DriverLike extends SessionDriver {
+  readonly engine?: 'mysql';
   query(sql: string, values?: unknown[]): Promise<QueryResult>;
   queryRows?(sql: string, values: unknown[], observer: QueryRowObserver): Promise<void>;
-  abortQuery?(): void;
   /** 元数据 introspect。传 undefined = 自动选库 */
   introspect(schemas?: string[], table?: string): Promise<DatabaseMeta[]>;
   /**
@@ -193,10 +216,7 @@ export interface DriverLike {
   listReferencingForeignKeys(database: string, table: string): Promise<ReferencingForeignKeyMeta[]>;
   /** V9：外键候选值（服务端 LIMIT，驱动层钳制，绝不全表扫描） */
   lookupReferencedValues(o: ReferencedValueQuery): Promise<ReferencedValueLookup>;
-  cancel(): Promise<boolean>;
-  close(): Promise<void>;
   readonly connectionId: number | null;
-  readonly serverVersion: string | null;
 }
 
 /**
@@ -218,7 +238,10 @@ export type DriverFactory = (
   cfg: ConnectionConfig,
   password: string | null,
   ctx?: DriverContext,
-) => Promise<DriverLike> | DriverLike;
+) => Promise<SqlDriver> | SqlDriver;
+
+type SqlDriver = DriverLike | PgDriver;
+
 
 /**
  * 读取 SSL 证书文件内容（PEM 文本），组装成驱动吃的 MySqlSslOptions。
@@ -253,6 +276,8 @@ export async function readSslMaterial(ssl: SslConfig | null | undefined): Promis
 
 /** 生产工厂：真驱动 + 会话级守卫参数（隧道可选）。async：SSL 证书要先读成内容 */
 export const realDriverFactory: DriverFactory = async (cfg, password, ctx) => {
+  if (cfg.type === 'postgresql') return createPgDriver(cfg, password, ctx);
+  if (cfg.type !== 'mysql') throw new SessionError('NOT_IMPLEMENTED', '该数据库类型尚未开放连接');
   const ssl = await readSslMaterial(cfg.ssl);
   return new MySqlDriver(
     {
@@ -271,7 +296,7 @@ export const realDriverFactory: DriverFactory = async (cfg, password, ctx) => {
       // 隧道挂在驱动上 → driver.close() 时一并释放（PRD §6.1.2 无孤儿进程）
       tunnel: ctx?.tunnel ?? null,
     },
-  ) as unknown as DriverLike;
+  );
 };
 
 /**
@@ -307,7 +332,7 @@ export class SessionError extends Error {
 interface Session {
   cfg: ConnectionConfig;
   runtime: ConnectionRuntime;
-  driver: DriverLike | null;
+  driver: SqlDriver | null;
   /**
    * SSH 隧道句柄。
    *
@@ -341,6 +366,7 @@ interface Session {
    * 在途结果必须丢弃并释放刚建的资源 —— 否则用户断开后连接会"复活"成 connected。
    */
   gen: number;
+  pgPolicyEpoch: number;
 }
 
 /**
@@ -354,7 +380,10 @@ export const MAX_LIVE_SESSIONS = 20;
 
 export class SessionRegistry {
   private readonly sessions = new Map<string, Session>();
-  private readonly handshakes = new Map<string, Promise<{ serverVersion: string; elapsedMs: number }>>();
+
+  private readonly handshakes = new Map<string, Promise<DriverHandshake>>();
+  private readonly pgCatalogs = new Map<string, { driver: PgDriver; result: PgCatalogResult }>();
+  private readonly pgPlans = new Map<string, { plan: PgMutationPlan; ownerId: number; connId: string; generation: number }>();
   private readonly changingTargets = new Set<string>();
   private readonly running = new Map<string, RunningQuery>();
   /** D1 状态推送回调。null = 无人订阅 */
@@ -398,6 +427,7 @@ export class SessionRegistry {
      * 60s 一次 `SELECT 1` 的成本可以忽略，但足以让服务端认为连接是活的。
      */
     private readonly keepAliveMs: number = DEFAULT_KEEPALIVE_MS,
+    private readonly pgCatalogCache?: PgCatalogCache,
   ) {}
 
   // ---------- D1：连接状态变化推送 ----------
@@ -511,6 +541,8 @@ export class SessionRegistry {
     if (!s) return;
     // 作废在途建连/自动重连的结果（与 disconnect 同口径）
     s.gen++;
+    this.pgInvalidateConnection(connId);
+    this.pgCatalogs.delete(connId);
     try {
       await this.cancelAll(connId);
       await s.driver?.close();
@@ -658,6 +690,7 @@ export class SessionRegistry {
     for (const [connId, s] of [...this.sessions]) {
       const driver = s.driver;
       if (!driver) continue;
+      if (driver.engine === 'postgresql' && this.isChangingTarget(connId)) continue;
       const failures = this.keepAliveFailures.get(connId) ?? 0;
       const due = shouldKeepAlive({
         state: s.runtime.state,
@@ -670,11 +703,12 @@ export class SessionRegistry {
 
       try {
         // 用驱动直查：不经过 runQuery 的守卫/忙碌闸门/结果编码（心跳不需要结果）
-        await driver.query('SELECT 1');
+        if (driver.engine === 'postgresql') await driver.ping();
+        else await driver.query('SELECT 1');
         this.keepAliveFailures.delete(connId);
         // 刷新活跃时间 + 重置空闲计时器（否则 idle 会从「上次真实查询」起算，
         // 心跳再健康用户也会在 120 分钟整被断开 —— 那不符合「保活」的语义）
-        s.runtime.touchActive();
+        if (driver.engine !== 'postgresql') s.runtime.touchActive();
       } catch (e) {
         const n = failures + 1;
         if (!keepAliveDead(n)) {
@@ -683,7 +717,8 @@ export class SessionRegistry {
         }
         this.keepAliveFailures.delete(connId);
         // 判死：交给既有断线链路（识别连接级错误 → onNetworkBreak → 自动重连）
-        this.noteDriverFailure(s, e);
+        if (driver.engine === 'postgresql') await this.releaseFailedPgSession(s, driver, e);
+        else this.noteDriverFailure(s, e);
       }
     }
   }
@@ -695,7 +730,7 @@ export class SessionRegistry {
    * ⚠️ 测试连接**也要走隧道**：否则"测试连接"通过、真正连接失败，
    *    用户会以为是应用的问题，实际是隧道配置没被验证到。
    */
-  async makeTestDriver(cfg: ConnectionConfig, password: string | null, input?: ConnectionCredentials): Promise<DriverLike> {
+  async makeTestDriver(cfg: ConnectionConfig, password: string | null, input?: ConnectionCredentials): Promise<SqlDriver> {
     const ctx = await this.openTunnel(cfg, input);
     // 工厂自身也可能失败（如 SSL 证书文件读取失败）：此时驱动还没被造出来、
     // 不持有隧道，必须在这里关掉，否则测试一次就漏一条孤儿隧道
@@ -743,11 +778,16 @@ export class SessionRegistry {
   }
 
   /** 建立连接。密码由调用方（ConnectionStore）解密后传入，不在这里碰密钥环 */
-  async connect(cfg: ConnectionConfig, password: string | null, input?: ConnectionCredentials): Promise<{ serverVersion: string; elapsedMs: number }> {
+  async connect(cfg: ConnectionConfig, password: string | null, input?: ConnectionCredentials): Promise<DriverHandshake> {
     if (this.isChangingTarget(cfg.id)) throw new SessionError('BUSY', '正在更换连接目标，请稍后再试');
     const pending = this.handshakes.get(cfg.id);
     if (pending) return pending;
     const existing = this.sessions.get(cfg.id);
+    if (existing?.runtime.isLive() && existing.driver?.engine === 'postgresql') {
+      return {
+        serverVersion: existing.driver.serverVersion ?? '', elapsedMs: 0, currentDatabase: existing.driver.database,
+      };
+    }
     if (!existing?.runtime.isLive()) {
       const occupied = [...this.sessions.values()].filter((session) =>
         session.runtime.isLive() || session.connecting || session.driver !== null,
@@ -765,7 +805,7 @@ export class SessionRegistry {
     }
   }
 
-  private async connectSession(cfg: ConnectionConfig, password: string | null, input?: ConnectionCredentials): Promise<{ serverVersion: string; elapsedMs: number }> {
+  private async connectSession(cfg: ConnectionConfig, password: string | null, input?: ConnectionCredentials): Promise<DriverHandshake> {
     let s = this.sessions.get(cfg.id);
     if (!s) {
       s = {
@@ -783,10 +823,12 @@ export class SessionRegistry {
         connecting: false,
         reconnectBusy: false,
         gen: 0,
+        pgPolicyEpoch: 0,
       };
       this.sessions.set(cfg.id, s);
     }
     s.cfg = cfg;
+    this.pgInvalidateConnection(cfg.id);
     // 代数 +1：本轮建连在飞期间，disconnect() 或另一次 connect() 会再次 +1，
     // 在途结果据此作废（防止断开后连接"复活"）
     const genAtStart = ++s.gen;
@@ -801,7 +843,10 @@ export class SessionRegistry {
       } else if (s.runtime.state !== 'connecting') {
         // 已连接或正在连接 —— 不重复建连（驱动是重资源）
         if (s.runtime.isLive()) {
-          return { serverVersion: s.driver?.serverVersion ?? '', elapsedMs: 0 };
+          return {
+            serverVersion: s.driver?.serverVersion ?? '', elapsedMs: 0,
+            ...(s.driver?.engine === 'postgresql' ? { currentDatabase: s.driver.database } : {}),
+          };
         }
       }
 
@@ -826,7 +871,7 @@ export class SessionRegistry {
 
       // 工厂自身也可能失败（SSL 证书文件读取失败等）。不接住的话：隧道变孤儿、
       // 状态卡死在 connecting（retry 会被状态机拒绝），连接永远救不回来。
-      let driver: DriverLike;
+      let driver: SqlDriver;
       try {
         driver = await this.makeDriver(cfg, password, ctx);
       } catch (e) {
@@ -852,7 +897,7 @@ export class SessionRegistry {
         }
         s.driver = driver;
         // 首连、手动重连和自动重连都从新驱动的默认库开始。
-        s.currentDb = cfg.defaultDatabase || null;
+        s.currentDb = info.currentDatabase ?? (cfg.defaultDatabase || null);
         s.runtime.onConnected();
         // 0.7.1：有活连接了才启动保活扫描器（懒启动，幂等）
         this.armKeepAlive();
@@ -861,7 +906,8 @@ export class SessionRegistry {
       } catch (e) {
         // 归属已变的失败不再推进状态机（状态归新的持有者管）
         if (e instanceof SessionError && e.code === 'CONNECT_ABORTED') throw e;
-        const msg = e instanceof DriverError ? e.message : String(e instanceof Error ? e.message : e);
+        const pgError = cfg.type === 'postgresql' ? describePgError(e) : null;
+        const msg = pgError?.message ?? (e instanceof DriverError ? e.message : String(e instanceof Error ? e.message : e));
         if (s.gen === genAtStart) {
           s.runtime.onConnectFailed(msg);
           this.emitState(cfg.id);
@@ -875,7 +921,7 @@ export class SessionRegistry {
         // connect 失败不会触发 driver 内部的释放路径），这里必须关掉。
         await this.closeTunnel(ctx.tunnel);
         if (s.tunnel === ctx.tunnel) s.tunnel = null;
-        throw new SessionError('CONNECT_FAILED', msg);
+        throw pgError ?? new SessionError('CONNECT_FAILED', msg);
       }
     } finally {
       s.connecting = false;
@@ -887,6 +933,8 @@ export class SessionRegistry {
     if (!s) return;
     // 作废在途建连/自动重连的结果（它们会自检代数并释放刚建的资源）
     s.gen++;
+    this.pgInvalidateConnection(connId);
+    this.pgCatalogs.delete(connId);
     // 先取消该连接上正在跑的查询，否则 close 会挂住
     await this.cancelAll(connId);
     try {
@@ -958,6 +1006,7 @@ export class SessionRegistry {
     if (opts.force) return (await this.refreshSchema(connId)).databases;
     const s = this.sessions.get(connId);
     if (!s) throw new SessionError('NOT_CONNECTED', '连接未建立');
+    if (s.cfg.type === 'postgresql') throw new SessionError('NOT_IMPLEMENTED', '请使用 PostgreSQL 目录入口');
 
     if (s.schema) {
       if (s.schemaFromCache) this.refreshInBackground(connId);
@@ -1044,6 +1093,7 @@ export class SessionRegistry {
     if (!driver || (s.runtime.state !== 'connected' && s.runtime.state !== 'busy')) {
       throw new SessionError('NOT_CONNECTED', `当前状态 ${s.runtime.state}，无法读取元数据`);
     }
+    if (driver.engine === 'postgresql') throw new SessionError('NOT_IMPLEMENTED', '请使用 PostgreSQL 目录入口');
     if (!this.beginQueryTracked(s)) throw new SessionError('BUSY', '连接正在处理其它请求，无法读取元数据');
     try {
       /**
@@ -1103,9 +1153,10 @@ export class SessionRegistry {
       if (pending) await pending;
       const s = this.sessions.get(connId);
       if (!s?.driver) throw new SessionError('NOT_CONNECTED', '连接未建立');
+      const driver = this.requireMysqlDriver(s.driver);
       if (!this.beginQueryTracked(s)) throw new SessionError('BUSY', '连接正在处理其它请求，无法读取表结构');
       try {
-        const [db] = await s.driver.introspect([database], table);
+        const [db] = await driver.introspect([database], table);
         return db?.tables.find((t) => t.name === table) ?? null;
       } catch (e) {
         this.noteDriverFailure(s, e);
@@ -1133,11 +1184,12 @@ export class SessionRegistry {
   ): Promise<{ kind: ObjectKind; name: string; database: string; ddl: string }> {
     const s = this.sessions.get(connId);
     if (!s || !s.driver) throw new SessionError('NOT_CONNECTED', '连接未建立');
+    const driver = this.requireMysqlDriver(s.driver);
     if (!this.beginQueryTracked(s)) {
       throw new SessionError('BUSY', `连接当前状态 ${s.runtime.state}，无法读取对象定义`);
     }
     try {
-      const ddl = await s.driver.showCreateObject(req.database, req.name, req.kind);
+      const ddl = await driver.showCreateObject(req.database, req.name, req.kind);
       return { kind: req.kind, name: req.name, database: req.database, ddl };
     } catch (e) {
       this.noteDriverFailure(s, e);
@@ -1164,11 +1216,12 @@ export class SessionRegistry {
   ): Promise<TableInfo> {
     const s = this.sessions.get(connId);
     if (!s || !s.driver) throw new SessionError('NOT_CONNECTED', '连接未建立');
+    const driver = this.requireMysqlDriver(s.driver);
     if (!this.beginQueryTracked(s)) {
       throw new SessionError('BUSY', `连接当前状态 ${s.runtime.state}，无法读取表信息`);
     }
     try {
-      const info = await s.driver.getTableInfo(req.database, req.table, {
+      const info = await driver.getTableInfo(req.database, req.table, {
         includeIndexes: req.includeIndexes === true,
       });
       if (!info) {
@@ -1195,11 +1248,12 @@ export class SessionRegistry {
   async getForeignKeys(connId: string, database: string, table: string): Promise<ForeignKeyDto[]> {
     const s = this.sessions.get(connId);
     if (!s || !s.driver) throw new SessionError('NOT_CONNECTED', '连接未建立');
+    const driver = this.requireMysqlDriver(s.driver);
     if (!this.beginQueryTracked(s)) {
       throw new SessionError('BUSY', `连接当前状态 ${s.runtime.state}，无法读取外键`);
     }
     try {
-      const fks = await s.driver.listForeignKeys(database, table);
+      const fks = await driver.listForeignKeys(database, table);
       return fks.map((fk) => ({
         constraintName: fk.constraintName,
         columns: fk.columns,
@@ -1221,9 +1275,10 @@ export class SessionRegistry {
   async getReferencingForeignKeys(connId: string, database: string, table: string): Promise<ReferencingForeignKeyMeta[]> {
     const s = this.sessions.get(connId);
     if (!s?.driver) throw new SessionError('NOT_CONNECTED', '连接未建立');
+    const driver = this.requireMysqlDriver(s.driver);
     if (!this.beginQueryTracked(s)) throw new SessionError('BUSY', '连接正在处理其它请求，无法读取引用关系');
     try {
-      return await s.driver.listReferencingForeignKeys(database, table);
+      return await driver.listReferencingForeignKeys(database, table);
     } catch (e) {
       this.noteDriverFailure(s, e);
       throw e;
@@ -1253,11 +1308,12 @@ export class SessionRegistry {
   ): Promise<ReferencedValuesDto> {
     const s = this.sessions.get(connId);
     if (!s || !s.driver) throw new SessionError('NOT_CONNECTED', '连接未建立');
+    const driver = this.requireMysqlDriver(s.driver);
     if (!this.beginQueryTracked(s)) {
       throw new SessionError('BUSY', `连接当前状态 ${s.runtime.state}，无法读取候选值`);
     }
     try {
-      return await s.driver.lookupReferencedValues({
+      return await driver.lookupReferencedValues({
         database: o.database,
         table: o.table,
         valueColumn: o.valueColumn,
@@ -1270,6 +1326,232 @@ export class SessionRegistry {
       throw e;
     } finally {
       this.endQueryTracked(s);
+    }
+  }
+
+  private requireMysqlDriver(driver: SqlDriver): DriverLike {
+    if (driver.engine === 'postgresql') throw new SessionError('NOT_IMPLEMENTED', '此功能仅支持 MySQL');
+    return driver;
+  }
+
+  private pgSession(connId: string): { session: Session; driver: PgDriver } {
+    const session = this.sessions.get(connId);
+    const driver = session?.driver;
+    if (!session || !driver) throw new PgDriverError('NOT_CONNECTED', 'PostgreSQL 连接未建立');
+    if (driver.engine !== 'postgresql') throw new PgDriverError('NOT_IMPLEMENTED', '该操作只适用于 PostgreSQL');
+    return { session, driver };
+  }
+
+  private async withPgSession<T>(
+    connId: string,
+    action: (session: Session, driver: PgDriver) => Promise<T>,
+  ): Promise<T> {
+    const { session, driver } = this.pgSession(connId);
+    if (!this.beginQueryTracked(session)) throw new PgDriverError('BUSY', 'PostgreSQL 连接正在使用');
+    try {
+      return await action(session, driver);
+    } catch (error) {
+      await this.releaseFailedPgSession(session, driver, error);
+      throw describePgError(error);
+    } finally {
+      this.endQueryTracked(session);
+    }
+  }
+
+  private async releaseFailedPgSession(session: Session, driver: PgDriver, error: unknown): Promise<void> {
+    if (!pgConnectionLost(error) || session.driver !== driver) return;
+    const tunnel = session.tunnel;
+    session.driver = null;
+    session.tunnel = null;
+    this.pgInvalidateConnection(session.cfg.id);
+    driver.abortQuery();
+    try {
+      await driver.close();
+    } catch (cleanup) {
+      logger.warn('PostgreSQL 断线资源清理返回错误', describePgError(cleanup));
+    } finally {
+      await this.closeTunnel(tunnel);
+      session.runtime.onNetworkBreak(describePgError(error).message);
+      this.emitState(session.cfg.id);
+    }
+  }
+
+  async pgCatalog(config: ConnectionConfig, refresh: boolean): Promise<PgCatalogResult> {
+    const connId = config.id;
+    if (config.type !== 'postgresql') throw new PgDriverError('NOT_IMPLEMENTED', '连接类型不支持 PostgreSQL 目录');
+    const driver = this.sessions.get(connId)?.driver;
+    const database = driver?.engine === 'postgresql' ? driver.database : config.defaultDatabase || config.user;
+    if (driver?.engine !== 'postgresql') {
+      return await this.pgCatalogCache?.load(config, database) ?? {
+        database: null, databases: [], activeDatabase: null, fromCache: true, capturedAt: null,
+      };
+    }
+    const current = this.pgCatalogs.get(connId);
+    if (!refresh && current?.driver === driver) return current.result;
+    return this.withPgSession(connId, async (_session, scoped) => {
+      const query = scoped.query.bind(scoped);
+      const databases = await listPgDatabases(query);
+      const data = await readPgCatalog(query, scoped.database);
+      const result = { database: data, databases, activeDatabase: data.name, fromCache: false, capturedAt: Date.now() };
+      await this.pgCatalogCache?.save(config, result);
+      this.pgCatalogs.set(connId, { driver: scoped, result });
+      return result;
+    });
+  }
+
+  async pgSwitchDatabase(
+    config: ConnectionConfig, database: string, password: string | null, credentials: ConnectionCredentials,
+  ): Promise<DriverHandshake> {
+    if (config.type !== 'postgresql') throw new PgDriverError('NOT_IMPLEMENTED', '连接类型不支持 PostgreSQL 切库');
+    const connId = config.id;
+    const session = this.sessions.get(connId);
+    if (this.isChangingTarget(connId) || this.handshakes.has(connId) || session?.reconnectBusy ||
+        session?.runtime.state === 'connecting' || session?.runtime.state === 'busy') {
+      throw new PgDriverError('BUSY', '请等当前 PostgreSQL 操作结束后再切换数据库');
+    }
+    const next = { ...config, defaultDatabase: database, promptEveryTime: config.promptEveryTime || database !== (config.defaultDatabase || config.user) };
+    if (!session) return this.connect(next, password, credentials);
+    const driver = session.driver;
+    if (driver?.engine === 'postgresql' && driver.database === database) {
+      return { serverVersion: driver.serverVersion ?? '', elapsedMs: 0, currentDatabase: database };
+    }
+    this.changingTargets.add(connId);
+    try {
+      if (driver?.engine === 'postgresql' && !(await listPgDatabases(driver.query.bind(driver))).includes(database)) {
+        throw new PgDriverError('NOT_FOUND', '当前账号无权连接此 PostgreSQL 库或库已不存在');
+      }
+      await this.disconnect(connId);
+      return await this.connectSession(next, password, credentials);
+    } finally {
+      this.changingTargets.delete(connId);
+    }
+  }
+
+  pgOpenTable(req: PgOpenTableRequest, ownerId: number): Promise<PgOpenTableResult> {
+    return this.withPgQuery(req.connId, req.queryId, ownerId, 'PostgreSQL 表浏览', async (driver, queryId, cancelled) => {
+      const relation = await requirePgRelation(driver, req.target);
+      const { sql, params, table, limit, stableOrder, estimatedRows } = buildPgOpenTable(req, relation, driver.maxIdentifierLength);
+      const result = await runPgRead(driver, { sql, params, relation, limit, queryId, cancelled });
+      return { ...result, table, stableOrder, estimatedRows, capturedAt: Date.now() };
+    });
+  }
+
+  pgObjectInfo(req: PgObjectInfoRequest): Promise<PgObjectInfoResult> {
+    return this.withPgSession(req.connId, (_session, driver) => pgObjectInfo(driver, req));
+  }
+
+  pgForeignKeys(connId: string, target: PgTableTarget): Promise<PgForeignKeysResult> {
+    return this.withPgSession(connId, (_session, driver) => pgForeignKeys(driver, target));
+  }
+
+  pgRunQuery(
+    req: PgRunQueryRequest, ownerId: number, onProgress?: (payload: ColumnarPayload, queryId: string) => void,
+  ): Promise<QueryOutcomeDto> {
+    if (typeof req.sql !== 'string' || splitStatements(req.sql, 'postgresql').length !== 1) {
+      throw new PgDriverError('VALIDATION', 'PostgreSQL 查询入口每次只执行一条只读语句');
+    }
+    const guard = checkReadOnly(req.sql, 'postgresql', { requireQualifiedRelations: true });
+    if (!guard.allowed) throw new PgDriverError('READ_ONLY', guard.message);
+    return this.withPgQuery(req.connId, req.queryId, ownerId, req.sql, async (driver, queryId, cancelled) => {
+      requirePgDatabase(driver, req.database);
+      return runPgRead(driver, {
+        sql: req.sql, params: [], schema: req.schema, queryId, cancelled,
+        onProgress: onProgress ? payload => onProgress(payload, queryId) : undefined,
+      });
+    });
+  }
+
+  private withPgQuery<T>(
+    connId: string, clientId: string | null | undefined, ownerId: number, sql: string,
+    action: (driver: PgDriver, queryId: string, cancelled: () => boolean) => Promise<T>,
+  ): Promise<T> {
+    return this.withPgSession(connId, async (_session, driver) => {
+      const queryId = typeof clientId === 'string' && clientId ? clientId : randomUUID();
+      if (this.running.has(queryId)) throw new PgDriverError('BUSY', '查询句柄正在使用');
+      let stop: Promise<boolean> | null = null;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const handle: RunningQuery = {
+        queryId, connectionId: connId, sql, ownerId, startedAt: Date.now(), cancelled: false,
+        cancel: () => {
+          handle.cancelled = true;
+          if (stop) return stop;
+          timer = setTimeout(() => driver.abortQuery(), STREAM_STOP_TIMEOUT_MS);
+          stop = driver.cancel();
+          return stop;
+        },
+      };
+      this.running.set(queryId, handle);
+      try {
+        return await action(driver, queryId, () => handle.cancelled);
+      } finally {
+        await stop;
+        clearTimeout(timer);
+        this.running.delete(queryId);
+      }
+    });
+  }
+
+  private requirePgWritable(session: Session): void {
+    if (this.readOnlyProvider?.(session.cfg.id) ?? session.cfg.readOnly) {
+      throw new PgDriverError('READ_ONLY', '只读连接不允许 PostgreSQL 写入');
+    }
+  }
+
+  pgPrepareMutation(req: PgPrepareMutationRequest, ownerId: number): Promise<PgPrepareMutationResult> {
+    if (req.mode !== 'grid' && req.mode !== 'editor') throw new PgDriverError('VALIDATION', 'PostgreSQL 预演模式无效');
+    return this.withPgSession(req.connId, async (session, driver) => {
+      for (const [id, entry] of this.pgPlans) {
+        if (entry.ownerId === ownerId && entry.connId === req.connId) this.pgPlans.delete(id);
+      }
+      const generation = session.pgPolicyEpoch;
+      const { preview, plan } = await preparePgPlan(driver, req, () => this.requirePgWritable(session));
+      if (generation !== session.pgPolicyEpoch) throw new PgDriverError('SOURCE_CHANGED', '连接或权限在预演期间变化，请重新预演');
+      const planId = plan ? randomUUID() : null;
+      if (plan && planId) this.pgPlans.set(planId, { plan, ownerId, connId: req.connId, generation });
+      return { ...preview, planId, environment: { group: session.cfg.group, colorTag: session.cfg.colorTag } };
+    });
+  }
+
+  pgConfirmMutation(planId: string, ownerId: number, queryId?: string): Promise<PgConfirmMutationResult> {
+    const pending = this.pgPlans.get(planId);
+    if (!pending || pending.ownerId !== ownerId) throw new PgDriverError('SOURCE_CHANGED', '预演不存在、已使用或不属于此窗口');
+    this.pgPlans.delete(planId);
+    return this.withPgQuery(pending.connId, queryId, ownerId, 'PostgreSQL 修改确认', async (driver, _id, cancelled) => {
+      const session = this.sessions.get(pending.connId)!;
+      const checkPermission = () => {
+        this.requirePgWritable(session);
+        if (session.pgPolicyEpoch !== pending.generation) throw new PgDriverError('SOURCE_CHANGED', '连接或权限已变化，请重新预演');
+      };
+      const result = await executePgPlan(driver, pending.plan, checkPermission, cancelled);
+      if (result.error) await this.releaseFailedPgSession(session, driver, result.error);
+      return { ...result, connectionId: pending.connId };
+    });
+  }
+
+  pgDiscardMutation(planId: string, ownerId: number): boolean {
+    return this.pgPlans.get(planId)?.ownerId === ownerId && this.pgPlans.delete(planId);
+  }
+
+  pgInvalidateConnection(connId: string, saved?: ConnectionConfig): void {
+    const session = this.sessions.get(connId);
+    if (session?.cfg.type === 'postgresql') {
+      session.pgPolicyEpoch++;
+      if (saved) {
+        const { readOnly, group, colorTag } = saved;
+        session.cfg = { ...session.cfg, readOnly, group, colorTag };
+      }
+    }
+    for (const [id, entry] of this.pgPlans) {
+      if (entry.connId === connId) this.pgPlans.delete(id);
+    }
+  }
+
+  pgReleaseOwner(ownerId: number): void {
+    for (const [id, entry] of this.pgPlans) {
+      if (entry.ownerId === ownerId) this.pgPlans.delete(id);
+    }
+    for (const handle of this.running.values()) {
+      if (handle.ownerId === ownerId) void handle.cancel();
     }
   }
 
@@ -1323,6 +1605,7 @@ export class SessionRegistry {
     const s = this.sessions.get(connId);
     const driver = s?.driver;
     if (!s || !driver) throw new SessionError('NOT_CONNECTED', '连接未建立');
+    if (driver.engine === 'postgresql') throw new SessionError('NOT_IMPLEMENTED', '请使用 PostgreSQL 查询入口');
 
     const statementKind = statementKindOf(sql, 'mysql');
     const readOnly = this.readOnlyProvider?.(connId) ?? s.cfg.readOnly;
@@ -1509,9 +1792,9 @@ export class SessionRegistry {
   }
 
   /** 取消查询。找不到句柄不算错误（查询可能刚好跑完） */
-  async cancelQuery(queryId: string): Promise<boolean> {
+  async cancelQuery(queryId: string, ownerId?: number): Promise<boolean> {
     const h = this.running.get(queryId);
-    if (!h) return false;
+    if (!h || (h.ownerId !== undefined && ownerId !== undefined && h.ownerId !== ownerId)) return false;
     return h.cancel();
   }
 
@@ -1526,9 +1809,9 @@ export class SessionRegistry {
     return n;
   }
 
-  listRunning(): { queryId: string; connectionId: string; sql: string; elapsedMs: number }[] {
+  listRunning(ownerId?: number): { queryId: string; connectionId: string; sql: string; elapsedMs: number }[] {
     const now = Date.now();
-    return [...this.running.values()].map((h) => ({
+    return [...this.running.values()].filter(h => ownerId === undefined || h.ownerId === undefined || h.ownerId === ownerId).map((h) => ({
       queryId: h.queryId,
       connectionId: h.connectionId,
       sql: h.sql,
@@ -1563,6 +1846,7 @@ export class SessionRegistry {
     const s = this.sessions.get(connId);
     if (!s) throw new SessionError('NOT_CONNECTED', '连接未建立');
     if (!s.driver) throw new SessionError('NOT_CONNECTED', '连接未建立');
+    const driver = this.requireMysqlDriver(s.driver);
 
     if (this.readOnlyProvider?.(connId) ?? s.cfg.readOnly) {
       throw new SessionError('READ_ONLY', '只读连接不允许写操作');
@@ -1603,15 +1887,15 @@ export class SessionRegistry {
     let affected = 0;
 
     try {
-      await s.driver.query('START TRANSACTION');
+      await driver.query('START TRANSACTION');
       try {
         if (database) {
-          await s.driver.query('USE ' + quoteDb(database));
+          await driver.query('USE ' + quoteDb(database));
           s.currentDb = database;
         }
         for (let idx = 0; idx < statements.length; idx++) {
           const st = statements[idx];
-          const res = await s.driver.query(st.sql, st.params ?? []);
+          const res = await driver.query(st.sql, st.params ?? []);
           const rows = res.affectedRows ?? 0;
 
           // T08：只有声明了 expect:'one' 的语句才核对行数（DDL 缺省 'any'）
@@ -1628,7 +1912,7 @@ export class SessionRegistry {
                 sql: st.sql,
                 executedBefore: insertIds.length,
               };
-              await s.driver.query('ROLLBACK');
+              await driver.query('ROLLBACK');
               return {
                 affected: 0,
                 elapsedMs: Date.now() - startedAt,
@@ -1643,11 +1927,11 @@ export class SessionRegistry {
           affected += rows;
           insertIds.push(res.insertId ?? null);
         }
-        await s.driver.query('COMMIT');
+        await driver.query('COMMIT');
       } catch (e) {
         // 回滚失败也要把原始错误抛出去 —— 原始错误才是用户需要看的
         try {
-          await s.driver.query('ROLLBACK');
+          await driver.query('ROLLBACK');
         } catch {
           /* 忽略：优先暴露原始失败原因 */
         }

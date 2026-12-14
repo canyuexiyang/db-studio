@@ -34,6 +34,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { e2eFixtureSuffix } from './e2e-fixture-suffix.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const DESKTOP = join(ROOT, 'apps/desktop');
@@ -44,6 +45,8 @@ const FIXTURE = {
   user: 'root',
   password: process.env.DB_STUDIO_E2E_PWD ?? 'dbstudio_local_2026',
 };
+const dbName = `e2e_keys_${e2eFixtureSuffix(() => Date.now().toString(36))}`;
+const dbNameRo = `${dbName}_ro`;
 
 const results = [];
 const skipped = [];
@@ -97,13 +100,23 @@ if (!existsSync(join(DESKTOP, 'dist/main/main.cjs'))) {
 // ---------- 准备真库（写操作隔离在临时库里）----------
 const { MySqlDriver } = await import('../packages/core-driver-mysql/src/index.ts');
 const admin = new MySqlDriver(FIXTURE, {});
-let dbName;
-/** T14：只读连接指向的库（表名 ro_orders，避免与 orders 在同名定位上纠缠） */
-let dbNameRo;
+const ownedDatabases = [];
+async function cleanupDatabases() {
+  if (ownedDatabases.length === 0) return;
+  const cleanup = new MySqlDriver(FIXTURE, {});
+  try {
+    await cleanup.connect();
+    for (const database of ownedDatabases) {
+      await cleanup.query(`DROP DATABASE IF EXISTS \`${database}\``);
+    }
+  } finally {
+    await cleanup.close();
+  }
+}
 try {
   await admin.connect();
-  dbName = `e2e_keys_${Date.now().toString(36)}`;
   await admin.query(`CREATE DATABASE \`${dbName}\``);
+  ownedDatabases.push(dbName);
   await admin.query(`USE \`${dbName}\``);
   await admin.query(`
     CREATE TABLE \`orders\` (
@@ -123,8 +136,8 @@ try {
    * 理由：树是扁平序列，两条连接都可能展开同名表 ——「第几个 orders」这种定位
    * 一改脚本顺序就失效。用唯一表名，K9 的定位就与其它段落无关。
    */
-  dbNameRo = `${dbName}_ro`;
   await admin.query(`CREATE DATABASE \`${dbNameRo}\``);
+  ownedDatabases.push(dbNameRo);
   await admin.query(`USE \`${dbNameRo}\``);
   await admin.query(`
     CREATE TABLE \`ro_orders\` (
@@ -135,6 +148,9 @@ try {
   `);
   await admin.query(`INSERT INTO \`ro_orders\` (status, note) VALUES ('new', '只读示例')`);
   console.log(`\n【准备】临时库 ${dbName}（orders 60 行，有主键 ⇒ 可编辑）+ ${dbNameRo}（ro_orders，只读连接用）`);
+} catch (error) {
+  await cleanupDatabases();
+  throw error;
 } finally {
   await admin.close().catch(() => {});
 }
@@ -917,15 +933,10 @@ try {
     /* 进程可能已退出 */
   }
   try {
-    const cleanup = new MySqlDriver(FIXTURE, {});
-    await cleanup.connect();
-    await cleanup.query(`DROP DATABASE IF EXISTS \`${dbName}\``);
-    if (dbNameRo) await cleanup.query(`DROP DATABASE IF EXISTS \`${dbNameRo}\``);
-    await cleanup.close();
-  } catch {
-    /* 清理失败不影响结论 */
+    await cleanupDatabases();
+  } finally {
+    rmSync(userData, { recursive: true, force: true });
   }
-  rmSync(userData, { recursive: true, force: true });
 }
 
 const failed = results.filter((r) => !r.pass);

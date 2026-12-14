@@ -17,6 +17,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, w
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { e2eFixtureSuffix } from './e2e-fixture-suffix.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const APP = process.env.DB_STUDIO_INSTALLED_APP ?? '/Applications/DB Studio.app';
@@ -24,7 +25,7 @@ const BIN = join(APP, 'Contents/MacOS/DB Studio');
 const USE_DIST = process.env.DB_STUDIO_USE_DIST === '1';
 const executablePath = USE_DIST ? join(ROOT, 'node_modules/electron/dist/Electron.app/Contents/MacOS/Electron') : BIN;
 const main = join(ROOT, 'apps/desktop/dist/main/main.cjs');
-const DB_NAME = `transfer_ui_${crypto.randomUUID().slice(0, 8)}`;
+const DB_NAME = `transfer_ui_${e2eFixtureSuffix(() => crypto.randomUUID().slice(0, 8))}`;
 const TBL = 'items';
 const CONN_NAME = '导出导入自测';
 
@@ -49,10 +50,12 @@ const { MySqlDriver } = await import('../packages/core-driver-mysql/src/index.ts
 const FIXTURE = { host: '127.0.0.1', port: 13306, user: 'root', password: 'dbstudio_local_2026' };
 
 const admin = new MySqlDriver(FIXTURE, {});
+let ownsDatabase = false;
 let csvPath;
 try {
   await admin.connect();
   await admin.query(`CREATE DATABASE \`${DB_NAME}\` CHARACTER SET utf8mb4`);
+  ownsDatabase = true;
   await admin.query(`USE \`${DB_NAME}\``);
   await admin.query(`CREATE TABLE \`${TBL}\` (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -70,6 +73,9 @@ try {
     ('数据戊', 50.75, 'paid', NULL, '2026-09-23 06:00:00.000000'),
     ('数据己', 60.10, 'new', '备注己', '2026-09-22 05:00:00.000000')`);
   console.log(`【准备】fixture 库 ${DB_NAME}.${TBL}（6 行，含中文/NULL/微秒）`);
+} catch (error) {
+  if (ownsDatabase) await admin.query(`DROP DATABASE IF EXISTS \`${DB_NAME}\``);
+  throw error;
 } finally {
   await admin.close().catch(() => {});
 }

@@ -83,4 +83,21 @@ describe('resolveEditability（T14）', () => {
     expect(resolveEditability(uniq, false).writable).toBe(true);
     expect(resolveEditability(uniq, true).reason).toBe('read-only-conn');
   });
+
+  it('PostgreSQL 分别说明可靠键、连接只读和角色的各项写权限', () => {
+    const pg: TableMeta = {
+      ...WITH_PK,
+      columns: WITH_PK.columns.map((column, index) => ({
+        ...column,
+        postgres: { oid: 23, attributeNumber: index + 1, typeKind: 'b', generated: false, insertable: true, updatable: false },
+      })),
+      postgres: { schema: 'audit', oid: 10, key: { kind: 'pk', columns: ['id'] }, canInsert: true, canUpdate: false, canDelete: true },
+    };
+    expect(resolveEditability(pg, false)).toMatchObject({ locatable: true, writable: true, reason: 'partial-role', message: '当前 PostgreSQL 角色可执行：新增行、删除行。' });
+    expect(resolveEditability(pg, true)).toMatchObject({ locatable: true, writable: false, reason: 'read-only-conn' });
+    expect(resolveEditability({ ...pg, postgres: { ...pg.postgres!, canInsert: false, canDelete: false } }, false))
+      .toMatchObject({ locatable: true, writable: false, reason: 'read-only-role' });
+    expect(resolveEditability({ ...pg, postgres: { ...pg.postgres!, key: null } }, false))
+      .toMatchObject({ locatable: false, writable: false, reason: 'no-locate-key', message: '该 PostgreSQL 对象没有可用的定位键，数据只读。' });
+  });
 });

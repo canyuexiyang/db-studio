@@ -60,7 +60,7 @@
  */
 
 import { useMemo, useRef } from 'react';
-import { OBJECT_KIND_LABELS, type TreeNode } from '@dbstudio/core-tree-view';
+import { OBJECT_KIND_LABELS, PG_OBJECT_LABELS, type TreeNode } from '@dbstudio/core-tree-view';
 import type { ObjectKind } from '@dbstudio/core-schema-cache';
 import { IconTable, IconEye, IconBraces, IconFn, IconZap, IconClock, IconDatabase } from '../ui/icons';
 import { collectConnNames, collectObjects, scopeFromActiveKey, stepObjectIndex } from './objectBrowserModel';
@@ -119,7 +119,7 @@ export function ObjectBrowser({
   const objects = useMemo(
     () => collectObjects(
       roots,
-      scope ? { connId: scope.connId, database: scope.database } : null,
+      scope,
       scope?.onlyKind ?? null,
       connNames,
     ),
@@ -132,7 +132,7 @@ export function ObjectBrowser({
   const title = scope
     ? scope.onlyKind
       ? `${scope.database} · ${OBJECT_KIND_LABELS[scope.onlyKind]}`
-      : `${scope.database} · 全部对象`
+      : `${[scope.database, scope.schema].filter(Boolean).join(' / ')} · 全部对象`
     : '全部连接的对象';
 
   if (objects.length === 0) {
@@ -178,7 +178,7 @@ export function ObjectBrowser({
           if (!node) return;
           onSelectObject(node);
           listRef.current
-            ?.querySelector<HTMLElement>(`[data-ob-key="${objects[nextIdx].key.replace(/"/g, '\\"')}"]`)
+            ?.querySelector<HTMLElement>(`[data-ob-key=${CSS.escape(objects[nextIdx].key)}]`)
             ?.focus();
         }}
       >
@@ -199,8 +199,8 @@ export function ObjectBrowser({
               key={o.key}
               className="ob-item"
               title={
-                (showConn ? `${o.connName} · ${o.database}.${o.name}` : `${o.database}.${o.name}`) +
-                '\n单击查看表设计 / DDL，双击打开；右键出对象菜单'
+                [showConn ? o.connName : null, o.database, o.schema, o.name].filter(Boolean).join(' / ') +
+                (o.schema ? '\n双击打开数据，右键查看可用操作' : '\n单击查看表设计 / DDL，双击打开；右键出对象菜单')
               }
               data-testid={`ob-item-${o.name}`}
               data-conn-id={o.connId}
@@ -232,8 +232,8 @@ export function ObjectBrowser({
               <Ico size={12} />
               <span className="ob-name">{o.name}</span>
               {showConn && <span className="ob-conn">{o.connName}</span>}
-              <span className="ob-db">{o.database}</span>
-              <span className="ob-kind">{OBJECT_KIND_LABELS[o.table.kind]}</span>
+              <span className="ob-db">{o.schema ? `${o.database} / ${o.schema}` : o.database}</span>
+              <span className="ob-kind">{o.pgKind ? PG_OBJECT_LABELS[o.pgKind] : OBJECT_KIND_LABELS[o.table.kind]}</span>
             </button>
           );
         })}

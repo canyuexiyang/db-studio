@@ -22,6 +22,7 @@ import { existsSync, readFileSync, writeFileSync, mkdtempSync, mkdirSync, rmSync
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { e2eFixtureSuffix } from './e2e-fixture-suffix.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const DESKTOP = join(ROOT, 'apps/desktop');
@@ -32,6 +33,7 @@ const FIXTURE = {
   user: 'root',
   password: process.env.DB_STUDIO_E2E_PWD ?? 'dbstudio_local_2026',
 };
+const dbName = `e2e_app_${e2eFixtureSuffix(() => Date.now().toString(36))}`;
 
 // ---------- 依赖检查（缺了就跳过，不算失败）----------
 // ⚠️ playwright-core 的 ESM 入口只导出 _electron，没有公开的 electron 命名导出。
@@ -91,11 +93,11 @@ function ok(name, pass, detail = '') {
 }
 
 const admin = new MySqlDriver(FIXTURE, {});
-let dbName;
+let ownsDatabase = false;
 try {
   await admin.connect();
-  dbName = `e2e_app_${Date.now().toString(36)}`;
   await admin.query(`CREATE DATABASE \`${dbName}\``);
+  ownsDatabase = true;
   await admin.query(`USE \`${dbName}\``);
   await admin.query(`
     CREATE TABLE \`order\` (
@@ -139,6 +141,9 @@ try {
     );
   }
   console.log(`\n【准备】临时库 ${dbName}（order 5000 行 + no_key_table + blank_pure）`);
+} catch (error) {
+  if (ownsDatabase) await admin.query(`DROP DATABASE IF EXISTS \`${dbName}\``);
+  throw error;
 } finally {
   await admin.close().catch(() => {});
 }

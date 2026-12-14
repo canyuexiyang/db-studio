@@ -78,7 +78,8 @@ export interface TreeViewProps {
    */
   onNewDatabase?: (connId: string) => void;
   /** 搜索按字段名命中（Q2）时打开对应表 —— 列命中在树里没有节点，由这里跳转 */
-  onOpenTableRef?: (connId: string, database: string, tableName: string) => void;
+  onOpenTableRef?: (connId: string, database: string, tableName: string, schema?: string) => void;
+  onSwitchPgDatabase?: (connId: string, database: string) => void;
   /**
    * 右键节点：出该级别的操作菜单（x/y 为视口坐标）。右键同时选中该节点。
    * 第 4 参 extra.treeItems 是树侧自管菜单项（C2/C3/C5），宿主合并进自己的菜单；
@@ -187,6 +188,7 @@ export function TreeView({
   onNewTable,
   onNewDatabase,
   onOpenTableRef,
+  onSwitchPgDatabase,
   onNodeContextMenu,
   onBackgroundContextMenu,
   onShowDefinition,
@@ -249,7 +251,7 @@ export function TreeView({
     if (!onNewDatabase || query.trim()) return m;
     for (let i = 0; i < visible.length; i++) {
       const node = visible[i].node;
-      if (node.kind !== 'connection' || !node.connection) continue;
+      if (node.kind !== 'connection' || !node.connection || node.connection.type === 'postgresql') continue;
       if (!expanded.has(node.key)) continue;
       const depth = visible[i].depth;
       // 只认**库层**的行（连接的直接子节点）；库展开后的表/类别不算，否则按钮会被
@@ -278,7 +280,7 @@ export function TreeView({
     if (!first) return;
     // 列命中：树里没有这个节点，直接打开命中的表
     if (first.matchedBy === 'column') {
-      if (first.connId && first.database && first.tableName) onOpenTableRef?.(first.connId, first.database, first.tableName);
+      if (first.connId && first.database && first.tableName) onOpenTableRef?.(first.connId, first.database, first.tableName, first.schema);
       return;
     }
     onExpandedChange(expandAncestors(expanded, roots, first.key));
@@ -345,7 +347,7 @@ export function TreeView({
 
   const buildTreeMenuItems = useCallback(
     (n: TreeNode): ContextMenuItem[] => {
-      if (n.kind !== 'object' || !n.table || !n.database) return [];
+      if (n.kind !== 'object' || !n.table || !n.database || n.postgres) return [];
       const connId = connIdOfObjectKey(n.key);
       const db = n.database;
       const t = n.table;
@@ -404,7 +406,7 @@ export function TreeView({
    */
   const buildGroupMenuItems = useCallback(
     (n: TreeNode): ContextMenuItem[] => {
-   if (n.kind !== 'kind' || n.objectKind !== 'table') return [];
+   if (n.kind !== 'kind' || n.objectKind !== 'table' || n.postgres) return [];
       const tableKeys = (n.children ?? [])
         .filter((c) => c.kind === 'object' && c.table?.kind === 'table')
       .map((c) => c.key);
@@ -439,8 +441,8 @@ export function TreeView({
        * ⚠️ 只有**对象节点**进选区：容器节点（连接/分组/库/类别）没有批量动作，
        * 让它们可多选只会让「已选 N 项」这个数字变得无法解释。
        */
-      if (n.kind === 'object') {
-        const visibleKeys = visible.map((x) => x.node.key);
+      if (n.kind === 'object' && !n.postgres) {
+        const visibleKeys = visible.flatMap(({ node }) => node.postgres ? [] : [node.key]);
         const next = nextSelection(
           visibleKeys,
           selection,
@@ -468,9 +470,9 @@ export function TreeView({
       return;
       }
       // 容器节点（分组/库/对象类别/搜索态下的连接）：单击即展开/收起
-      const containerKinds = query.trim()
+      const containerKinds = n.kind === 'schema' || (query.trim()
         ? n.kind === 'group' || n.kind === 'database' || n.kind === 'kind' || n.kind === 'connection'
-        : n.kind === 'group' || n.kind === 'database' || n.kind === 'kind';
+        : n.kind === 'group' || n.kind === 'database' || n.kind === 'kind');
       if (f.hasChildren && containerKinds) {
         onToggle(n.key);
       }
@@ -485,6 +487,10 @@ export function TreeView({
         onOpenObject(n);
         return;
       }
+      if (n.kind === 'database' && n.postgres && !n.postgres.active && n.database) {
+        onSwitchPgDatabase?.(n.postgres.connId, n.database);
+        return;
+      }
       if (n.kind === 'connection' && n.connection) {
         if (isLiveState(stateOf(n.connection))) {
           // 已连接：双击 = 展开看库（断开走行内电源按钮，避免误触掉线）
@@ -496,7 +502,7 @@ export function TreeView({
       }
       // 分组/库/类别：单击已切换过展开，双击不再响应（防"展开又收起"抖动）
     },
-    [onOpenObject, onToggle, onToggleConnection, stateOf],
+    [onOpenObject, onSwitchPgDatabase, onToggle, onToggleConnection, stateOf],
   );
 
   // ---------- C6 键盘：F2 重命名 / Delete·Backspace 删除（均限表节点，prop 未传则无操作） ----------
@@ -545,7 +551,7 @@ export function TreeView({
           }
           if (e.key === 'Enter') {
             e.preventDefault();
-            if (cur.node.kind === 'object' || cur.node.kind === 'connection') onDoubleClick(cur);
+            if (cur.node.kind === 'object' || cur.node.kind === 'connection' || (cur.node.kind === 'database' && cur.node.postgres && !cur.node.postgres.active)) onDoubleClick(cur);
             else if (cur.hasChildren) onToggle(cur.node.key);
             return;
           }
@@ -620,7 +626,7 @@ export function TreeView({
       if (inInput) return;
       if (!activeKey) return;
       const node = findByKey(roots, activeKey);
-      if (node?.kind !== 'object' || !node.table || !node.database) return;
+      if (node?.kind !== 'object' || !node.table || !node.database || node.postgres) return;
       if (node.table.kind !== 'table') return;
       const connId = connIdOfObjectKey(node.key);
       if (!connId) return;
@@ -691,7 +697,9 @@ export function TreeView({
             ? st
               ? `${stateLabel(st.state)}${st.lastError ? ' — ' + st.lastError : ''}${live ? '（双击展开库；电源按钮断开）' : '（单击连接）'}`
               : '单击连接'
-            : n.label;
+            : n.kind === 'database' && n.postgres
+              ? n.postgres.active ? '当前数据库' : '双击切换到此库'
+              : n.label;
         // v0.6.0：kind 分组节点（表/视图/存储过程/函数/触发器/事件）此前漏了图标，
         // 导致分组行只有文字没有类别标识。KIND_ICONS 六项本就是齐的，纯接线漏了。
         const KindIcon =
@@ -701,11 +709,11 @@ export function TreeView({
               ? KIND_ICONS[n.objectKind]
               : n.kind === 'database'
                 ? IconDatabase
-                : n.kind === 'group'
+                : n.kind === 'group' || n.kind === 'schema'
                   ? IconFolder
                   : null;
         // C5/C7 只服务表对象：星标按钮与拖拽都只挂在表行上
-        const isTableObj = n.kind === 'object' && n.table?.kind === 'table';
+        const isTableObj = n.kind === 'object' && n.table?.kind === 'table' && !n.postgres;
         const favKey = n.kind === 'object' ? favKeyOfObjectKey(n.key) : '';
         const faved = isTableObj && isFavorite(favs, favKey);
         // C7 拖出载荷在 dragstart 一次性构造（冷路径，允许分配）
@@ -865,7 +873,7 @@ onSelectNode?.(n);
               </span>
             ) : null}
 
-            {n.kind === 'database' && onNewTable && n.database ? (
+            {n.kind === 'database' && onNewTable && n.database && !n.postgres ? (
               <span className="tree-acts">
                 <button
                   className="tree-act"
@@ -916,7 +924,7 @@ onSelectNode?.(n);
               style={{ paddingLeft: 8 }}
               title={`点击打开 ${h.path}.${h.tableName}`}
               onClick={() => {
-                if (h.connId && h.database && h.tableName) onOpenTableRef?.(h.connId, h.database, h.tableName);
+                if (h.connId && h.database && h.tableName) onOpenTableRef?.(h.connId, h.database, h.tableName, h.schema);
               }}
             >
               <span className="tree-caret" />

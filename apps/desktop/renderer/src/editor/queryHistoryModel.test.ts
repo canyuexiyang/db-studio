@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { splitStatements } from '@dbstudio/core-sql-editor';
-import { historyAppendText, historyEntryDetails } from './queryHistoryModel';
+import { historyEntryDetails } from './queryHistoryModel';
+import { historyAppendText } from './SqlEditorCore';
 
 describe('查询历史复用', () => {
   it.each([

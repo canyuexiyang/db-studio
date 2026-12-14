@@ -59,6 +59,31 @@ function conn(id: string, name: string, group = '', colorTag: 'red' | 'blue' | n
 }
 
 describe('建树', () => {
+  it('PG 库下保留独立 schema、同名对象和重载签名，未连接的库无目录', () => {
+    const roots = buildTree({
+      connections: [{ ...conn('pg:1', 'PG'), type: 'postgresql' }],
+      pgCatalogs: { 'pg:1': {
+        activeDatabase: 'work', databases: ['work', 'other'], database: {
+          name: 'work',
+          schemas: ['Case.A', 'Case:B'].map((schema) => ({
+            name: schema,
+            objects: ['int', 'text'].map((signature, i) => ({
+              kind: 'function', name: 'same', schema, signature, oid: i + 1,
+            })),
+          })),
+        },
+      } },
+    });
+    const [work, other] = roots[0].children![0].children!;
+    expect(work.children?.map((n) => n.label)).toEqual(['Case.A', 'Case:B']);
+    expect(other.children).toHaveLength(0);
+    const hits = searchTree(roots, 'same');
+    expect(hits).toHaveLength(4);
+    expect(new Set(hits.map((hit) => hit.key)).size).toBe(4);
+    const memory = saveExpansion(emptyMemory(), new Set([work.key, work.children![0].key]), ['pg:1']);
+    expect(restoreExpansion(memory, roots, ['pg:1'])).toContain(work.children![0].key);
+  });
+
   it('分组 → 连接 → 数据库 → 对象类型 → 对象，五层结构', () => {
     const roots = buildTree({
       connections: [conn('c1', 'prod_order', '生产环境', 'red')],

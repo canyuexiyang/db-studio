@@ -26,6 +26,7 @@
  */
 
 import { MySqlDriver } from '../packages/core-driver-mysql/src/index.js';
+import { e2eFixtureSuffix } from './e2e-fixture-suffix.mjs';
 import {
   buildCreateDatabaseSql,
   buildDropDatabaseSql,
@@ -55,7 +56,7 @@ function skip(name, reason = '') {
 }
 
 const t0 = Date.now();
-const suffix = Date.now().toString(36);
+const suffix = e2eFixtureSuffix(() => Date.now().toString(36));
 const DB = `e2e_ddl_${suffix}`; // 一次性临时库
 let admin = null;
 let ownsDatabase = false;

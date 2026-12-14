@@ -13,16 +13,20 @@ import { useMemo, useState } from 'react';
 import type { ChangeSummary } from '@dbstudio/core-mutation';
 import { fillParams, countPlaceholders } from './fillParams';
 import { useEscapeClose } from '../ui/useEscapeClose';
+import { toHexText } from '../detail/hex';
 
 export interface SavePreviewModalProps {
   statements: {
     sql: string;
     params: unknown[];
+    paramTypes?: string[];
     description?: string;
     hasSqlExpr?: boolean;
     /** T21：该语句的「旧值→新值」摘要；缺省则不显示该条摘要（不猜、不补） */
     summary?: ChangeSummary;
   }[];
+  postgres?: boolean;
+  context?: string;
   rejected: { row: number; column: string; reason: string }[];
   /**
    * P0-5（审计）：第三层保护 —— 有值时必须**手输这个名字**才能点确认。
@@ -45,6 +49,8 @@ const tdStyle = { padding: '2px 8px 2px 0', verticalAlign: 'top', wordBreak: 'br
 
 export function SavePreviewModal({
   statements,
+  postgres,
+  context,
   rejected,
   requireText = null,
   submitting = false,
@@ -89,6 +95,7 @@ export function SavePreviewModal({
           {rejected.length > 0 ? `（${rejected.length} 处被拒绝）` : ''}
         </header>
         <div className="body">
+          {context ? <p>{context}</p> : null}
           {needsGate ? (
             <div className="banner warn" data-testid="preview-gate-warning">
               这是<strong>生产环境</strong>连接，且本批语句包含
@@ -193,7 +200,7 @@ export function SavePreviewModal({
               {shown.map((s, i) => {
                 // T06/R07：占位符数应与绑定参数一致（含 SQL 表达式的语句除外 ——
                 // 表达式值是原样嵌进文本的，本来就不走参数绑定）。
-                const mismatch = !s.hasSqlExpr && countPlaceholders(s.sql) !== s.params.length;
+                const mismatch = !postgres && !s.hasSqlExpr && countPlaceholders(s.sql) !== s.params.length;
                 return (
                   <div
                     key={i}
@@ -204,7 +211,8 @@ export function SavePreviewModal({
                     {s.hasSqlExpr ? (
                       <span className="preview-expr-tag" title="含 SQL 表达式，原样嵌入执行">fx</span>
                     ) : null}
-                    <pre>{s.description ? `-- ${s.description}\n` : ''}{fillParams(s.sql, s.params)};</pre>
+                    <pre>{s.description ? `-- ${s.description}\n` : ''}{postgres ? s.sql : `${fillParams(s.sql, s.params)};`}</pre>
+                    {postgres ? s.params.map((value, index) => <PgBoundValue key={index} position={index + 1} type={s.paramTypes?.[index]} value={value} />) : null}
                     {mismatch ? (
                       <div className="banner warn" data-testid="params-mismatch">
                         占位符数量（{countPlaceholders(s.sql)}）与绑定参数（{s.params.length}）不一致 —— 请勿提交，先反馈此问题。
@@ -248,4 +256,16 @@ export function SavePreviewModal({
       </div>
     </div>
   );
+}
+
+function PgBoundValue({ position, type, value }: { position: number; type?: string; value: unknown }) {
+  const [open, setOpen] = useState(false);
+  const label = `$${position} · ${type ?? '未知类型'}`;
+  if (value instanceof Uint8Array) return (
+    <details onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>{label} · {value.byteLength} 字节（十六进制）</summary>
+      {open ? <pre>{toHexText(value, value.byteLength)}</pre> : null}
+    </details>
+  );
+  return <pre>{label} {value === null ? 'NULL' : typeof value === 'bigint' ? String(value) : JSON.stringify(value)}</pre>;
 }

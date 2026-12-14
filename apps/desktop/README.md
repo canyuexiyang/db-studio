@@ -31,11 +31,19 @@ webPreferences: {
 
 ### 结构、批次和文件
 
-`schemaGet` 成功时返回 `{ databases, capturedAt }`。树结构与采集时间按连接保存，同一结构再次回源可只更新采集时间。结构过期或结果列与定义不符时，先刷新核实再提交修改。
+MySQL 的 `schemaGet` 成功时返回 `{ databases, capturedAt }`。树结构与采集时间按连接保存，同一结构再次回源可只更新采集时间。结构过期或结果列与定义不符时，先刷新核实再提交修改。
 
 多语句执行读取每句返回的 `currentDatabase`，后续语句与失败续跑沿用实际会话库。[批次执行](renderer/src/editor/queryBatch.ts)保留原始 SQL 和先前结果。后台结果被释放后，切回标签不会自动重新执行。
 
 [导入源校验](src/main/workers/import-source.cjs)用于限定预检和后续写入对应的文件版本。[脚本进程](src/main/workers/sql-script-worker.cjs)区分已执行、已提交、已回滚及结果未知。核对测试时用独立连接回读目标库。
+
+### PostgreSQL IPC
+
+沿用 `connConnect`、`connDisconnect` 和取消查询通道。`pgCatalog` 返回数据库清单和当前数据库的 schema 目录，`pgSwitchDatabase` 重建当前连接的业务与管理会话。开表、定义、外键使用 `pgOpenTable`、`pgObjectInfo`、`pgForeignKeys`，对象身份包含独立的库、schema 和对象名。开表传结构化筛选和排序，冲突回读按实时完整定位键绑定等值条件，最多读取两行。 [PostgreSQL IPC](src/main/pg-ipc.ts) · [查询与目录构造](src/main/pg-workspace.ts)
+
+`pgRunQuery` 执行单条经校验的只读语句，预览只回发起窗口。`pgPrepareMutation` 接收网格草稿或编辑器批次，主进程校验整个批次并生成 SQL、绑定参数及定位信息。写入由所属窗口用一次性 ID 调用 `pgConfirmMutation`，放弃时可调用 `pgDiscardMutation`。确认前按目标复核结构，逐条发送前检查在线权限和取消状态。网格写入采用单事务，编辑器按语句保留结果。 [主进程预演与执行](src/main/pg-mutation-plan.ts)
+
+PG 的 `exportStart` 只接受已完成结果的 CSV 快照。结果返回的 `snapshotQueryId` 绑定发起窗口、连接目标与已加载范围，源表页还绑定实际 schema 与表。主进程核对列下标和行数，`exportSnapshotWrite` 按批次偏移写入，收到 worker 应答再提交下一批。快照路径只使用已加载结果。 [快照校验](src/main/pg-snapshot.ts) · [传输管理](src/main/transfer-manager.ts)
 
 ## 窗口配置
 

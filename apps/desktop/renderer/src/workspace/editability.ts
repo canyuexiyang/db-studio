@@ -28,7 +28,7 @@
 import { isEditable } from '@dbstudio/core-mutation';
 import type { TableMeta } from '@dbstudio/core-schema-cache';
 
-export type EditabilityReason = 'ok' | 'no-locate-key' | 'read-only-conn';
+export type EditabilityReason = 'ok' | 'no-locate-key' | 'read-only-conn' | 'read-only-role' | 'partial-role';
 
 export interface Editability {
   /** 结构上可安全定位行（B5 红线的技术前提） */
@@ -67,7 +67,7 @@ export function resolveEditability(
       locatable: false,
       writable: false,
       reason: 'no-locate-key',
-      message: NO_LOCATE_KEY_MESSAGE,
+      message: table?.postgres ? '该 PostgreSQL 对象没有可用的定位键，数据只读。' : NO_LOCATE_KEY_MESSAGE,
     };
   }
   if (connReadOnly) {
@@ -78,5 +78,26 @@ export function resolveEditability(
       message: READ_ONLY_CONN_MESSAGE,
     };
   }
+  if (table.postgres) {
+    const pg = table.postgres;
+    const actions = [
+      pg.canInsert ? '新增行' : null,
+      pg.canUpdate ? '修改单元格' : null,
+      pg.canDelete ? '删除行' : null,
+    ].filter(Boolean);
+    if (actions.length === 0) return {
+      locatable, writable: false, reason: 'read-only-role', message: '当前 PostgreSQL 角色没有此表的写权限。',
+    };
+    if (actions.length < 3) return {
+      locatable, writable: true, reason: 'partial-role', message: `当前 PostgreSQL 角色可执行：${actions.join('、')}。`,
+    };
+  }
   return { locatable: true, writable: true, reason: 'ok', message: '' };
+}
+
+export function canWritePgCell(table: TableMeta, col: number, insert: boolean): boolean {
+  const pg = table.postgres;
+  if (!pg) return true;
+  const column = table.columns[col]?.postgres;
+  return !!column && !column.generated && (insert ? pg.canInsert && column.insertable : pg.canUpdate && column.updatable);
 }

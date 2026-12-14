@@ -42,6 +42,20 @@ function cfg(over: Partial<ConnectionConfig> = {}): ConnectionConfig {
 }
 
 describe('导出（P2-18j）', () => {
+  it('保留 PG schema 和模式，导入时从只读开始且丢弃嵌套凭据', () => {
+    const pg = cfg({ type: 'postgresql', postgres: { schema: 'Case.Schema', sslMode: 'verify-ca' } });
+    const bundle = buildConnectionBundle([pg], 1000);
+    expect(bundle.connections[0].postgres).toEqual(pg.postgres);
+    Object.assign(bundle.connections[0].ssh, { passwordEnc: 'test', privateKeyPath: '/ssh' });
+    Object.assign(bundle.connections[0].ssl, { keyPath: '/ssl' });
+    Object.assign(bundle.connections[0].postgres!, { secret: 'hidden' });
+    expect(planConnectionImport(bundle, []).toCreate[0]).toMatchObject({
+      readOnly: true, postgres: pg.postgres, ssh: { passwordEnc: null, privateKeyPath: null },
+      ssl: { keyPath: null },
+    });
+    expect(planConnectionImport(bundle, []).toCreate[0].postgres).toEqual(pg.postgres);
+  });
+
   it('🔴 导出文本里不含密码密文（密文是机器绑定的，落进文件就是泄密面）', () => {
     const b = buildConnectionBundle([cfg()], 1000);
     const text = serializeConnectionBundle(b);

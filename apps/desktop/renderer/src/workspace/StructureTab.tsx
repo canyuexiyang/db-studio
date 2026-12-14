@@ -9,9 +9,9 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
+import type { ColumnMeta, PgRelation, TableMeta } from '@dbstudio/core-schema-cache';
 import type { Backend } from '../backend';
-import type { ForeignKeyDto, TableInfoDto } from '../../../src/shared/ipc-channels.js';
+import type { ForeignKeyDto, PgForeignKeysResult, PgTableTarget, TableInfoDto } from '../../../src/shared/ipc-channels.js';
 import { formatResultBytes } from './resultMeta';
 import { IconDesign, IconRefresh, IconSearch, IconX } from '../ui/icons';
 import { isImeComposing } from '../ui/imeGuard';
@@ -22,6 +22,8 @@ export interface StructureTabProps {
   database: string;
   table: TableMeta;
   onEdit: () => void;
+  pgRelation?: PgRelation | null;
+  onOpenPgReference?: (target: PgTableTarget) => void;
   onToast?: (message: string) => void;
 }
 
@@ -51,13 +53,15 @@ export function searchStructureFields(columns: ColumnMeta[], text: string): Colu
   return columns.filter((column) => [column.name, column.dataType, column.comment].some((value) => value?.toLowerCase().includes(query)));
 }
 
-export function StructureTab({ backend, connId, database, table, onEdit, onToast }: StructureTabProps) {
+export function StructureTab({ backend, connId, database, table, onEdit, onToast, pgRelation, onOpenPgReference }: StructureTabProps) {
   const [info, setInfo] = useState<TableInfoDto | null>(null);
   const [fks, setFks] = useState<ForeignKeyDto[] | null>(null);
+  const [pgFks, setPgFks] = useState<PgForeignKeysResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fieldQuery, setFieldQuery] = useState('');
   const fieldSearchRef = useRef<HTMLInputElement>(null);
+  const schema = table.postgres?.schema;
 
   // onToast 是宿主内联函数（每次渲染新引用）；放进 load 依赖会让 effect 反复拉结构。
   const onToastRef = useRef(onToast);
@@ -65,6 +69,7 @@ export function StructureTab({ backend, connId, database, table, onEdit, onToast
 
   const load = useMemo(
     () => async () => {
+      if (table.postgres) return;
       setLoading(true);
       setError(null);
       const [infoRes, fkRes] = await readStructure(backend, connId, database, table.name);
@@ -79,27 +84,41 @@ export function StructureTab({ backend, connId, database, table, onEdit, onToast
       }
       setLoading(false);
     },
-    [backend, connId, database, table.name],
+    [backend, connId, database, table.name, table.postgres],
   );
 
   useEffect(() => {
     void load();
   }, [load]);
+  useEffect(() => {
+    if (!schema) return;
+    let active = true;
+    setPgFks(null);
+    void backend.pgForeignKeys({ connId, target: { database, schema, table: table.name } }).then(
+      (result) => { if (active) setPgFks(result); },
+      (error: unknown) => { if (active) setError(error instanceof Error ? error.message : String(error)); },
+    );
+    return () => { active = false; };
+  }, [backend, connId, database, schema, table.name]);
 
-  const indexes = info?.indexes ?? null;
+  const indexes = pgRelation?.indexes.map((index) => ({
+    ...index, kind: index.primary ? 'primary' : 'index', type: index.partial ? '部分索引' : null,
+  })) ?? info?.indexes ?? null;
   const fields = useMemo(() => searchStructureFields(table.columns, fieldQuery), [table.columns, fieldQuery]);
 
   return (
     <div className="structure-tab" data-testid="structure-tab">
       <div className="structure-bar">
         <span className="structure-title">表结构</span>
-        <span className="structure-sub">{database}.{table.name}</span>
+        <span className="structure-sub">{database}.{table.postgres ? `${table.postgres.schema}.` : ''}{table.name}</span>
         <span className="spacer" />
-        <button type="button" onClick={() => void load()} disabled={loading} title="重新读取结构">
+        <button type="button" onClick={() => void load()} disabled={loading || !!table.postgres}
+          title={table.postgres ? '使用连接树的刷新操作重新读取 PostgreSQL 目录' : '重新读取结构'}>
           <IconRefresh size={11} />
           刷新
         </button>
-        <button type="button" onClick={onEdit} title="打开表设计器（DDL 仍会预演）">
+        <button type="button" onClick={onEdit} disabled={!!table.postgres}
+          title={table.postgres ? 'PostgreSQL 结构只读' : '打开表设计器（DDL 仍会预演）'}>
           <IconDesign size={11} />
           设计
         </button>
@@ -172,7 +191,7 @@ export function StructureTab({ backend, connId, database, table, onEdit, onToast
         <section className="structure-section">
           <h4>索引{indexes ? `（${indexes.length}）` : ''}</h4>
           {indexes === null ? (
-            <div className="detail-empty">索引信息未返回；可点「刷新」重试，或到设计器查看完整定义。</div>
+            <div className="detail-empty">{table.postgres ? `定位键 ${table.postgres.key?.columns.join('、') ?? '无'}` : '索引信息未返回；可点「刷新」重试，或到设计器查看完整定义。'}</div>
           ) : indexes.length === 0 ? (
             <div className="detail-empty">这张表没有索引。</div>
           ) : (
@@ -198,7 +217,21 @@ export function StructureTab({ backend, connId, database, table, onEdit, onToast
 
         <section className="structure-section">
           <h4>外键{fks ? `（${fks.length}）` : ''}</h4>
-          {fks === null ? (
+          {schema ? (
+            !pgFks ? <div className="detail-empty">{error ?? '正在读取外键…'}</div>
+              : pgFks.incoming.length + pgFks.outgoing.length === 0 ? <div className="detail-empty">这张表没有可见外键。</div>
+                : <ul>
+                  {[
+                    ...pgFks.outgoing.map((link) => ({ link, target: link.referenced, direction: '引用' })),
+                    ...pgFks.incoming.map((link) => ({ link, target: link.source, direction: '被引用' })),
+                  ].map(({ link, target, direction }) => <li key={JSON.stringify([direction, target.schema, target.table, link.name])}>
+                    <button type="button" disabled={!onOpenPgReference} onClick={() => onOpenPgReference?.(target)}>
+                      {direction} {target.schema}.{target.table}
+                    </button>
+                    {' '}{link.name}（{link.sourceColumns.join('、')} → {link.referencedColumns.join('、')}）
+                  </li>)}
+                </ul>
+          ) : fks === null ? (
             <div className="detail-empty">{loading ? '正在读取外键…' : '外键读取失败，请刷新重试。'}</div>
           ) : fks.length === 0 ? (
             <div className="detail-empty">这张表没有外键。</div>

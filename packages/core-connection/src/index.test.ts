@@ -77,10 +77,17 @@ describe('配置校验', () => {
     expect(issues.find((i) => i.field === 'name')?.level).toBe('error');
   });
 
-  it('v1 不支持的类型被拒', () => {
-    const issues = validateConnectionConfig(validCfg({ type: 'postgresql' }));
+  it.each(['redis', 'mongodb'] as const)('尚未支持的类型 %s 被拒', (type) => {
+    const issues = validateConnectionConfig(validCfg({ type }));
     expect(hasBlockingError(issues)).toBe(true);
     expect(issues.some((i) => i.field === 'type')).toBe(true);
+  });
+
+  it('PostgreSQL 新建默认只读和校验主机名，编辑配置可显式保存为可写', () => {
+    const pg = validCfg({ type: 'postgresql' });
+    expect(pg).toMatchObject({ port: 5432, readOnly: true, ssl: { enabled: true }, postgres: { sslMode: 'verify-full' } });
+    expect(hasBlockingError(validateConnectionConfig({ ...pg, readOnly: false }))).toBe(false);
+    expect(defaultConnectionConfig().readOnly).toBe(false);
   });
 
   it('端口越界被拒', () => {

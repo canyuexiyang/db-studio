@@ -11,6 +11,7 @@
  * 本文件不 import React、不碰 DOM —— 纯数据进、纯数据出。
  */
 
+import { pgTreeKey } from '@dbstudio/core-tree-view';
 import type { WorkspaceTab } from './useWorkspaceTabs';
 
 /** 菜单动作；同时用作 data-testid 后缀（`tab-menu-<key>`） */
@@ -152,7 +153,7 @@ export function dirtyEntriesOf(
       database: t.database,
       name: t.kind === 'table' ? t.tableName : null,
       dirtyCount,
-      objectLabel: t.kind === 'table' ? `${t.database}.${t.tableName}` : t.title,
+      objectLabel: t.kind === 'table' ? [t.database, t.table?.postgres?.schema, t.tableName].filter(Boolean).join('.') : t.title,
     });
   }
   return out;
@@ -190,38 +191,44 @@ export function planWindowClose(tabs: readonly WorkspaceTab[], activeTasks: numb
  * `dbstudio://c1/a%2Fb/t1` 仍能解析回 `a/b`，且人眼可读 ASCII 部分。
  */
 export const TAB_IDENTITY_PREFIX = 'dbstudio://';
+const PG_TAB_IDENTITY_PREFIX = 'dbstudio-pg://';
 
 export interface ObjectIdentity {
   connId: string;
   database: string;
   name: string;
+  schema?: string;
 }
 
 /** 表标签 → 身份；查询标签没有表对象 → null（菜单项据此禁用） */
 export function objectIdentityOf(tab: WorkspaceTab): ObjectIdentity | null {
   if (tab.kind !== 'table') return null;
   if (!tab.connId || !tab.database || !tab.tableName) return null;
-  return { connId: tab.connId, database: tab.database, name: tab.tableName };
+  const schema = tab.table?.postgres?.schema;
+  return { connId: tab.connId, database: tab.database, name: tab.tableName, ...(schema ? { schema } : {}) };
 }
 
 export function formatObjectIdentity(id: ObjectIdentity): string {
   return (
-    TAB_IDENTITY_PREFIX +
-    [id.connId, id.database, id.name].map((s) => encodeURIComponent(s)).join('/')
+    (id.schema === undefined ? TAB_IDENTITY_PREFIX : PG_TAB_IDENTITY_PREFIX) +
+    [id.connId, id.database, ...(id.schema === undefined ? [] : [id.schema]), id.name].map((s) => encodeURIComponent(s)).join('/')
   );
 }
 
-/** 解析回三段身份；格式不符 / 段数不对 / 有空段 / 编码非法 → null */
+/** 解析 MySQL 三段或 PostgreSQL 四段身份。 */
 export function parseObjectIdentity(text: string): ObjectIdentity | null {
   if (typeof text !== 'string') return null;
   const raw = text.trim();
-  if (!raw.startsWith(TAB_IDENTITY_PREFIX)) return null;
-  const parts = raw.slice(TAB_IDENTITY_PREFIX.length).split('/');
-  if (parts.length !== 3) return null;
+  const postgres = raw.startsWith(PG_TAB_IDENTITY_PREFIX);
+  const prefix = postgres ? PG_TAB_IDENTITY_PREFIX : TAB_IDENTITY_PREFIX;
+  if (!raw.startsWith(prefix)) return null;
+  const parts = raw.slice(prefix.length).split('/');
+  if (parts.length !== (postgres ? 4 : 3)) return null;
   try {
-    const [connId, database, name] = parts.map((p) => decodeURIComponent(p));
+    const [connId, database, qualifier, table] = parts.map((p) => decodeURIComponent(p));
+    const name = table ?? qualifier;
     if (!connId || !database || !name) return null;
-    return { connId, database, name };
+    return table === undefined ? { connId, database, name } : qualifier ? { connId, database, name, schema: qualifier } : null;
   } catch {
     return null;
   }
@@ -240,7 +247,7 @@ export function findTabByIdentity(
         t.kind === 'table' &&
         t.connId === id.connId &&
         t.database === id.database &&
-        t.tableName === id.name,
+        t.tableName === id.name && t.table?.postgres?.schema === id.schema,
     ) ?? null
   );
 }
@@ -257,6 +264,9 @@ export function findTabByIdentity(
 export function treeKeyOfTab(tab: WorkspaceTab): string | null {
   if (tab.kind === 'table') {
     if (!tab.connId || !tab.database || !tab.tableName) return null;
+    const pgTab = tab as WorkspaceTab & { pgNodeKey?: string };
+    if (pgTab.pgNodeKey) return pgTab.pgNodeKey;
+    if (tab.table?.postgres) return pgTreeKey(tab.connId, 'schema', tab.database, tab.table.postgres.schema);
     return `obj:${tab.connId}:${tab.database}:${tab.tableName}`;
   }
   if (!tab.connId) return null;

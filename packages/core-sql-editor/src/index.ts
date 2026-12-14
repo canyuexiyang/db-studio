@@ -17,6 +17,11 @@
  */
 
 import type { DatabaseMeta } from '@dbstudio/core-schema-cache';
+import { scanPgSql } from './postgresql';
+
+export { scanPgSql } from './postgresql';
+
+type SqlDialect = 'mysql' | 'postgresql';
 
 // ---------- 语句拆分 ----------
 
@@ -41,7 +46,8 @@ type CharKind = 'normal' | 'single' | 'double' | 'backtick' | 'line-comment' | '
  * `SELECT ';'` 拆成两条。MySQL 的反斜杠转义在字符串内也生效
  * （默认 sql_mode 下 `\'` 不结束字符串）。
  */
-export function splitStatements(sql: string): SqlStatementSpan[] {
+export function splitStatements(sql: string, dialect: SqlDialect = 'mysql'): SqlStatementSpan[] {
+  if (dialect === 'postgresql') return splitPgStatements(sql ?? '');
   const out: SqlStatementSpan[] = [];
   const s = sql ?? '';
   let start = 0;
@@ -101,6 +107,30 @@ export function splitStatements(sql: string): SqlStatementSpan[] {
   return out;
 }
 
+function splitPgStatements(sql: string): SqlStatementSpan[] {
+  const spans: SqlStatementSpan[] = [];
+  let start = 0;
+  let from = 0;
+  let hasContent = false;
+  for (const piece of scanPgSql(sql)) {
+    hasContent ||= sql.slice(from, piece.from).trim().length > 0;
+    if (piece.kind === 'statement-end') {
+      const span = hasContent ? makeSpan(sql, start, piece.from, true) : null;
+      if (span) spans.push(span);
+      start = piece.to;
+      hasContent = false;
+    } else {
+      hasContent ||= piece.kind !== 'comment' || !piece.closed;
+    }
+    from = piece.to;
+  }
+  if (hasContent || sql.slice(from).trim()) {
+    const tail = makeSpan(sql, start, sql.length, false);
+    if (tail) spans.push(tail);
+  }
+  return spans;
+}
+
 function makeSpan(s: string, from: number, to: number, terminated: boolean): SqlStatementSpan | null {
   const raw = s.slice(from, to);
   const text = raw.trim();
@@ -111,8 +141,8 @@ function makeSpan(s: string, from: number, to: number, terminated: boolean): Sql
 }
 
 /** 光标/选区落在这条语句里（含边界） */
-export function statementAt(sql: string, pos: number): SqlStatementSpan | null {
-  const spans = splitStatements(sql ?? '');
+export function statementAt(sql: string, pos: number, dialect: SqlDialect = 'mysql'): SqlStatementSpan | null {
+  const spans = splitStatements(sql ?? '', dialect);
   if (spans.length === 0) return null;
   for (const s of spans) {
     if (pos >= s.from && pos <= s.to) return s;
@@ -138,24 +168,25 @@ export interface ExecutionTarget {
 export function resolveExecution(
   sql: string,
   selection: { from: number; to: number } | null,
+  dialect: SqlDialect = 'mysql',
 ): ExecutionTarget | null {
   const s = sql ?? '';
   if (selection && selection.to > selection.from) {
     const picked = s.slice(selection.from, selection.to).trim();
     if (picked) return { sql: picked, fromSelection: true };
   }
-  const spans = splitStatements(s);
+  const spans = splitStatements(s, dialect);
   if (spans.length === 0) return null;
   // 无分号 → 全文只有一条 span，就是它
   if (spans.length === 1) return { sql: spans[0].text, fromSelection: false };
   const pos = selection && selection.to === selection.from ? selection.from : (selection?.from ?? 0);
-  const hit = statementAt(s, pos);
+  const hit = statementAt(s, pos, dialect);
   return hit ? { sql: hit.text, fromSelection: false } : null;
 }
 
 /** 执行计划：把要执行的文本再拆成逐条（多语句场景） */
-export function toExecutableStatements(sql: string): string[] {
-  return splitStatements(sql).map((s) => s.text).filter((t) => t.length > 0);
+export function toExecutableStatements(sql: string, dialect: SqlDialect = 'mysql'): string[] {
+  return splitStatements(sql, dialect).map((s) => s.text).filter((t) => t.length > 0);
 }
 
 // ---------- EXPLAIN（§6.4.3） ----------

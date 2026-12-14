@@ -362,6 +362,19 @@ describe('IPC handler 契约', () => {
 // ---------- 连接 ----------
 
 describe('连接 handler', () => {
+  it('CONN_CREATE 不能覆盖现有 PostgreSQL 目标，也不能让同 id 并发创建双双成功', async () => {
+    const pg = cfg({ id: 'pg-once', type: 'postgresql', defaultDatabase: 'orders', postgres: { sslMode: 'disable' } });
+    const create = (host: string) => ipc.call(IPC.CONN_CREATE, { config: { ...pg, host }, promptEveryTime: true });
+    expect(await create('pg-original.example')).toMatchObject({ ok: true });
+    expect(await create('other.example')).toMatchObject({ ok: false, error: { code: 'VALIDATION' } });
+    expect(connections.get(pg.id)?.host).toBe('pg-original.example');
+
+    pg.id = 'pg-race';
+    const results = await Promise.all([create('pg-first.example'), create('pg-other.example')]);
+    expect(results.filter(result => result.ok)).toHaveLength(1);
+    expect(results.filter(result => !result.ok)).toEqual([expect.objectContaining({ error: expect.objectContaining({ code: 'VALIDATION' }) })]);
+    expect(connections.get(pg.id)?.host).toBe(results.find(result => result.ok)?.data.host);
+  });
   it('多窗口时连接可改名，但不可切换到不同目标', async () => {
     await connections.save({ config: cfg(), password: 'pwd' });
     windows.register(new FakeWin() as any);

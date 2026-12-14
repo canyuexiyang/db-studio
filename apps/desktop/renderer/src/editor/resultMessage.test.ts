@@ -23,6 +23,14 @@ function facts(over: Partial<RunResultFacts> = {}): RunResultFacts {
 }
 
 describe('0.7.1 describeRunResult — SELECT', () => {
+  it('PG UPDATE 使用服务器回执，保留同值更新的中性口径', () => {
+    const t = describeRunResult(facts({
+      statementKind: 'update', affectedRows: 5, info: 'Rows matched: 5  Changed: 0',
+      postgres: { command: 'UPDATE', rowCount: 2 },
+    }));
+    expect(t).toMatchObject({ title: '已影响 2 行', detail: null });
+  });
+
   it('结果集说「返回 N 行」，千位加分隔符', () => {
     const t = describeRunResult(facts({ rowCount: 1234, affectedRows: 1234 }));
     expect(t.title).toBe('返回 1,234 行');

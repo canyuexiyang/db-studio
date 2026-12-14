@@ -232,6 +232,12 @@ describe('完整对象身份：连接 / 库 / 表 三段', () => {
     expect(parseObjectIdentity(`${TAB_IDENTITY_PREFIX}${id.connId}/${id.database}/${id.name}`)).toBeNull();
   });
 
+  it('PostgreSQL 书签带独立的 schema 和引擎标识', () => {
+    const id = { connId: 'p1', database: 'a/b', schema: 'Sales.Q1', name: 'a:b' };
+    expect(formatObjectIdentity(id)).toBe('dbstudio-pg://p1/a%2Fb/Sales.Q1/a%3Ab');
+    expect(parseObjectIdentity(formatObjectIdentity(id))).toEqual(id);
+  });
+
   it('解析拒绝一切残缺格式', () => {
     expect(parseObjectIdentity('')).toBeNull();
     expect(parseObjectIdentity('c1/db/t')).toBeNull(); // 无前缀

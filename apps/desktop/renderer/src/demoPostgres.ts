@@ -1,0 +1,265 @@
+import type { ConnectionConfig } from '@dbstudio/core-connection';
+import { isConditionComplete, type FilterCondition } from '@dbstudio/core-filter';
+import { encodeColumnar, TypeCode, type CellValue } from '@dbstudio/core-ipc-codec';
+import { buildMutationPlan, type EditWithLocate, type SqlStatement } from '@dbstudio/core-mutation';
+import type { PgColumn, PgRelation } from '@dbstudio/core-schema-cache';
+import { toPgTableMeta } from '@dbstudio/core-schema-cache/postgresql';
+import { quotePgQualified } from '@dbstudio/core-sql-ident';
+import type {
+  PgConfirmMutationResult, PgObjectInfoRequest, PgOpenTableRequest, PgPrepareMutationRequest,
+  PgRunQueryRequest, PgTableTarget, QueryOutcomeDto,
+} from '@dbstudio/shared-ipc';
+
+const SCHEMAS = ['public', 'audit'];
+const TABLE = 'orders';
+export const DEMO_PG_VERSION = 'PostgreSQL 16（演示数据）';
+
+const columns: PgColumn[] = (
+  [['id', 'integer', 23], ['note', 'text', 25], ['amount', 'numeric', 1700],
+    ['created_at', 'timestamp with time zone', 1184], ['data', 'jsonb', 3802], ['bytes', 'bytea', 17]] as const
+).map(([name, dataType, oid], index) => ({
+  name, dataType, nullable: index > 0, defaultValue: null, comment: null, isPrimaryKey: index === 0,
+  isUnique: index === 0, autoIncrement: false, charset: null, collation: null,
+  postgres: { oid, attributeNumber: index + 1, typeKind: 'b', generated: false, insertable: true, updatable: true },
+}));
+
+function relation(schema: string, estimatedRows: number): PgRelation {
+  return {
+    schema, name: TABLE, oid: SCHEMAS.indexOf(schema) + 101, kind: 'table', comment: 'PostgreSQL 浏览器演示数据',
+    estimatedRows, columns: structuredClone(columns), inherited: false, canInsert: true, canUpdate: true, canDelete: true,
+    indexes: [{ name: 'orders_pkey', primary: true, unique: true, valid: true, ready: true, immediate: true, partial: false, columns: ['id'] }],
+  };
+}
+
+function seed(schema: string): CellValue[][] {
+  return [
+    [1, `${schema} 示例`, '9007199254740993.01', '2026-12-14 01:02:03.123456+00', '{"demo":true}', new Uint8Array([0, 255])],
+    [2, '', '21.02', null, '{}', new Uint8Array()],
+    [3, null, null, null, null, null],
+  ];
+}
+
+function matches(cell: CellValue, criterion: FilterCondition): boolean {
+  const text = String(cell);
+  switch (criterion.operator) {
+    case 'isNull': return cell === null;
+    case 'isNotNull': return cell !== null;
+    case 'eq': return cell !== null && text === criterion.value;
+    case 'ne': return cell !== null && text !== criterion.value;
+    case 'contains': return cell !== null && text.includes(criterion.value ?? '');
+    default: throw new Error('演示数据支持等于、不等于、包含和 NULL 筛选');
+  }
+}
+
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a instanceof Uint8Array && b instanceof Uint8Array) {
+    return a.length === b.length && a.every((byte, index) => byte === b[index]);
+  }
+  return a === b;
+}
+
+function outcome(database: string, queryId: string | null, payload: QueryOutcomeDto['payload'], kind: QueryOutcomeDto['statementKind'] = 'select', affectedRows = payload.rowCount): QueryOutcomeDto {
+  return {
+    payload, rowCount: payload.rowCount, affectedRows, elapsedMs: 1, insertId: null, statementKind: kind,
+    info: '仅在浏览器演示数据中运行', warnings: 0, cancelled: false, truncated: false, queryId,
+    currentDatabase: database, postgres: { command: kind.toUpperCase(), rowCount: affectedRows, schema: null },
+  };
+}
+
+type GridRequest = Extract<PgPrepareMutationRequest, { mode: 'grid' }>;
+
+/**
+ * PostgreSQL 演示目录与草稿回放都在浏览器内存中。保存连接只添加配置，首次连接才创建数据。
+ */
+export function postgresDemo(connection: (id: string) => ConnectionConfig | undefined) {
+  const databases = new Map<string, string>();
+  const tables = new Map<string, CellValue[][]>();
+  const plans = new Map<string, { request: GridRequest; statements: SqlStatement[] }>();
+  const key = (id: string, target: PgTableTarget) => JSON.stringify([id, target.database, target.schema]);
+  const selected = (id: string, database: string) => {
+    if (databases.get(id) !== database) throw new Error('请切换到此 PostgreSQL 演示库');
+  };
+  const initialDb = (config: ConnectionConfig) => config.defaultDatabase || config.user;
+  const configOf = (id: string) => {
+    const config = connection(id);
+    if (config?.type !== 'postgresql') throw new Error('找不到 PostgreSQL 演示连接');
+    return config;
+  };
+  const requireWritable = (id: string) => {
+    const config = configOf(id);
+    if (config.readOnly) throw new Error('PostgreSQL 演示连接为只读');
+    return config;
+  };
+  const rowsFor = (id: string, target: PgTableTarget) => {
+    selected(id, target.database);
+    if (!SCHEMAS.includes(target.schema) || target.table !== TABLE) throw new Error('找不到该 PostgreSQL 演示表');
+    const tableKey = key(id, target);
+    const rows = tables.get(tableKey) ?? seed(target.schema);
+    tables.set(tableKey, rows);
+    return rows;
+  };
+  const readSql = (req: PgRunQueryRequest): PgTableTarget => {
+    selected(req.connId, req.database);
+    for (const schema of SCHEMAS) {
+      const target = { database: req.database, schema, table: TABLE };
+      const qualified = quotePgQualified([schema, TABLE]);
+      const text = req.sql.trim().replace(/;$/, '').trimEnd();
+      if (text === `SELECT * FROM ${qualified}` || text === `SELECT * FROM ${qualified} LIMIT 100`) return target;
+    }
+    throw new Error('演示编辑器支持对象菜单生成的 SELECT，写入请在网格中预演');
+  };
+  const clearPlans = (id: string) => {
+    for (const [planId, { request }] of plans) if (request.connId === id) plans.delete(planId);
+  };
+  const openTable = (req: PgOpenTableRequest) => {
+    const rows = rowsFor(req.connId, req.target);
+    const { database, schema } = req.target;
+    let view = rows.slice();
+    if (req.probe) {
+      const { columns, values } = req.probe;
+      if (columns.length !== 1 || columns[0] !== 'id' || values.length !== 1 || values[0] == null) {
+        throw new Error('演示回读需要原始主键 id');
+      }
+      view = view.filter((row) => String(row[0]) === String(values[0]));
+    } else if (req.filter) {
+      view = view.filter((row) => {
+        let combined: boolean | undefined;
+        for (const group of req.filter!.groups) {
+          let hit: boolean | undefined;
+          for (const item of group.conditions) {
+            if (item.enabled === false || !isConditionComplete(item)) continue;
+            const index = columns.findIndex((col) => col.name === item.column);
+            if (index < 0) throw new Error('演示表中找不到筛选列');
+            const matched = matches(row[index], item);
+            hit = hit === undefined ? matched : (item.logic ?? group.logic) === 'OR' ? hit || matched : hit && matched;
+          }
+          if (hit !== undefined) combined = combined === undefined ? hit : group.join === 'OR' ? combined || hit : combined && hit;
+        }
+        return combined ?? true;
+      });
+    }
+    if (!req.probe && req.orderBy?.length) view.sort((left, right) => {
+      for (const sort of req.orderBy!) {
+        const index = columns.findIndex((col) => col.name === sort.column);
+        const a = left[index], b = right[index];
+        const order = typeof a === 'number' && typeof b === 'number' ? a - b : String(a ?? '').localeCompare(String(b ?? ''));
+        if (order) return sort.direction === 'DESC' ? -order : order;
+      }
+      return Number(left[0]) - Number(right[0]);
+    });
+    const offset = req.probe ? 0 : req.offset ?? 0;
+    const limit = req.probe ? 2 : req.limit ?? 3000;
+    const payload = encodeColumnar(view.slice(offset, offset + limit), columns.map((column) => ({
+      name: column.name, typeCode: TypeCode.NULL, sourceDatabase: database, sourceTable: TABLE,
+      sourceSchema: schema, sourceColumn: column.name,
+    })));
+    return {
+      ...outcome(database, req.queryId ?? null, payload), hasMore: view.length > offset + limit,
+      source: { database, table: TABLE, schema }, snapshotQueryId: crypto.randomUUID(), capturedAt: Date.now(),
+      estimatedRows: req.filter ? null : rows.length, stableOrder: true, table: toPgTableMeta(relation(schema, rows.length)),
+    };
+  };
+  return {
+    connect(id: string, database = initialDb(configOf(id))) {
+      clearPlans(id);
+      databases.set(id, database);
+      return { state: 'connected' as const, serverVersion: DEMO_PG_VERSION, elapsedMs: 1, currentDatabase: database };
+    },
+    disconnect(id: string) { clearPlans(id); databases.delete(id); },
+    clearPlans,
+    forget(id: string) {
+      for (const rowKey of tables.keys()) if ((JSON.parse(rowKey) as string[])[0] === id) tables.delete(rowKey);
+    },
+    catalog(id: string) {
+      const db = initialDb(configOf(id));
+      const name = databases.get(id);
+      return {
+        databases: name ? [db, db === 'archive' ? 'workspace' : 'archive'] : [],
+        activeDatabase: name ?? null,
+        database: name ? { name, schemas: SCHEMAS.map((schema) => ({
+          name: schema, objects: [relation(schema, rowsFor(id, { database: name, schema, table: TABLE }).length)],
+        })) } : null,
+        capturedAt: name ? Date.now() : null, fromCache: false,
+      };
+    },
+    openTable,
+    objectInfo(req: PgObjectInfoRequest) {
+      const rows = rowsFor(req.connId, { database: req.database, schema: req.schema, table: TABLE });
+      const object = relation(req.schema, rows.length);
+      if (object.oid !== req.oid || object.kind !== req.kind) throw new Error('找不到该 PostgreSQL 演示对象');
+      return { object, definition: null };
+    },
+    runQuery(req: PgRunQueryRequest) {
+      return openTable({ connId: req.connId, target: readSql(req), queryId: req.queryId ?? undefined, limit: 100 });
+    },
+    prepare(req: PgPrepareMutationRequest) {
+      const { connId } = req;
+      const { group, colorTag } = configOf(connId);
+      const environment = { group, colorTag };
+      if (req.mode === 'editor') {
+        readSql(req);
+        return { planId: null, statements: [], rejected: [], environment };
+      }
+      requireWritable(connId);
+      const rows = rowsFor(connId, req.target);
+      const table = toPgTableMeta(relation(req.target.schema, rows.length));
+      const byRow = new Map<string | null, EditWithLocate[]>();
+      for (const edit of req.edits) {
+        const group = byRow.get(edit.rowId) ?? [];
+        group.push({ ...edit, locateValues: edit.locateValues ?? [] });
+        byRow.set(edit.rowId, group);
+      }
+      const plan = buildMutationPlan(req.target.database, table, {
+        updates: [...byRow.values()], inserts: req.inserts, deletes: req.deletes,
+      });
+      const planId = !plan.rejected.length && plan.statements.length ? crypto.randomUUID() : null;
+      if (planId) plans.set(planId, structuredClone({ request: req, statements: plan.statements }));
+      return {
+        planId, environment, rejected: plan.rejected,
+        statements: plan.statements.map((statement) => ({ ...statement, target: { ...req.target } })),
+      };
+    },
+    confirm(planId: string): PgConfirmMutationResult {
+      const pending = plans.get(planId);
+      plans.delete(planId);
+      if (!pending) throw new Error('PostgreSQL 演示预演已失效');
+      const { request: plan, statements } = pending;
+      requireWritable(plan.connId);
+      const rows = rowsFor(plan.connId, plan.target).map((row) => row.slice());
+      const completed = { outcome: 'ok', committed: true, completed: 0, results: [], returned: [], conflicts: [] } satisfies PgConfirmMutationResult;
+      const byId = new Map(rows.map((row) => [String(row[0]), row]));
+      const find = (value: unknown) => byId.get(String(value));
+      const conflict = (kind: SqlStatement['kind'], refId: string | null): PgConfirmMutationResult => {
+        const index = statements.findIndex((statement) => statement.kind === kind && statement.refId === refId);
+        return {
+          ...completed, outcome: 'conflict', committed: false,
+          conflicts: [{
+            index, kind, refId: refId ?? undefined, expect: 'one', actual: 0, outcome: 'conflict',
+            executedBefore: index, reason: '演示数据已变化，草稿仍在网格中', sql: statements[index].sql,
+          }],
+        };
+      };
+      for (const edit of plan.edits) {
+        const row = find(edit.locateValues?.[0]);
+        const col = columns.findIndex((c) => c.name === edit.column);
+        if (!row || col < 0 || !sameValue(row[col], edit.oldValue)) return conflict('update', edit.rowId);
+        row[col] = col === 0 ? Number(edit.newValue) : edit.newValue as CellValue;
+      }
+      for (const deletion of plan.deletes) {
+        const index = rows.indexOf(find(deletion.locateValues[0]) ?? []);
+        if (index < 0) return conflict('delete', deletion.rowId);
+        rows.splice(index, 1);
+      }
+      for (const insertion of plan.inserts) {
+        const { id } = insertion.values;
+        if (id == null || rows.some((row) => row[0] === Number(id))) return conflict('insert', insertion.tempId);
+        rows.push([Number(id), ...columns.slice(1).map((column) => (insertion.values[column.name] ?? null) as CellValue)]);
+      }
+      tables.set(key(plan.connId, plan.target), rows);
+      const count = statements.length;
+      return { ...completed, completed: count, results: [outcome(plan.target.database, null,
+        encodeColumnar([], []), 'other', count)] };
+    },
+    discard(planId: string) { return plans.delete(planId); },
+  };
+}

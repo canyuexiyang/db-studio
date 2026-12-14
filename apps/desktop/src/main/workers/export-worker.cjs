@@ -21,7 +21,7 @@
 
 const { quoteIdentifier, quoteQualified, joinIdentifiers } = require('./sql-ident-core.cjs');
 const { connectWorker } = require('./worker-connection.cjs');
-const { makeCsvCellWriter, markdownCellText, excelWriterOptions } = require('./export-core.cjs');
+const { makeCsvCellWriter, makePgCsvCellWriter, markdownCellText, excelWriterOptions } = require('./export-core.cjs');
 const parentPort = process.parentPort;
 
 function send(msg) {
@@ -261,12 +261,13 @@ async function main() {
         // E2：BOM 只在文件头写一次、位置在所有内容之前
         if (bom) fs.writeSync(fd, BOM);
         const csvEsc = makeCsvCellWriter(delimiter, nullText);
+        const csvCell = job.snapshotEncoding === 'postgresql' ? makePgCsvCellWriter(delimiter) : csvEsc;
         handle = {
           header: () => {
             if (!includeHeader) return;
             fs.writeSync(fd, outCols.map((c) => csvEsc(c.name)).join(delimiter) + '\n');
           },
-          row: (vals) => fs.writeSync(fd, vals.map(csvEsc).join(delimiter) + '\n'),
+          row: (vals) => fs.writeSync(fd, vals.map(csvCell).join(delimiter) + '\n'),
           finish: async () => closeAllFds(),
         };
       } else if (format === 'markdown') {

@@ -44,6 +44,7 @@ export interface RunResultFacts {
   warnings: number;
   cancelled: boolean;
   elapsedMs: number;
+  postgres?: { command: string | null; rowCount: number | null };
 }
 
 export interface RunResultText {
@@ -128,7 +129,12 @@ export function describeRunResult(f: RunResultFacts): RunResultText {
   let title: string;
   let detail: string | null;
 
-  switch (f.statementKind) {
+  if (f.postgres && f.statementKind !== 'select') {
+    const { command, rowCount } = f.postgres;
+    title = rowCount === null ? '执行完成'
+      : `${command === 'INSERT' ? '已插入' : command === 'DELETE' ? '已删除' : '已影响'} ${formatCount(rowCount)} 行`;
+    detail = warn;
+  } else switch (f.statementKind) {
     case 'select':
       title = `返回 ${formatCount(f.rowCount)} 行`;
       detail = warn;

@@ -16,7 +16,9 @@
  */
 
 import type { TableMeta, ColumnMeta } from '@dbstudio/core-schema-cache';
-import { quoteIdentifier, quoteQualified } from '@dbstudio/core-sql-ident';
+import { isPgComparableColumn, pgLocateColumns } from '@dbstudio/core-schema-cache/postgresql';
+import { quoteIdentifier, quotePgIdentifier, quotePgQualified, quoteQualified } from '@dbstudio/core-sql-ident';
+import { buildPgMutationPlan, buildPgUpdate } from './postgresql';
 
 export type LocateStrategy = 'pk' | 'unique' | 'none';
 
@@ -94,6 +96,10 @@ export interface MutationPlan {
 export interface SqlStatement {
   sql: string;
   params: unknown[];
+  /** PostgreSQL 目录类型名，与实际绑定参数逐个对应。 */
+  paramTypes?: string[];
+  /** PostgreSQL 冲突回读使用的完整原定位键。 */
+  probe?: { columns: string[]; values: unknown[] };
   kind: 'insert' | 'update' | 'delete';
   /** 用于结果回填（新增行拿 insertId） */
   refId?: string;
@@ -130,12 +136,14 @@ export interface SqlStatement {
 const NON_COMPARABLE = /^(float|double|real|json|blob|binary|varbinary|geometry|point|text|longtext|mediumtext|tinytext)$/i;
 
 export function isComparableColumn(col: ColumnMeta): boolean {
+  if (col.postgres) return isPgComparableColumn(col);
   const base = col.dataType.replace(/\(.*\)$/, '').trim().toLowerCase();
   return !NON_COMPARABLE.test(base);
 }
 
 /** 取用于定位的列：优先主键，其次唯一键组 */
 export function locateColumns(table: TableMeta): ColumnMeta[] {
+  if (table.postgres) return pgLocateColumns(table);
   const pk = table.columns.filter((c) => c.isPrimaryKey);
   if (pk.length > 0) return pk;
 
@@ -154,10 +162,11 @@ export function locateColumns(table: TableMeta): ColumnMeta[] {
 export function locateStrategy(table: TableMeta): LocateStrategy {
   const cols = locateColumns(table);
   if (cols.length === 0) return 'none';
+  if (table.postgres) return table.postgres.key?.kind ?? 'none';
   return table.columns.some((c) => c.isPrimaryKey) ? 'pk' : 'unique';
 }
 
-/** 网格能否编辑：无唯一键 → 只读（B5 红线的技术前提） */
+/** 表是否具备可靠定位键。PostgreSQL 各类写操作另按自身权限检查。 */
 export function isEditable(table: TableMeta): boolean {
   return locateStrategy(table) !== 'none';
 }
@@ -377,6 +386,7 @@ export function buildUpdate(
   table: TableMeta,
   edits: PendingEdit[],
 ): SqlStatement {
+  if (table.postgres) return buildPgUpdate(database, table, edits);
   if (edits.length === 0) {
     throw new MutationError('没有待更新的单元格', 'EMPTY_EDIT');
   }
@@ -483,6 +493,12 @@ export interface EditWithLocate extends PendingEdit {
   locateValues: unknown[];
 }
 
+export interface MutationInput {
+  updates?: EditWithLocate[][];
+  deletes?: PendingDelete[];
+  inserts?: PendingInsert[];
+}
+
 /**
  * 构造整轮保存计划。
  *
@@ -491,13 +507,10 @@ export interface EditWithLocate extends PendingEdit {
 export function buildMutationPlan(
   database: string,
   table: TableMeta,
-  input: {
-    updates?: EditWithLocate[][]; // 每个元素 = 同一行的多个单元格
-    deletes?: PendingDelete[];
-    inserts?: PendingInsert[];
-  },
+  input: MutationInput,
   opts: BuildUpdateOptions = {},
 ): MutationPlan {
+  if (table.postgres) return buildPgMutationPlan(database, table, input);
   const statements: SqlStatement[] = [];
   const rejected: MutationPlan['rejected'] = [];
 
@@ -816,13 +829,15 @@ export interface DuplicateRowPlan {
  *    会以可读理由拒绝（见下方 INSERT 分支）。
  */
 export function buildDuplicateRowPlan(table: TableMeta, rowValues: readonly unknown[]): DuplicateRowPlan {
-  if (locateStrategy(table) === 'none') {
+  const hasKey = isEditable(table);
+  if (!hasKey || (table.postgres && !table.postgres.canInsert)) {
+    const reason = hasKey ? '当前角色没有 PostgreSQL INSERT 权限' : '该表无主键/唯一键，网格只读，不支持复制行';
     return {
       edits: [],
       autoSkipped: [],
       needsInput: [],
-      rejected: '该表无主键/唯一键，无法安全定位行，网格只读，不支持复制行',
-      summary: '该表无主键/唯一键，网格只读，不支持复制行',
+      rejected: table.postgres ? reason : '该表无主键/唯一键，无法安全定位行，网格只读，不支持复制行',
+      summary: reason,
     };
   }
 
@@ -831,6 +846,7 @@ export function buildDuplicateRowPlan(table: TableMeta, rowValues: readonly unkn
   const needsInput: string[] = [];
 
   table.columns.forEach((col, i) => {
+    if (table.postgres && (!col.postgres?.insertable || col.postgres.generated || !isComparableColumn(col))) return;
     if (col.autoIncrement) {
       // 自增列留空：buildMutationPlan 会把「自增 + NULL」从 INSERT 列表剔除
       autoSkipped.push(col.name);
@@ -903,15 +919,17 @@ export interface BlankRowPlan {
  * 所以判定顺序变成「自增 → 有默认值 → 可空 → 必须填」，且不依赖任何行值。
  */
 export function buildBlankRowPlan(table: TableMeta): BlankRowPlan {
-  if (locateStrategy(table) === 'none') {
+  const hasKey = isEditable(table);
+  if (!hasKey || (table.postgres && !table.postgres.canInsert)) {
+    const reason = hasKey ? '当前角色没有 PostgreSQL INSERT 权限' : '该表无主键/唯一键，网格只读，不支持新增行';
     return {
       edits: [],
       autoSkipped: [],
       defaulted: [],
       nulled: [],
       needsInput: [],
-      rejected: '该表无主键/唯一键，无法安全定位行，网格只读，不支持新增行',
-      summary: '该表无主键/唯一键，网格只读，不支持新增行',
+      rejected: table.postgres ? reason : '该表无主键/唯一键，无法安全定位行，网格只读，不支持新增行',
+      summary: reason,
     };
   }
 
@@ -922,6 +940,7 @@ export function buildBlankRowPlan(table: TableMeta): BlankRowPlan {
   const needsInput: string[] = [];
 
   table.columns.forEach((col, i) => {
+    if (table.postgres && (!col.postgres?.insertable || col.postgres.generated || !isComparableColumn(col))) return;
     if (col.autoIncrement) {
       autoSkipped.push(col.name);
       edits.push({ col: i, column: col.name, kind: 'auto-skip' });
@@ -1018,6 +1037,8 @@ export interface ChangeSummaryInput {
   database: string;
   /** 表名 */
   table: string;
+  schema?: string;
+  maxIdentifierLength?: number;
   /** 定位列（顺序与下面的值一致）；INSERT 缺省 */
   locateColumns?: readonly string[];
   /** 定位列原值（**必须来自网格 `source.raw()` 的真实原值，禁止用脏格新值反推**） */
@@ -1037,7 +1058,7 @@ export function buildChangeSummary(input: ChangeSummaryInput): ChangeSummary {
   const locateCols = input.locateColumns ?? [];
   const locateVals = input.locateValues ?? [];
   const locateParts = locateCols.map(
-    (col, i) => `${quoteIdentifier(col)} = ${formatChangeValue(locateVals[i])}`,
+    (col, i) => `${input.schema ? quotePgIdentifier(col, input.maxIdentifierLength) : quoteIdentifier(col)} = ${formatChangeValue(locateVals[i])}`,
   );
 
   const changes: ChangeSummaryChange[] = [];
@@ -1053,7 +1074,7 @@ export function buildChangeSummary(input: ChangeSummaryInput): ChangeSummary {
 
   return {
     kind: input.kind,
-    target: quoteQualified([input.database, input.table]),
+    target: input.schema ? quotePgQualified([input.schema, input.table], input.maxIdentifierLength) : quoteQualified([input.database, input.table]),
     locateText: locateParts.length > 0 ? locateParts.join(' , ') : '（新增行）',
     changes,
   };

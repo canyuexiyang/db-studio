@@ -38,7 +38,9 @@ import {
   DEFAULT_IDLE_TIMEOUT_MS,
   COLOR_TAGS,
   SUPPORTED_TYPES,
-  parseMysqlUrl,
+  parseConnectionUrl,
+  PG_SSL_MODES,
+  type PgSslMode,
   type ConnectionConfig,
   type DbType,
   type ColorTag,
@@ -160,20 +162,20 @@ export function ConnectionEditor({
   /** 创建副本：有源就有标记，两者同生同灭（App 用同一个 state 传下来） */
   const isDuplicate = !isNew && typeof duplicateOf === 'string' && duplicateOf.length > 0;
   /** 欢迎页粘贴的 URL 只在新建时当种子；密码只进本次表单内存 */
-  const seed = !isNew || !initialUrl ? null : parseMysqlUrl(initialUrl);
+  const seed = !isNew || !initialUrl ? null : parseConnectionUrl(initialUrl);
 
   const [form, setForm] = useState<ConnectionConfig>(() => {
-    let base = editing ?? defaultConnectionConfig({ type: 'mysql' });
+    let base = editing ?? defaultConnectionConfig();
     if (!editing && seed) {
-      base = {
-        ...base,
-        type: 'mysql',
+      base = defaultConnectionConfig({
+        type: seed.type,
         name: seed.database ?? seed.host,
         host: seed.host,
         port: seed.port,
         user: seed.user,
         defaultDatabase: seed.database,
-      };
+        ...(seed.type === 'postgresql' ? { postgres: seed.postgres } : {}),
+      });
     }
     /**
      * 编辑时把凭据字段归一成 `string | null`，但**必须保留 '' 这个区分**：
@@ -187,6 +189,7 @@ export function ConnectionEditor({
     const keep = (v: string | null | undefined): string | null => (typeof v === 'string' ? v : null);
     return {
       ...base,
+      readOnly: isDuplicate && base.type === 'postgresql' ? true : base.readOnly,
       passwordEnc: keep(base.passwordEnc),
       ssh: {
         ...base.ssh,
@@ -225,12 +228,25 @@ export function ConnectionEditor({
   }, [form]);
 
   const patch = (next: Partial<ConnectionConfig>) => updateForm({ ...form, ...next });
+  const isPostgres = form.type === 'postgresql';
+  const pgMode = form.postgres?.sslMode ?? 'verify-full';
+  const sslEnabled = isPostgres ? pgMode !== 'disable' : form.ssl.enabled;
+  const patchPgMode = (sslMode: PgSslMode) => patch({
+    postgres: { ...form.postgres, sslMode },
+    ssl: { ...form.ssl, enabled: sslMode !== 'disable', rejectUnauthorized: sslMode !== 'require' },
+  });
 
   /**
    * 切换数据库类型：端口还是旧类型的默认值时跟随切换（TablePlus/Navicat 惯例），
    * 用户已改过端口则不动 —— 不覆盖手工输入。
    */
-  const patchType = (type: DbType) => patch({ type, port: form.port === DEFAULT_PORTS[form.type] ? DEFAULT_PORTS[type] : form.port });
+  const patchType = (type: DbType) => {
+    const defaults = defaultConnectionConfig({ type });
+    patch({
+      type, port: form.port === DEFAULT_PORTS[form.type] ? DEFAULT_PORTS[type] : form.port,
+      readOnly: defaults.readOnly, ssl: defaults.ssl, postgres: defaults.postgres,
+    });
+  };
   const patchSsh = useCallback((next: Partial<ConnectionConfig['ssh']>) => updateForm({ ...form, ssh: { ...form.ssh, ...next } }),
     [form, updateForm]);
   const patchSsl = (next: Partial<ConnectionConfig['ssl']>) => patch({ ssl: { ...form.ssl, ...next } });
@@ -265,7 +281,8 @@ export function ConnectionEditor({
   const blocking = hasBlockingError(issues);
 
   const errorList = issues.filter((i) => i.level === 'error');
-  const warnList = issues.filter((i) => i.level === 'warning');
+  const tlsWarning = issues.find((i) => i.field === 'postgres.sslMode' && i.level === 'warning')?.message;
+  const warnList = issues.filter((i) => i.level === 'warning' && i.field !== 'postgres.sslMode');
 
   // ---------- 动作 ----------
 
@@ -381,7 +398,7 @@ export function ConnectionEditor({
             <button key={t} className={tab === t ? 'active' : ''} onClick={() => setTab(t)}>
               {TAB_LABELS[t]}
               {t === 'ssh' && form.ssh.enabled ? <span className="ce-dot" title="已启用隧道" /> : null}
-              {t === 'ssl' && form.ssl.enabled ? <span className="ce-dot" title="已启用 SSL" /> : null}
+              {t === 'ssl' && sslEnabled ? <span className="ce-dot" title="已启用 SSL" /> : null}
             </button>
           ))}
         </div>
@@ -400,6 +417,7 @@ export function ConnectionEditor({
           ) : null}
           {tab === 'basic' ? (
             <>
+              {tlsWarning ? <div className="ce-note warn">{tlsWarning}</div> : null}
               <section className="ce-section">
                 <div className="ce-section-title">连接信息</div>
                 <div className="ce-grid">
@@ -461,12 +479,18 @@ export function ConnectionEditor({
                       </button>
                     </div>
                   </Field>
-                  <Field label="默认数据库" field="defaultDatabase" issues={issues} touched={touched} hint="留空则连接后展示全部库" className="span-2">
+                  <Field label="默认数据库" field="defaultDatabase" issues={issues} touched={touched}
+                    hint={isPostgres ? '留空则连接与用户同名的库' : '留空则连接后展示全部库'}
+                    className={isPostgres ? undefined : 'span-2'}>
                     <input
                       value={form.defaultDatabase ?? ''}
                       onChange={(e) => patch({ defaultDatabase: e.target.value || null })}
                     />
                   </Field>
+                  {isPostgres ? <Field label="默认 schema" field="postgres.schema" issues={issues} touched={touched}>
+                    <input value={form.postgres?.schema ?? ''}
+                      onChange={(e) => patch({ postgres: { ...form.postgres, schema: e.target.value || undefined } })} />
+                  </Field> : null}
                 </div>
               </section>
 
@@ -638,16 +662,21 @@ export function ConnectionEditor({
 
           {tab === 'ssl' ? (
             <>
-              <label className="ce-check prominent">
+              {isPostgres ? <Field label="SSL 模式" field="postgres.sslMode" issues={issues} touched={touched}>
+                <select value={pgMode} onChange={(e) => patchPgMode(e.target.value as PgSslMode)}>
+                  {PG_SSL_MODES.map((mode) => <option key={mode}>{mode}</option>)}
+                </select>
+              </Field> : <label className="ce-check prominent">
                 <input
                   type="checkbox"
                   checked={form.ssl.enabled}
                   onChange={(e) => patchSsl({ enabled: e.target.checked })}
                 />
                 <span>启用 SSL/TLS</span>
-              </label>
+              </label>}
 
-              {form.ssl.enabled ? (
+              {tlsWarning ? <div className="ce-note warn">{tlsWarning}</div> : null}
+              {sslEnabled ? (
                 <section className="ce-section">
                   <div className="ce-section-title">证书</div>
                   <div className="ce-grid">
@@ -661,15 +690,15 @@ export function ConnectionEditor({
                       <input value={form.ssl.keyPath ?? ''} onChange={(e) => patchSsl({ keyPath: e.target.value || null })} placeholder="/path/to/client-key.pem" />
                     </Field>
                   </div>
-                  <label className="ce-check">
+                  {!isPostgres ? <label className="ce-check">
                     <input
                       type="checkbox"
                       checked={form.ssl.rejectUnauthorized}
                       onChange={(e) => patchSsl({ rejectUnauthorized: e.target.checked })}
                     />
                     <span>校验证书（关闭后连接不安全）</span>
-                  </label>
-                  {!form.ssl.rejectUnauthorized ? (
+                  </label> : null}
+                  {!isPostgres && !form.ssl.rejectUnauthorized ? (
                     <div className="ce-note warn">
                       已关闭证书校验：连接可被中间人攻击。仅建议用于自建测试环境。
                     </div>

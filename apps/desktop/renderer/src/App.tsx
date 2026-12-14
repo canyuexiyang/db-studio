@@ -19,6 +19,11 @@ import { referencingRowOptions, type ReferencingRowOption } from './workspace/re
 import { ResultMemory } from './workspace/resultMemory';
 import { ResultMemoryUsage } from './workspace/ResultMemoryUsage';
 import { DataNavigation } from './workspace/dataNavigation';
+import { usePgCatalogs } from './workspace/usePgCatalogs';
+import { matchesWorkspaceTarget, pgWorkspaceRelation, pgWorkspaceTableKey, pgWorkspaceTarget, type PgWorkspaceTarget } from './workspace/postgresWorkspace';
+import type { RestoredTab } from './workspace/sessionSnapshot';
+import type { QueryHistoryItem } from './editor/queryHistoryModel';
+import type { PgConfirmMutationResult, PgPrepareMutationRequest } from '../../src/shared/ipc-channels';
 import { useDataNavigation } from './workspace/useDataNavigation';
 import { IconClock, IconChevronLeft, IconChevronRight } from './ui/icons';
 import { GridDataSource, gridColumnsMatchTable } from './grid/useGridData';
@@ -78,7 +83,7 @@ import {
   type LayoutState,
 } from './workspace/layoutClamp';
 // T27：expandAncestors 用于「标签右键 → 在树中定位」（组节点 key 含成员 id 集合，拼不出来，必须走真实树）
-import { buildTree, buildColumnIndex, expandAncestors, emptyMemory, saveExpansion, restoreExpansion, type TreeNode } from '@dbstudio/core-tree-view';
+import { buildTree, buildColumnIndex, expandAncestors, emptyMemory, saveExpansion, restoreExpansion, parsePgTreeKey, pgTreeKey, PG_OBJECT_LABELS, type TreeNode } from '@dbstudio/core-tree-view';
 import {
   emptyFilter,
   blankFilter,
@@ -104,12 +109,13 @@ import {
 } from '@dbstudio/core-mutation';
 import { applySort, applySortDirection, type RowHeightMode, type SortDirection, type SortSpec } from '@dbstudio/core-grid-view';
 import { planPasteFromText } from '@dbstudio/core-clipboard';
-import { joinIdentifiers, quoteQualified } from '@dbstudio/core-sql-ident';
+import { joinIdentifiers, quoteQualified, quotePgQualified } from '@dbstudio/core-sql-ident';
 // ⚠️ core-sql-guard（node-sql-parser ~500KB gzip）不能同步进首屏：
 //    classifyDanger 走动态 import，第一次执行危险语句时才加载（异步路径无感）
 import type { ConnectionConfig } from '@dbstudio/core-connection';
 import type { ConnectionEditorProps } from './connection/ConnectionEditor';
 import type { TableMeta, DatabaseMeta } from '@dbstudio/core-schema-cache';
+import { toPgTableMeta } from '@dbstudio/core-schema-cache/postgresql';
 import type { PaletteItem, CommandDef } from '@dbstudio/core-command-palette';
 import { BUILTIN_COMMANDS } from '@dbstudio/core-command-palette';
 import type { HistoryEntry, Snippet } from '@dbstudio/core-history';
@@ -119,7 +125,7 @@ import {
   IconPlug, IconPower, IconGear, IconX as IconXSmall, IconTable, IconFileCode,
 } from './ui/icons';
 import { TreeContextMenu, type TreeContextMenuState, type ContextMenuItem } from './tree/TreeContextMenu';
-import { resolveEditability } from './workspace/editability';
+import { canWritePgCell, resolveEditability } from './workspace/editability';
 // T46：身份条与工具栏密度 / T47：行数口径（两者都是纯函数，单测钉住）
 import { isCollapsed, resolveIdentity, saveButton, toolbarDensity } from './workspace/identity';
 import { rowCountBasis } from './grid/gridStates';
@@ -181,7 +187,9 @@ import { useConfirm } from './ui/ConfirmDialog';
  * `db:<connId>:<db>` / `kind:<connId>:<db>:<kind>` / `obj:<connId>:<db>:<table>`
  * 三种前缀的第 2 段都是 connId、第 3 段都是库名 —— 与 onOpenObject 的反查口径一致。
  */
-function parseTreeKeyContext(key: string): { connId: string; database: string | null } | null {
+function parseTreeKeyContext(key: string): { connId: string; database: string | null; schema?: string } | null {
+  const pg = parsePgTreeKey(key);
+  if (pg) return pg;
   const parts = key.split(':');
   if ((parts[0] === 'db' || parts[0] === 'kind' || parts[0] === 'obj') && parts.length >= 3) {
     return { connId: parts[1], database: parts[2] };
@@ -500,6 +508,11 @@ export function App() {
   // ---- 连接与树 ----
   const [connections, setConnections] = useState<ConnectionConfig[]>([]);
   const [schemas, setSchemas] = useState<Record<string, DatabaseMeta[]>>({});
+  const { catalogs: pgCatalogs, latest: pgCatalogRef, refresh: refreshPgCatalog, invalidate: invalidatePgCatalog, switchDatabase: switchPgDatabase } = usePgCatalogs(backend);
+  const pgHistory = useRef<QueryHistoryItem[]>([]);
+  const recordPgHistory = useCallback((entry: QueryHistoryItem) => {
+    pgHistory.current = [entry, ...pgHistory.current.slice(0, 499)];
+  }, []);
   const [captureTimes, setCaptureTimes] = useState<Record<string, number>>({});
   const updateSchema = useCallback((id: string, value: { databases: DatabaseMeta[]; capturedAt: number }) => {
     setSchemas(prev => ({ ...prev, [id]: value.databases }));
@@ -629,9 +642,15 @@ export function App() {
     afterSave?: ReloadOptions;
     tabId: string;
     source: GridDataSource;
+    pgPlanId?: string;
+    pgRevision?: number;
+    pgContext?: string;
+    pgIsProduction?: boolean;
     statements: {
       sql: string;
       params: unknown[];
+      paramTypes?: string[];
+      pgProbe?: Extract<NonNullable<ConflictView['probe']>, { target: unknown }>;
       description?: string;
       hasSqlExpr?: boolean;
       /** T08：逐行 DML 必须恰好影响 1 行；DDL/批量用 'any' */
@@ -658,6 +677,7 @@ export function App() {
     setPreview(null);
     previewGateRef.current.release()?.(rows);
   }, []);
+  const pgPreviewPending = useRef(false);
   /**
    * T09/R15：提交冲突状态。
    *
@@ -670,6 +690,7 @@ export function App() {
     database: string;
     source: GridDataSource;
     conflicts: ConflictView[];
+    demo?: boolean;
     totalStatements: number;
     pendingCount: number;
   } | null>(null);
@@ -880,6 +901,8 @@ export function App() {
      */
     snapshot?: GridSnapshotSource | null;
     locallyFiltered?: boolean;
+    snapshotQueryId?: string | null;
+    limited?: boolean;
   } | null>(null);
   /**
    * P0-1：网格快照注册表（tabId → 读快照）。
@@ -902,21 +925,23 @@ export function App() {
    * 🔴 这里绝不用「当前激活标签」兜底：导出的可能是树里右键的另一张表，
    *    拿激活标签的行会导错数据 —— 那是最坏的失败形态（看起来成功）。
    */
-  const exportSnapshot = useMemo<GridSnapshotSource | null>(() => {
-    if (!exportTarget) return null;
-    if (exportTarget.snapshot) return exportTarget.snapshot;
-    const tab = ws.tabs.find(
+  const exportTableTab = useMemo(() => {
+    if (!exportTarget?.table) return null;
+    return ws.tabs.find(
       (t): t is TableTabState =>
         t.kind === 'table' &&
         t.connId === exportTarget.connId &&
         t.database === exportTarget.database &&
         !!exportTarget.table &&
-        t.tableName === exportTarget.table.name,
-    );
-    if (!tab) return null;
-    const get = exportSnapshotGetters.current.get(tab.id);
-    return get ? get() : null;
+        t.tableName === exportTarget.table.name &&
+        t.table.postgres?.schema === exportTarget.table.postgres?.schema,
+    ) ?? null;
   }, [exportTarget, ws.tabs]);
+  const exportSnapshot = useMemo<GridSnapshotSource | null>(() => {
+    if (exportTarget?.snapshot) return exportTarget.snapshot;
+    if (!exportTableTab || (exportTableTab.table.postgres && exportTableTab.loading)) return null;
+    return exportSnapshotGetters.current.get(exportTableTab.id)?.() ?? null;
+  }, [exportTarget, exportTableTab]);
   const [importTarget, setImportTarget] = useState<{
     connId: string;
     database: string;
@@ -1001,6 +1026,7 @@ export function App() {
 
   /** 编辑器用的连接上下文：当前打开的 tab 所属连接，否则第一个连接 */
   const sqlConnId = activeTab?.connId ?? connections[0]?.id ?? null;
+  const unboundSqlConnId = connections.find((connection) => connection.type === 'mysql')?.id ?? null;
   const sqlDatabases = useMemo(() => (sqlConnId ? (schemas[sqlConnId] ?? []) : []), [schemas, sqlConnId]);
   const readOnlyConn = useMemo(
     () => connections.find((c) => c.id === sqlConnId)?.readOnly ?? false,
@@ -1089,6 +1115,7 @@ export function App() {
         setConnStates(r.states);
         setSchemas(r.schemas);
         setCaptureTimes(r.capturedAt ?? {});
+        await Promise.allSettled(r.connections.filter((c) => c.type === 'postgresql').map((c) => refreshPgCatalog(c.id)));
         // 0.8.0（P1-8）：配置文件损坏/版本不符 → 如实告知（含备份路径），不静默清空
         if (r.loadProblem) setLoadProblem(r.loadProblem);
       } catch (e) {
@@ -1152,8 +1179,8 @@ export function App() {
   const treeRoots: TreeNode[] = useMemo(() => {
     if (connections.length === 0) return [];
     // 0.7.3：extraGroups 让"空分组"也能出现在树里（分组是派生的，没连接就不存在）
-    return buildTree({ connections, schemas, extraGroups: emptyGroups });
-  }, [connections, schemas, emptyGroups]);
+    return buildTree({ connections, schemas, pgCatalogs, extraGroups: emptyGroups });
+  }, [connections, schemas, pgCatalogs, emptyGroups]);
 
   // Q2：字段名 → 含该字段的表。搜索框输入字段名时反查表（内存 Map，schema 变化才重建）
   const columnIndex = useMemo(() => buildColumnIndex(schemas), [schemas]);
@@ -1175,7 +1202,7 @@ export function App() {
       for (const n of nodes) {
         if (n.key === activeKey && n.kind === 'object' && n.table && n.database) {
           // obj:<connId>:<db>:<table> → 连接 id 取第 2 段（与 onOpenObject 同口径）
-          found = { table: n.table, database: n.database, connId: n.key.split(':')[1] ?? null };
+          found = { table: n.table, database: n.database, connId: parseTreeKeyContext(n.key)?.connId ?? null };
           return true;
         }
         if (n.children && walk(n.children)) return true;
@@ -1309,6 +1336,7 @@ export function App() {
    * 详见 `editor/queryCancelGate.ts`。
    */
   const queryCancelGateRef = useRef(new QueryCancelGate());
+  const ensurePgDatabaseRef = useRef<(connId: string, database: string) => Promise<boolean>>(async () => false);
 
   const loadTable = useCallback(
     async (
@@ -1375,7 +1403,9 @@ export function App() {
       const seq = gate.begin(tabId);
       const isCurrent = () => gate.isCurrent(tabId, seq) && ws.getTable(tabId) !== null;
       try {
-        const ensure = await ensureConnectionRef.current?.(ctx.connId);
+        const pg = ctx.table.postgres?.schema ?? ws.getTable(tabId)?.pg?.schema ?? null;
+        const ensure = pg ? await ensurePgDatabaseRef.current(ctx.connId, ctx.database) ? 'ready' : 'failed'
+          : await ensureConnectionRef.current?.(ctx.connId);
         if (!isCurrent()) return null;
         if (ensure === 'failed') {
           ws.patchTable(tabId, { loading: false, loadError: '连接不可用，无法加载数据（原因见连接提示）' });
@@ -1389,14 +1419,20 @@ export function App() {
          *    这里只负责把筛选参数交给它，不自己拼 SQL。
          */
         const current = ws.getTable(tabId);
-        const table = current?.staleSchema || !ctx.table.columns.length
+        let table = !pg && (current?.staleSchema || !ctx.table.columns.length)
           ? (await backend.schemaGetTable(ctx.connId, ctx.database, ctx.tableName, { scope: 'table' })).table
           : ctx.table;
         if (!isCurrent()) return null;
         const sortsForQuery = opts.keepSort ? (opts.sorts ?? []) : [];
         const f = opts.filter === undefined ? null : opts.filter;
-        const built = f ? toOpenTableFilter(f) : null;
-        const out = await backend.queryOpenTable({
+        const built = !pg && f ? toOpenTableFilter(f) : null;
+        const limit = opts.limit ?? rowLimitsRef.current[tabId] ?? TABLE_PAGE_LIMIT;
+        const orderBy = sortsForQuery;
+        const pgOut = pg ? await backend.pgOpenTable({
+          connId: ctx.connId, target: { database: ctx.database, schema: pg, table: ctx.tableName },
+          limit, orderBy, filter: f,
+        }) : null;
+        const out = pgOut ?? await backend.queryOpenTable({
           connId: ctx.connId,
           database: ctx.database,
           table: ctx.tableName,
@@ -1404,8 +1440,8 @@ export function App() {
            * V22：显式 limit 优先（「加载更多」传新页），否则用该 tab 已翻到的
            * 上限 —— 这样刷新/重排序也保持在用户翻过的量级上，不会莫名其妙缩回一页。
            */
-          limit: opts.limit ?? rowLimitsRef.current[tabId] ?? TABLE_PAGE_LIMIT,
-          orderBy: sortsForQuery,
+          limit,
+          orderBy,
           where: built?.where ?? null,
           whereParams: built?.params ?? [],
         });
@@ -1413,6 +1449,12 @@ export function App() {
         //    还会替最新那次把 loading 关掉），不写视图记忆，静默返回。
         //    收尾（loading:false / loadError）由最新序号的那次拉取负责。
         if (!isCurrent()) return null;
+        if (out.cancelled) {
+          ws.patchTable(tabId, { loading: false });
+          return null;
+        }
+        if (pgOut) table = pgOut.table;
+        const relation = pg ? pgWorkspaceRelation(pgCatalogRef.current[ctx.connId]?.database, pg, ctx.tableName) : null;
         // 等待网络期间用户可能再次编辑。尚未确认的改动优先于这次响应。
         if (sourcesRef.current.get(tabId)?.source.dirtyCount) {
           ws.patchTable(tabId, { loading: false });
@@ -1427,6 +1469,9 @@ export function App() {
         ws.patchTable(tabId, {
           staleSchema: false,
           hasMore: out.hasMore,
+          stableOrder: pgOut?.stableOrder,
+          snapshotQueryId: pgOut?.snapshotQueryId,
+          pgNodeKey: relation ? pgTreeKey(ctx.connId, 'object', ctx.database, relation.schema, relation.kind, relation.name, '', '') : undefined,
           table,
           payload: out.payload,
           released: false,
@@ -1447,7 +1492,7 @@ export function App() {
         saveTableView(ctx.connId, ctx.database, ctx.tableName, {
           sorts: sortsForQuery,
           filter: stripPlaceholderConditions(f),
-        });
+        }, pg ?? undefined);
         // 外键跳转使用这次响应自己的行数，无需等新网格挂载。
         return out.rowCount;
       } catch (e) {
@@ -1573,12 +1618,15 @@ export function App() {
        *    树结构可在节点右键「刷新」重试。
        */
       try {
-        updateSchema(cfg.id, await backend.schemaGet(cfg.id));
+        if (cfg.type === 'postgresql') await refreshPgCatalog(cfg.id);
+        else updateSchema(cfg.id, await backend.schemaGet(cfg.id));
         setExpanded((prev) => {
           const key = `conn:${cfg.id}`;
-          if (prev.has(key)) return prev;
           const next = new Set(prev);
           next.add(key);
+          if (cfg.type === 'postgresql') {
+            for (const expandedKey of loadTreeMemory()?.byConnection[cfg.id] ?? []) next.add(expandedKey);
+          }
           return next;
         });
       } catch (schemaErr) {
@@ -1592,7 +1640,7 @@ export function App() {
       setToast(`连接失败：${msg}`);
       return false;
     }
-  }, []);
+  }, [refreshPgCatalog, promptCredentials]);
 
   /**
    * 确保会话可用（Navicat 语义：看到了库表就应该能直接用）。
@@ -1629,9 +1677,36 @@ export function App() {
 
   // 把 ensureConnection 灌进 ref 桥（loadTable 通过它在调用时取最新实现）
   ensureConnectionRef.current = ensureConnection;
+  const ensurePgDatabase = useCallback(async (connId: string, database: string) => {
+    const config = connectionsRef.current.find((item) => item.id === connId);
+    if (!config || config.type !== 'postgresql') throw new Error('PostgreSQL 连接已删除或改为其他引擎');
+    return switchPgDatabase(config, database,
+      async () => await ensureConnection(connId) === 'ready',
+      () => tabsRef.current.some((tab) => tab.kind === 'table' && tab.connId === connId &&
+        Boolean(sourcesRef.current.get(tab.id)?.source.dirtyCount)),
+      promptCredentials);
+  }, [switchPgDatabase, ensureConnection, promptCredentials]);
+  ensurePgDatabaseRef.current = ensurePgDatabase;
+
+  const onSwitchPgDatabase = useCallback(async (connId: string, database: string) => {
+    try {
+      if (!await ensurePgDatabase(connId, database)) return;
+      const key = pgTreeKey(connId, 'database', database);
+      setExpanded((previous) => new Set(previous).add(`conn:${connId}`).add(key));
+      setActiveKey(key);
+      setObScopeKey(key);
+      setToast(`当前数据库：${database}`);
+    } catch (error) {
+      setToast(`切换数据库失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  }, [ensurePgDatabase, setToast]);
 
   const designerRequest = useRef(0);
   const canDesign = useCallback((target: NonNullable<typeof designer>) => {
+    if (connectionsRef.current.find((c) => c.id === target.connId)?.type === 'postgresql') {
+      setToast('PostgreSQL 结构只读');
+      return false;
+    }
     const tab = tabsRef.current.find(t => t.kind === 'table' && t.connId === target.connId &&
       t.database === target.database && t.tableName === target.table?.name);
     if (!tab || !sourcesRef.current.get(tab.id)?.source.dirtyCount) return true;
@@ -1668,11 +1743,15 @@ export function App() {
        */
       locate?: { column: string; value: string | null }[],
       previewSeq?: number,
+      pg?: PgWorkspaceTarget,
     ) => {
       try {
-        const bundle = await backend.schemaGetTable(connId, database, tableName);
+        const relation = pg?.schema ? pgWorkspaceRelation(pgCatalogRef.current[connId]?.database, pg.schema, tableName) : null;
+        if (pg && !relation) throw new Error('目录中找不到该 PostgreSQL 对象，请刷新后重试');
+        const table = relation ? toPgTableMeta(relation) : (await backend.schemaGetTable(connId, database, tableName)).table;
         if (previewSeq !== undefined && previewSeq !== openIntent.current) return;
-        const { id, needsLoad } = ws.openTable(connId, database, bundle.table, { temporary: previewSeq !== undefined });
+        const pgNodeKey = relation ? pgTreeKey(connId, 'object', database, relation.schema, relation.kind, relation.name, '', '') : undefined;
+        const { id, needsLoad } = ws.openTable(connId, database, table, { temporary: previewSeq !== undefined, pg, pgNodeKey });
 
         /**
          * P1-14：记录「这张表刚被打开」。
@@ -1683,7 +1762,7 @@ export function App() {
          *    这是冷路径（一次用户点击），多读一次盘无成本。
          */
         {
-          const rk = tableMemoryKey(connId, database, tableName);
+          const rk = pg?.schema ? pgWorkspaceTableKey(connId, database, pg.schema, tableName) : tableMemoryKey(connId, database, tableName);
           const nextRecent = recordTableUsed(loadRecentTables(), rk, Date.now());
           saveRecentTables(nextRecent);
           setRecentTables(nextRecent);
@@ -1692,7 +1771,7 @@ export function App() {
         let filter: FilterModel | null = null;
         let locateNote = '';
         if (locate) {
-          const keyCols = locateColumns(bundle.table).map((c) => c.name);
+          const keyCols = locateColumns(table).map((c) => c.name);
           const location = resolveResultLocation(keyCols, locate);
           if (location.kind === 'none') {
             locateNote = '该表没有主键/唯一键，无法定位到具体行';
@@ -1730,14 +1809,14 @@ export function App() {
            * 本次带定位条件（filter != null）时**以定位为准**，不叠加旧筛选
            * （叠加会让「打开源表定位那一行」定位不到）。
            */
-          const memory = needsLoad ? loadTableView(connId, database, tableName) : null;
+          const memory = needsLoad ? loadTableView(connId, database, tableName, pg?.schema ?? undefined) : null;
           // 旧存档可能带着占位条件（历史版本存进去的），恢复前先剔掉：
           // 否则条件条一打开就挂一条「未填完」，用户以为表被筛了。
           const useFilter = filter ?? stripPlaceholderConditions(memory?.filter ?? null);
           const useSorts = memory && memory.sorts.length > 0 ? memory.sorts : null;
           void loadTable(
             id,
-            { connId, database, tableName, table: bundle.table },
+            { connId, database, tableName, table },
             {
               ...(useFilter ? { filter: useFilter } : {}),
               ...(useSorts ? { keepSort: true, sorts: useSorts } : {}),
@@ -1751,7 +1830,7 @@ export function App() {
         return { ok: false as const, note: '' };
       }
     },
-    [ws, loadTable],
+    [ws, loadTable, pgCatalogRef],
   );
 
   /** 开表入口：表列表可能来自磁盘快照 —— 先确保会话可用（自动握手）再开 */
@@ -1763,26 +1842,35 @@ export function App() {
       /** T39：从查询结果打开源表时带上的行定位值（列名 → 原值） */
       locate?: { column: string; value: string | null }[],
       temporary = false,
+      schema?: string,
     ) => {
       const seq = ++openIntent.current;
       void (async () => {
-        const ensure = await ensureConnection(connId);
-        if (ensure === 'ready') {
-          await openTableTabInner(connId, database, tableName, locate, temporary ? seq : undefined);
-          return;
+        try {
+          const connection = connectionsRef.current.find((c) => c.id === connId);
+          if (connection?.type === 'postgresql') {
+            if (!schema) throw new Error('PostgreSQL 对象需要明确的 schema');
+            if (await ensurePgDatabase(connId, database)) {
+              await openTableTabInner(connId, database, tableName, locate, temporary ? seq : undefined, pgWorkspaceTarget(connection, schema));
+            }
+          } else if (await ensureConnection(connId) === 'ready') {
+            await openTableTabInner(connId, database, tableName, locate, temporary ? seq : undefined);
+          }
+        } catch (error) {
+          setToast(`打开表失败：${error instanceof Error ? error.message : String(error)}`);
         }
         // failed：握手失败的真实原因已由连接路径 toast
       })();
     },
-    [ensureConnection, openTableTabInner, connections],
+    [ensureConnection, ensurePgDatabase, openTableTabInner, setToast],
   );
 
   // 同步建轻量标签，保留原顺序。首次激活才握手、获取元数据、读数据。
-  const queueRestoredTable = (connId: string, database: string, tableName: string) => {
-    const memory = loadTableView(connId, database, tableName);
+  const queueRestoredTable = (connId: string, database: string, tableName: string, pg?: PgWorkspaceTarget) => {
+    const memory = loadTableView(connId, database, tableName, pg?.schema ?? undefined);
     const { id } = ws.openTable(connId, database, {
       name: tableName, kind: 'table', comment: null, engine: null, collation: null, estimatedRows: null, columns: [],
-    }, { activate: false });
+    }, { activate: false, pg });
     ws.patchTable(id, {
       deferred: true, staleSchema: true, sorts: memory?.sorts ?? [],
       filter: stripPlaceholderConditions(memory?.filter ?? null),
@@ -1827,16 +1915,16 @@ export function App() {
      *    下一次冷启动恢复出 connId 已失效的 query 标签 → 状态栏「连接：未知」。
      *    过滤放在纯逻辑层 `restorePlan`（可单测），不藏在这个 effect 里。
      */
-    const alive = (connId: string) => connections.some((c) => c.id === connId);
+    const alive = (connId: string, tab: RestoredTab) => connections.some((c) => c.id === connId && matchesWorkspaceTarget(c, tab.pg));
     const snapshot = loadSessionSnapshot(alive);
     if (!snapshot) {
       setSessionReady(true);
       return;
     }
     const restoredIds = snapshot.tabs.map(t => {
-      if (t.kind === 'table') return queueRestoredTable(t.connId, t.database, t.tableName);
+      if (t.kind === 'table') return queueRestoredTable(t.connId, t.database, t.tableName, t.pg);
       if (t.sqlOmitted) setToast('有查询文本超出会话恢复容量，未能恢复');
-      return ws.newQuery(t.connId ?? connections[0]?.id ?? null, t.database, t.initialSql, t.draftDirty);
+      return ws.newQuery(t.connId ?? connections.find((c) => c.type === 'mysql')?.id ?? null, t.database, t.initialSql, t.draftDirty, t.pg);
     });
     const target = restoredIds[snapshot.activeIndex] ?? restoredIds[0];
     if (target) ws.activate(target);
@@ -1875,35 +1963,68 @@ export function App() {
    */
   const [browseMode, setBrowseMode] = useState(false);
   const [visitMenu, setVisitMenu] = useState(false);
+  const [pgObject, setPgObject] = useState<{ title: string; details: string; definition?: string | null } | null>(null);
+  const pgObjectRequest = useRef(0);
+  const closePgObject = useCallback(() => {
+    pgObjectRequest.current++;
+    setPgObject(null);
+  }, []);
+  useEscapeClose(closePgObject, !!pgObject, '[data-testid="pg-object-properties"]');
+  const showPgObject = useCallback(async (node: TreeNode) => {
+    if (!node.postgres || !node.database) return;
+    const { connId, object, schema, objectKind, version } = node.postgres;
+    const request = ++pgObjectRequest.current;
+    const details = [objectKind ? PG_OBJECT_LABELS[objectKind] : null, node.database, schema, version, object?.comment].filter(Boolean).join(' / ');
+    try {
+      const result = object && schema && await ensurePgDatabase(connId, node.database)
+        ? await backend.pgObjectInfo({ connId, database: node.database, schema, oid: object.oid, kind: object.kind })
+        : null;
+      if (pgObjectRequest.current === request) setPgObject({ title: node.label, details, definition: result?.definition });
+    } catch (error) {
+      if (pgObjectRequest.current === request) setPgObject({ title: node.label, details: `${details} · ${error instanceof Error ? error.message : String(error)}` });
+    }
+  }, [ensurePgDatabase]);
 
   const onOpenObject = useCallback(
     (node: TreeNode, temporary = false) => {
       setActiveKey(node.key);
+      if (node.kind === 'object' && node.postgres && !node.table) {
+        void showPgObject(node);
+        return;
+      }
       if (node.kind !== 'object' || !node.table || !node.database) return;
       // 从 key 反查连接 id：obj:<connId>:<db>:<table>
-      const connId = node.key.split(':')[1];
+      const connId = parseTreeKeyContext(node.key)?.connId;
       if (!connId) return;
       // P1-16：从浏览视图打开表 → 自动切回标签视图，否则"双击没反应"（开着看不见）
       setBrowseMode(false);
-      openTableTab(connId, node.database, node.table.name, undefined, temporary);
+      openTableTab(connId, node.database, node.table.name, undefined, temporary, node.postgres?.schema);
     },
-    [openTableTab],
+    [openTableTab, showPgObject],
   );
 
-  const onOpenTableRef = useCallback((connId: string, database: string, tableName: string) => {
+  const onOpenTableRef = useCallback((connId: string, database: string, tableName: string, schema?: string) => {
     setBrowseMode(false);
-    openTableTab(connId, database, tableName);
+    openTableTab(connId, database, tableName, undefined, false, schema);
   }, [openTableTab]);
+
+  const newBoundQuery = useCallback((connId: string | null, database: string | null, sql?: string, schema?: string | null) => {
+    const config = connectionsRef.current.find((c) => c.id === connId);
+    if (config?.type !== 'postgresql') return ws.newQuery(connId, database, sql);
+    const pg = pgWorkspaceTarget(config, schema === undefined ? config.postgres?.schema ?? null : schema);
+    return ws.newQuery(connId, database ?? pgCatalogRef.current[config.id]?.activeDatabase ?? (config.defaultDatabase || config.user), sql, undefined, pg);
+  }, [ws, pgCatalogRef]);
 
   /** 新建查询 tab：连接上下文跟随当前激活 tab，其次左树选中的库（Navicat 习惯），否则第一个连接 */
   const newQueryTab = useCallback(() => {
     const sel = activeKey ? parseTreeKeyContext(activeKey) : null;
-    const connId = activeTab?.connId ?? sel?.connId ?? connections[0]?.id ?? null;
-    const database =
-      activeTab ? activeTab.database : (sel && sel.connId === connId ? sel.database : null) ?? null;
+    const pgSelection = sel && connections.some((c) => c.id === sel.connId && c.type === 'postgresql') ? sel : null;
+    const connId = pgSelection?.connId ?? activeTab?.connId ?? sel?.connId ?? connections[0]?.id ?? null;
+    const database = pgSelection?.database ??
+      (activeTab ? activeTab.database : sel?.connId === connId ? sel?.database ?? null : null);
     setBrowseMode(false);
-    ws.newQuery(connId, database);
-  }, [ws, activeTab, activeKey, connections]);
+    newBoundQuery(connId, database, undefined, sel?.connId === connId ? sel.schema ?? activeTab?.pg?.schema : activeTab?.pg?.schema);
+  }, [newBoundQuery, activeTab, activeKey, connections]);
 
   /**
    * 把 SQL 写进查询编辑器（P1-3 历史回填 / 片段插入的唯一入口）。
@@ -1920,7 +2041,7 @@ export function App() {
         queryTabs.find((t) => t.id === ws.activeId) ?? queryTabs[queryTabs.length - 1] ?? null;
       if (!target) {
         pendingInjectRef.current = null;
-        ws.newQuery(sqlConnId, openTab?.database ?? null, sql);
+        newBoundQuery(sqlConnId, openTab?.database ?? null, sql, openTab?.pg?.schema);
         return;
       }
       ws.activate(target.id);
@@ -1928,7 +2049,7 @@ export function App() {
       if (fn) fn(sql, true);
       else pendingInjectRef.current = { tabId: target.id, sql };
     },
-    [ws, sqlConnId, openTab],
+    [ws, sqlConnId, openTab, newBoundQuery],
   );
 
   // 登记一旦发生，先补写 pending 的注入，再正常登记
@@ -2079,6 +2200,68 @@ export function App() {
   );
 
   // ---- 保存：先预演（硬要求，没有"直接保存"路径） ----
+  const preparePgGrid = useCallback((
+    tab: TableTabState,
+    source: GridDataSource,
+    changes: Pick<Extract<PgPrepareMutationRequest, { mode: 'grid' }>, 'edits' | 'inserts' | 'deletes'>,
+    afterSave?: SaveContinuation,
+  ) => {
+    const schema = tab.table.postgres?.schema;
+    if (!schema) return false;
+    if (pgPreviewPending.current || previewGateRef.current.busy) {
+      setToast('请先处理已有的改动预演');
+      return false;
+    }
+    pgPreviewPending.current = true;
+    const revision = source.revision;
+    void (async () => {
+      let planId: string | null = null;
+      let accepted = false;
+      try {
+        if (!await ensurePgDatabase(tab.connId, tab.database)) return;
+        const result = await backend.pgPrepareMutation({
+          mode: 'grid', connId: tab.connId, target: { database: tab.database, schema, table: tab.tableName }, ...changes,
+        });
+        planId = result.planId;
+        if (source.revision !== revision || ws.getTable(tab.id)?.payload !== source.reader.payload) {
+          setToast('预演期间有新改动，请重新预演');
+          return;
+        }
+        const pendingByRow = new Map<string, { column: string; original: unknown; next: unknown }[]>();
+        for (const edit of changes.edits) {
+          if (edit.rowId === null) continue;
+          const pending = pendingByRow.get(edit.rowId) ?? [];
+          pending.push({ column: edit.column, original: edit.oldValue, next: edit.newValue });
+          pendingByRow.set(edit.rowId, pending);
+        }
+        accepted = openSavePreview({
+          tabId: tab.id, source, afterSave: afterSave?.options,
+          pgPlanId: planId ?? undefined, pgRevision: revision,
+          pgContext: `${backend.kind === 'demo' ? '浏览器演示 / ' : ''}${result.environment.group ?? '未分组'} / ${tab.database} / ${schema} / ${tab.tableName}。本轮使用单事务提交，冲突时整批回滚。`,
+          pgIsProduction: result.environment.colorTag === 'red',
+          statements: result.statements.flatMap(({ kind, sql, params, paramTypes, refId, summary, target, probe }) => {
+            if (kind === 'select') return [];
+            return [{
+              kind, sql, params, paramTypes, rowId: refId, summary,
+              pgProbe: target && probe ? { target, probe } : undefined,
+              pending: refId ? pendingByRow.get(refId) : undefined,
+            }];
+          }),
+          rejected: result.rejected.map((item) => ({ row: Number(item.rowId ?? 0), column: item.column, reason: item.reason })),
+        }, afterSave?.resolve);
+      } catch (error) {
+        setToast(`无法预演改动：${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        pgPreviewPending.current = false;
+        if (!accepted) {
+          afterSave?.resolve(null);
+          if (planId) void backend.pgDiscardMutation(planId).catch((error) => setToast(`取消预演失败：${String(error)}`));
+        }
+      }
+    })();
+    return true;
+  }, [ensurePgDatabase, ws, openSavePreview, setToast]);
+
   const onRequestSave = useCallback((tabId: string, source: GridDataSource, afterSave?: SaveContinuation): boolean => {
     const tab = ws.getTable(tabId);
     if (!tab) return false;
@@ -2111,7 +2294,7 @@ export function App() {
     const appendedKinds = new Map<number, Record<string, 'literal' | 'sql-expr'>>();
     for (const d of dirty) {
       if (d.row >= source.rowCount) {
-        const bucket = appended.get(d.row) ?? {};
+        const bucket = appended.get(d.row) ?? (table.postgres ? Object.create(null) : {});
         bucket[d.column] = d.value;
         appended.set(d.row, bucket);
         if (d.valueKind === 'sql-expr') {
@@ -2151,16 +2334,15 @@ export function App() {
       if (!appended.has(row)) appended.set(row, {});
     }
 
+    const inserts = [...appended.entries()].map(([row, values]) => ({
+      tempId: String(row), values, valueKinds: appendedKinds.get(row), blank: source.isBlankRow(row),
+    }));
+    if (table.postgres) return preparePgGrid(tab, source, { edits: [...byRow.values()].flat(), inserts, deletes: [] }, afterSave);
+
     const plan = buildMutationPlan(tab.database, table, {
       updates: [...byRow.values()],
       // tempId 用 String(row)：SavePreviewModal 靠 Number(rowId) 显示「第 N 行」
-      inserts: [...appended.entries()].map(([row, values]) => ({
-        tempId: String(row),
-        values,
-        valueKinds: appendedKinds.get(row),
-        // T19：显式新增的空白行 —— 一个值都没有时也必须生成 INSERT
-        blank: source.isBlankRow(row),
-      })),
+      inserts,
     });
 
     // T09：把行身份 → 定位键/原值/待提交值 编成表，冲突时按语句 refId 反查，
@@ -2200,7 +2382,7 @@ export function App() {
       rejected: plan.rejected.map((r) => ({ row: Number(r.rowId ?? 0), column: r.column, reason: r.reason })),
     }, afterSave?.resolve);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ws, openSavePreview]);
+  }, [ws, openSavePreview, preparePgGrid]);
 
   // T01：把 onRequestSave 灌进 ref 桥，供 loadTable 的守卫在待保存时调用
   onRequestSaveRef.current = onRequestSave;
@@ -2252,13 +2434,19 @@ export function App() {
   /** 预演确认 → 真写库 */
   const onConfirmSave = useCallback(async () => {
     if (!preview || preview.rejected.length || !preview.statements.length) return;
+    if (preview.pgRevision !== undefined && !preview.pgPlanId) {
+      setToast('PostgreSQL 预演已失效，请重新预演');
+      return;
+    }
     if (savingRef.current) {
       setToast('上一次保存正在进行，请稍候…');
       return;
     }
     const { tabId, source, statements } = preview;
     const tab = ws.getTable(tabId);
-    if (!tab?.payload || tab.staleSchema || source.reader.payload !== tab.payload) {
+    if (!tab?.payload || tab.staleSchema || source.reader.payload !== tab.payload ||
+      (preview.pgRevision !== undefined && source.revision !== preview.pgRevision)) {
+      if (preview.pgPlanId) void backend.pgDiscardMutation(preview.pgPlanId).catch((error) => setToast(`取消预演失败：${String(error)}`));
       finishSavePreview();
       setToast('表结构或数据已变化，请刷新后重新预演');
       return;
@@ -2268,7 +2456,18 @@ export function App() {
     setSubmitting(true);
     savingRef.current = true;
     try {
-      const r = await backend.mutationApply({
+      const pg = preview.pgPlanId ? await backend.pgConfirmMutation(preview.pgPlanId) : null;
+      if (pg && !pg.committed && (
+        !pg.conflicts.length || (pg.outcome !== 'conflict' && pg.outcome !== 'ambiguous')
+      )) {
+        setToast(pg.outcome === 'unknown' ? '提交结果未知，请先回读目标表（你的改动仍在）' :
+          `提交未完成：${pg.error?.message ?? 'PostgreSQL 未提交改动'}`);
+        return;
+      }
+      const r = pg ? {
+        ...pg, affected: pg.results.reduce((sum, item) => sum + (item.postgres?.rowCount ?? 0), 0),
+        elapsedMs: pg.results.reduce((sum, item) => sum + item.elapsedMs, 0),
+      } : await backend.mutationApply({
         connId: tab.connId,
         database: tab.database,
         statements,
@@ -2282,6 +2481,7 @@ export function App() {
           connId: tab.connId,
           database: tab.database,
           source,
+          demo: !!pg && backend.kind === 'demo',
           totalStatements: statements.length,
           pendingCount: source.dirtyCount,
           conflicts: r.conflicts.map((c) => {
@@ -2295,8 +2495,8 @@ export function App() {
               sql: c.sql,
               row: st?.rowId != null ? Number(st.rowId) : null,
               pending: st?.pending ?? [],
-              probe:
-                st?.locateColumns && st.locateColumns.length > 0
+              probe: pg ? st?.pgProbe ?? null
+                : st?.locateColumns && st.locateColumns.length > 0
                   ? buildRowProbeSql(tab.database, tab.tableName, st.locateColumns, st.locateValues ?? [])
                   : null,
             };
@@ -2313,15 +2513,18 @@ export function App() {
         ws.patchTable(tabId, { dirtyCount: 0 });
         rerender();
       }
-      setToast(`已提交：影响 ${r.affected} 行，${r.elapsedMs}ms`);
+      setToast(pg && backend.kind === 'demo' ? `已更新演示数据：影响 ${r.affected} 行`
+        : `已提交：影响 ${r.affected} 行，${r.elapsedMs}ms`);
       // 写完后重新拉，拿到服务端最新值（自增列 / 触发器改动等）
       rows = await loadTable(
         tabId,
         { connId: tab.connId, database: tab.database, tableName: tab.tableName, table: tab.table },
         preview.afterSave ?? { keepSort: true, sorts: tab.sorts, filter: tab.filter },
       );
+      if (pg && rows === null) setToast('已提交，刷新失败');
     } catch (e) {
-      setToast(`提交失败：${e instanceof Error ? e.message : String(e)}`);
+      setToast(preview.pgPlanId ? `提交未获回执，请回读后核实：${e instanceof Error ? e.message : String(e)}`
+        : `提交失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       // 三条出口（冲突 return / 成功 / catch）都要复位，否则冲突返回后永久卡「保存中」
       savingRef.current = false;
@@ -2338,20 +2541,23 @@ export function App() {
   const probeConflictRow = useCallback(
     async (c: ConflictView): Promise<ProbeOutcome | null> => {
       const ctx = saveConflict;
-      if (!ctx || !c.probe) return null;
-      const out = await backend.queryRun({
+      const { probe } = c;
+      if (!ctx || !probe) return null;
+      const isPgProbe = 'target' in probe;
+      const out = isPgProbe ? await backend.pgOpenTable({ connId: ctx.connId, ...probe }) : await backend.queryRun({
         connId: ctx.connId,
-        sql: c.probe.sql,
+        sql: probe.sql,
         database: ctx.database,
       });
       const reader = new ColumnarReader(out.payload);
-      const row: Record<string, CellValue> = {};
-      if (reader.rowCount > 0) {
+      const row: Record<string, CellValue> = Object.create(null);
+      const hasRow = isPgProbe ? reader.rowCount === 1 : reader.rowCount > 0;
+      if (hasRow) {
         for (let ci = 0; ci < reader.columnCount; ci++) {
           row[reader.columnName(ci)] = reader.decodeCell(0, ci);
         }
       }
-      return { hits: out.rowCount, row: reader.rowCount > 0 ? row : null };
+      return { hits: out.rowCount, row: hasRow ? row : null };
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [backend, saveConflict],
@@ -2362,7 +2568,7 @@ export function App() {
     (tabId: string, source: GridDataSource, row: number) => {
       const tab = ws.getTable(tabId);
       if (!tab) return;
-      if (!isEditable(tab.table)) {
+      if (tab.table.postgres ? !tab.table.postgres.canInsert || readOnlyConns[tab.connId] : !isEditable(tab.table)) {
         setToast('该表无主键/唯一键，网格只读，不支持复制行');
         return;
       }
@@ -2416,7 +2622,7 @@ export function App() {
     (tabId: string, source: GridDataSource) => {
       const tab = ws.getTable(tabId);
       if (!tab) return;
-      if (!isEditable(tab.table)) {
+      if (tab.table.postgres ? !tab.table.postgres.canInsert || readOnlyConns[tab.connId] : !isEditable(tab.table)) {
         setToast('该表无主键/唯一键，网格只读，不支持新增行');
         return;
       }
@@ -2520,6 +2726,10 @@ export function App() {
         setToast(plan.rejected);
         return;
       }
+      if (table.postgres && plan.cells.some(({ row, col }) => !canWritePgCell(table, col, row >= s.rowCount))) {
+        setToast('粘贴范围包含 PostgreSQL 只读字段');
+        return;
+      }
       historyFor(tabId).push(applyDraftBatch(s, plan.cells, plan.appendedRows));
       ws.patchTable(tabId, { dirtyCount: s.dirtyCount });
       rerender();
@@ -2546,6 +2756,10 @@ export function App() {
         setToast('该表无主键/唯一键，无法安全定位行，网格只读，不支持删除');
         return;
       }
+      if (table.postgres && !table.postgres.canDelete) {
+        setToast('当前 PostgreSQL 角色没有此表的删除权限');
+        return;
+      }
       if (readOnlyConns[tab.connId]) {
         setToast('该连接为只读模式，不允许删除（写语句会被主进程 AST 守卫拦截）');
         return;
@@ -2569,6 +2783,10 @@ export function App() {
         locate: strategy,
         locateValues: locateCols.map((c) => source.raw(row, columns.indexOf(c.name))),
       }));
+      if (table.postgres) {
+        preparePgGrid(tab, source, { edits: [], inserts: [], deletes });
+        return;
+      }
       const plan = buildMutationPlan(tab.database, table, { deletes });
       openSavePreview({
         tabId,
@@ -2591,7 +2809,7 @@ export function App() {
       }
       // eslint-disable-next-line react-hooks/exhaustive-deps
     },
-    [ws, readOnlyConns, openSavePreview],
+    [ws, readOnlyConns, openSavePreview, preparePgGrid],
   );
 
   // ---- V13：批量编辑条（Apply / Discard） ----
@@ -2620,6 +2838,10 @@ export function App() {
       }
       // 表达式模式：逐格校验（同一批值相同，实际只校验一次即可，但循环更直白）
       for (const c of cells) {
+        if (tab.table.postgres && (!canWritePgCell(tab.table, c.col, c.row >= source.rowCount) || c.valueKind === 'sql-expr')) {
+          setToast('PostgreSQL 批量编辑仅支持可写字段的字面值');
+          return;
+        }
         if (c.valueKind !== 'sql-expr') continue;
         const reason = validateSqlExpression(c.value ?? '').reason;
         if (reason) {
@@ -2702,7 +2924,7 @@ export function App() {
   /** 激活的表 tab 变化时按需拉外键（只拉一次；失败降级为空 = 不画链接） */
   useEffect(() => {
     const tab = openTab;
-    if (!tab?.payload || tab.staleSchema) return;
+    if (!tab?.payload || tab.staleSchema || tab.pg) return;
     const key = `${tab.connId}:${tab.database}:${tab.tableName}`;
     if (key in fkCache) return;
     let alive = true;
@@ -2934,6 +3156,14 @@ export function App() {
     () => ({
       onSortChange,
       onCellEdited: (tabId, source, row, col, value, valueKind) => {
+        const current = ws.getTable(tabId);
+        if (current?.table.postgres) {
+          if (readOnlyConns[current.connId] || pgCatalogRef.current[current.connId]?.activeDatabase !== current.database ||
+            !isEditable(current.table) || valueKind === 'sql-expr' || !canWritePgCell(current.table, col, row >= source.rowCount)) {
+            setToast('该字段当前不可写，PostgreSQL 网格仅支持绑定字面值');
+            return;
+          }
+        }
         // T38：先快照 before（撤销时「回到干净」与「留下 NULL 草稿」是两条不同 SQL）
         const before = source.snapshotCell(row, col);
         // V10：valueKind 必须原样传进脏单元格 —— 它是「保存时该不该转义」的唯一依据
@@ -2996,7 +3226,9 @@ export function App() {
           // T31：脏格才有待提交值；provided: false 走「宿主未提供」分支（诚实降级）
           pending: s && dirty ? { value: s.value(row, col) as string | null, provided: true } : undefined,
           // T32：可写表才给编辑入口（只读连接 / 无定位键的表都不给 —— 不做假 UI）
-          editable: isEditable(t.table) && !readOnlyConns[t.connId],
+          editable: isEditable(t.table) && !readOnlyConns[t.connId] &&
+            (!t.table.postgres || (pgCatalogRef.current[t.connId]?.activeDatabase === t.database &&
+              canWritePgCell(t.table, col, !!s && row >= s.rowCount))),
         });
       },
       // F5：选中统计 → 状态栏（仅激活 pane 回报，见 TablePane 侧实现）
@@ -3103,7 +3335,7 @@ export function App() {
       if (name.endsWith('.sql')) {
         try {
           const text = path ? (await backend.sqlFileRead(path)).text : await file.text();
-          ws.newQuery(sqlConnId, openTab?.database ?? null, text);
+          newBoundQuery(sqlConnId, activeTab?.kind === 'query' ? activeTab.database : openTab?.database ?? null, text, activeTab?.pg?.schema);
           setToast(`已打开 ${file.name}（未执行）`);
         } catch (e) {
           setToast(`打开 SQL 文件失败：${e instanceof Error ? e.message : String(e)}`);
@@ -3115,6 +3347,10 @@ export function App() {
           setToast('先打开要导入的表，再拖入 CSV/Excel/JSON 文件');
           return;
         }
+        if (openTab.table.postgres) {
+          setToast('PostgreSQL 暂不支持导入数据文件');
+          return;
+        }
         if (!path) {
           setToast('读不到文件路径：请用「导入」按钮选择文件');
           return;
@@ -3124,7 +3360,7 @@ export function App() {
       }
       setToast('只支持 .sql 查询文件，或 .csv/.tsv/.xlsx/.json 数据文件');
     },
-    [backend, openTab, setToast, sqlConnId, ws],
+    [backend, openTab, setToast, sqlConnId, activeTab, newBoundQuery],
   );
 
   useEffect(() => {
@@ -3189,6 +3425,7 @@ export function App() {
       }
       const saved = await backend.connSave(input);
       if (changingTarget) {
+        invalidatePgCatalog(saved.id);
         setFkCache(cache => Object.fromEntries(Object.entries(cache).filter(([k]) => !k.startsWith(saved.id + ':'))));
         setActiveKey(null);
       }
@@ -3215,7 +3452,7 @@ export function App() {
       return saved;
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [],
+    [invalidatePgCatalog],
   );
 
   const onTestConnection: ConnectionEditorProps['onTest'] = useCallback(
@@ -3287,30 +3524,32 @@ export function App() {
    * 刷新表结构：对所有活连接 schemaRefresh（设计器外改库后让树跟上）。
    */
   const onRefreshSchemas = useCallback(async () => {
-    const liveIds = connections
+    const live = connections
       .filter((c) => {
         const st = connStates[c.id]?.state;
         return st === 'connected' || st === 'busy';
-      })
-      .map((c) => c.id);
-    if (liveIds.length === 0) {
+      });
+    if (live.length === 0) {
       setToast('没有已连接的连接，先双击或单击连接节点');
       return;
     }
     try {
-      const results = await Promise.all(liveIds.map((id) => backend.schemaRefresh(id)));
-      liveIds.forEach((id, i) => updateSchema(id, results[i]));
-      setToast(`已刷新 ${liveIds.length} 个连接的表结构`);
+      await Promise.all(live.map(async (connection) => {
+        if (connection.type === 'postgresql') await refreshPgCatalog(connection.id, true);
+        else updateSchema(connection.id, await backend.schemaRefresh(connection.id));
+      }));
+      setToast(`已刷新 ${live.length} 个连接的表结构`);
     } catch (e) {
       setToast(`刷新失败：${e instanceof Error ? e.message : String(e)}`);
     }
-  }, [connections, connStates]);
+  }, [connections, connStates, refreshPgCatalog]);
 
   /** 单连接 schema 刷新（树右键「刷新」）。返回是否真的刷新成功 —— DDL 调用方据此分文案 */
   const pendingRevealRef = useRef<string | null>(null);
   const onRefreshConnSchema = useCallback(async (connId: string): Promise<boolean> => {
     try {
-      updateSchema(connId, await backend.schemaRefresh(connId));
+      if (connectionsRef.current.find((c) => c.id === connId)?.type === 'postgresql') await refreshPgCatalog(connId, true);
+      else updateSchema(connId, await backend.schemaRefresh(connId));
       setToast('已刷新表结构');
       return true;
     } catch (e) {
@@ -3325,7 +3564,7 @@ export function App() {
       setToast(`刷新失败：${e instanceof Error ? e.message : String(e)}`);
       return false;
     }
-  }, []);
+  }, [refreshPgCatalog]);
 
   /** DDL 回执统一口径：DDL 已执行但刷新失败时如实说明，不冒充全成功 */
   const withRefreshNote = (text: string, refreshed: boolean) =>
@@ -3375,6 +3614,10 @@ export function App() {
       const cfg = connections.find((c) => c.id === connId);
       if (!cfg) {
         setToast('该连接已不存在（可能刚被删除）');
+        return;
+      }
+      if (cfg.type === 'postgresql') {
+        setToast('PostgreSQL 结构只读');
         return;
       }
       if (cfg.readOnly) {
@@ -4072,6 +4315,10 @@ export function App() {
    */
   const openScriptModal = useCallback(
     async (connId: string, database: string) => {
+      if (connectionsRef.current.find((c) => c.id === connId)?.type === 'postgresql') {
+        setToast('PostgreSQL 暂不支持运行脚本');
+        return;
+      }
       const ensure = await ensureConnection(connId);
       if (ensure === 'failed') {
         setToast('连接未建立，无法执行脚本（左树单击连接节点重试）');
@@ -4090,6 +4337,10 @@ export function App() {
    */
   const openConnScriptPick = useCallback(
     async (connId: string, connName: string) => {
+      if (connectionsRef.current.find((c) => c.id === connId)?.type === 'postgresql') {
+        setToast('PostgreSQL 暂不支持运行脚本');
+        return;
+      }
       const ensure = await ensureConnection(connId);
       if (ensure === 'failed') {
         setToast('连接未建立，无法执行脚本（左树单击连接节点重试）');
@@ -4232,7 +4483,7 @@ export function App() {
    * 树节点右键菜单（Navicat 式，按级别出操作）。
    * 右键同时选中该节点 —— 与 Navicat 行为一致，且保证后续动作的上下文可预期。
    */
-  const insertTreeSql = useCallback((connId: string, database: string, sql: string) => {
+  const insertTreeSql = useCallback((connId: string, database: string, sql: string, schema?: string) => {
     const tab = ws.active;
     if (tab?.kind === 'query' && tab.connId === connId && tab.database === database) {
       const inject = injectorsRef.current.get(tab.id);
@@ -4241,8 +4492,8 @@ export function App() {
         return;
       }
     }
-    ws.newQuery(connId, database, sql);
-  }, [ws]);
+    newBoundQuery(connId, database, sql, schema);
+  }, [ws, newBoundQuery]);
 
   const openNodeMenu = useCallback(
     (node: TreeNode, x: number, y: number, extra?: { treeItems: ContextMenuItem[] }) => {
@@ -4268,7 +4519,9 @@ export function App() {
         cid: string,
         base: Partial<ContextMenuItem> = {},
       ): Partial<ContextMenuItem> =>
-        connections.find((c) => c.id === cid)?.readOnly === true
+        connections.find((c) => c.id === cid)?.type === 'postgresql'
+          ? { ...base, disabled: true, disabledReason: 'PostgreSQL 结构只读，仅支持 CSV 快照导出' }
+          : connections.find((c) => c.id === cid)?.readOnly === true
           ? { ...base, disabled: true, disabledReason: readOnlyReason }
           : base;
 
@@ -4278,7 +4531,7 @@ export function App() {
         push('toggle', live ? '断开连接' : '打开连接', live ? <IconPower size={12} /> : <IconPlug size={12} />, () =>
           onToggleConnectionNode(cfg, live),
         );
-        push('newquery', '新建查询', <IconTerminal size={12} />, () => ws.newQuery(cfg.id, null));
+        push('newquery', '新建查询', <IconTerminal size={12} />, () => newBoundQuery(cfg.id, null));
         /**
          * 0.7.3（P0-19）：新建数据库。
          *
@@ -4309,6 +4562,7 @@ export function App() {
         // V7：连接级「运行 SQL 脚本…」入口 —— 先弹目标库选择（连接可能挂多个库）
         push('runscript', '运行 SQL 脚本…', <IconFileCode size={12} />, () =>
           void openConnScriptPick(cfg.id, cfg.name),
+          cfg.type === 'postgresql' ? { disabled: true, disabledReason: 'PostgreSQL 暂不支持运行脚本' } : {},
         );
         /**
          * T16（报告 §4.4 最小集）：复制连接信息。
@@ -4331,6 +4585,28 @@ export function App() {
           danger: true,
           separatorBefore: true,
         });
+      } else if (node.postgres && node.database) {
+        const { connId, schema } = node.postgres;
+        const qualified = node.table && schema ? quotePgQualified([schema, node.table.name], node.table.postgres?.maxIdentifierLength) : null;
+        if (node.kind === 'database' && !node.postgres.active) {
+          push('switch', '切换到此库', <IconPlug size={12} />, () => void onSwitchPgDatabase(connId, node.database!));
+        }
+        if (node.kind !== 'object' || qualified) push('newquery', qualified ? '在新查询中插入 SELECT' : '新建查询', <IconTerminal size={12} />, () =>
+          newBoundQuery(connId, node.database!, qualified ? `SELECT * FROM ${qualified} LIMIT 100;` : undefined, schema));
+        if (node.kind === 'object') {
+          push('open', node.table ? '打开数据' : '查看属性', <IconTable size={12} />, () => onOpenObject(node));
+          if (node.table && schema && qualified) {
+            push('pg-properties', '查看属性与定义', <IconFileCode size={12} />, () => void showPgObject(node));
+            push('insert-object', '插入限定名到查询', <IconTerminal size={12} />, () => insertTreeSql(connId, node.database!, qualified, schema));
+            push('copyqualified', '复制完整限定名', <IconCopy size={12} />, () => copyText(qualified));
+            const loaded = ws.tabs.find((t) => t.kind === 'table' && t.connId === connId && t.database === node.database &&
+              t.tableName === node.table!.name && t.pg?.schema === schema && !!t.snapshotQueryId);
+            push('export', '导出 CSV 快照…', <IconExport size={12} />, () =>
+              setExportTarget({ connId, database: node.database!, table: node.table! }),
+              loaded ? {} : { disabled: true, disabledReason: '请先打开对象并加载数据' });
+          }
+        }
+        push('refresh', '刷新', <IconRefresh size={12} />, () => void onRefreshConnSchema(connId));
       } else if (node.kind === 'database' && node.database) {
         const connId = parsed?.connId ?? '';
         push('newquery', '新建查询', <IconTerminal size={12} />, () => ws.newQuery(connId, node.database!));
@@ -4587,9 +4863,46 @@ if (table.kind === 'table') {
     });
   }, []);
 
+  const preparePgEditor = useCallback(async (tabId: string, sql: string, queryId: string, isDocumentCurrent: () => boolean): Promise<PgConfirmMutationResult | null | false> => {
+    const tab = tabsRef.current.find((item) => item.id === tabId);
+    if (tab?.kind !== 'query' || !tab.connId || !tab.database || !tab.pg) throw new Error('请选择 PostgreSQL 数据库');
+    const { connId, database, pg } = tab;
+    const gate = queryCancelGateRef.current;
+    gate.enterPreflight(queryId);
+    let planId: string | null = null;
+    try {
+      if (!await ensurePgDatabase(connId, database) || gate.shouldAbort(queryId)) return false;
+      const preview = await backend.pgPrepareMutation({ connId, mode: 'editor', database, schema: pg.schema, sql });
+      planId = preview.planId;
+      if (gate.shouldAbort(queryId)) return false;
+      if (!planId) return null;
+      if (dangerResolveRef.current) throw new Error('请先处理已有的 SQL 确认');
+      const risky = preview.statements.find((item) => item.kind === 'delete');
+      const targets = new Set(preview.statements.flatMap(({ target }) => target
+        ? [quotePgQualified([target.database, target.schema, target.table], Number.MAX_SAFE_INTEGER)] : []));
+      const confirmed = await confirmDanger(connId, {
+        title: '确认 PostgreSQL 写入',
+        reason: `${preview.environment.group ?? '未分组'} · 写入目标 ${[...targets].join('、')}。本批按语句提交，可能影响多行。`,
+        statements: preview.statements.map((item) => item.sql),
+        requireText: preview.environment.colorTag === 'red' && risky?.target
+          ? quotePgQualified([risky.target.schema, risky.target.table], Number.MAX_SAFE_INTEGER) : null,
+      });
+      const current = tabsRef.current.find((item) => item.id === tab.id);
+      if (!confirmed || gate.shouldAbort(queryId)) return false;
+      if (!isDocumentCurrent() || current?.database !== database || current.pg !== pg) throw new Error('文档或目标已变化，请重新预演');
+      gate.exitPreflight(queryId);
+      const id = planId;
+      planId = null;
+      return await backend.pgConfirmMutation(id, queryId);
+    } finally {
+      gate.exitPreflight(queryId);
+      if (planId) await backend.pgDiscardMutation(planId);
+    }
+  }, [ensurePgDatabase, confirmDanger]);
+
   // ---- 编辑器执行 SQL：危险语句先过确认（P0-3） ----
   const onRunSql = useCallback(
-    async (req: { connId: string; sql: string; database?: string | null; queryId?: string; progressId?: string }) => {
+    async (req: { connId: string; sql: string; database?: string | null; schema?: string | null; queryId?: string; progressId?: string }) => {
       /**
        * 0.8.0（#68）：登记进入「前置流程」。从这里到 backend.queryRun 之间
        * （ensureConnection 建隧道 / 动态 import / 危险确认）主进程还没有该
@@ -4608,6 +4921,13 @@ if (table.kind === 'table') {
         queryId: null,
       });
       try {
+        if (connectionsRef.current.find((item) => item.id === req.connId)?.type === 'postgresql') {
+          if (req.schema === undefined) throw new Error('请新建绑定到 PostgreSQL 的查询标签');
+          if (!req.database) throw new Error('请选择 PostgreSQL 数据库');
+          if (!await ensurePgDatabase(req.connId, req.database) || gate.shouldAbort(req.queryId)) return cancelledOutcome();
+          gate.exitPreflight(req.queryId);
+          return await backend.pgRunQuery({ ...req, database: req.database });
+        }
         // 🔴 执行前确保会话可用：查询标签可能建立在磁盘快照上（右键新建查询
         //    而没点过连接节点），直接执行会「连接未建立」。这里自动握手。
         const ensure = await ensureConnection(req.connId);
@@ -4663,7 +4983,7 @@ if (table.kind === 'table') {
         gate.exitPreflight(req.queryId);
       }
     },
-    [ensureConnection, connections, confirmDanger, sqlConnId, onRefreshConnSchema, onConnectNode],
+    [ensureConnection, ensurePgDatabase, connections, confirmDanger, sqlConnId, onRefreshConnSchema, onConnectNode],
   );
   const onCancelSql = useCallback(async (queryId: string) => {
     /**
@@ -4942,6 +5262,21 @@ if (table.kind === 'table') {
   const paletteItems: PaletteItem[] = useMemo(() => {
     const out: PaletteItem[] = [];
     if (!paletteOpen) return out;
+    for (const [connId, catalog] of Object.entries(pgCatalogs)) {
+      const database = catalog.database;
+      if (!database) continue;
+      const name = connections.find((c) => c.id === connId)?.name;
+      for (const schema of database.schemas) for (const object of schema.objects) {
+        if (!('columns' in object)) continue;
+        out.push({
+          id: pgTreeKey(connId, 'object', database.name, schema.name, object.kind, object.name, '', ''),
+          title: object.name,
+          subtitle: [name, database.name, schema.name].filter(Boolean).join(' · '),
+          badge: PG_OBJECT_LABELS[object.kind],
+          lastUsedAt: recentTables[pgWorkspaceTableKey(connId, database.name, schema.name, object.name)],
+        });
+      }
+    }
     for (const [connId, dbs] of Object.entries(schemas)) {
       const connectionName = connections.find(c => c.id === connId)?.name;
       for (const db of dbs) {
@@ -4986,7 +5321,7 @@ if (table.kind === 'table') {
       },
       // V23：磁盘有初始标签的窗口是"任务窗口"，但它同样可以有当前表 ——
       // 只在真的开着表标签时才提示这条，空工作区里搜出来点了也只是报错。
-      ...(openTab
+      ...(openTab && !openTab.pg
         ? [
             {
               id: 'cmd:openInNewWindow',
@@ -4999,7 +5334,7 @@ if (table.kind === 'table') {
     );
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [schemas, paletteOpen, openTab, groupStripeByTab, recentTables, quickObjects, connections]);
+  }, [schemas, pgCatalogs, paletteOpen, openTab, groupStripeByTab, recentTables, quickObjects, connections]);
 
   /**
    * 0.10.0 P1-05：命令面板 # 连接 scope。
@@ -5073,6 +5408,10 @@ if (table.kind === 'table') {
       setToast('没有打开的表标签，无法在新窗口打开');
       return;
     }
+    if (openTab.table.postgres) {
+      setToast('PostgreSQL 暂不支持在新窗口打开同一对象');
+      return;
+    }
     // ⚠️ 刻意不在这里判 hasIpc()：demo 后端的 openWindowInNew 也会返回
     //    「需要桌面应用环境」的中文原因 —— 让失败原因只有一处口径，
     //    不留两套并行的环境判断（那种分叉最难保持一致）。
@@ -5119,11 +5458,16 @@ if (table.kind === 'table') {
         openCurrentInNewWindow();
         return;
       }
+      if (item.id.startsWith('pg:')) {
+        const node = findTreeNode(treeRoots, item.id);
+        if (node) onOpenObject(node);
+        return;
+      }
       setBrowseMode(false);
       const [connId, database, tableName] = item.id.split(':');
       if (connId && database && tableName) openTableTab(connId, database, tableName);
     },
-    [openTableTab, openColumnFinder, toggleGroupStripeCurrent, openCurrentInNewWindow],
+    [openTableTab, openColumnFinder, toggleGroupStripeCurrent, openCurrentInNewWindow, onOpenObject, treeRoots],
   );
 
   // ---- 命令面板：命令集 = 内置 + 片段（P1-3 最小版：列表 + 插入） ----
@@ -5363,6 +5707,10 @@ if (table.kind === 'table') {
         case 'import':
           // T14：原生菜单项此刻可能还没禁用（菜单动态可用性见 T15），渲染层先兜住
           if (openTab) {
+            if (openTab.table.postgres) {
+              setToast('PostgreSQL 暂不支持导入');
+              break;
+            }
             if (readOnlyConns[openTab.connId]) {
               setToast('该连接已标记为只读，不允许导入数据（写语句会被主进程 AST 守卫拦截）');
               break;
@@ -5405,9 +5753,11 @@ if (table.kind === 'table') {
   const statusConnReadOnly = openTab ? readOnlyConns[openTab.connId] === true : false;
   const statusEdit = resolveEditability(openTab?.table ?? null, statusConnReadOnly);
   const statusLocatable = statusEdit.locatable;
-  const statusWritable = statusEdit.writable && !openTab?.staleSchema;
+  const inactivePgDatabase = !!openTab?.pg && pgCatalogs[openTab.connId]?.activeDatabase !== openTab.database;
+  const statusWritable = statusEdit.writable && !openTab?.staleSchema && !inactivePgDatabase;
   /** 无激活表时不显示任何原因（否则 title 会挂一句与现状无关的话） */
-  const statusReadOnlyReason = openTab?.staleSchema ? '结构已更改，请刷新数据' : openTab ? statusEdit.message : '';
+  const statusReadOnlyReason = inactivePgDatabase ? '请重载该表，切换到它的 PostgreSQL 数据库'
+    : openTab?.staleSchema ? '结构已更改，请刷新数据' : openTab ? statusEdit.message : '';
   const statusStrategy = openTab ? locateStrategy(openTab.table) : 'none';
 
   /**
@@ -5456,7 +5806,7 @@ if (table.kind === 'table') {
       return resolveIdentity({
         connId: act.connId,
         database: act.database,
-        object: act.tableName,
+        object: act.pg?.schema ? `${act.pg.schema}.${act.tableName}` : act.tableName,
         kind: act.table.kind === 'view' ? 'view' : 'table',
         conn,
       });
@@ -5464,7 +5814,7 @@ if (table.kind === 'table') {
     return resolveIdentity({
       connId,
       database: act.database ?? '',
-      object: act.title || '查询',
+      object: act.pg?.schema ? `${act.pg.schema} / ${act.title}` : act.title || '查询',
       kind: 'query',
       conn,
     });
@@ -5557,8 +5907,9 @@ if (table.kind === 'table') {
     if (!preview) return null;
     const t = ws.getTable(preview.tabId);
     if (!t) return null;
-    const isProduction = connections.find((c) => c.id === t.connId)?.colorTag === 'red';
-    return previewRequiresText(preview.statements, { isProduction, tableName: t.tableName });
+    const isProduction = preview.pgIsProduction ?? (connections.find((c) => c.id === t.connId)?.colorTag === 'red');
+    const tableName = t.pg?.schema ? quotePgQualified([t.pg.schema, t.tableName], Number.MAX_SAFE_INTEGER) : t.tableName;
+    return previewRequiresText(preview.statements, { isProduction, tableName });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [preview, ws, connections]);
 
@@ -5645,6 +5996,7 @@ if (table.kind === 'table') {
             }}
             columnIndex={columnIndex}
             onOpenTableRef={onOpenTableRef}
+            onSwitchPgDatabase={(connId, database) => void onSwitchPgDatabase(connId, database)}
             connStates={connStates}
             onToggleConnection={onToggleConnectionNode}
             onEditConnection={(cfg) => setEditorState({ config: cfg, duplicateOf: null })}
@@ -5822,9 +6174,9 @@ if (table.kind === 'table') {
                     setImportTarget({ connId: openTab.connId, database: openTab.database, table: openTab.table })
                   }
                   // T14：只读连接不带导入入口 —— 禁用 + 说明原因，而不是让用户走完向导才报错
-                  disabled={statusConnReadOnly}
+                  disabled={statusConnReadOnly || !!openTab.table.postgres}
                   title={
-                    statusConnReadOnly
+                    openTab.table.postgres ? 'PostgreSQL 暂不支持导入' : statusConnReadOnly
                       ? '该连接已标记为只读，不允许导入数据（写语句会被主进程 AST 守卫拦截）'
                       : '从 CSV/Excel 导入（追加 INSERT）'
                   }
@@ -5837,8 +6189,8 @@ if (table.kind === 'table') {
               {isCollapsed(density, 'design') ? null : (
                 <button
                   onClick={() => setDesigner({ mode: 'edit', database: openTab.database, table: openTab.table, connId: openTab.connId })}
-                  disabled={openTab.table.kind === 'view'}
-                  title={openTab.table.kind === 'view' ? '视图不可结构编辑' : '设计表结构（字段/索引/外键）'}
+                  disabled={openTab.table.kind === 'view' || !!openTab.table.postgres}
+                  title={openTab.table.postgres ? 'PostgreSQL 结构只读' : openTab.table.kind === 'view' ? '视图不可结构编辑' : '设计表结构（字段/索引/外键）'}
                   data-testid="btn-design"
                 >
                   <IconDesign size={11} />
@@ -5878,8 +6230,8 @@ if (table.kind === 'table') {
                       <button
                         role="menuitem"
                         data-testid="more-import"
-                        disabled={statusConnReadOnly}
-                        title={statusConnReadOnly ? '该连接已标记为只读，不允许导入数据' : undefined}
+                        disabled={statusConnReadOnly || !!openTab.table.postgres}
+                        title={openTab.table.postgres ? 'PostgreSQL 暂不支持导入' : statusConnReadOnly ? '该连接已标记为只读，不允许导入数据' : undefined}
                         onClick={() => {
                           setMoreOpen(false);
                           setImportTarget({ connId: openTab.connId, database: openTab.database, table: openTab.table });
@@ -5890,8 +6242,8 @@ if (table.kind === 'table') {
                       <button
                         role="menuitem"
                         data-testid="more-design"
-                        disabled={openTab.table.kind === 'view'}
-                        title={openTab.table.kind === 'view' ? '视图不可结构编辑' : undefined}
+                        disabled={openTab.table.kind === 'view' || !!openTab.table.postgres}
+                        title={openTab.table.postgres ? 'PostgreSQL 结构只读' : openTab.table.kind === 'view' ? '视图不可结构编辑' : undefined}
                         onClick={() => {
                           setMoreOpen(false);
                           setDesigner({ mode: 'edit', database: openTab.database, table: openTab.table, connId: openTab.connId });
@@ -5941,16 +6293,19 @@ if (table.kind === 'table') {
             key={t.id}
             backend={backend}
             tab={t}
+            pgRelation={t.pg?.schema ? pgWorkspaceRelation(pgCatalogs[t.connId]?.database, t.pg.schema, t.tableName) : null}
+            onOpenPgReference={(target) => onOpenTableRef(t.connId, target.database, target.table, target.schema)}
             active={!browseMode && ws.activeId === t.id}
             source={sources.get(t.id) ?? null}
             rowHeightMode={rowHeightMode}
             handlers={tablePaneHandlers}
             // V9：外键清单（App 层按表缓存；未拉到 = undefined，网格不画链接）
-            foreignKeys={fkCache[`${t.connId}:${t.database}:${t.tableName}`]}
+            foreignKeys={t.pg ? undefined : fkCache[`${t.connId}:${t.database}:${t.tableName}`]}
             // V10/V13：连接级只读 → 表达式模式与批量条禁用并给原因
-            readOnly={!!t.staleSchema || readOnlyConns[t.connId] === true}
+            readOnly={!!t.staleSchema || readOnlyConns[t.connId] === true || (!!t.pg && pgCatalogs[t.connId]?.activeDatabase !== t.database)}
             truncated={t.truncated}
             hasMore={t.hasMore}
+            stableOrder={t.stableOrder}
             estimatedRows={t.filter && effectiveConditionCount(t.filter) ? null : t.table.estimatedRows}
             onLoadMore={loadMoreRows}
             // T47：连接不可用时空白区说「已断开」而不是「零行」
@@ -5981,14 +6336,25 @@ if (table.kind === 'table') {
                   panelActive={ws.activeId === t.id}
                   gridRef={!browseMode && ws.activeId === t.id ? gridRef : undefined}
                   fileRef={!browseMode && ws.activeId === t.id ? fileRef : undefined}
-                  connName={connNameById[t.connId ?? sqlConnId ?? '']}
-                  connId={t.connId ?? sqlConnId}
-                  database={t.database ?? openTab?.database ?? null}
+                  connName={connNameById[t.connId ?? unboundSqlConnId ?? '']}
+                  connId={t.connId ?? unboundSqlConnId}
+                  database={t.pg ? t.database : t.database ?? openTab?.database ?? null}
                   databases={t.connId ? (schemas[t.connId] ?? []) : sqlDatabases}
+                  postgres={t.pg && t.connId ? {
+                    catalog: pgCatalogs[t.connId]?.database?.name === t.database ? pgCatalogs[t.connId]?.database ?? null : null,
+                    databases: pgCatalogs[t.connId]?.databases ?? [],
+                    schema: t.pg.schema,
+                    onSchemaChange: (schema) => ws.patchQuery(t.id, { pg: { ...t.pg!, schema } }),
+                    prepare: (sql, queryId, isCurrent) => preparePgEditor(t.id, sql, queryId, isCurrent),
+                    record: recordPgHistory,
+                  } : undefined}
                   foreignKeys={completionForeignKeys
-                    .filter((fk) => fk.connId === (t.connId ?? sqlConnId))
+                    .filter((fk) => fk.connId === (t.connId ?? unboundSqlConnId))
                     .map(({ connId: _connId, ...fk }) => fk)}
-                  onDatabaseChange={(db) => ws.patchQuery(t.id, { database: db })}
+                  onDatabaseChange={(db) => {
+                    if (t.pg && db) ws.patchQuery(t.id, { database: db, pg: { ...t.pg, schema: null } });
+                    else if (!t.pg) ws.patchQuery(t.id, { database: db });
+                  }}
                   initialSql={t.initialSql}
                   initialDraftDirty={t.initialDraftDirty}
                   onDraftChange={(sql, dirty) => ws.recordQueryDraft(t.id, sql, dirty)}
@@ -5999,13 +6365,15 @@ if (table.kind === 'table') {
                   registerInjector={registerInjectorWithPending}
                   injectorKey={t.id}
                   onFileDirtyChange={(fileDirty) => ws.patchQuery(t.id, { fileDirty })}
-                  onOpenHistory={() => setQueryHistoryOpen(true)}
+                  onOpenHistory={t.pg ? undefined : () => setQueryHistoryOpen(true)}
                   focusMode={t.focusMode ?? 'split'}
                   onFocusMode={(focusMode) => ws.patchQuery(t.id, { focusMode })}
                   // 0.11.0 UX-03：「最近 SQL」下拉 —— 点开那一刻才拉，不常驻 state
                   onLoadRecentSql={async () => {
-                    const cid = t.connId ?? sqlConnId;
+                    const cid = t.connId ?? unboundSqlConnId;
                     if (!cid) return [];
+                    if (t.pg) return pgHistory.current.filter((entry) =>
+                      entry.connectionId === cid && entry.database === t.database && entry.schema === t.pg?.schema).slice(0, 20);
                     return backend.historyList(cid, 20, { chronological: true });
                   }}
                   // T12：⌘S 在查询标签下直达「保存为片段」（0 = 无请求，挂载不弹窗）
@@ -6024,6 +6392,8 @@ if (table.kind === 'table') {
                       // P0-1：结果网格的选区/已加载行（快照范围用），点击那一刻取的
                       snapshot: req.snapshot,
                       locallyFiltered: req.locallyFiltered,
+                      snapshotQueryId: req.queryId,
+                      limited: req.truncated,
                     });
                   }}
                   // A12/T39：单表 SELECT 结果 → 打开**源表**（文案不再暗示继承查询条件）；
@@ -6033,7 +6403,7 @@ if (table.kind === 'table') {
                       setToast('原查询连接已不存在，无法打开源表');
                       return;
                     }
-                    openTableTab(req.connId, req.database, req.table, req.locate);
+                    openTableTab(req.connId, req.database, req.table, req.locate, false, req.schema);
                   }}
                 />
               </Suspense>
@@ -6151,7 +6521,9 @@ if (table.kind === 'table') {
           </span>
           <span title={statusReadOnlyReason || undefined} data-testid="status-writable">
             可写：{openTab ? (statusWritable ? '是' : '否') : '—'}
-            {!openTab || statusWritable ? '' : `（${openTab.staleSchema ? '结构已变化' : statusConnReadOnly ? '只读连接' : '无定位键'}）`}
+            {!openTab || statusWritable ? '' : `（${inactivePgDatabase ? '当前库未连接'
+              : openTab.staleSchema ? '结构已变化' : statusEdit.reason === 'read-only-role' ? '角色只读'
+                : statusConnReadOnly ? '只读连接' : '无定位键'}）`}
           </span>
           <span>排序：{openTab?.sorts.map((s) => `${s.column} ${s.direction}`).join(', ') || '无'}</span>
           {selectionSummary ? <span>选中 {selectionSummary.rows} 行 / {selectionSummary.cells} 格</span> : null}
@@ -6284,6 +6656,7 @@ if (table.kind === 'table') {
             conflicts={saveConflict.conflicts}
             totalStatements={saveConflict.totalStatements}
             pendingCount={saveConflict.pendingCount}
+            demo={saveConflict.demo}
             onProbe={probeConflictRow}
             onClose={() => setSaveConflict(null)}
           />
@@ -6294,16 +6667,30 @@ if (table.kind === 'table') {
         <SavePreviewModal
           statements={preview.statements}
           rejected={preview.rejected}
+          postgres={preview.pgRevision !== undefined}
+          context={preview.pgContext}
           requireText={previewGateText}
           submitting={submitting}
           onCancel={() => {
             if (savingRef.current) return;
+            if (preview.pgPlanId) void backend.pgDiscardMutation(preview.pgPlanId).catch((error) => setToast(`取消预演失败：${String(error)}`));
             finishSavePreview();
             focusWorkspaceTarget('grid');
           }}
           onConfirm={() => void onConfirmSave()}
         />
       ) : null}
+
+      {pgObject ? <div className="modal-mask" data-testid="pg-object-properties" onClick={closePgObject}>
+        <div className="modal" onClick={(event) => event.stopPropagation()} role="dialog" aria-label={pgObject.title}>
+          <header>{pgObject.title}</header>
+          <div className="body">
+            <p>{pgObject.details}</p>
+            {pgObject.definition ? <><h4>重建定义</h4><pre>{pgObject.definition}</pre></> : null}
+          </div>
+          <footer><button onClick={closePgObject}>关闭</button></footer>
+        </div>
+      </div> : null}
 
       {visitMenu && (
         <div className="modal-mask" onClick={() => setVisitMenu(false)}>
@@ -6338,7 +6725,7 @@ if (table.kind === 'table') {
               closeFilter();
             }}>
             <header>
-              筛选 — {openTab.database}.{openTab.tableName}
+              筛选 — {[openTab.database, openTab.pg?.schema, openTab.tableName].filter(Boolean).join('.')}
             </header>
             <div className="body">
               {visits.filters(openTab.id).length > 0 && (
@@ -6361,6 +6748,7 @@ if (table.kind === 'table') {
                 connId={openTab.connId}
                 database={openTab.database}
                 table={openTab.tableName}
+                schema={openTab.table.postgres?.schema}
                 onToast={setToast}
               />
             </div>
@@ -6382,17 +6770,18 @@ if (table.kind === 'table') {
       {queryHistoryOpen ? (
         <Suspense fallback={null}>
           <QueryHistoryDialog
-            connections={connections}
+            connections={connections.filter((connection) => connection.type === 'mysql')}
             initialConnection={sqlConnId}
-            canInsert={ws.active?.kind === 'query' && injectorsRef.current.has(ws.active.id)}
+            canInsert={ws.active?.kind === 'query' && !ws.active.pg && injectorsRef.current.has(ws.active.id)}
             reloadKey={historyReload}
             onToggleStar={toggleHistoryStar}
             onClose={() => setQueryHistoryOpen(false)}
             onSelect={(entry, destination) => {
-              if (destination === 'editor' && ws.active?.kind === 'query') {
+              if (destination === 'editor' && ws.active?.kind === 'query' && !ws.active.pg) {
                 injectorsRef.current.get(ws.active.id)?.(entry.sql, 'history');
               } else {
-                const connId = connections.some((connection) => connection.id === entry.connectionId) ? entry.connectionId : null;
+                const connId = connections.some((connection) => connection.id === entry.connectionId && connection.type === 'mysql')
+                  ? entry.connectionId : null;
                 ws.newQuery(connId, connId ? entry.database : null, entry.sql);
               }
               setQueryHistoryOpen(false);
@@ -6423,7 +6812,7 @@ if (table.kind === 'table') {
               ws.active.database === history.database ? injectorsRef.current.get(ws.active.id) : null;
             if (inject) inject(sql, 'history');
             else {
-              const connection = connections.find((c) => c.id === history.connectionId);
+              const connection = connections.find((c) => c.id === history.connectionId && c.type === 'mysql');
               if (!connection) { setToast('原连接已移除，请从查询历史查看原文'); return; }
               setBrowseMode(false);
               ws.newQuery(connection.id, history.database, sql);
@@ -6465,6 +6854,9 @@ if (table.kind === 'table') {
             sql={exportTarget.sql ?? null}
             columns={exportTarget.columns ?? null}
             locallyFiltered={exportTarget.locallyFiltered}
+            postgres={connections.find((c) => c.id === exportTarget.connId)?.type === 'postgresql'}
+            limited={exportTarget.limited || !!exportTableTab?.hasMore || !!exportTableTab?.truncated}
+            snapshotQueryId={exportTarget.snapshotQueryId ?? exportTableTab?.snapshotQueryId}
             /* P0-1：选区 / 当前已加载 / 仅可见列 都靠这只快照源；null = 没有网格上下文 */
             snapshot={exportSnapshot}
             /* 树右键导出的表可能未在网格打开（无筛选状态）；当前表 tab 正好是它时带筛选 */

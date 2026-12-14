@@ -24,8 +24,7 @@ import {
   DEFAULT_TUNNEL_TIMEOUT_MS,
   type SshTunnelConfig,
 } from '@dbstudio/core-ssh-tunnel';
-import type { ConnectionConfig } from '@dbstudio/core-connection';
-import type { TunnelHandle } from '@dbstudio/core-driver-mysql';
+import type { ConnectionConfig, TunnelHandle } from '@dbstudio/core-connection';
 import type { TunnelManager } from './session-registry.js';
 import type { ConnectionCredentials } from '../shared/ipc-channels.js';
 

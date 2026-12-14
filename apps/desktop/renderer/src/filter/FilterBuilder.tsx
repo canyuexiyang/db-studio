@@ -47,7 +47,6 @@ import {
   suggestMultiSelect,
   enumOptions,
   parseListInput,
-  buildWhere,
   nextId,
   emptyFilter,
   conditionCount,
@@ -68,6 +67,8 @@ import {
   searchSavedFilters,
   type SavedFilter,
 } from './savedFilters';
+import { openTableSqlPreview } from './preview';
+import { pgWorkspaceTableKey } from '../workspace/postgresWorkspace';
 import { IconPlus, IconX, IconTrash } from '../ui/icons';
 // P1-15：命名对话框的组合期守卫（中文输入法 Enter 是「确认候选词」不是「提交」）
 import { isImeComposing } from '../ui/imeGuard';
@@ -85,6 +86,7 @@ export interface FilterBuilderProps {
   connId?: string;
   database?: string;
   table?: string;
+  schema?: string;
   /**
    * V18：保存/重命名失败要把中文原因吐出来（重名、超上限、空条件）。
    * 缺省 = 只在组件内部静默 —— 弹窗场景不会用到，单测/复用场景才这么跑。
@@ -134,8 +136,8 @@ function LogicChips({
   );
 }
 
-export function FilterBuilder({ model, onChange, columns, connId, database, table, onToast }: FilterBuilderProps) {
-  const preview = useMemo(() => buildWhere(model), [model]);
+export function FilterBuilder({ model, onChange, columns, connId, database, table, schema, onToast }: FilterBuilderProps) {
+  const preview = useMemo(() => openTableSqlPreview(model, schema !== undefined ? columns : undefined), [model, columns, schema]);
   /**
    * 🔴 两个计数刻意不同源：
    *  - `effective` = **会真进 WHERE** 的条件数（`effectiveConditionCount`，与 buildWhere 同判据）
@@ -189,7 +191,7 @@ export function FilterBuilder({ model, onChange, columns, connId, database, tabl
                   if (patch.column !== undefined) {
                     const col = columns.find((x) => x.name === patch.column);
                     if (col && !operatorsForColumn(col).includes(next.operator)) {
-                      next.operator = 'eq';
+                      next.operator = operatorsForColumn(col)[0] ?? 'eq';
                     }
                   }
                   return next;
@@ -382,7 +384,7 @@ export function FilterBuilder({ model, onChange, columns, connId, database, tabl
           </span>
         </div>
         <pre className="filter-preview" data-testid="fb-preview">
-          {preview.preview || '（无有效条件 → 不加 WHERE，返回全部行）'}
+          {preview.error || preview.label || '（无有效条件 → 不加 WHERE，返回全部行）'}
         </pre>
       </div>
 
@@ -391,6 +393,7 @@ export function FilterBuilder({ model, onChange, columns, connId, database, tabl
           connId={connId}
           database={database}
           table={table}
+          schema={schema}
           model={model}
           onApply={onChange}
           onToast={onToast}
@@ -511,17 +514,18 @@ function SavedFilterBlock(props: {
   connId: string;
   database: string;
   table: string;
+  schema?: string;
   /** 当前编辑中的筛选模型 —— 「保存当前条件」存的就是它 */
   model: FilterModel;
   onApply: (model: FilterModel) => void;
   onToast?: (msg: string) => void;
 }) {
-  const { connId, database, table, model, onApply, onToast } = props;
+  const { connId, database, table, schema, model, onApply, onToast } = props;
 
   // 🔴 只建一次：localStorage 的读写在 savedFilters 内部已 try/catch 静默降级，
   //    这里不必再兜一层；换表只换 tableKey，不重建 store。
   const store = useMemo(() => createSavedFilterStore(), []);
-  const tableKey = useMemo(() => savedFilterKey(connId, database, table), [connId, database, table]);
+  const tableKey = schema === undefined ? savedFilterKey(connId, database, table) : pgWorkspaceTableKey(connId, database, schema, table);
 
   const [list, setList] = useState<SavedFilter[]>(() => listSavedFilters(store, tableKey));
   const [query, setQuery] = useState('');

@@ -86,7 +86,7 @@ export function DetailPanel({ table, database, connId, collapsed, floating, onTo
   // ---- 0.10.0 P2-10：表体积 / 创建时间（information_schema，估算口径）----
   const [info, setInfo] = useState<TableInfoDto | null>(null);
   useEffect(() => {
-    if (!table || !connId || !database) {
+    if (!table || !connId || !database || table.postgres) {
       setInfo(null);
       return;
     }
@@ -108,7 +108,7 @@ export function DetailPanel({ table, database, connId, collapsed, floating, onTo
       alive = false;
       clearTimeout(timer);
     };
-  }, [connId, database, table?.name]);
+  }, [connId, database, table?.name, table?.postgres?.schema]);
 
   // ---- 表结构语句（SHOW CREATE TABLE）----
   const [ddl, setDdl] = useState<string | null>(null);
@@ -123,7 +123,7 @@ export function DetailPanel({ table, database, connId, collapsed, floating, onTo
    *    没有它就会把上一张表的 DDL 写进当前视图（显示 `users` 的结构却写着 `orders`）。
    */
   useEffect(() => {
-    if (!table || !connId || !database) {
+    if (!table || !connId || !database || table.postgres) {
       setDdl(null);
       setDdlError(null);
       setDdlLoading(false);
@@ -155,7 +155,7 @@ export function DetailPanel({ table, database, connId, collapsed, floating, onTo
     };
     // table 对象引用会随 schema 刷新变化，用 name+kind 作为稳定依赖更准
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connId, database, table?.name, table?.kind]);
+  }, [connId, database, table?.name, table?.kind, table?.postgres?.schema]);
 
   const copyDdl = () => {
     if (!ddl) return;
@@ -229,7 +229,7 @@ export function DetailPanel({ table, database, connId, collapsed, floating, onTo
               <dt>名称</dt>
               <dd>
                 {database ? `${database}.` : ''}
-                {table.name}
+                {table.postgres ? `${table.postgres.schema}.` : ''}{table.name}
               </dd>
               <dt>类型</dt>
               <dd>{table.kind === 'view' ? '视图' : '表'}</dd>
@@ -289,7 +289,7 @@ export function DetailPanel({ table, database, connId, collapsed, floating, onTo
           >
             <h4>
               <IconFileCode size={11} />
-              表结构语句
+              {table.postgres ? '对象定义' : '表结构语句'}
               <span className="spacer" />
               <button
                 type="button"
@@ -311,7 +311,7 @@ export function DetailPanel({ table, database, connId, collapsed, floating, onTo
               </pre>
             ) : (
               <div className="detail-empty" data-testid="detail-ddl-empty">
-                {ddlError
+                {table.postgres ? '可从对象树打开 PostgreSQL 属性' : ddlError
                   ? `读取失败：${ddlError}`
                   : connId
                     ? '暂无建表语句'
