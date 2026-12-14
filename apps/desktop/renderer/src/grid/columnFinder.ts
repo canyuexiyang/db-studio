@@ -14,10 +14,10 @@
  * 不能因为打分抖动让列表每次敲一个键就重排）。
  */
 
-import type { ColumnMeta } from '@dbstudio/core-schema-cache';
-
-export interface ColumnHit {
-  column: ColumnMeta;
+export interface ColumnHit<T extends { name: string }> {
+  column: T;
+  /** 查询结果可能有同名列，定位仍需原始列序号。 */
+  index: number;
   /** 分数，越大越靠前 */
   score: number;
   /** 命中字符在 column.name 中的下标（升序），用于高亮；空输入时为 [] */
@@ -144,20 +144,20 @@ function matchName(lower: string, starts: readonly number[], q: string): Band | 
  * - 大小写不敏感。
  * - limit ≤ 0 → 空数组（调用方要"先不要结果"时用）。
  */
-export function rankColumns(
-  columns: readonly ColumnMeta[],
+export function rankColumns<T extends { name: string }>(
+  columns: readonly T[],
   query: string,
   limit: number = DEFAULT_COLUMN_HIT_LIMIT,
-): ColumnHit[] {
+): ColumnHit<T>[] {
   const src = columns ?? [];
   if (limit <= 0) return [];
 
   const q = lowerAscii((query ?? '').trim());
   if (q === '') {
-    return src.slice(0, limit).map((column) => ({ column, score: 0, matches: [] }));
+    return src.slice(0, limit).map((column, index) => ({ column, index, score: 0, matches: [] }));
   }
 
-  const scored: { hit: ColumnHit; index: number }[] = [];
+  const scored: ColumnHit<T>[] = [];
   for (let i = 0; i < src.length; i++) {
     const column = src[i];
     const name = column?.name ?? '';
@@ -168,13 +168,10 @@ export function rankColumns(
     if (!m) continue;
 
     const first = m.matches.length > 0 ? m.matches[0] : 0;
-    scored.push({
-      hit: { column, score: scoreOf(m.band, first, name.length, q.length), matches: m.matches },
-      index: i,
-    });
+    scored.push({ column, index: i, score: scoreOf(m.band, first, name.length, q.length), matches: m.matches });
   }
 
   // 分数降序；同分按原列序 —— 显式比较 index，不依赖引擎的排序稳定性
-  scored.sort((a, b) => b.hit.score - a.hit.score || a.index - b.index);
-  return scored.slice(0, limit).map((s) => s.hit);
+  scored.sort((a, b) => b.score - a.score || a.index - b.index);
+  return scored.slice(0, limit);
 }

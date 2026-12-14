@@ -14,6 +14,7 @@ import {
   buildResultInspectHandler,
   resultDisplayTable,
   resultDisplayDatabase,
+  resolveResultLocation,
   type ResultCellSourceLike,
   type ResultCellRef,
 } from './resultCell';
@@ -55,6 +56,25 @@ describe('T33 读取待检视的单元格', () => {
   it('空结果集任何下标都取不到', () => {
     const empty = fakeSource([], []);
     expect(readResultCell(empty, 0, 0)).toBeNull();
+  });
+});
+
+describe('源表行定位使用完整的键', () => {
+  const keys = ['tenant_id', 'id'];
+  const id = { column: 'id', value: '9007199254740993' };
+
+  it('拒绝缺失或重复的定位列', () => {
+    expect(resolveResultLocation(keys, [id])).toEqual({ kind: 'missing', columns: ['tenant_id'] });
+    expect(resolveResultLocation(['id'], [id, { ...id, value: '42' }]))
+      .toEqual({ kind: 'missing', columns: ['id'] });
+  });
+
+  it('键列完整时按键的顺序返回原始值', () => {
+    const tenant = { column: 'tenant_id', value: '' };
+    expect(resolveResultLocation(keys, [id, tenant, { column: 'name', value: 'Ada' }]))
+      .toEqual({ kind: 'ready', values: [tenant, id] });
+    expect(resolveResultLocation(keys, [id, { ...tenant, value: null }])).toEqual({ kind: 'null' });
+    expect(resolveResultLocation([], [id])).toEqual({ kind: 'none' });
   });
 });
 

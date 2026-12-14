@@ -17,6 +17,7 @@ import { isImeComposing } from '../ui/imeGuard';
 
 export interface CommandPaletteProps {
   items: PaletteItem[];
+  quickObjects?: boolean;
   /** 0.10.0 P1-05：# 连接 scope。由宿主按现有 connections 内存数据构建。 */
   connectionItems?: PaletteItem[];
   /**
@@ -58,6 +59,7 @@ const MODE_HINT: Record<PaletteMode, string> = {
 
 export function CommandPalette({
   items,
+  quickObjects,
   connectionItems,
   historySource,
   commands,
@@ -144,7 +146,7 @@ export function CommandPalette({
       <div className="palette" onMouseDown={(e) => e.stopPropagation()}>
         <input
           ref={inputRef}
-          placeholder={`${MODE_HINT[mode]}　（: 命令 · @ 历史 · # 连接）`}
+          placeholder={`${quickObjects && mode === 'table' ? '最近打开 · 搜索表与视图' : MODE_HINT[mode]}　（: 命令 · @ 历史 · # 连接）`}
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {

@@ -1,56 +1,26 @@
-/**
- * 列列表快速定位浮层（V20）—— 自包含，接上就能用。
- *
- * 只负责浮层内部：输入 → rank → ↑↓ 选择 → Enter 选中 / Esc 关闭 / 点遮罩关闭。
- * **开关（⌘F12）由 App 层统一挂在 window 上**，本组件不碰 window —— 否则多个
- * 浮层实例会各自抢全局键盘，且卸载时容易漏解绑。
- *
- * 键盘事件挂在**组件根节点**上（输入框里的按键会冒泡到这里），并对每个事件
- * stopPropagation：App 层的全局快捷键（⌘K、⌘S、⌘W…）不该在浮层里被顺带触发。
- *
- * 集成示例（App 里用 ⌘F12 切一个 state 即可）：
- *   const [finderOpen, setFinderOpen] = useState(false);
- *   {finderOpen && table ? (
- *     <ColumnQuickFinder
- *       columns={table.columns}
- *       onPick={(col) => { scrollToColumn(col.name); setFinderOpen(false); }}
- *       onClose={() => setFinderOpen(false)}
- *     />
- *   ) : null}
- */
-
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import type { ColumnMeta } from '@dbstudio/core-schema-cache';
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { rankColumns } from './columnFinder';
-import { IconSearch } from '../ui/icons';
+import { IconSearch, IconX } from '../ui/icons';
 import { isImeComposing } from '../ui/imeGuard';
 
+type FinderColumn = {
+  name: string;
+  dataType: string;
+  comment?: string | null;
+  isPrimaryKey?: boolean;
+  sourceTable?: string | null;
+};
+
 export interface ColumnQuickFinderProps {
-  columns: readonly ColumnMeta[];
-  /** 选中某列（Enter / 点击）。调用方负责关闭浮层与把视图滚到该列 */
-  onPick: (col: ColumnMeta) => void;
-  /** 关闭（Esc / 点遮罩） */
+  columns: readonly FinderColumn[];
+  onPick: (index: number) => void;
   onClose: () => void;
-  /** 结果条数上限，默认 50 */
-  limit?: number;
-  /** 输入框占位文案 */
-  placeholder?: string;
+  isHidden: (index: number) => boolean;
 }
 
 /** 命中高亮：不用 <mark> 的默认黄底（深色主题下刺眼），跟主题走 --accent */
 const MARK_STYLE = { background: 'transparent', color: 'var(--accent)', fontWeight: 700 } as const;
-
-const HINT_STYLE = {
-  padding: '6px 14px',
-  borderTop: '1px solid var(--border)',
-  fontSize: 11,
-  color: 'var(--text-dim)',
-  display: 'flex',
-  alignItems: 'center',
-  gap: 6,
-} as const;
-
-const EMPTY_STYLE = { padding: '12px 14px', fontSize: 12, color: 'var(--text-dim)' } as const;
 
 /** 把命中下标渲染成高亮片段（未命中的整段保持原样，不逐字符拆 —— 省 DOM 节点） */
 function Highlighted({ text, matches }: { text: string; matches: readonly number[] }): ReactNode {
@@ -76,24 +46,20 @@ function Highlighted({ text, matches }: { text: string; matches: readonly number
   return <>{parts}</>;
 }
 
-export function ColumnQuickFinder({
-  columns,
-  onPick,
-  onClose,
-  limit = 50,
-  placeholder = '输入列名定位（支持首字母，如 ca → created_at）',
-}: ColumnQuickFinderProps) {
+export function ColumnQuickFinder({ columns, onPick, onClose, isHidden }: ColumnQuickFinderProps) {
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(0);
+  const listId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
   const activeRef = useRef<HTMLLIElement>(null);
 
   // 输入变化就重新打分；rankColumns 是纯函数，列集合通常不变，缓存足够
-  const hits = useMemo(() => rankColumns(columns, query, limit), [columns, query, limit]);
+  const hits = useMemo(() => rankColumns(columns, query, columns.length), [columns, query]);
 
   // 挂载即聚焦：浮层是 ⌘F12 唤起的，用户接下来的动作一定是打字
   useEffect(() => {
-    inputRef.current?.focus();
+    inputRef.current?.focus({ preventScroll: true });
   }, []);
 
   // 结果集变短时把选中项拉回范围内（比如从 8 条筛到 2 条，光标不能停在 7）
@@ -111,11 +77,6 @@ export function ColumnQuickFinder({
     setActive((((from + delta) % n) + n) % n);
   }
 
-  function commit(index: number): void {
-    const hit = hits[index];
-    if (hit) onPick(hit.column);
-  }
-
   /**
    * 键盘全挂根节点：输入框内的按键冒泡到这里统一处理。
    * stopPropagation 是为了不让 ⌘K / ⌘W 之类的全局快捷键在浮层里被触发。
@@ -124,7 +85,15 @@ export function ColumnQuickFinder({
     e.stopPropagation();
     // T13：组合期放行（Enter 确认候选词不该直接采纳高亮项）
     if (isImeComposing(e)) return;
-    if (e.key === 'ArrowDown') {
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      (e.target === inputRef.current ? closeRef.current : inputRef.current)?.focus();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      onClose();
+    } else if (e.target !== inputRef.current) {
+      return;
+    } else if (e.key === 'ArrowDown') {
       e.preventDefault();
       move(1);
     } else if (e.key === 'ArrowUp') {
@@ -132,27 +101,39 @@ export function ColumnQuickFinder({
       move(-1);
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      if (activeIndex >= 0) commit(activeIndex);
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      onClose();
+      const hit = hits[activeIndex];
+      if (hit) onPick(hit.index);
     }
   }
 
-  return (
-    <div className="modal-mask" onMouseDown={onClose} onKeyDown={onKeyDown}>
+  return createPortal(
+    <div
+      className="modal-mask"
+      onMouseDown={(event) => {
+        // 遮罩的默认聚焦会覆盖网格刚恢复的焦点。
+        event.preventDefault();
+        onClose();
+      }}
+      onKeyDown={onKeyDown}
+    >
       {/* 面板上阻止冒泡：点面板自己不该触发遮罩的"点外面关闭" */}
       <div
-        className="palette"
-        style={{ width: 460 }}
+        className="palette cqf"
         onMouseDown={(e) => e.stopPropagation()}
         role="dialog"
         aria-label="定位列"
+        aria-modal="true"
       >
         <input
           ref={inputRef}
+          role="combobox"
+          aria-label="列名"
+          aria-autocomplete="list"
+          aria-expanded="true"
+          aria-controls={listId}
+          aria-activedescendant={activeIndex >= 0 ? `${listId}-${activeIndex}` : undefined}
           value={query}
-          placeholder={placeholder}
+          placeholder="输入列名定位"
           spellCheck={false}
           onChange={(e) => {
             setQuery(e.target.value);
@@ -160,37 +141,44 @@ export function ColumnQuickFinder({
           }}
         />
 
-        {hits.length === 0 ? (
-          <div style={EMPTY_STYLE}>没有匹配的列 —— 换个关键词，或按 Esc 关闭</div>
-        ) : (
-          <ul>
-            {hits.map((hit, i) => (
-              <li
-                key={hit.column.name}
-                ref={i === activeIndex ? activeRef : undefined}
-                className={i === activeIndex ? 'active' : undefined}
-                onMouseEnter={() => setActive(i)}
-                onClick={() => commit(i)}
-                title={hit.column.comment ?? undefined}
-              >
-                <span>
-                  <Highlighted text={hit.column.name} matches={hit.matches} />
-                </span>
-                <span className="sub">{hit.column.dataType}</span>
-                {hit.column.isPrimaryKey ? <span className="badge">PK</span> : null}
-              </li>
-            ))}
-          </ul>
-        )}
+        <ul id={listId} role="listbox" aria-label="匹配列">
+          {hits.map((hit, i) => (
+            <li
+              key={hit.index}
+              id={`${listId}-${i}`}
+              role="option"
+              aria-selected={i === activeIndex}
+              ref={i === activeIndex ? activeRef : undefined}
+              className={i === activeIndex ? 'active' : undefined}
+              onMouseMove={() => setActive(i)}
+              onClick={() => onPick(hit.index)}
+              title={hit.column.comment ?? undefined}
+            >
+              <span className="cqf-name">
+                <Highlighted text={hit.column.name} matches={hit.matches} />
+              </span>
+              <span className="sub">{hit.column.sourceTable ?? hit.column.dataType}</span>
+              {isHidden(hit.index) ? <span className="badge">已隐藏</span>
+                : hit.column.isPrimaryKey ? <span className="badge">PK</span>
+                : null}
+            </li>
+          ))}
+        </ul>
+        {hits.length === 0 ? <div className="cqf-empty" role="status">没有匹配的列</div> : null}
 
-        <div style={HINT_STYLE}>
-          <IconSearch size={12} />
-          <span>↑↓ 选择 · Enter 跳转 · Esc 关闭</span>
-          <span style={{ marginLeft: 'auto' }}>
-            {hits.length} / {columns.length} 列
+        <div className="palette-foot">
+          <span className="hint">
+            <IconSearch size={12} />
+            ↑↓ 选择 · Enter 跳转
           </span>
+          <span className="spacer" />
+          <span aria-live="polite">{hits.length} / {columns.length} 列</span>
+          <button ref={closeRef} type="button" className="gd-tool-btn" onClick={onClose} aria-label="关闭定位列" title="关闭（Esc）">
+            <IconX size={13} />
+          </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

@@ -87,6 +87,28 @@ export interface ResultRowValue {
   value: string | null;
 }
 
+type ResultLocation =
+  | { kind: 'none' }
+  | { kind: 'missing'; columns: string[] }
+  | { kind: 'null' }
+  | { kind: 'ready'; values: { column: string; value: string }[] };
+
+/** 每个键列都须有唯一、可比较的原始值，复合键的部分值不能确定行身份。 */
+export function resolveResultLocation(keyCols: readonly string[], locate: readonly ResultRowValue[]): ResultLocation {
+  if (keyCols.length === 0) return { kind: 'none' };
+  const matches = keyCols.map((column) => ({ column, values: locate.filter((value) => value.column === column) }));
+  const missing = matches.filter(({ values }) => values.length !== 1).map(({ column }) => column);
+  if (missing.length > 0) return { kind: 'missing', columns: missing };
+
+  const values: { column: string; value: string }[] = [];
+  for (const { column, values: hits } of matches) {
+    const value = hits[0].value;
+    if (value === null) return { kind: 'null' };
+    values.push({ column, value });
+  }
+  return { kind: 'ready', values };
+}
+
 /**
  * T39：读一行结果的原始值，供「打开源表 → 定位到这一行」使用。
  *

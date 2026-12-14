@@ -42,15 +42,19 @@ import { QueryCancelGate } from './editor/queryCancelGate';
 // 0.8.0（#79）：单槽位模态（脏改动守卫）的并发收口
 import { SingleModalGate } from './workspace/singleModalGate';
 import { useWorkspaceClose } from './workspace/useWorkspaceClose';
-import { focusWorkspaceTarget, workspaceFocusCommands, workspaceFocusHotkey, WORKSPACE_TARGETS, type WorkspaceTarget } from './workspace/workspaceFocus';
+import { cycleWorkspaceFocus, workspaceActionForKey, workspaceCommands, type WorkspaceAction, focusWorkspaceTarget, workspaceFocusCommands, workspaceFocusHotkey, WORKSPACE_TARGETS, type WorkspaceTarget } from './workspace/workspaceFocus';
 import { WorkspaceTabsBar } from './workspace/WorkspaceTabsBar';
 import { TablePane, type TablePaneHandlers } from './workspace/TablePane';
 import { resultMetaLabel } from './workspace/resultMeta';
-import type { GridForeignKey } from './grid/DataGrid';
+import type { DataGridHandle, GridForeignKey } from './grid/DataGrid';
 // P0-1：导出快照的类型（快照本体由网格产出，App 只做搬运）
 import type { GridSnapshotSource } from './grid/exportSnapshot';
-// V20：列快速定位浮层。开关（⌘F12）由 App 挂 window，组件自身不碰 window
-import { ColumnQuickFinder } from './grid/ColumnQuickFinder';
+import type { SqlFileActionsHandle } from './editor/SqlEditorPanel';
+import { resolveResultLocation } from './editor/resultCell';
+import { PendingChangesModal } from './workspace/PendingChangesModal';
+import {
+  adjacentPendingChange, collectPendingChanges, revertPendingChange, type PendingChangeTarget,
+} from './workspace/pendingChangesModel';
 // V7 目标库选择：组件很小，静态引入（避免弹窗加载间隙布局塌陷，不进 lazy）
 import { ScriptDbPicker } from './transfer/ScriptDbPicker';
 // 模态统一 Esc 退路（AGENTS §八）
@@ -116,7 +120,7 @@ import { inferToastTone, toastAutoDismissMs, toastClass, type ToastTone } from '
 // P1-14：⌘K「最近使用」排序的数据来源（与表视图记忆同 key 体系）
 import { loadRecentTables, recordTableUsed, saveRecentTables, tableMemoryKey } from './workspace/recentTables';
 // T38：未保存改动的撤销栈（纯逻辑，单测在 grid/editHistory.test.ts）
-import { EditHistory, applyMetaTo, clearsFor, statesFor, type CellChange, type EditEntry } from './grid/editHistory';
+import { EditHistory, applyEditEntry, type CellChange, type EditEntry } from './grid/editHistory';
 // T43：表视图记忆（排序 + 筛选，按 连接:库:表）
 import { loadTableView, saveTableView } from './workspace/tableViewMemory';
 // R1 集成：应用壳（F1 菜单/F2 缩放/F4 会话恢复/F7 空态/D1 断线横幅）
@@ -352,6 +356,8 @@ function findGroupKeyOfConnection(roots: TreeNode[], connId: string): string | n
 export interface HistoryPaletteItem extends PaletteItem {
   sql: string;
   /** V6：数值 id（删单条/星标用；demo 下也自增） */
+  connectionId: string;
+  database: string | null;
   histId: number | null;
   /** V6：是否星标 */
   starred: boolean;
@@ -368,6 +374,8 @@ function historyEntryToItem(e: HistoryEntry): HistoryPaletteItem {
     badge: e.starred ? '历史·星标' : e.success ? '历史' : '历史·失败',
     sql: e.sql,
     histId: e.id ?? null,
+    connectionId: e.connectionId,
+    database: e.database,
     starred: e.starred,
   };
 }
@@ -693,6 +701,8 @@ export function App() {
    */
   const dirtyGuardRollbackRef = useRef<{ tabId: string; run: () => void } | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [quickObjects, setQuickObjects] = useState(false);
+  useEffect(() => { if (!paletteOpen) setQuickObjects(false); }, [paletteOpen]);
   /**
    * P1-11：Toast 三态。
    *
@@ -797,19 +807,15 @@ export function App() {
    * 编辑器注入句柄登记表：查询标签 id → setDoc 函数。
    * SqlEditorPanel 挂载后登记、卸载时注销（CodeMirror 实例归它私有，App 层够不着）。
    */
-  const injectorsRef = useRef(new Map<string, (sql: string, insert?: boolean) => void>());
-  const registerInjector = useCallback((key: string, fn: ((sql: string, insert?: boolean) => void) | null) => {
+  const injectorsRef = useRef(new Map<string, (sql: string, insert?: boolean | 'history') => void>());
+  const registerInjector = useCallback((key: string, fn: ((sql: string, insert?: boolean | 'history') => void) | null) => {
     if (fn) injectorsRef.current.set(key, fn);
     else injectorsRef.current.delete(key);
   }, []);
 
-  /**
-   * T12 / I04：⌘S 在查询标签下的去向 —— 向该标签投递「保存为片段」信号。
-   *
-   * 只装一个 `{ tabId, n }`：同一时刻只可能有一个激活查询标签，用 Map 是过度设计。
-   * `n` 递增保证连按 ⌘S 每次都能开窗（数值相等时 React 不重渲染，面板也不会重开门）。
-   */
-  const [snippetReq, setSnippetReq] = useState<{ tabId: string; n: number } | null>(null);
+  const fileRef = useRef<SqlFileActionsHandle>(null);
+  const gridRef = useRef<DataGridHandle>(null);
+  const [changesOpen, setChangesOpen] = useState(false);
   /**
    * 重渲染触发器。
    *
@@ -874,16 +880,13 @@ export function App() {
       // 写不进去只影响下次启动的默认宽度，不值得打扰用户
     }
   }, []);
-  /**
-   * 0.8.0（P1-6）：窗口变窄到装不下当前两栏时，就地收口（不改持久化值 ——
-   * 用户把窗口拖回来时两栏应恢复原宽，只有真的放不下才临时让位）。
-   */
-  useEffect(() => {
-    setLayout((l) => {
-      const next = clampLayoutJoint(l, winW);
-      return next.sidebarW === l.sidebarW && next.detailW === l.detailW ? l : next;
-    });
-  }, [winW]);
+  // 缩窗只改变渲染宽度，恢复窗口时保留拖拽得到的偏好宽度。
+  const [sidebarHidden, setSidebarHidden] = useState(false);
+  const [maximized, setMaximized] = useState(false);
+  const effectiveLayout = clampLayoutJoint(layout, winW);
+  const [narrowDetailOpen, setNarrowDetailOpen] = useState(false);
+  const narrow = winW - effectiveLayout.sidebarW - effectiveLayout.detailW < 520;
+  useEffect(() => { if (!narrow) setNarrowDetailOpen(false); }, [narrow]);
 
   // ---- 导出/导入弹窗（§6.6 / D3） ----
   // 泛化为显式目标：工具栏按钮用当前表 tab，树右键可直接对任意表导出/导入。
@@ -975,6 +978,13 @@ export function App() {
   // ---- 右侧详情面板（§6.7） ----
   const [detailCollapsed, setDetailCollapsed] = useState(false);
   const [detailFloating, setDetailFloating] = useState(false);
+  const toggleDetail = useCallback(() => {
+    setMaximized(false);
+    if (narrow) setNarrowDetailOpen((v) => !v);
+    else setDetailCollapsed((v) => !v);
+  }, [narrow]);
+  const hideDetail = narrow ? !narrowDetailOpen : detailCollapsed;
+  const floatDetail = narrow || detailFloating;
   const [cell, setCell] = useState<CellSelection | null>(null);
   /**
    * 缺陷 5：单元格完整值弹窗（原详情面板第三块搬过来的能力）。
@@ -1562,22 +1572,9 @@ export function App() {
     });
   }, []);
 
-  // ---- V20 列列表快速定位浮层 ----
-  const [finderOpen, setFinderOpen] = useState(false);
-
-  /**
-   * 打开列快速定位。
-   *
-   * 🔴 没有表标签时给中文 toast 而不是静默：快捷键按下去毫无反应是最难自查的
-   *    一类问题（用户会以为是键盘坏了）。
-   */
   const openColumnFinder = useCallback(() => {
-    if (!openTab) {
-      setToast('没有打开的表标签，先在左树里双击一张表');
-      return;
-    }
-    setFinderOpen(true);
-  }, [openTab]);
+    if (!gridRef.current?.openColumnFinder()) setToast('请先打开数据表或查询结果');
+  }, [setToast]);
 
   /**
    * 建立真实握手（含 SSH 隧道）。可带本次明文密码（promptEveryTime 场景）。
@@ -1716,12 +1713,12 @@ export function App() {
         let locateNote = '';
         if (locate && locate.length > 0) {
           const keyCols = locateColumns(bundle.table).map((c) => c.name);
-          const hits = locate.filter((v) => keyCols.includes(v.column));
-          if (keyCols.length === 0) {
+          const location = resolveResultLocation(keyCols, locate);
+          if (location.kind === 'none') {
             locateNote = '该表没有主键/唯一键，无法定位到具体行（表格已按无条件下打开）';
-          } else if (hits.length === 0) {
-            locateNote = `结果里没有 ${keyCols.join(' / ')} 这些定位列，未做行定位（不猜行身份）`;
-          } else if (hits.some((h) => h.value === null)) {
+          } else if (location.kind === 'missing') {
+            locateNote = `结果里缺少完整定位键 ${keyCols.join(' / ')} 这些定位列，未做行定位（不猜行身份）`;
+          } else if (location.kind === 'null') {
             // NULL 不能进 `=` 比较（SQL 里 NULL = NULL 恒为假）—— 如实说明，不静默丢条件
             locateNote = '定位列在结果里是 NULL，无法用等值定位该行（表格已按无条件下打开）';
           } else {
@@ -1730,7 +1727,7 @@ export function App() {
                 {
                   id: 'g-locate',
                   logic: 'AND',
-                  conditions: hits.map((h, i) => ({
+                  conditions: location.values.map((h, i) => ({
                     id: `c-locate-${i}`,
                     column: h.column,
                     operator: 'eq' as const,
@@ -1739,7 +1736,7 @@ export function App() {
                 },
               ],
             };
-            locateNote = `已按 ${hits.map((h) => h.column).join(' + ')} 定位到该行`;
+            locateNote = `已按 ${location.values.map((h) => h.column).join(' + ')} 定位到该行`;
           }
         }
 
@@ -1947,16 +1944,10 @@ export function App() {
     const sel = activeKey ? parseTreeKeyContext(activeKey) : null;
     const connId = activeTab?.connId ?? sel?.connId ?? connections[0]?.id ?? null;
     const database =
-      openTab?.database ?? (sel && sel.connId === connId ? sel.database : null) ?? null;
+      activeTab ? activeTab.database : (sel && sel.connId === connId ? sel.database : null) ?? null;
+    setBrowseMode(false);
     ws.newQuery(connId, database);
-  }, [ws, activeTab, openTab, activeKey, connections]);
-
-  /** ⌘T 工具栏按钮同款入口 */
-  const openSql = useCallback(() => {
-    const q = ws.tabs.find((t) => t.kind === 'query');
-    if (q) ws.activate(q.id);
-    else newQueryTab();
-  }, [ws, newQueryTab]);
+  }, [ws, activeTab, activeKey, connections]);
 
   /**
    * 把 SQL 写进查询编辑器（P1-3 历史回填 / 片段插入的唯一入口）。
@@ -1978,7 +1969,7 @@ export function App() {
       }
       ws.activate(target.id);
       const fn = injectorsRef.current.get(target.id);
-      if (fn) fn(sql);
+      if (fn) fn(sql, true);
       else pendingInjectRef.current = { tabId: target.id, sql };
     },
     [ws, sqlConnId, openTab],
@@ -1986,12 +1977,12 @@ export function App() {
 
   // 登记一旦发生，先补写 pending 的注入，再正常登记
   const registerInjectorWithPending = useCallback(
-    (key: string, fn: ((sql: string, insert?: boolean) => void) | null) => {
+    (key: string, fn: ((sql: string, insert?: boolean | 'history') => void) | null) => {
       registerInjector(key, fn);
       const pending = pendingInjectRef.current;
       if (fn && pending && pending.tabId === key) {
         pendingInjectRef.current = null;
-        fn(pending.sql);
+        fn(pending.sql, true);
       }
     },
     [registerInjector],
@@ -2017,9 +2008,13 @@ export function App() {
       const entries = keyword.trim()
         ? await backend.historySearch(keyword.trim(), 50)
         : await backend.historyList(sqlConnId, 50);
-      return entries.map(historyEntryToItem);
+      const names = new Map(connections.map((c) => [c.id, c.name]));
+      return entries.map((entry) => {
+        const item = historyEntryToItem(entry);
+        return { ...item, subtitle: [names.get(entry.connectionId) ?? '原连接已移除', item.subtitle].join(' · ') };
+      });
     },
-    [sqlConnId],
+    [sqlConnId, connections],
   );
 
   /** V6：历史刷新信号 —— 删/星标后自增，迫使 ⌘K @ 模式重拉列表 */
@@ -2290,7 +2285,7 @@ export function App() {
    * T12 / I04：「保存」这一刻的分流（原生菜单 ⌘S 与页面 keydown 共用同一口径）。
    *
    * 为什么要抽出来：菜单命令与 window keydown 是两条独立入口，各自写一遍必然漂移
-   * （这正是 R05 的成因）。这里只写一次 —— 表标签存改动、查询标签存片段、
+   * （这正是 R05 的成因）。这里只写一次 —— 表标签存改动、查询标签存文件、
    * 其余明确提示，**任何情况下都不静默**。
    */
   const requestSaveActive = useCallback(() => {
@@ -2307,8 +2302,7 @@ export function App() {
       return;
     }
     if (ws.active?.kind === 'query') {
-      const qid = ws.active.id;
-      setSnippetReq((prev) => ({ tabId: qid, n: (prev?.n ?? 0) + 1 }));
+      if (!fileRef.current?.fileCommand('save')) setToast('请等待编辑器载入完成');
       return;
     }
     setToast('当前标签没有可保存的内容');
@@ -2452,7 +2446,10 @@ export function App() {
       // T38：行级动作同样进撤销栈（撤销会连行数一起退回）
       historyFor(tabId).push({
         label: '复制行',
-        changes: [],
+        changes: plan.edits.map(({ col, value, reason }) => ({
+          row: newRow, col, before: null,
+          after: { row: newRow, col, value: value as string | null, valueKind: 'literal', invalid: reason },
+        })),
         rowDelta: { before: source.extraRows - 1, after: source.extraRows },
       });
       ws.patchTable(tabId, { dirtyCount: source.dirtyCount });
@@ -2889,12 +2886,7 @@ export function App() {
   /** 回放一组状态到 source（撤销与重做共用，方向由调用方给） */
   const applyEntry = useCallback(
     (source: GridDataSource, entry: EditEntry, direction: 'undo' | 'redo') => {
-      // 重做新增时先恢复空白行标记，后续填值才会计入该行。
-      applyMetaTo(entry, direction, source);
-      for (const c of clearsFor(entry, direction)) source.clearCell(c.row, c.col);
-      for (const st of statesFor(entry, direction)) {
-        source.setDirty(st.row, st.col, st.value, undefined, st.valueKind);
-      }
+      applyEditEntry(entry, direction, source);
     },
     [],
   );
@@ -4764,11 +4756,69 @@ if (table.kind === 'table') {
     if (query?.focusMode && query.focusMode !== 'split' && query.focusMode !== target) {
       ws.patchQuery(query.id, { focusMode: 'split' });
     }
-    if (target === 'detail') setDetailCollapsed(false);
+    if (target === 'tree' || target === 'detail') setMaximized(false);
+    if (target === 'tree') setSidebarHidden(false);
+    if (target === 'detail') {
+      if (narrow) setNarrowDetailOpen(true);
+      else setDetailCollapsed(false);
+    }
     requestAnimationFrame(() => {
       if (!focusWorkspaceTarget(target)) setToast('当前视图没有可聚焦的目标');
     });
-  }, [ws]);
+  }, [ws, narrow, setToast]);
+
+  // 只在查看中心或跳转时枚举改动，滚动与选择热路径仅读标签计数。
+  const pendingCount = ws.tabs.reduce((sum, tab) => sum + (tab.kind === 'table' ? tab.dirtyCount : 0), 0);
+  const pendingChanges = useCallback(() => collectPendingChanges(
+    ws.tabs, sources, (id) => connections.find((c) => c.id === id)?.name ?? '未命名连接',
+  ), [ws.tabs, sources, connections]);
+
+  const revealChange = useCallback(({ tabId, row, col }: PendingChangeTarget) => {
+    const tab = ws.getTable(tabId);
+    if (!tab) return;
+    setChangesOpen(false);
+    setBrowseMode(false);
+    ws.activate(tabId);
+    const column = tab.table.columns[col ?? 0]?.name;
+    requestAnimationFrame(() => {
+      if (!column || !gridRef.current?.focusCell(row, column)) setToast('该修改已不可定位');
+    });
+  }, [ws, setToast]);
+
+  const runWorkspaceAction = useCallback((action: WorkspaceAction) => {
+    switch (action) {
+      case 'pending-changes': setChangesOpen(true); break;
+      case 'next-change':
+      case 'prev-change': {
+        const current = openTab ? { tabId: openTab.id, ...activeCellByTab[openTab.id] } : null;
+        const target = adjacentPendingChange(pendingChanges(), current, action === 'next-change' ? 1 : -1);
+        if (target) revealChange(target);
+        else setToast('没有待提交修改');
+        break;
+      }
+      case 'toggle-sidebar': setMaximized(false); setSidebarHidden((v) => !v); break;
+      case 'toggle-detail': toggleDetail(); break;
+      case 'maximize-workspace': setMaximized((v) => !v); break;
+      case 'cycle-focus':
+      case 'cycle-focus-back': cycleWorkspaceFocus(action === 'cycle-focus' ? 1 : -1); break;
+      case 'open-object': setQuickObjects(true); setPaletteOpen(true); break;
+      case 'refresh-data':
+        if (openTab) void reloadTableData(openTab.id);
+        else setToast('请先打开一张表');
+        break;
+      case 'refresh-schema': void onRefreshSchemas(); break;
+      case 'open-shortcuts': setShortcutsOpen(true); break;
+      case 'grid-column-finder': openColumnFinder(); break;
+      case 'save': requestSaveActive(); break;
+      case 'open-sql-file':
+      case 'save-sql-as':
+        if (!fileRef.current?.fileCommand(action === 'open-sql-file' ? 'open' : 'save-as')) {
+          setToast('请先打开查询编辑器（⌘T）');
+        }
+        break;
+    }
+  }, [openTab, activeCellByTab, pendingChanges, revealChange, setToast, toggleDetail,
+    reloadTableData, onRefreshSchemas, openColumnFinder, requestSaveActive]);
 
   // ---- 全局快捷键（§9.2 键盘优先）----
   // 必须挂在 window 上：焦点可能在树、工具栏、弹窗里，
@@ -4806,25 +4856,16 @@ if (table.kind === 'table') {
           !!document.querySelector('.palette');
         if (!(paletteOnly && m && e.key.toLowerCase() === 'k')) return;
       }
-      /**
-       * V20：⌘F12 打开列快速定位。
-       *
-       * 🔴 带不带 ⌘ 都收：macOS 可能把 F12 / ⌘F12 分给系统功能（Dashboard、
-       *    亮度），此时事件要么不带 metaKey 到达、要么根本不到；只认 ⌘F12 会在
-       *    一部分机器上变成"按了没反应"。所以两条都认，并在命令面板里另留一条
-       *    同名入口（真正收不到事件时的兜底路径）。
-       */
       const workspaceTarget = workspaceFocusHotkey(e);
       if (workspaceTarget) {
         focusRegion(workspaceTarget);
         e.preventDefault();
         return;
       }
-      if (e.key === 'F12') {
-        // 0.7.5：焦点在任何可编辑控件里（含 SQL 编辑器）都不抢 F12（列定位浮层不该打断打字）；
-        // openColumnFinder 内部已有 openTab 判空，这里只补焦点约束。
-        if (inEditable) return;
-        openColumnFinder();
+      const action = workspaceActionForKey(e);
+      if (action) {
+        if (inFormField || (inEditable && ['grid-column-finder', 'next-change', 'prev-change'].includes(action))) return;
+        runWorkspaceAction(action);
         e.preventDefault();
         return;
       }
@@ -4911,7 +4952,7 @@ if (table.kind === 'table') {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [newQueryTab, requestCloseTab, ws, requestSaveActive, openColumnFinder, openFilter, openTab, focusRegion]);
+  }, [newQueryTab, requestCloseTab, ws, requestSaveActive, openColumnFinder, openFilter, openTab, focusRegion, runWorkspaceAction]);
 
   // ---- 命令面板候选项 ----
   const paletteItems: PaletteItem[] = useMemo(() => {
@@ -4922,7 +4963,7 @@ if (table.kind === 'table') {
           out.push({
             id: `${connId}:${db.name}:${t.name}`,
             title: t.name,
-            subtitle: `${db.name}`,
+            subtitle: [connections.find((c) => c.id === connId)?.name, db.name].filter(Boolean).join(' · '),
             badge: t.kind === 'view' ? '视图' : '表',
             // P1-14：带上「最近使用」时间，排序才会把常看的表排前面
             lastUsedAt: recentTables[`${connId}:${db.name}:${t.name}`],
@@ -4930,6 +4971,7 @@ if (table.kind === 'table') {
         }
       }
     }
+    if (quickObjects) return out.sort((a, b) => (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0));
     // C5 收藏表置顶（稳定排序：收藏组/普通组内部保持原序）。
     // 依赖 paletteOpen：每次打开面板重读 localStorage，收藏后 ⌘K 立即生效。
     const favSet = new Set(loadFavorites());
@@ -4947,7 +4989,7 @@ if (table.kind === 'table') {
       {
         id: 'cmd:openColumnFinder',
         title: '列列表快速定位',
-        subtitle: '⌘F12 · 在当前表里按列名定位',
+        subtitle: 'F12 · 在当前网格按列名定位',
         badge: '命令',
       },
       {
@@ -4971,7 +5013,7 @@ if (table.kind === 'table') {
     );
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [schemas, paletteOpen, openTab, groupStripeByTab, recentTables]);
+  }, [schemas, paletteOpen, openTab, groupStripeByTab, recentTables, quickObjects, connections]);
 
   /**
    * 0.10.0 P1-05：命令面板 # 连接 scope。
@@ -5092,6 +5134,7 @@ if (table.kind === 'table') {
         openCurrentInNewWindow();
         return;
       }
+      setBrowseMode(false);
       const [connId, database, tableName] = item.id.split(':');
       if (connId && database && tableName) openTableTab(connId, database, tableName);
     },
@@ -5105,6 +5148,7 @@ if (table.kind === 'table') {
       return [
         ...BUILTIN_COMMANDS,
         ...workspaceFocusCommands(),
+        ...workspaceCommands,
         { id: 'cmd.open-history', title: '查询历史', action: 'open-history', keywords: ['history', '历史'] },
         ...snippets.map((s) => snippetToCommand(s, nameOf.get(s.connectionId))),
         /**
@@ -5186,6 +5230,12 @@ if (table.kind === 'table') {
 
   const onPaletteCommand = useCallback(
     (action: string) => {
+      const command = workspaceCommands.find((item) => item.action === action);
+      if (command) {
+        setPaletteOpen(false);
+        requestAnimationFrame(() => runWorkspaceAction(command.action));
+        return;
+      }
       if (action === 'open-history') {
         setQueryHistoryOpen(true);
         return;
@@ -5198,7 +5248,7 @@ if (table.kind === 'table') {
 
       setPaletteOpen(false);
       if (action === 'newConnection') setEditorState('new');
-      else if (action === 'newQuery') openSql();
+      else if (action === 'newQuery') newQueryTab();
       else if (action === 'toggleTheme') cycleTheme();
       // V4：三条假命令治理 —— 全部接线到真实副作用
       else if (action === 'refresh') refreshCurrent();
@@ -5282,7 +5332,7 @@ if (table.kind === 'table') {
         setToast(s.database ? `已插入片段：${s.name}（${s.database}）` : `已插入片段：${s.name}`);
       } else setToast(`执行命令：${action}`);
     },
-    [openSql, cycleTheme, snippets, fillSqlToEditor, zoomStep, refreshCurrent, toggleReadOnlyCurrent, checkUpdate, openCurrentInNewWindow, openFilter, openTab, activeKey, sqlConnId, openCreateDb, focusRegion],
+    [newQueryTab, cycleTheme, snippets, fillSqlToEditor, zoomStep, refreshCurrent, toggleReadOnlyCurrent, checkUpdate, openCurrentInNewWindow, openFilter, openTab, activeKey, sqlConnId, openCreateDb, focusRegion, runWorkspaceAction],
   );
 
   // ---- F1 原生菜单命令订阅 ----
@@ -5293,7 +5343,7 @@ if (table.kind === 'table') {
     if (!hasIpc()) return;
     const off = window.dbStudio.on('event:menuCommand', (payload) => {
       const cmd = (payload as { command?: string } | null)?.command;
-      if (!cmd) return;
+      if (!cmd || document.querySelector('.modal-mask')) return;
       switch (cmd) {
         case 'new-connection': setEditorState('new'); break;
         case 'new-query': newQueryTab(); break;
@@ -5533,12 +5583,14 @@ if (table.kind === 'table') {
   return (
     <div
       className="app"
+      data-maximized={maximized}
+      data-sidebar-hidden={sidebarHidden}
       data-query-focus={ws.active?.kind === 'query' ? ws.active.focusMode ?? 'split' : 'split'}
       onFocusCapture={(event) => {
         const target = (event.target as HTMLElement).closest<HTMLElement>('[data-workspace-focus]')?.dataset.workspaceFocus;
         if (WORKSPACE_TARGETS.includes(target as WorkspaceTarget)) setFocusedWorkspace(target as WorkspaceTarget);
       }}
-      style={{ '--sidebar-w': `${layout.sidebarW}px`, '--detail-w': `${layout.detailW}px` } as React.CSSProperties}
+      style={{ '--sidebar-w': `${effectiveLayout.sidebarW}px`, '--detail-w': `${effectiveLayout.detailW}px` } as React.CSSProperties}
     >
       <aside className="sidebar" data-workspace-focus="tree" tabIndex={-1}>
         <div className="sidebar-head">
@@ -5676,7 +5728,7 @@ if (table.kind === 'table') {
           }}
         />
 
-        <div className="toolbar" ref={toolbarRef} data-density={density} data-more={moreOpen ? '1' : '0'}>
+        <div className="workspace-context">
           {/* T46：身份条 —— 连接 / 环境 / 库 / 对象，四段常驻，永不折叠 */}
           {identity ? (
             <div className="tb-identity" data-testid="toolbar-identity" title={identity.ariaLabel} aria-label={identity.ariaLabel}>
@@ -5707,13 +5759,22 @@ if (table.kind === 'table') {
               未打开表
             </span>
           )}
-          <button onClick={() => setPaletteOpen(true)}>
+          <div className="workspace-controls">
+            <button data-testid="quick-objects" title="快速打开对象和最近访问（⌘P）" onClick={() => runWorkspaceAction('open-object')}>最近</button>
+            <button data-testid="pending-changes" title="待提交修改（F4 下一处，⇧F4 上一处）"
+              onClick={() => setChangesOpen(true)}>修改 {pendingCount}</button>
+            <button data-testid="maximize-workspace" aria-pressed={maximized} title="最大化或还原工作区（⌘＼）"
+              onClick={() => runWorkspaceAction('maximize-workspace')}>{maximized ? '还原' : '最大化'}</button>
+          </div>
+        </div>
+        <div className="toolbar" ref={toolbarRef} data-tight={toolbarW < 980} data-density={density} data-more={moreOpen ? '1' : '0'}>
+          <button onClick={() => setPaletteOpen(true)} aria-label="命令面板" title="命令面板（⌘K）">
             <IconSearch size={11} />
-            命令面板 <kbd className="kbd">⌘K</kbd>
+            <span className="tb-action-label">命令面板</span> <kbd className="kbd">⌘K</kbd>
           </button>
-          <button onClick={openSql} title="新建查询标签（⌘T）" data-testid="btn-new-query">
+          <button onClick={newQueryTab} title="新建查询标签（⌘T）" aria-label="新建查询" data-testid="btn-new-query">
             <IconTerminal size={11} />
-            查询 <kbd className="kbd">⌘T</kbd>
+            <span className="tb-action-label">查询</span> <kbd className="kbd">⌘T</kbd>
           </button>
           {openTab ? (
             <>
@@ -5893,6 +5954,7 @@ if (table.kind === 'table') {
         {/* P1-16：浏览对象视图接管中间面板时，pane 整体让位（DOM 仍在，只是不显示） */}
         {tableTabs.map((t) => (
           <TablePane
+            gridRef={!browseMode && ws.activeId === t.id ? gridRef : undefined}
             key={t.id}
             backend={backend}
             tab={t}
@@ -5935,6 +5997,9 @@ if (table.kind === 'table') {
             >
               <Suspense fallback={<div className="sql-loading">编辑器载入中…</div>}>
                 <SqlEditorPanel
+                  gridRef={!browseMode && ws.activeId === t.id ? gridRef : undefined}
+                  fileRef={!browseMode && ws.activeId === t.id ? fileRef : undefined}
+                  connName={connNameById[t.connId ?? sqlConnId ?? '']}
                   connId={t.connId ?? sqlConnId}
                   database={t.database ?? openTab?.database ?? null}
                   databases={t.connId ? (schemas[t.connId] ?? []) : sqlDatabases}
@@ -5959,15 +6024,9 @@ if (table.kind === 'table') {
                   onLoadRecentSql={async () => {
                     const cid = t.connId ?? sqlConnId;
                     if (!cid) return [];
-                    const entries = await backend.historyList(cid, 20, { chronological: true });
-                    return entries.map((e) => ({
-                      id: e.id ?? 0,
-                      sql: e.sql,
-                      success: e.success,
-                    }));
+                    return backend.historyList(cid, 20, { chronological: true });
                   }}
                   // T12：⌘S 在查询标签下直达「保存为片段」（0 = 无请求，挂载不弹窗）
-                  snippetSaveSignal={snippetReq?.tabId === t.id ? snippetReq.n : 0}
                   // B7：查询结果一键导出（sql/columns 由编辑器面板回传）
                   onExportResult={(req) => {
                     if (!connections.some((c) => c.id === req.connId)) {
@@ -6139,7 +6198,7 @@ if (table.kind === 'table') {
         </div>
       </main>
 
-      {!detailCollapsed && !detailFloating ? (
+      {!hideDetail && !floatDetail ? (
         <PanelResizer
           title="拖动调整详情面板宽度"
           onDrag={(dx) => setLayout((l) => clampLayoutJoint({ ...l, detailW: clampW(l.detailW - dx, DETAIL_W.min, DETAIL_W.max) }, winW))}
@@ -6151,10 +6210,10 @@ if (table.kind === 'table') {
         table={detailTable}
         database={detailDatabase}
         connId={detailConnId}
-        collapsed={detailCollapsed}
-        floating={detailFloating}
+        collapsed={hideDetail}
+        floating={floatDetail && !hideDetail}
         onToggleFloating={() => setDetailFloating((value) => !value)}
-        onToggle={() => setDetailCollapsed((v) => !v)}
+        onToggle={toggleDetail}
         onToast={setToast}
         rowInspector={rowInspector}
         schemaLoadedAt={schemasLoadedAt}
@@ -6330,25 +6389,6 @@ if (table.kind === 'table') {
         </div>
       ) : null}
 
-      {finderOpen && openTab ? (
-        /**
-         * V20：列快速定位浮层。
-         *
-         * 🔴 onPick 这里是**降级实现**：DataGrid 没有暴露「滚动到某列」的 API
-         *    （scrollLeft 归网格内部所有，也没有 ref / imperative handle），
-         *    所以选中列只能回一句 toast 告诉用户列名。改 DataGrid 不在本次范围
-         *    （grid/** 已交付），与其为了滚动去动已交付的组件，先保证入口可达。
-         */
-        <ColumnQuickFinder
-          columns={openTab.table.columns}
-          onPick={(col) => {
-            setFinderOpen(false);
-            setToast(`已定位到列「${col.name}」（${col.dataType}）—— 网格暂未开放"滚动到列"，请横向滚动查看`);
-          }}
-          onClose={() => setFinderOpen(false)}
-        />
-      ) : null}
-
       {queryHistoryOpen ? (
         <Suspense fallback={null}>
           <QueryHistoryDialog
@@ -6360,7 +6400,7 @@ if (table.kind === 'table') {
             onClose={() => setQueryHistoryOpen(false)}
             onSelect={(entry, destination) => {
               if (destination === 'editor' && ws.active?.kind === 'query') {
-                injectorsRef.current.get(ws.active.id)?.(entry.sql, true);
+                injectorsRef.current.get(ws.active.id)?.(entry.sql, 'history');
               } else {
                 const connId = connections.some((connection) => connection.id === entry.connectionId) ? entry.connectionId : null;
                 ws.newQuery(connId, connId ? entry.database : null, entry.sql);
@@ -6373,6 +6413,7 @@ if (table.kind === 'table') {
 
       {paletteOpen ? (
         <CommandPalette
+          quickObjects={quickObjects}
           items={paletteItems}
           connectionItems={paletteConnectionItems}
           historySource={historySource}
@@ -6387,8 +6428,16 @@ if (table.kind === 'table') {
               setToast('这条历史没有 SQL 原文');
               return;
             }
-            fillSqlToEditor(sql);
-            setToast(`已回填历史到查询标签：${it.title.slice(0, 40)}`);
+            const history = it as HistoryPaletteItem;
+            const inject = ws.active?.kind === 'query' && ws.active.connId === history.connectionId &&
+              ws.active.database === history.database ? injectorsRef.current.get(ws.active.id) : null;
+            if (inject) inject(sql, 'history');
+            else {
+              const connection = connections.find((c) => c.id === history.connectionId);
+              if (!connection) { setToast('原连接已移除，请从查询历史查看原文'); return; }
+              setBrowseMode(false);
+              ws.newQuery(connection.id, history.database, sql);
+            }
           }}
           onDeleteHistory={(it) => void onDeleteHistory(it)}
           onToggleHistoryStar={(it, starred) => void toggleHistoryStar((it as HistoryPaletteItem).histId, starred)}
@@ -6649,6 +6698,39 @@ if (table.kind === 'table') {
         </Suspense>
       ) : null}
 
+      {changesOpen && (
+        <PendingChangesModal
+          changes={pendingChanges()}
+          onClose={() => setChangesOpen(false)}
+          onReveal={revealChange}
+          onRevert={(target) => {
+            const source = sources.get(target.tabId);
+            if (!source) return;
+            const entry = revertPendingChange(source, target);
+            if (!entry) return;
+            historyFor(target.tabId).push(entry);
+            ws.patchTable(target.tabId, { dirtyCount: source.dirtyCount });
+            if (entry.rowDelta) setActiveCellByTab((prev) => {
+              const next = { ...prev };
+              delete next[target.tabId];
+              return next;
+            });
+            rerender();
+          }}
+          canPreview={(id) => {
+            const tab = ws.getTable(id);
+            return !!tab && !readOnlyConns[tab.connId] && isEditable(tab.table);
+          }}
+          onPreview={(id) => {
+            const source = sources.get(id);
+            if (!source) return;
+            setChangesOpen(false);
+            setBrowseMode(false);
+            ws.activate(id);
+            onRequestSave(id, source);
+          }}
+        />
+      )}
       {workspaceCloseDialog}
       {confirmDialog}
     </div>

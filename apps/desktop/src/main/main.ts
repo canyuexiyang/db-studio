@@ -220,7 +220,7 @@ async function boot(): Promise<void> {
 
   // F1 macOS 原生菜单：窗口建好后再装。菜单项点击只经 EVENT_MENU_COMMAND
   // 转发给渲染层分派（见 menu.ts），不影响这里的 boot 顺序与退出清理语义。
-  installAppMenu(() => mainWindow);
+  installAppMenu(() => BrowserWindow.getFocusedWindow());
 
   // 0.8.0（P1-8 / #78）：系统休眠时主动释放连接（含 SSH 隧道，杜绝孤儿进程）。
   // powerMonitor 只能在 app ready 后访问 —— boot() 正是 whenReady().then(boot)。

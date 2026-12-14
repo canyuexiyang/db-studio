@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import type { HistoryEntry } from '@dbstudio/core-history';
 import { pickBackend } from '../backend';
 import { useEscapeClose } from '../ui/useEscapeClose';
+import { historyEntryDetails } from './queryHistoryModel';
 
 interface QueryHistoryDialogProps {
   connections: readonly { id: string; name: string }[];
@@ -53,7 +54,7 @@ export function QueryHistoryDialog({ connections, initialConnection, canInsert, 
             <select aria-label="执行结果" value={outcome} onChange={(e) => setOutcome(e.target.value)}>
               <option value="">全部结果</option>
               <option value="success">成功</option>
-              <option value="failure">失败</option>
+              <option value="failure">失败或取消</option>
             </select>
           </div>
           {typeof rows === 'string' ? <p role="alert">读取历史失败：{rows}</p> : null}
@@ -65,7 +66,9 @@ export function QueryHistoryDialog({ connections, initialConnection, canInsert, 
                 {entries.map((row) => (
                   <button key={row.id} aria-pressed={row.id === entry?.id} onClick={() => setSelected(row.id)} title={row.sql}>
                     <span>{row.sql.replace(/\s+/g, ' ').trim()}</span>
-                    <small>{row.starred ? '星标 · ' : ''}{row.success ? '成功' : '失败'} · {row.database ?? '未指定库'}</small>
+                    <small title={historyEntryDetails(row, connections)}>
+                      {row.starred ? '星标 · ' : ''}{historyEntryDetails(row, connections)}
+                    </small>
                   </button>
                 ))}
               </div>
@@ -80,7 +83,7 @@ export function QueryHistoryDialog({ connections, initialConnection, canInsert, 
             {entry?.starred ? '取消星标' : '星标'}
           </button>
           <button onClick={onClose}>关闭</button>
-          <button disabled={!entry || !canInsert} onClick={() => { if (entry) onSelect(entry, 'editor'); }}>插入到编辑器</button>
+          <button disabled={!entry || !canInsert} onClick={() => { if (entry) onSelect(entry, 'editor'); }}>追加到编辑器</button>
           <button className="primary" disabled={!entry} onClick={() => { if (entry) onSelect(entry, 'new'); }}>在新标签打开</button>
         </footer>
       </section>

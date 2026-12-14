@@ -42,6 +42,7 @@
       "@dbstudio/core-sql-editor/hints": ["./packages/core-sql-editor/src/hints.ts"],
       "@dbstudio/core-ssh-tunnel": ["./packages/core-ssh-tunnel/src/index.ts"],
       "@dbstudio/core-table-designer": ["./packages/core-table-designer/src/index.ts"],
+      "@dbstudio/core-import/preview": ["./packages/core-import/src/preview.ts"],
       "@dbstudio/core-import": ["./packages/core-import/src/index.ts"]
     }
   },

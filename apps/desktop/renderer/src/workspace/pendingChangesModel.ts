@@ -1,0 +1,212 @@
+import type { CellValue } from '@dbstudio/core-ipc-codec';
+import { displayValue } from '../grid/conflictProbe';
+import { applyEditEntry, type CellChange, type CellState, type CellValueKind, type EditEntry } from '../grid/editHistory';
+import { cellKey, type GridDataSource } from '../grid/useGridData';
+import type { WorkspaceTab } from './useWorkspaceTabs';
+
+export interface PendingChangeTarget {
+  tabId: string;
+  row: number;
+  /** 原始列坐标。缺省表示整个行，包含所有列都用默认值的新增行。 */
+  col?: number;
+}
+
+interface PendingChangeCell extends CellState {
+  column: string;
+  readOriginal(): CellValue | undefined;
+}
+
+interface PendingChangeRow {
+  row: number;
+  kind: 'update' | 'insert';
+  cells: PendingChangeCell[];
+}
+
+interface PendingChangeTable {
+  tabId: string;
+  name: string;
+  rows: PendingChangeRow[];
+}
+
+interface PendingChangeDatabase {
+  name: string;
+  tables: PendingChangeTable[];
+}
+
+interface PendingChangeConnection {
+  id: string;
+  label: string;
+  databases: PendingChangeDatabase[];
+}
+
+export interface PendingChanges {
+  tableCount: number;
+  rowCount: number;
+  /** 草稿格数加上使用默认值的待新增行数，与网格的待保存计数相同。 */
+  itemCount: number;
+  connections: PendingChangeConnection[];
+}
+
+export function collectPendingChanges(
+  tabs: readonly WorkspaceTab[],
+  sources: ReadonlyMap<string, GridDataSource>,
+  connectionLabel: (connId: string) => string,
+): PendingChanges {
+  const connections = new Map<string, {
+    label: string;
+    databases: Map<string, PendingChangeDatabase>;
+  }>();
+  let tableCount = 0;
+  let rowCount = 0;
+  let itemCount = 0;
+
+  for (const tab of tabs) {
+    if (tab.kind !== 'table') continue;
+    const source = sources.get(tab.id);
+    if (!source) continue;
+    const dirtyCount = source.dirtyCount;
+    if (!dirtyCount) continue;
+
+    const rows = new Map<number, PendingChangeRow>();
+    // 与保存预演使用同一批草稿。只在界面展示已有行时按坐标解码原值。
+    for (const draft of source.dirtyCells()) {
+      const { row, col } = draft;
+      const inserted = row >= source.rowCount;
+      const bucket = rows.get(row) ?? { row, kind: inserted ? 'insert' : 'update', cells: [] };
+      bucket.cells.push({
+        ...draft,
+        valueKind: draft.valueKind ?? 'literal',
+        readOriginal: () => inserted ? undefined : source.raw(row, col),
+      });
+      rows.set(row, bucket);
+    }
+    for (const row of source.blankRowList()) {
+      if (row >= source.rowCount && !rows.has(row)) rows.set(row, { row, kind: 'insert', cells: [] });
+    }
+    if (!rows.size) continue;
+
+    let connection = connections.get(tab.connId);
+    if (!connection) {
+      connection = { label: connectionLabel(tab.connId), databases: new Map() };
+      connections.set(tab.connId, connection);
+    }
+    let database = connection.databases.get(tab.database);
+    if (!database) {
+      database = { name: tab.database, tables: [] };
+      connection.databases.set(tab.database, database);
+    }
+    database.tables.push({ tabId: tab.id, name: tab.tableName, rows: [...rows.values()].sort((a, b) => a.row - b.row) });
+    tableCount++;
+    rowCount += rows.size;
+    itemCount += dirtyCount;
+  }
+
+  return {
+    tableCount,
+    rowCount,
+    itemCount,
+    connections: [...connections].map(([id, { label, databases }]) => ({ id, label, databases: [...databases.values()] })),
+  };
+}
+
+/** 导航顺序与中心一致。新增默认行没有脏格，此时直接定位该行。 */
+export function adjacentPendingChange(
+  changes: PendingChanges,
+  current: { tabId: string; row?: number; col?: number } | null,
+  direction: 1 | -1,
+): PendingChangeTarget | null {
+  const targets: PendingChangeTarget[] = [];
+  for (const conn of changes.connections) {
+    for (const db of conn.databases) {
+      for (const { tabId, rows } of db.tables) {
+        for (const { row, cells } of rows) {
+          if (!cells.length) targets.push({ tabId, row });
+          for (const { col } of cells) targets.push({ tabId, row, col });
+        }
+      }
+    }
+  }
+  if (direction === -1) targets.reverse();
+  if (!current) return targets[0] ?? null;
+
+  let reachedTable = false;
+  for (const target of targets) {
+    if (target.tabId !== current.tabId) {
+      if (reachedTable) return target;
+      continue;
+    }
+    reachedTable = true;
+    if (current.row === undefined) return target;
+    if (target.row !== current.row) {
+      if ((target.row - current.row) * direction > 0) return target;
+    } else if (target.col !== undefined && (current.col === undefined || (target.col - current.col) * direction > 0)) {
+      return target;
+    }
+  }
+  return targets[0] ?? null;
+}
+
+export function formatPendingChangeValue(
+  value: CellValue | undefined,
+  valueKind: CellValueKind = 'literal',
+): { label?: string; text?: string } {
+  if (value === undefined) return { label: '无原值' };
+  if (valueKind === 'sql-expr') return { label: 'SQL 表达式', text: displayValue(value) };
+  if (value === null) return { label: 'NULL' };
+  if (value === '') return { label: '空字符串' };
+  if (value === 'NULL') return { label: '字符串', text: value };
+  return { text: displayValue(value) };
+}
+
+/** 撤销当前目标并返回可按原有撤销栈重放的记录。全程只触及草稿层。 */
+export function revertPendingChange(source: GridDataSource, target: PendingChangeTarget): EditEntry | null {
+  const { row, col } = target;
+  const dirty = source.dirtyCells();
+  const inRow = dirty.filter((cell) => cell.row === row);
+  const selected = col === undefined ? inRow : inRow.filter((cell) => cell.col === col);
+  const marked = row >= source.rowCount && source.isBlankRow(row);
+  if (!selected.length && !(marked && col === undefined)) return null;
+
+  const removeRow = row >= source.rowCount && row < source.totalRows &&
+    (col === undefined || (!marked && inRow.length === 1));
+  const entry: EditEntry = {
+    label: removeRow ? '撤销新增行' : col === undefined ? '撤销行修改' : '撤销单元格修改',
+    changes: [],
+  };
+  if (removeRow) {
+    // 行号同时用于网格定位和草稿键。收起这行时后续草稿一起前移，避免留下可点击的空壳行。
+    const changes = new Map<string, CellChange>();
+    const changeAt = (r: number, c: number): CellChange => {
+      const key = cellKey(r, c);
+      let change = changes.get(key);
+      if (!change) {
+        change = { row: r, col: c, before: null, after: null };
+        changes.set(key, change);
+      }
+      return change;
+    };
+    for (const draft of dirty) {
+      if (draft.row < row || draft.row >= source.totalRows) continue;
+      const { row: r, col: c, value, invalid } = draft;
+      const state: CellState = { row: r, col: c, value, invalid, valueKind: draft.valueKind ?? 'literal' };
+      changeAt(r, c).before = state;
+      if (r > row) changeAt(r - 1, c).after = { ...state, row: r - 1 };
+    }
+    const before = new Set(source.blankRowList().filter((r) => r >= row && r < source.totalRows));
+    const after = new Set([...before].filter((r) => r > row).map((r) => r - 1));
+    entry.changes = [...changes.values()];
+    entry.rowDelta = { before: source.extraRows, after: source.extraRows - 1 };
+    entry.blankMarks = [...new Set([...before, ...after])].map((r) => ({ row: r, before: before.has(r), after: after.has(r) }));
+  } else {
+    entry.changes = selected.map(({ col: c, value, invalid, valueKind = 'literal' }) => ({
+      row,
+      col: c,
+      before: { row, col: c, value, invalid, valueKind },
+      after: null,
+    }));
+    if (marked && col === undefined) entry.blankMarks = [{ row, before: true, after: false }];
+  }
+
+  applyEditEntry(entry, 'redo', source);
+  return entry;
+}

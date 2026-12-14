@@ -19,7 +19,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Backend } from '../backend';
 import type { ImportDoneResult } from '../../../src/shared/ipc-channels.js';
 import type { TableMeta, ColumnMeta } from '@dbstudio/core-schema-cache';
-import { buildInsertBatches, filterRetryRows, guessMapping, issuesToCsv, validatePreview, type ImportCell, type ImportParseAs } from '@dbstudio/core-import';
+import { buildInsertBatches, filterRetryRows, guessMapping, issuesToCsv, validatePreview, type ImportCell, type ImportParseAs } from '@dbstudio/core-import/preview';
 import { IconAlert, IconCheck, IconExport, IconX } from '../ui/icons';
 import { useEscapeClose } from '../ui/useEscapeClose';
 

@@ -23,15 +23,24 @@ if (!executablePath) {
 }
 const server = await createServer({
   configFile: join(root, 'apps/desktop/renderer/vite.config.ts'),
-  cacheDir: join(root, '.tmp/e2e-query-workspace/vite'),
+  cacheDir: process.env.DB_STUDIO_QUERY_VITE_CACHE ?? join(root, '.tmp/e2e-query-workspace/vite'),
   server: { host: '127.0.0.1', port: 0, hmr: false, watch: null },
 });
 const outcomeHarness = `
   import { pickBackend } from '/src/backend.ts';
   import { buildDemoPayload } from '/src/demoData.ts';
+  import { encodeColumnar } from ${JSON.stringify(`/@fs${join(root, 'packages/core-ipc-codec/src/index.ts')}`)};
   const backend = pickBackend();
   const trace = window.queryTrace = { runs: [], cancels: [], opens: [], exports: [], saves: [], mutations: [] };
   const pending = new Map();
+  const historyList = backend.historyList;
+  backend.historyList = async (connId, limit, options) => window.queryHistoryFixture
+    ? window.queryHistoryFixture.filter((row) =>
+      (!connId || row.connectionId === connId) &&
+      (options?.success === undefined || options.success === row.success) &&
+      row.sql.includes(options?.keyword ?? ''),
+    ).slice(0, limit)
+    : historyList(connId, limit, options);
   const schemaGetTable = backend.schemaGetTable;
   backend.queryRun = async (req) => {
     trace.runs.push(req);
@@ -40,10 +49,14 @@ const outcomeHarness = `
       pending.delete(req.queryId);
       return { cancelled: true, elapsedMs: 10, rowCount: 0, payload: buildDemoPayload(0), truncated: false };
     }
+    const compound = req.sql.includes('compound_key');
+    const payload = !compound ? buildDemoPayload(1) : req.sql.includes('missing_key')
+      ? encodeColumnar([['1', '完整键']], ['id', 'missing_key'])
+      : encodeColumnar([['1']], ['id']);
     return {
-      cancelled: false, elapsedMs: 2, rowCount: 1, payload: buildDemoPayload(1), truncated: false,
+      cancelled: false, elapsedMs: 2, rowCount: 1, payload, truncated: req.sql.includes('888889'),
       source: /FROM/i.test(req.sql)
-        ? { database: req.sql.includes('log_db.') ? 'log_db' : null, table: 'user' } : null,
+        ? { database: req.sql.includes('log_db.') ? 'log_db' : null, table: compound ? 'compound_key' : 'user' } : null,
     };
   };
   backend.queryCancel = async (id) => {
@@ -61,12 +74,22 @@ const outcomeHarness = `
     if (table === 'blank_pure') {
       result.table.columns = result.table.columns.map((column) => ({ ...column, defaultValue: '1' }));
     }
+    if (table === 'compound_key') {
+      result.table.columns = result.table.columns.map((column) => ({
+        ...column, isPrimaryKey: column.name === 'id',
+      }));
+      result.table.columns.push({ ...result.table.columns[0], name: 'missing_key', isPrimaryKey: true });
+    }
     return result;
   };
   const open = backend.queryOpenTable;
-  backend.queryOpenTable = (req) => req.table === 'blank_pure'
-    ? Promise.resolve({ payload: buildDemoPayload(0), rowCount: 0, elapsedMs: 1, truncated: false })
-    : open(req);
+  trace.tableQueries = [];
+  backend.queryOpenTable = (req) => {
+    trace.tableQueries.push(req);
+    return req.table === 'blank_pure'
+      ? Promise.resolve({ payload: buildDemoPayload(0), rowCount: 0, elapsedMs: 1, truncated: false })
+      : open(req);
+  };
   backend.mutationApply = async (req) => {
     trace.mutations.push(req);
     await new Promise((resolve) => { window.finishMutation = resolve; });
@@ -271,6 +294,73 @@ try {
     assert.deepEqual(await page.evaluate(() => window.queryTrace.runs), []);
   });
 
+  await verify('复用查询历史保留选中草稿，显示原连接、耗时与取消状态', async (context) => {
+    const page = await setupPage(context, { tabs: [withSql('SELECT 481')] });
+    await page.evaluate(() => {
+      window.queryHistoryFixture = [{
+        id: 91, connectionId: 'c1', database: 'log_db', sql: 'SELECT 482',
+        success: false, error: '已取消', durationMs: 17, rowCount: 0, executedAt: Date.now(), starred: false,
+      }];
+    });
+    await editor(page).click();
+    await page.keyboard.press('Meta+a');
+    await sqlPane(page).getByTestId('sql-recent').click();
+    const row = sqlPane(page).getByTestId('sql-recent-item').filter({ hasText: 'SELECT 482' });
+    await row.click();
+    assert.match(await editor(page).textContent(), /^SELECT 481\s*;\s*SELECT 482$/);
+    assert.deepEqual(await page.evaluate(() => window.queryTrace.runs), []);
+    await sqlPane(page).getByTestId('sql-recent').click();
+    const recentText = await row.innerText();
+    assert.match(recentText, /已取消.*17 ms|17 ms.*已取消/s);
+    assert.match(recentText, /prod_order/);
+    await sqlPane(page).getByText('查看查询历史', { exact: true }).click();
+    const history = page.getByRole('dialog', { name: '查询历史' });
+    const historyText = await history.getByRole('button', { name: /SELECT 482/ }).innerText();
+    assert.match(historyText, /已取消.*17 ms|17 ms.*已取消/s);
+    assert.match(historyText, /prod_order/);
+    await history.getByRole('button', { name: '追加到编辑器' }).click();
+    assert.match(await editor(page).textContent(), /^SELECT 481\s*;\s*SELECT 482\s*;\s*SELECT 482$/);
+  });
+
+  await verify('查询摘要使用执行时的连接和库，切库后标明差异与截断', async (context) => {
+    const page = await setupPage(context, { tabs: [withSql('SELECT 888889; SELECT 888890;')] });
+    await runAll(page).click();
+    await readTrace(page, 'runs', 2);
+    await sqlPane(page).getByTestId('sql-db-select').selectOption('log_db');
+    const summary = sqlPane(page).locator('.sql-message').first();
+    await summary.waitFor();
+    assert.match(await summary.innerText(), /prod_order.*order_db/s);
+    assert.match(await summary.innerText(), /与当前查询目标不同/);
+    assert.match(await summary.innerText(), /执行全部.*第 1\/2 条/s);
+    assert.match(await summary.innerText(), /结果已截断/);
+    await sqlPane(page).locator('[data-testid^="sql-result-tab-"]').nth(1).click();
+    assert.match(await summary.innerText(), /执行全部.*第 2\/2 条/s);
+    assert.doesNotMatch(await summary.innerText(), /结果已截断/);
+  });
+
+  await verify('结果行缺少复合键的一列时，打开源表不带部分键条件', async (context) => {
+    const page = await setupPage(context, { tabs: [withSql('SELECT id FROM compound_key;')] });
+    await runAll(page).click();
+    await sqlPane(page).locator('.grid-cell[data-col="0"]').first().click();
+    await sqlPane(page).getByTestId('sql-open-editable').click();
+    const [query] = await readTrace(page, 'tableQueries', 1);
+    assert.equal(query.table, 'compound_key');
+    assert.equal(query.where, null);
+    assert.deepEqual(query.whereParams, []);
+    await page.getByText(/缺少.*missing_key/).waitFor();
+  });
+
+  await verify('完整复合键从源表请求两个等值条件', async (context) => {
+    const page = await setupPage(context, { tabs: [withSql('SELECT id, missing_key FROM compound_key;')] });
+    await runAll(page).click();
+    await sqlPane(page).locator('.grid-cell[data-col="0"]').first().click();
+    await sqlPane(page).getByTestId('sql-open-editable').click();
+    const [query] = await readTrace(page, 'tableQueries', 1);
+    assert.equal(query.table, 'compound_key');
+    assert.match(query.where, /`id` = \?.*AND.*`missing_key` = \?/);
+    assert.deepEqual(query.whereParams, ['1', '完整键']);
+  });
+
   await verify('切库后旧结果导出与打开源表仍使用执行时的库', async (context) => {
     const page = await setupPage(context, { tabs: [withSql('SELECT id FROM user;')] });
     await runAll(page).click();
@@ -390,11 +480,14 @@ try {
 
   await verify('打开与保存 SQL 文件保持正文和文件绑定，全程不执行', async (context) => {
     const page = await setupPage(context, { tabs: [withSql('SELECT * FROM ')] });
+    const fileMenu = sqlPane(page).getByTestId('sql-file-more');
+    await fileMenu.click();
     await sqlPane(page).getByTestId('sql-open-file').click();
     await page.waitForFunction(() => document.querySelector('.cm-content')?.textContent === 'SELECT 409;');
     await enterSql(page, 'SELECT 410;');
     await page.keyboard.press('Meta+w');
     await page.getByTestId('tab-dirty-close-cancel').click();
+    await fileMenu.click();
     await sqlPane(page).getByTestId('sql-save-file').click();
     const [save] = await readTrace(page, 'saves', 1);
     assert.equal(save.path, '/unused-test-input.sql');
@@ -403,6 +496,47 @@ try {
       !document.querySelector('[data-testid="sql-save-file"]')?.getAttribute('aria-label')?.endsWith('*'));
     await page.keyboard.press('Meta+w');
     await sqlPane(page).waitFor({ state: 'hidden' });
+    assert.deepEqual(await page.evaluate(() => window.queryTrace.runs), []);
+  });
+
+  await verify('窄窗的文件菜单和快捷键可用，打开文件先保护脏草稿', async (context) => {
+    const page = await setupPage(context, { tabs: [withSql('SELECT * FROM ')] });
+    await page.setViewportSize({ width: 900, height: 720 });
+    await enterSql(page, 'SELECT 502;');
+    const pane = sqlPane(page);
+    const fileMenu = pane.getByTestId('sql-file-more');
+    const databaseSelect = await pane.getByTestId('sql-db-select').boundingBox();
+    const scrollWidth = await pane.locator('.sql-toolbar-scroll').evaluate((el) => el.clientWidth);
+    assert.ok(scrollWidth >= databaseSelect.width, '滚动工具区至少能完整显示库选择器');
+    await pane.locator('.sql-toolbar-scroll').evaluate((el) => el.scrollTo({ left: el.scrollWidth, behavior: 'instant' }));
+    for (const control of [runAll(page), pane.getByTestId('sql-run-selection'), fileMenu]) {
+      assert.equal(await control.evaluate((button) => {
+        const { x, y, width, height } = button.getBoundingClientRect();
+        return button.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+      }), true);
+    }
+    await fileMenu.click();
+    await pane.getByTestId('sql-save-as-file').waitFor({ state: 'visible' });
+    await page.keyboard.press('Escape');
+    await editor(page).click();
+    await page.keyboard.press('Meta+o');
+    const ask = pane.getByTestId('sql-unsaved-ask');
+    await ask.waitFor();
+    await page.keyboard.press('Escape');
+    await ask.waitFor({ state: 'hidden' });
+    assert.equal(await editor(page).textContent(), 'SELECT 502;');
+    await editor(page).click();
+    await page.keyboard.press('Meta+Shift+s');
+    const [saveAs] = await readTrace(page, 'saves', 1);
+    assert.equal(saveAs.path, null);
+    assert.equal(saveAs.content, 'SELECT 502;');
+    await page.keyboard.press('Meta+o');
+    await page.waitForFunction(() => document.querySelector('.cm-content')?.textContent === 'SELECT 409;');
+    await enterSql(page, 'SELECT 503;');
+    await page.keyboard.press('Meta+s');
+    const [, save] = await readTrace(page, 'saves', 2);
+    assert.equal(save.path, '/unused-test-input.sql');
+    assert.equal(save.content, 'SELECT 503;');
     assert.deepEqual(await page.evaluate(() => window.queryTrace.runs), []);
   });
 } finally {

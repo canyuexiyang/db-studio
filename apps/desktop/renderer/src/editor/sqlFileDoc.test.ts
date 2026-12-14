@@ -49,10 +49,13 @@ describe('T41 未保存保护：不脏就直接放行', () => {
     }
   });
 
-  it('草稿（无文件）即便改过也不拦 —— 没有可保存的文件目标', () => {
+  it('初始草稿直接打开，已修改的草稿可选择先另存为', () => {
     for (const a of ACTIONS) {
       expect(unsavedDecision(NO_SQL_FILE, '随便写点什么', a).kind).toBe('proceed');
     }
+    const decision = unsavedDecision(NO_SQL_FILE, 'SELECT 7', 'open-another', true);
+    expect(decision.kind).toBe('ask');
+    if (decision.kind === 'ask') expect(decision.prompt.title).toContain('SQL 草稿');
   });
 });
 

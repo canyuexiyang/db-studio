@@ -33,7 +33,7 @@ import {
   type ViewUpdate,
 } from '@codemirror/view';
 import { EditorState, Compartment, StateEffect, StateField, type Extension, type Range } from '@codemirror/state';
-import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
+import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory } from '@codemirror/commands';
 import { bracketMatching, indentOnInput, syntaxHighlighting, HighlightStyle } from '@codemirror/language';
 import {
   autocompletion,
@@ -63,6 +63,7 @@ import { buildCompletions, wordBefore, contextTableOf, statementAt } from '@dbst
 import { formatSql } from '@dbstudio/core-sql-editor/formatter';
 import { lintSql, type LintContext, type SqlDiagnostic } from '@dbstudio/core-sql-editor/lint';
 import { tokenizeSql, type SqlToken } from '@dbstudio/core-sql-editor/tokens';
+import { historyAppendText } from './queryHistoryModel';
 import {
   aliasMap,
   columnFacts,
@@ -144,14 +145,10 @@ export interface SqlEditorHandle {
   /** B1 规格用名：与 getDoc() 等价（保留别名，避免调用方口径混乱） */
   getText(): string;
   setDoc(text: string): void;
-  /**
-   * 0.11.0 UX-03：在光标处插入（替换当前选区），走 dispatch 事务 —— 一步 ⌘Z 可撤回。
-   *
-   * 🔴 为什么不用 `setDoc(全文拼接)`：setDoc 替换整篇文档，会把用户已有的语句
-   * 一起卷进同一次变更（撤销粒度变粗，且 `docChanged` 会把草稿整体覆盖）。
-   * 「最近 SQL」是「往我正在写的地方插一段」，必须是局部插入。
-   */
+  /** 在光标处插入片段，替换当前选区。 */
   insertAtCursor(text: string): void;
+  /** 在末尾追加一条独立的历史 SQL，未闭合的正文保留原样。 */
+  appendHistory(sql: string): void;
   selection(): { from: number; to: number };
   /** 光标所在的整条语句（§6.4.1 无选中时的执行目标） */
   statementAtCursor(): string | null;
@@ -1303,6 +1300,24 @@ export function createSqlEditor(opts: SqlEditorOptions): SqlEditorHandle {
         changes: { from: r.from, to: r.to, insert: text },
         // 光标落到插入内容之后，用户可以接着改
         selection: { anchor: r.from + text.length },
+        userEvent: 'input.insert',
+      });
+      view.focus();
+    },
+    appendHistory(sql) {
+      const doc = view.state.doc;
+      const append = historyAppendText(doc.toString(), sql);
+      if (append === null) {
+        opts.onNotice?.('当前 SQL 有未闭合的引号或注释，请补全后再追加，或在新标签打开历史 SQL');
+        view.focus();
+        return;
+      }
+      const insert = view.state.toText(append);
+      view.dispatch({
+        changes: { from: doc.length, insert },
+        selection: { anchor: doc.length + insert.length },
+        annotations: isolateHistory.of('full'),
+        scrollIntoView: true,
         userEvent: 'input.insert',
       });
       view.focus();

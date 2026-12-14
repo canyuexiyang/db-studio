@@ -1,0 +1,176 @@
+import { describe, expect, it, vi } from 'vitest';
+import { encodeColumnar } from '@dbstudio/core-ipc-codec';
+import { applyEditEntry, EditHistory } from '../grid/editHistory';
+import { GridDataSource } from '../grid/useGridData';
+import {
+  adjacentPendingChange,
+  collectPendingChanges,
+  formatPendingChangeValue,
+  revertPendingChange,
+} from './pendingChangesModel';
+import type { WorkspaceTab } from './useWorkspaceTabs';
+
+const columns = ['备注', '状态'];
+
+function tableTab(id: string, connId = 'dev', database = 'work', tableName = 'orders'): WorkspaceTab {
+  return {
+    id, kind: 'table', title: tableName, connId, database, tableName,
+    table: { name: tableName, columns: [], kind: 'table', comment: null, estimatedRows: null, engine: null, collation: null },
+    payload: null, sorts: [], filter: null, truncated: false, queryMs: null,
+    loading: false, loadError: null, dirtyCount: 0,
+  };
+}
+
+function sourceWithEdits(): GridDataSource {
+  const source = new GridDataSource(encodeColumnar([[null, '原始值'], ['', '待处理']], columns));
+  source.setDirty(1, 0, 'NOW()', undefined, 'sql-expr');
+  source.setDirty(0, 1, null, '此列不可为空');
+  source.setDirty(0, 0, '');
+  source.setExtraRows(3);
+  source.markBlankRow(2);
+  source.markBlankRow(3);
+  source.setDirty(3, 1, '', '待检查');
+  source.setDirty(4, 0, 'UUID()', undefined, 'sql-expr');
+  return source;
+}
+
+describe('修改中心按工作区和原网格坐标汇总', () => {
+  it('用连接、库和表的身份分组，跳过查询、干净表和未加载的表', () => {
+    const first = sourceWithEdits();
+    const second = sourceWithEdits();
+    const third = sourceWithEdits();
+    const clean = new GridDataSource(encodeColumnar([], columns));
+    const tabs: WorkspaceTab[] = [
+      tableTab('first'),
+      { id: 'query', kind: 'query', title: '查询', connId: 'dev', database: 'work', initialSql: 'SELECT 1' },
+      tableTab('second', 'prod'),
+      tableTab('third', 'dev', 'other'),
+      tableTab('clean'),
+      tableTab('unloaded'),
+    ];
+    const sources = new Map([['first', first], ['second', second], ['third', third], ['clean', clean]]);
+    const changes = collectPendingChanges(tabs, sources, () => '两个连接显示同名');
+
+    expect(changes).toMatchObject({ tableCount: 3, rowCount: 15, itemCount: 18 });
+    expect(changes.connections.map((conn) => [conn.id, conn.label, conn.databases.map((db) => db.name)])).toEqual([
+      ['dev', '两个连接显示同名', ['work', 'other']],
+      ['prod', '两个连接显示同名', ['work']],
+    ]);
+    expect(changes.connections[1].databases[0].tables[0]).toMatchObject({ tabId: 'second', name: 'orders' });
+    expect(collectPendingChanges([], sources, () => '')).toEqual({ tableCount: 0, rowCount: 0, itemCount: 0, connections: [] });
+  });
+
+  it('仅列出草稿，查看原值时只解码这一格，标记新增行以及默认值、NULL、空字符串和表达式', () => {
+    const source = sourceWithEdits();
+    const raw = vi.spyOn(source, 'raw');
+    const all = vi.spyOn(source.reader, 'decodeAll');
+    const changes = collectPendingChanges([tableTab('table')], new Map([['table', source]]), () => '开发');
+    expect(raw).not.toHaveBeenCalled();
+    expect(all).not.toHaveBeenCalled();
+    const table = changes.connections[0].databases[0].tables[0];
+    expect(table.rows.map((row) => [row.row, row.kind, row.cells.map((cell) => cell.col)])).toEqual([
+      [0, 'update', [0, 1]], [1, 'update', [0]], [2, 'insert', []], [3, 'insert', [1]], [4, 'insert', [0]],
+    ]);
+    expect(table.rows[0].cells[0]).toMatchObject({ column: '备注', value: '', valueKind: 'literal' });
+    expect(table.rows[0].cells[0].readOriginal()).toBeNull();
+    expect(raw.mock.calls).toEqual([[0, 0]]);
+    expect(table.rows[0].cells[1]).toMatchObject({ value: null, invalid: '此列不可为空' });
+    expect(table.rows[1].cells[0]).toMatchObject({ value: 'NOW()', valueKind: 'sql-expr' });
+    expect(table.rows[1].cells[0].readOriginal()).toBe('');
+    expect(table.rows[3].cells[0].readOriginal()).toBeUndefined();
+    expect(raw.mock.calls).toEqual([[0, 0], [1, 0]]);
+    expect(formatPendingChangeValue(undefined)).toMatchObject({ label: '无原值' });
+    expect(formatPendingChangeValue(null)).toMatchObject({ label: 'NULL' });
+    expect(formatPendingChangeValue('NULL')).toEqual({ label: '字符串', text: 'NULL' });
+    expect(formatPendingChangeValue('')).toMatchObject({ label: '空字符串' });
+    expect(formatPendingChangeValue('90071992547409931')).toEqual({ text: '90071992547409931' });
+    expect(formatPendingChangeValue('2019-01-01 12:01:02.123456')).toEqual({ text: '2019-01-01 12:01:02.123456' });
+    expect(formatPendingChangeValue('NOW()', 'sql-expr')).toEqual({ label: 'SQL 表达式', text: 'NOW()' });
+  });
+
+  it('从当前选区在同表找相邻草稿，跨表循环，默认新增行自身是一处定位目标', () => {
+    const first = sourceWithEdits();
+    const second = new GridDataSource(encodeColumnar([], columns));
+    second.setExtraRows(1);
+    second.markBlankRow(0);
+    const changes = collectPendingChanges([tableTab('first'), tableTab('second', 'prod')], new Map([
+      ['first', first], ['second', second],
+    ]), (id) => id);
+
+    expect(adjacentPendingChange(changes, null, 1)).toEqual({ tabId: 'first', row: 0, col: 0 });
+    expect(adjacentPendingChange(changes, null, -1)).toEqual({ tabId: 'second', row: 0 });
+    expect(adjacentPendingChange(changes, { tabId: 'first', row: 0, col: 0 }, 1)).toEqual({ tabId: 'first', row: 0, col: 1 });
+    expect(adjacentPendingChange(changes, { tabId: 'first', row: 1, col: 1 }, -1)).toEqual({ tabId: 'first', row: 1, col: 0 });
+    expect(adjacentPendingChange(changes, { tabId: 'first', row: 1, col: 0 }, 1)).toEqual({ tabId: 'first', row: 2 });
+    expect(adjacentPendingChange(changes, { tabId: 'first', row: 2, col: 0 }, -1)).toEqual({ tabId: 'first', row: 1, col: 0 });
+    expect(adjacentPendingChange(changes, { tabId: 'second', row: 0 }, 1)).toEqual({ tabId: 'first', row: 0, col: 0 });
+    expect(adjacentPendingChange(changes, { tabId: 'second', row: 0 }, -1)).toEqual({ tabId: 'first', row: 4, col: 0 });
+    expect(adjacentPendingChange(collectPendingChanges([], new Map(), () => ''), null, 1)).toBeNull();
+  });
+});
+
+describe('撤销指定草稿并保留历史', () => {
+  it('撤销指定单元格，保留同一行的其它格，重放时恢复无效原因和 NULL 草稿', () => {
+    const source = sourceWithEdits();
+    const history = new EditHistory();
+    const entry = revertPendingChange(source, { tabId: 'table', row: 0, col: 1 });
+    expect(entry).not.toBeNull();
+    if (!entry) return;
+    history.push(entry);
+    expect(source.value(0, 1)).toBe('原始值');
+    expect(source.value(0, 0)).toBe('');
+    expect(source.dirtyCount).toBe(5);
+    applyEditEntry(history.undo()!, 'undo', source);
+    expect(source.dirtyCellAt(0, 1)).toEqual({ value: null, invalid: '此列不可为空' });
+    applyEditEntry(history.redo()!, 'redo', source);
+    expect(source.isDirty(0, 1)).toBe(false);
+    expect(revertPendingChange(source, { tabId: 'table', row: 0, col: 1 })).toBeNull();
+  });
+
+  it('撤销显式新增行的最后一格后仍保留默认新增行，撤销原有整行只影响这一行', () => {
+    const source = sourceWithEdits();
+    expect(revertPendingChange(source, { tabId: 'table', row: 3, col: 1 })).not.toBeNull();
+    expect(source.blankRowList()).toEqual([2, 3]);
+    expect(source.extraRows).toBe(3);
+    expect(source.dirtyCount).toBe(6);
+    expect(revertPendingChange(source, { tabId: 'table', row: 0 })).not.toBeNull();
+    expect(source.dirtyCells().map(({ row, col }) => [row, col])).toEqual([[1, 0], [4, 0]]);
+    expect(source.dirtyCount).toBe(4);
+  });
+
+  it('从中间撤销新增行会前移后续草稿，重放恢复每一行、标记和表达式', () => {
+    const source = sourceWithEdits();
+    const original = source.dirtyCells();
+    const entry = revertPendingChange(source, { tabId: 'table', row: 2 });
+    expect(entry).not.toBeNull();
+    if (!entry) return;
+    expect(source.extraRows).toBe(2);
+    expect(source.blankRowList()).toEqual([2]);
+    expect(source.dirtyCellAt(2, 1)).toEqual({ value: '', invalid: '待检查' });
+    expect(source.dirtyCellAt(3, 0)).toEqual({ value: 'UUID()', valueKind: 'sql-expr' });
+    expect(source.dirtyCount).toBe(5);
+    applyEditEntry(entry, 'undo', source);
+    expect(source.extraRows).toBe(3);
+    expect(source.blankRowList()).toEqual([2, 3]);
+    expect(source.dirtyCells()).toEqual(original);
+    expect(source.dirtyCount).toBe(6);
+    applyEditEntry(entry, 'redo', source);
+    expect(source.blankRowList()).toEqual([2]);
+    expect(source.totalRows).toBe(4);
+    expect(source.dirtyCount).toBe(5);
+    source.clearCell(2, 1);
+    expect(source.dirtyCount).toBe(5);
+  });
+
+  it('撤销追加的最后一个有效值会一起收掉没有默认标记的行', () => {
+    const source = sourceWithEdits();
+    const entry = revertPendingChange(source, { tabId: 'table', row: 4, col: 0 });
+    expect(source.extraRows).toBe(2);
+    expect(source.dirtyCount).toBe(5);
+    expect(entry).not.toBeNull();
+    if (!entry) return;
+    applyEditEntry(entry, 'undo', source);
+    expect(source.extraRows).toBe(3);
+    expect(source.dirtyCellAt(4, 0)).toEqual({ value: 'UUID()', valueKind: 'sql-expr' });
+  });
+});

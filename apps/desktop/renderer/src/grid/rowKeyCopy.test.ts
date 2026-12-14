@@ -1,0 +1,72 @@
+import { describe, expect, it } from 'vitest';
+import { encodeColumnar } from '@dbstudio/core-ipc-codec';
+import { buildRowKeyCopy } from './rowKeyCopy';
+import { GridDataSource } from './useGridData';
+import type { GridColumn } from './DataGrid';
+
+const columns: GridColumn[] = [
+  { name: 'key`part', dataType: 'bigint unsigned', width: 150, isPrimaryKey: true },
+  { name: 'stamp', dataType: 'datetime(6)', width: 150, isPrimaryKey: true },
+];
+const keys = columns.map((column) => column.name);
+const timestamp = '2026-12-14 11:22:33.123456';
+
+describe('buildRowKeyCopy', () => {
+  it('按定位键顺序保留 BIGINT 和 DATETIME(6)，用数据库原值排除草稿覆盖', () => {
+    const source = new GridDataSource(encodeColumnar([[timestamp, '18446744073709551615']], [...keys].reverse()));
+    source.setDirty(0, 1, '5');
+
+    expect(buildRowKeyCopy(source, columns, keys, 0)).toEqual({
+      primaryKey: "(18446744073709551615, '2026-12-14 11:22:33.123456')",
+      where: "WHERE `key``part` = 18446744073709551615 AND `stamp` = '2026-12-14 11:22:33.123456'",
+    });
+  });
+
+  it('不会把复合主键中的一部分误当成完整主键或定位条件', () => {
+    const source = new GridDataSource(encodeColumnar([['17', timestamp]], keys));
+
+    expect(buildRowKeyCopy(source, columns, [keys[0]], 0)).toBeNull();
+  });
+
+  it('拒绝缺失的键列、歧义列名、越界行和未提交新增行', () => {
+    const source = new GridDataSource(encodeColumnar([['17']], [keys[0]]));
+    expect(buildRowKeyCopy(source, columns, keys, 0)).toBeNull();
+
+    const duplicate = new GridDataSource(encodeColumnar([['17', '18', timestamp]], [keys[0], ...keys]));
+    expect(buildRowKeyCopy(duplicate, columns, keys, 0)).toBeNull();
+
+    const complete = new GridDataSource(encodeColumnar([['17', timestamp]], keys));
+    complete.setExtraRows(1);
+    complete.setDirty(1, 0, '18');
+    expect(buildRowKeyCopy(complete, columns, keys, 1)).toBeNull();
+    expect(buildRowKeyCopy(complete, columns, keys, -1)).toBeNull();
+    expect(buildRowKeyCopy(complete, columns, keys, 0.5)).toBeNull();
+  });
+
+  it('可空唯一键按 IS NULL 处理，保留空串，文本数字不转成数值', () => {
+    const names = ['null_key', 'empty_key', 'code'];
+    const metadata = names.map((name) => ({ name, dataType: 'varchar(8)', width: 100 }));
+    const source = new GridDataSource(encodeColumnar([[null, '', '0009']], names));
+
+    expect(buildRowKeyCopy(source, metadata, names, 0)).toEqual({
+      primaryKey: null,
+      where: "WHERE `null_key` IS NULL AND `empty_key` = '' AND `code` = '0009'",
+    });
+  });
+
+  it('单列主键复制原文本，SQL 条件转义文本并保留二进制值', () => {
+    const binary: GridColumn = { name: 'code', dataType: 'binary(2)', width: 100, isPrimaryKey: true };
+    const binarySource = new GridDataSource(encodeColumnar([[Uint8Array.of(0, 255)]], [binary.name]));
+    expect(buildRowKeyCopy(binarySource, [binary], [binary.name], 0)).toEqual({
+      primaryKey: "X'00ff'",
+      where: "WHERE `code` = X'00ff'",
+    });
+
+    const text: GridColumn = { ...binary, dataType: 'varchar(20)' };
+    const textSource = new GridDataSource(encodeColumnar([["O'Brien\\"]], [text.name]));
+    expect(buildRowKeyCopy(textSource, [text], [text.name], 0)).toEqual({
+      primaryKey: "O'Brien\\",
+      where: "WHERE `code` = 'O\\'Brien\\\\'",
+    });
+  });
+});

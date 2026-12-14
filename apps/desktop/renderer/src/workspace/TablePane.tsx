@@ -11,8 +11,8 @@
  *    所以非激活 pane 只剩一份 payload 引用 + 脏单元格 Map（R8 内存有界）。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { DataGrid, type GridColumn, type GridForeignKey } from '../grid/DataGrid';
+import { useImperativeHandle, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { DataGrid, type DataGridHandle, type GridColumn, type GridForeignKey } from '../grid/DataGrid';
 import type { GridSnapshotSource } from '../grid/exportSnapshot';
 import type { Backend } from '../backend';
 import { StructureTab } from './StructureTab';
@@ -157,6 +157,7 @@ export interface TablePaneHandlers {
 }
 
 export interface TablePaneProps {
+  gridRef?: React.Ref<DataGridHandle>;
   backend: Backend;
   tab: TableTabState;
   active: boolean;
@@ -227,6 +228,7 @@ export interface TablePaneProps {
 }
 
 export function TablePane({
+  gridRef,
   backend,
   tab,
   active,
@@ -254,6 +256,21 @@ export function TablePane({
   /** 0.10.0 P1-04：数据 / 结构视图。pane 常挂 DOM，所以切回来仍停在结构页 */
   const [view, setView] = useState<'data' | 'structure'>('data');
   /** 结构页首次打开才挂载：不打开就不查 information_schema；挂载后保持，避免来回切重复请求 */
+  const dataGrid = useRef<DataGridHandle>(null);
+  useImperativeHandle(gridRef, () => ({
+    openColumnFinder() {
+      if (!dataGrid.current) return false;
+      setView('data');
+      return dataGrid.current.openColumnFinder();
+    },
+    focusCell(row: number, column: string) {
+      if (!dataGrid.current) return false;
+      if (view === 'data') return dataGrid.current.focusCell(row, column);
+      setView('data');
+      requestAnimationFrame(() => dataGrid.current?.focusCell(row, column));
+      return true;
+    },
+  }), [view]);
   const [structureMounted, setStructureMounted] = useState(false);
   const countRequest = useRef<string | null>(null);
   const [counting, setCounting] = useState(false);
@@ -671,6 +688,7 @@ export function TablePane({
 
       {showStateBlock ? null : source && columns.length > 0 ? (
         <DataGrid
+          ref={dataGrid}
           source={source}
           columns={columns}
           rowHeightMode={rowHeightMode}

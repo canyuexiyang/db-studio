@@ -128,6 +128,9 @@ export interface CellContextMenuProps {
   onCopySelection: (format: CopyFormat, includeHeader?: boolean) => void;
   /** A20：复制整行为 SQL（行勾选优先，否则右键所在行；全部可见列） */
   onCopyRows: (format: 'insert' | 'update') => void;
+  /** 仅复制右键所在行的原始定位键。键缺失时不显示对应动作。 */
+  onCopyPrimaryKey?: () => void;
+  onCopyWhere?: () => void;
   /** T23：复制单列 IN 清单（只用右键那一列的值，NULL/去重/上限的规则在 core-clipboard） */
   onCopyInList: () => void;
   /** A22：快速筛选（value 为 null 时宿主映射 isNull） */
@@ -204,6 +207,8 @@ export function CellContextMenu({
   onCopyCell,
   onCopySelection,
   onCopyRows,
+  onCopyPrimaryKey,
+  onCopyWhere,
   onCopyInList,
   onQuickFilter,
   onFollowForeignKey,
@@ -480,6 +485,18 @@ export function CellContextMenu({
         </span>
         <span className="gd-ctx-kbd">▸</span>
       </button>
+      {onCopyPrimaryKey ? (
+        <button type="button" className="gd-ctx-item" role="menuitem" onClick={onCopyPrimaryKey} title="复制右键所在行的原始主键">
+          <span className="gd-ctx-ico"><IconCopy size={11} /></span>
+          <span className="gd-ctx-label">复制主键</span>
+        </button>
+      ) : null}
+      {onCopyWhere ? (
+        <button type="button" className="gd-ctx-item" role="menuitem" onClick={onCopyWhere} title="复制右键所在行的原始键值条件">
+          <span className="gd-ctx-ico"><IconCopy size={11} /></span>
+          <span className="gd-ctx-label">复制 WHERE 定位条件</span>
+        </button>
+      ) : null}
 
       {/* A22：快速筛选（走既有 FilterModel 链路，值进 ? 占位参数）
           T20：单元格专属 —— 行号上没有「这一格的值」可言 */}

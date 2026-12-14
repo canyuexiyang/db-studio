@@ -1,0 +1,108 @@
+// 生产构建上的工作区交互，读取真实页面、选区和布局。只有数据库使用演示后端。
+import assert from 'node:assert/strict';
+import { existsSync, readdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { chromium } from 'playwright-core';
+import { preview } from 'vite';
+
+const cache = join(homedir(), 'Library/Caches/ms-playwright');
+const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ??
+  (existsSync(cache) && readdirSync(cache).filter(x => x.startsWith('chromium-')).sort().reverse()
+    .map(x => join(cache, x, 'chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'))
+    .find(existsSync));
+if (!executablePath) {
+  console.log('⏭ 跳过工作区检查，缺少 Chromium');
+  process.exit(0);
+}
+const server = await preview({
+  configFile: 'apps/desktop/renderer/vite.config.ts',
+  preview: { host: '127.0.0.1', port: 0 },
+});
+let browser;
+try {
+  browser = await chromium.launch({ executablePath, headless: true });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  page.setDefaultTimeout(5000);
+  const by = id => page.getByTestId(id);
+  const key = k => page.keyboard.press(k);
+  const node = label => page.locator('.tree-row').filter({ has: page.locator('.tree-label').filter({ hasText: label }) }).first();
+  const shot = async name => {
+    if (process.env.DB_STUDIO_SCREENSHOT_DIR) {
+      await page.screenshot({ animations: 'disabled', path: join(process.env.DB_STUDIO_SCREENSHOT_DIR, name + '.png') });
+    }
+  };
+  await page.goto(server.resolvedUrls.local[0]);
+  await node(/^order_db$/).locator('.tree-caret').click();
+  await node(/^表$/).locator('.tree-caret').click();
+  await node(/^order$/).dblclick();
+  await page.locator('.grid-row').first().waitFor();
+  const identityFits = () => by('toolbar-identity').evaluate(el => {
+    const names = ['conn', 'env', 'db'].map(k => el.querySelector('[data-testid="identity-' + k + '"]'));
+    return names.every(n => n.clientWidth >= 24 && n.getBoundingClientRect().right <= innerWidth);
+  });
+  const dirty = () => page.locator('.statusbar').getAttribute('data-dirty-count');
+  const row = page.locator('.grid-row').first();
+  await row.locator('.grid-cell').first().click({ button: 'right' });
+  await by('ctx-duplicate-row').click();
+  assert.ok(Number(await dirty()) > 0);
+  await page.locator('.grid-viewport').first().focus();
+  await key('Meta+z');
+  assert.equal(await dirty(), '0', '撤销复制行后不得残留不可见脏格');
+  console.log('通过 复制行与撤销');
+  assert.ok(await identityFits(), '常驻身份条须为连接、环境和库保留可见宽度');
+  await by('btn-new-query').click();
+  await page.locator('.cm-content').first().waitFor();
+  await by('btn-new-query').click();
+  assert.equal(await page.locator('.ws-tab').count(), 3, '新建查询不得只激活旧查询');
+  await key('Meta+w');
+  await key('Meta+w');
+  await page.locator('.grid-row').first().waitFor();
+  console.log('通过 常驻身份和连续新建查询');
+  await page.locator('.grid-row').nth(1).locator('.grid-cell').nth(7).dblclick();
+  await page.locator('.grid-cell-editor').fill('工作区复核');
+  await key('Enter');
+  await page.locator('.grid-cell.dirty').waitFor();
+  await by('pending-changes').click();
+  const pending = by('pending-change-cell');
+  assert.match(await pending.innerText(), /工作区复核/);
+  await shot('changes13');
+  await by('pending-changes-preview').click();
+  await page.locator('.modal').filter({ hasText: 'UPDATE' }).waitFor();
+  await page.getByRole('button', { name: '取消', exact: true }).first().click();
+  await by('pending-changes').click();
+  await pending.getByTestId('pending-change-revert').click();
+  await by('pending-changes-empty').waitFor();
+  await key('Escape');
+  await page.locator('.grid-viewport').first().focus();
+  await key('Meta+z');
+  await page.locator('.grid-cell.dirty').waitFor();
+  await row.locator('.grid-cell').nth(1).click();
+  await key('F4');
+  await page.locator('.grid-cell.dirty.focus').waitFor();
+  await key('F12');
+  await page.getByLabel('列名', { exact: true }).fill('id');
+  await key('Enter');
+  await page.locator('.grid-row[data-row="1"] .grid-cell.focus[data-col="0"]').waitFor();
+  console.log('通过 修改中心预演、撤销、反撤销、F4 和 F12 联动');
+  await by('maximize-workspace').click();
+  assert.equal(await by('maximize-workspace').getAttribute('aria-pressed'), 'true');
+  await by('maximize-workspace').click();
+  await key('Meta+p');
+  await page.getByPlaceholder(/最近打开/).waitFor();
+  await key('Escape');
+  for (const width of [900, 760, 1440]) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.emulateMedia({ colorScheme: width === 760 ? 'dark' : 'light' });
+    await page.waitForFunction(() => document.querySelector('.toolbar').scrollWidth <= document.querySelector('.toolbar').clientWidth + 1);
+    assert.ok(await identityFits(), '身份条可用宽度 ' + width);
+    await shot('workspace13-' + width);
+  }
+  console.log('通过 最大化、快速查找和宽窄工作区');
+  assert.deepEqual(errors, []);
+} finally {
+  await browser?.close();
+  await server.close();
+}

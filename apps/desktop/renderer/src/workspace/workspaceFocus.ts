@@ -1,4 +1,4 @@
-import { displayOf, labelOf } from '../../../src/shared/action-catalog.js';
+import { acceleratorOf, displayOf, keySignature, labelOf } from '../../../src/shared/action-catalog.js';
 
 export const WORKSPACE_TARGETS = ['tree', 'sql', 'grid', 'detail'] as const;
 export type WorkspaceTarget = (typeof WORKSPACE_TARGETS)[number];
@@ -31,4 +31,39 @@ export function workspaceFocusHotkey(event: KeyboardEvent): WorkspaceTarget | un
   if (!event.metaKey || !event.altKey || !event.shiftKey || event.ctrlKey) return;
   const position = /^Digit([1-4])$/.exec(event.code);
   return position ? WORKSPACE_TARGETS[Number(position[1]) - 1] : undefined;
+}
+
+/** 命令面板与按键从动作目录读取同一组工作区命令。 */
+export const workspaceActions = [
+  'open-object', 'toggle-sidebar', 'toggle-detail', 'maximize-workspace', 'cycle-focus', 'cycle-focus-back',
+  'pending-changes', 'next-change', 'prev-change', 'refresh-data', 'open-sql-file', 'save-sql-as',
+  'grid-column-finder', 'save', 'refresh-schema', 'open-shortcuts',
+] as const;
+export type WorkspaceAction = typeof workspaceActions[number];
+
+export const workspaceCommands = workspaceActions.map((action) => ({
+  id: 'cmd.' + action, action, title: labelOf(action), subtitle: displayOf(action) ?? '', badge: '命令',
+}));
+
+const bindings = new Map<string, WorkspaceAction>();
+for (const id of workspaceActions) {
+  const accelerator = acceleratorOf(id);
+  if (accelerator) bindings.set(keySignature(accelerator), id);
+}
+
+export function workspaceActionForKey(e: KeyboardEvent): WorkspaceAction | undefined {
+  if (e.ctrlKey || (!e.metaKey && !e.key.startsWith('F'))) return;
+  // macOS 的 Option 会改变 e.key，按物理键位匹配字母。
+  const key = e.code.startsWith('Key') ? e.code.slice(3)
+    : e.code === 'Backslash' ? '\\' : e.code === 'Slash' ? '/' : e.key;
+  return bindings.get(keySignature((e.metaKey ? 'Cmd+' : '') + (e.shiftKey ? 'Shift+' : '') + (e.altKey ? 'Alt+' : '') + key));
+}
+
+export function cycleWorkspaceFocus(direction: 1 | -1): void {
+  const current = document.activeElement?.closest<HTMLElement>('[data-workspace-focus]')?.dataset.workspaceFocus;
+  const targets = direction === 1 ? WORKSPACE_TARGETS : [...WORKSPACE_TARGETS].reverse();
+  const start = targets.findIndex((target) => target === current);
+  for (let i = 1; i <= targets.length; i++) {
+    if (focusWorkspaceTarget(targets[(start + i) % targets.length])) return;
+  }
 }

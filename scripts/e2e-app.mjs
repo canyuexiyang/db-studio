@@ -946,6 +946,25 @@ try {
     newWinInitial && newWinInitial.database === 'e2e_open_db' && newWinInitial.table === 'e2e_open_tbl',
     JSON.stringify(newWinInitial));
 
+  const extraPage = (await electronApp.windows()).find((w) => w !== page);
+  if (!extraPage) throw new Error('未找到任务窗口');
+  await extraPage.locator('.workspace').waitFor();
+  const beforeMain = await page.locator('.ws-tab').count();
+  const beforeExtra = await extraPage.locator('.ws-tab').count();
+  await electronApp.evaluate(({ BrowserWindow }, ids) => {
+    BrowserWindow.getAllWindows().find((w) => !ids.includes(w.id)).focus();
+  }, beforeWinIds);
+  await extraPage.waitForFunction(() => document.hasFocus(), null, { timeout: 5000 });
+  await electronApp.evaluate(({ Menu }) => {
+    const items = Menu.getApplicationMenu().items.find((i) => i.label === '文件').submenu.items;
+    items.find((i) => i.label === '新建查询标签').click();
+  });
+  await extraPage.waitForFunction((n) => document.querySelectorAll('.ws-tab').length > n, beforeExtra,
+    { timeout: 2500 }).catch(() => {});
+  ok('V23 原生菜单只在当前焦点窗口新建查询',
+    await page.locator('.ws-tab').count() === beforeMain &&
+    await extraPage.locator('.ws-tab').count() === beforeExtra + 1);
+
   // 关掉新开的窗口，避免污染后续断言（窗口数上限 = 4，多留一个不影响，但保持干净）
   // 🔴 按 id 差集认定"新窗口"，不用数组顺序；用 destroy() 而不是 close() ——
   //    主进程装了关闭拦截，close() 会被询问流程挂起，等于没关。

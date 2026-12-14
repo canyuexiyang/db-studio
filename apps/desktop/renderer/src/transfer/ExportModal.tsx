@@ -377,7 +377,10 @@ export function ExportModal({
                 })}
               </div>
               <p className="export-hint" data-testid="export-scope-summary">
-                {scopeSummary} 导出在后台执行，可随时取消。
+                {FORMAT_LABELS[format]} · {selectedScope?.label}
+                {!dbScope && resultColumns.length > 0 ? ' · ' + (onlyVisible ? visibleColumns?.length : resultColumns.length) + ' 列' : ''}
+                {exportFilter && scope === 'matched' ? ' · 已应用筛选' : ''}
+                <br />{scopeSummary} 导出在后台执行，可随时取消。
               </p>
               {isTextFormat ? (
                 <div className="xf-adv">

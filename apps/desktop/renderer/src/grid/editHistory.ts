@@ -30,6 +30,7 @@ export interface CellState {
   col: number;
   value: string | null;
   valueKind: CellValueKind;
+  invalid?: string;
 }
 
 /** 一次改动：before = null 表示动作前该格干净 */
@@ -78,6 +79,22 @@ export function applyMetaTo(
   for (const b of meta.blank) {
     if (b.marked) source.markBlankRow?.(b.row);
     else source.unmarkBlankRow?.(b.row);
+  }
+}
+
+export function applyEditEntry(
+  entry: EditEntry,
+  direction: 'undo' | 'redo',
+  source: Parameters<typeof applyMetaTo>[2] & {
+    clearCell: (row: number, col: number) => void;
+    setDirty: (row: number, col: number, value: string | null, invalid: string | undefined, valueKind: CellValueKind) => void;
+  },
+): void {
+  // 移动新增行时，目的坐标可能也有脏格。先清再设置行标记，保证空白行的脏格数准确。
+  for (const change of entry.changes) source.clearCell(change.row, change.col);
+  applyMetaTo(entry, direction, source);
+  for (const state of statesFor(entry, direction)) {
+    source.setDirty(state.row, state.col, state.value, state.invalid, state.valueKind);
   }
 }
 

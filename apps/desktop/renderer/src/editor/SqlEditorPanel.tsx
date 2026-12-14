@@ -12,7 +12,7 @@
  *  3. **取消靠 queryId**（R6）：发起瞬间就握句柄，不轮询、不猜
  */
 
-import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useId, useImperativeHandle, useMemo, useRef, useState, type Ref } from 'react';
 import type { DatabaseMeta } from '@dbstudio/core-schema-cache';
 import {
   isValidSnippetName,
@@ -35,7 +35,7 @@ import {
   type ExplainNode,
   type SqlStatementSpan,
 } from '@dbstudio/core-sql-editor';
-import { DataGrid, type GridColumn } from '../grid/DataGrid';
+import { DataGrid, type GridColumn, type DataGridHandle } from '../grid/DataGrid';
 import type { GridSnapshotSource } from '../grid/exportSnapshot';
 import { useGridDataSource } from '../grid/useGridData';
 import { IconX, IconCheck, IconSave, IconExport, IconBraces, IconStarFilled, IconFolder, IconFileCode, IconRun, IconStop, IconInfo, IconAlert, IconPin, IconChevronLeft, IconChevronRight, IconClock } from '../ui/icons';
@@ -89,8 +89,10 @@ import {
   buildSqlContextMenu,
   describeConnectionTarget,
   executionScopeLegend,
+  runTargetLabel,
   type SqlMenuActionId,
 } from './sqlEditorMenuModel';
+import { historyEntryDetails, historyOutcome, type QueryHistoryItem } from './queryHistoryModel';
 // T11/T50：工具栏上的键位提示从动作目录取 —— 手写一份必然与裁定漂移
 // （本行原先写着 ⇧⌘R / ⇧⌘E，两个都已被 T11 让位/改键）。
 import { displayOf } from '../../../src/shared/action-catalog.js';
@@ -110,6 +112,7 @@ import type {
 // 🔴 只在这里 import【类型】，值一律走 lazyCodemirror()
 import type { CompletionForeignKey, SqlEditorHandle } from './SqlEditorCore';
 import { isImeComposing } from '../ui/imeGuard';
+import { useEscapeClose } from '../ui/useEscapeClose';
 import { useMenuBehavior } from '../ui/useMenuBehavior';
 import { focusWorkspaceTarget, type QueryFocus } from '../workspace/workspaceFocus';
 
@@ -122,15 +125,15 @@ function lazyCodemirror(): Promise<CoreModule> {
   return corePromise;
 }
 
-/** 0.11.0 UX-03：「最近 SQL」下拉的一项（HistoryEntry 的最小投影） */
-export interface RecentSqlItem {
-  id: number;
-  sql: string;
-  success: boolean;
+export type SqlFileAction = 'open' | 'save' | 'save-as';
+
+export interface SqlFileActionsHandle {
+  fileCommand(action: SqlFileAction): boolean;
 }
 
 export interface SqlEditorPanelProps {
   connId: string | null;
+  connName?: string;
   database: string | null;
   /** E4：补全数据源，只吃内存里的 schema 缓存 */
   databases: DatabaseMeta[];
@@ -176,7 +179,7 @@ export interface SqlEditorPanelProps {
    * 把历史 SQL 回填进当前标签，只能走这种登记式命令通道。
    * 卸载时以 null 注销；`injectorKey` 是所属查询标签的 id。
    */
-  registerInjector?: (key: string, fn: ((sql: string, insert?: boolean) => void) | null) => void;
+  registerInjector?: (key: string, fn: ((sql: string, insert?: boolean | 'history') => void) | null) => void;
   injectorKey?: string;
   /**
    * 0.11.0 UX-03：「最近 SQL」下拉的数据源。
@@ -187,19 +190,12 @@ export interface SqlEditorPanelProps {
    *
    * 缺省 = 不渲染该按钮（纯浏览器 demo / 测试里的手写面板都没有历史可拉）。
    */
-  onLoadRecentSql?: () => Promise<RecentSqlItem[]>;
+  onLoadRecentSql?: () => Promise<QueryHistoryItem[]>;
   onOpenHistory?: () => void;
   focusMode?: QueryFocus;
   onFocusMode?: (mode: QueryFocus) => void;
-  /**
-   * T12 / I04：宿主投递的「保存为片段」请求信号（递增计数，0 = 无请求）。
-   *
-   * 🔴 为什么是信号而不是命令句柄：⌘S 由 App 的 window keydown 捕获（焦点可能不在
-   *    编辑器），而「保存片段」对话框的开关状态（snippetOpen）归本面板私有。
-   *    递增计数是最小耦合的单向通道 —— 面板只在数字变化时开门，不关心是谁按的键，
-   *    也不必把面板内部状态提升到 App（那会让 CodeMirror 的生命周期跟着 App 重渲染）。
-   */
-  snippetSaveSignal?: number;
+  fileRef?: Ref<SqlFileActionsHandle>;
+  gridRef?: Ref<DataGridHandle>;
   /**
    * B7 结果集导出入口：宿主接线后，每个有结果集的页签出现「导出」按钮。
    * req.sql = 产生该结果的那条语句原文；columns = 结果列元数据
@@ -224,8 +220,7 @@ export interface SqlEditorPanelProps {
    * 写回仍走逐条 SQL 预演红线。
    *
    * `locate` = 用户**在结果里点过的那一行**的原始值（列名 → 原文字符串）。
-   * 只包含定位所需的键值由宿主再筛（`locateColumns()` 是唯一判定处）——
-   * 面板不猜哪一列是主键，宿主也不猜哪一行是目标行。
+   * 宿主用 `locateColumns()` 检查该行是否具备完整主键或唯一键。
    */
   onOpenEditableResult?: (req: {
     connId: string;
@@ -258,12 +253,18 @@ export interface SqlEditorPanelProps {
 }
 
 /** 一个结果集 */
+type ResultScope = 'all' | 'statement' | 'selection';
+
 interface ResultTab extends ResultTabMeta {
   id: string;
   sql: string;
   /** T42 来源追溯：产生该结果的连接与库 */
   connId: string | null;
+  connectionName: string;
   database: string | null;
+  scope: ResultScope;
+  statementIndex: number;
+  statementCount: number;
   /**
    * 产生该结果的语句在编辑器文档中的起始偏移（B6「定位到语句」用）。
    * EXPLAIN 页签存的是被 EXPLAIN 的原语句偏移；拿不到就 null（不显示链接）。
@@ -386,7 +387,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
    */
   const recentPopoverId = useId();
   const recentPopoverRef = useRef<HTMLDivElement>(null);
-  const [recentList, setRecentList] = useState<RecentSqlItem[] | null>(null);
+  const [recentList, setRecentList] = useState<QueryHistoryItem[] | null>(null);
   const [recentLoading, setRecentLoading] = useState(false);
   const [recentError, setRecentError] = useState(false);
   const recentRequest = useRef(0);
@@ -409,17 +410,15 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
     recentPopoverRef.current?.hidePopover();
   }, [connId]);
 
-  const pickRecent = useCallback((item: RecentSqlItem) => {
+  const pickRecent = useCallback((item: QueryHistoryItem) => {
     recentPopoverRef.current?.hidePopover();
-    // 局部插入而非整篇替换 —— 见 SqlEditorHandle.insertAtCursor 的注释
-    handleRef.current?.insertAtCursor(item.sql);
+    handleRef.current?.appendHistory(item.sql);
   }, []);
   const queryIdRef = useRef<string | null>(null);
   /** 查询工具栏横向滚动容器（0.9.0：单行 + 左右滑动） */
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const fileMenuId = useId();
   const fileMenuRef = useRef<HTMLDivElement>(null);
-  const [compactToolbar, setCompactToolbar] = useState(false);
   const lastFocus = useRef<'sql' | 'grid'>('sql');
 
   const [coreLoading, setCoreLoading] = useState(true);
@@ -431,6 +430,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
   const [activeTab, setActiveTab] = useState<string | null>(null);
   const [timeoutPrompt, setTimeoutPrompt] = useState(false);
   const [snippetOpen, setSnippetOpen] = useState(false);
+  const fileBusyRef = useRef(false);
   /**
    * 已绑定的 SQL 文件按最近读盘/存盘的正文判脏，草稿则按新建时的初始正文判脏。
    */
@@ -442,6 +442,11 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
   const [unsavedAsk, setUnsavedAsk] = useState<{ prompt: UnsavedPrompt; go: () => void } | null>(null);
   /** T41：保存时发现文件被外部改过 —— 先摆出来让用户选，绝不直接覆盖 */
   const [saveConflict, setSaveConflict] = useState<{ path: string; current: SqlFileStamp | null } | null>(null);
+  const closeFilePrompt = useCallback(() => {
+    if (saveConflict) setSaveConflict(null);
+    else setUnsavedAsk(null);
+  }, [saveConflict]);
+  useEscapeClose(closeFilePrompt, !!(unsavedAsk || saveConflict));
   /** T42：正在重命名的结果标签 id */
   const [renaming, setRenaming] = useState<string | null>(null);
   /** T42：结果标签右键菜单 */
@@ -479,7 +484,9 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
     /** 失败语句的下标 = 续跑起点（失败那条要重跑，它没生效） */
     from: number;
     connId: string;
+    connectionName: string;
     database: string | null;
+    scope: ResultScope;
     /** T42 来源时间：同一批语句共用一个 */
     producedAt: number;
   } | null>(null);
@@ -506,6 +513,8 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
    * 明确不许改 App.tsx）。connList 是既有后端能力，自取不新增依赖。
    */
   const [connections, setConnections] = useState<ConnectionConfig[]>([]);
+  const connectionsRef = useRef(connections);
+  connectionsRef.current = connections;
 
   /**
    * S3：收藏表名 → `rankTables` 的加权输入。
@@ -600,13 +609,8 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
     const el = toolbarRef.current;
     if (!el) return;
     refreshToolbarScroll();
-    const panel = el.closest('.sql-editor');
-    const ro = new ResizeObserver(() => {
-      setCompactToolbar((panel?.clientWidth ?? Infinity) <= 620);
-      refreshToolbarScroll();
-    });
+    const ro = new ResizeObserver(refreshToolbarScroll);
     ro.observe(el);
-    if (panel) ro.observe(panel);
     return () => ro.disconnect();
   }, [refreshToolbarScroll]);
 
@@ -620,7 +624,6 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
     fileDirty,
     running,
     props.readOnlyConn,
-    compactToolbar,
     databases.length,
     scope.hint,
     connTarget.name,
@@ -692,7 +695,8 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
       propsRef.current.registerInjector?.(
         propsRef.current.injectorKey ?? '',
         (sql, insert) => {
-          if (insert) created.insertAtCursor(sql);
+          if (insert === 'history') created.appendHistory(sql);
+          else if (insert) created.insertAtCursor(sql);
           else created.setDoc(sql);
           created.focus();
         },
@@ -736,7 +740,9 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
       spans: SqlStatementSpan[];
       startIndex: number;
       connId: string;
+      connectionName: string;
       database: string | null;
+      scope: ResultScope;
       producedAt: number;
       queryId: string;
     }): Promise<{ produced: ResultTab[]; failedIndex: number | null }> => {
@@ -763,7 +769,11 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
             sql: st,
             // T42：来源 SQL / 连接 / 库 / 时间 —— 结果越多越需要知道它是哪次跑出来的
             connId: arg.connId,
+            connectionName: arg.connectionName,
             database: arg.database,
+            scope: arg.scope,
+            statementIndex: i + 1,
+            statementCount: arg.spans.length,
             createdAt: arg.producedAt,
             pinned: false,
             name: null,
@@ -791,7 +801,11 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
             id: nextTabId(),
             sql: st,
             connId: arg.connId,
+            connectionName: arg.connectionName,
             database: arg.database,
+            scope: arg.scope,
+            statementIndex: i + 1,
+            statementCount: arg.spans.length,
             createdAt: arg.producedAt,
             pinned: false,
             name: null,
@@ -820,7 +834,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
 
   const execute = useCallback(
     async (mode: 'all' | 'selection'): Promise<void> => {
-      const { connId, database, onToast } = propsRef.current;
+      const { connId, connName, database, onToast } = propsRef.current;
       if (!connId) {
         onToast?.('未选中连接');
         return;
@@ -860,6 +874,8 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
           ? splitStatements(docText)
           : statementOffsets(docText, { from: sel.from, to: sel.to }, target);
       if (spans.length === 0) return;
+      const scope = mode === 'all' ? 'all' : target.fromSelection ? 'selection' : 'statement';
+      const connectionName = connName ?? describeConnectionTarget(connectionsRef.current, connId).name;
 
       // 🔴 R6：发起瞬间生成 queryId 并握在手里 —— 取消不依赖返回、不轮询
       const queryId = `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -879,7 +895,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
       try {
         // 新的一次执行 = 上一批的续跑入口作废（否则 banner 会指向已经过期的一批）
         setInterrupted(null);
-        const res = await runSpans({ spans, startIndex: 0, connId, database, producedAt, queryId });
+        const res = await runSpans({ spans, startIndex: 0, connId, connectionName, database, scope, producedAt, queryId });
         produced = res.produced;
         failedIndex = res.failedIndex;
       } finally {
@@ -911,7 +927,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
        * 用户看不到"后面还有几条没跑"，也不知道能不能接着跑。
        */
       if (failedIndex !== null) {
-        setInterrupted({ spans, from: failedIndex, connId, database, producedAt });
+        setInterrupted({ spans, from: failedIndex, connId, connectionName, database, scope, producedAt });
       }
     },
     [runSpans],
@@ -940,7 +956,9 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
         spans: p.spans,
         startIndex: p.from,
         connId: p.connId,
+        connectionName: p.connectionName,
         database: p.database,
+        scope: p.scope,
         producedAt: p.producedAt,
         queryId,
       });
@@ -1034,38 +1052,31 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
 
   /** 真正去打开一个文件（调用前已确认没有未保存改动要问） */
   const doOpenSqlFile = useCallback(async () => {
+    const h = handleRef.current;
+    if (!h || fileBusyRef.current) return;
+    const openingDoc = h.getDoc();
     const backend = pickBackend();
+    fileBusyRef.current = true;
     let path: string | null = null;
     try {
       path = await backend.sqlFilePick();
+      if (path === null) return;
+      const read: SqlFileReadResult = await backend.sqlFileRead(path);
+      if (handleRef.current !== h) return;
+      if (h.getDoc() !== openingDoc) {
+        propsRef.current.onToast?.('选择文件期间编辑器内容已修改，请重新打开文件');
+        return;
+      }
+      h.setDoc(read.text);
+      const doc = h.getText();
+      applyFileState({ path: read.path, savedText: doc, encoding: read.encoding, stamp: read.stamp }, doc);
+      h.focus();
+      propsRef.current.onToast?.(read.note ?? `已打开 ${fileDisplayName(read.path)}（内容已载入，未执行）`);
     } catch (e) {
-      propsRef.current.onToast?.(`打开文件失败：${errText(e)}`);
-      return;
+      propsRef.current.onToast?.(`${path === null ? '打开文件失败' : '读取失败'}：${errText(e)}`);
+    } finally {
+      fileBusyRef.current = false;
     }
-    if (path === null) return; // 用户取消 —— 什么都不做，也不动编辑器
-
-    let read: SqlFileReadResult;
-    try {
-      read = await backend.sqlFileRead(path);
-    } catch (e) {
-      propsRef.current.onToast?.(`读取失败：${errText(e)}`);
-      return;
-    }
-    const h = handleRef.current;
-    if (!h) return;
-    /**
-     * 🔴 打开 = 只把文件正文装进编辑器，**一步都不执行**。
-     *    （「运行 SQL 脚本」是另一条链路：SCRIPT_* + 确认摘要，与本按钮无关。）
-     */
-    h.setDoc(read.text);
-    const doc = h.getText();
-    applyFileState(
-      { path: read.path, savedText: doc, encoding: read.encoding, stamp: read.stamp },
-      doc,
-    );
-    propsRef.current.onToast?.(`已打开 ${fileDisplayName(read.path)}（内容已载入，未执行）`);
-    // 回退解码必须说出来 —— 静默按别的编码解出来等于给用户一份可能不对的文件
-    if (read.note) propsRef.current.onToast?.(read.note);
   }, [applyFileState]);
 
   /**
@@ -1077,7 +1088,9 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
   const openSqlFile = useCallback(() => {
     const h = handleRef.current;
     if (!h) return;
-    const decision = unsavedDecision(fileStateRef.current, h.getText(), 'open-another');
+    const state = fileStateRef.current;
+    const doc = h.getText();
+    const decision = unsavedDecision(state, doc, 'open-another', state.path === null && doc !== untitledBaselineRef.current);
     if (decision.kind === 'ask') {
       setUnsavedAsk({ prompt: decision.prompt, go: () => void doOpenSqlFile() });
       return;
@@ -1094,7 +1107,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
   const saveSqlFile = useCallback(
     async (opts: { saveAs: boolean; force?: boolean }): Promise<boolean> => {
       const h = handleRef.current;
-      if (!h) return false;
+      if (!h || fileBusyRef.current) return false;
       const st = fileStateRef.current;
       const content = h.getText();
       const req: SqlFileSaveRequest = {
@@ -1106,12 +1119,15 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
         baseline: opts.saveAs || opts.force === true ? null : st.stamp,
         force: opts.force === true,
       };
+      fileBusyRef.current = true;
       let res: SqlFileSaveResult;
       try {
         res = await pickBackend().sqlFileSave(req);
       } catch (e) {
         propsRef.current.onToast?.(`保存失败：${errText(e)}`);
         return false;
+      } finally {
+        fileBusyRef.current = false;
       }
       if (res.conflict) {
         // 🔴 一个字节都没写 —— 先把冲突摆出来（覆盖 / 另存为 / 取消）
@@ -1127,22 +1143,26 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
     [applyFileState],
   );
 
-  /** T41：工具栏「保存文件」—— 有未保存保护之外的任何动作都不触发 */
-  const onSaveClick = useCallback(() => {
-    if (fileStateRef.current.path === null) {
-      void saveSqlFile({ saveAs: true });
-      return;
-    }
-    void saveSqlFile({ saveAs: false });
-  }, [saveSqlFile]);
+  /** 文件菜单和宿主快捷键共用命令入口。 */
+  const fileCommand = useCallback((action: SqlFileAction): boolean => {
+    if (!handleRef.current) return false;
+    if (fileBusyRef.current || unsavedAsk || saveConflict) return true;
+    fileMenuRef.current?.hidePopover();
+    if (action === 'open') openSqlFile();
+    else void saveSqlFile({ saveAs: action === 'save-as' || fileStateRef.current.path === null });
+    return true;
+  }, [openSqlFile, saveConflict, saveSqlFile, unsavedAsk]);
+  useImperativeHandle(props.fileRef, () => ({ fileCommand }), [fileCommand]);
 
   /** T41：未保存保护里选了「保存」→ 存盘成功才继续，失败就停在原地 */
   const runAfterSave = useCallback(
     (go: () => void) => {
-      void saveSqlFile({ saveAs: false }).then((ok) => {
+      const h = handleRef.current;
+      const doc = h?.getDoc();
+      void saveSqlFile({ saveAs: fileStateRef.current.path === null }).then((ok) => {
         if (!ok) return;
         setUnsavedAsk(null);
-        go();
+        if (handleRef.current === h && doc === h?.getDoc()) go();
       });
     },
     [saveSqlFile],
@@ -1202,7 +1222,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
   }, []);
 
   const runExplain = useCallback(async () => {
-    const { connId, database, onRun, onToast } = propsRef.current;
+    const { connId, connName, database, onRun, onToast } = propsRef.current;
     if (!connId) {
       onToast?.('未选中连接');
       return;
@@ -1225,6 +1245,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
     const expanded = sel.to > sel.from;
     const target = resolveExecution(docText, expanded ? { from: sel.from, to: sel.to } : null);
     if (!target) return;
+    const connectionName = connName ?? describeConnectionTarget(connectionsRef.current, connId).name;
 
     // B4 方案取舍：统一直发 EXPLAIN FORMAT=JSON —— 一次查询同时喂「树」「表格」
     // 两个视图（表格视图由 explainJsonToRows 把 JSON 还原回传统 11 列），
@@ -1246,7 +1267,11 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
         sql,
         // T42：EXPLAIN 结果同样可固定 / 命名 —— 元数据与普通结果同一形状
         connId,
+        connectionName,
         database,
+        scope: target.fromSelection ? 'selection' : 'statement',
+        statementIndex: 1,
+        statementCount: 1,
         createdAt: Date.now(),
         pinned: false,
         name: null,
@@ -1272,7 +1297,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
         error: null,
         cancelled: r.cancelled,
         explain: true,
-        message: '执行计划',
+        message: r.cancelled ? '执行计划已取消' : '执行计划',
       };
       // T42：EXPLAIN 也走 mergeResults —— 固定项永不被挤掉（与 ⌘R 同一口径）
       setTabs((prev) => mergeResults(prev, [tab]));
@@ -1361,17 +1386,6 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
     setSnippetOpen(true);
   }, [onToast]);
 
-  /**
-   * T12：宿主 ⌘S 投递的「保存为片段」请求。
-   *
-   * 只在递增值变化时开门；初值 0 不触发（挂载时不许自动弹窗）。
-   * 依赖里带 openSnippetSave 是必须的 —— 它读 handleRef 拿编辑器原文，
-   * 闭包过期会导致"空编辑器也能保存"。
-   */
-  useEffect(() => {
-    if ((props.snippetSaveSignal ?? 0) > 0) openSnippetSave();
-  }, [props.snippetSaveSignal, openSnippetSave]);
-
   /** B7：把结果页签的语句原文 + 列元数据交给宿主的导出流程 */
   const exportResult = useCallback((tab: ResultTab) => {
     if (!tab.payload) return;
@@ -1393,33 +1407,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
 
   const active = tabs.find((t) => t.id === activeTab) ?? tabs[0] ?? null;
   const sourceDatabase = resultDisplayDatabase(active?.source, active?.database);
-
-  const fileActions = (
-    <>
-      <button onClick={openSqlFile} title={OPEN_BUTTON_TITLE} aria-label="打开 SQL 文件" data-testid="sql-open-file">
-        <IconFolder size={11} />
-        <span className="sql-btn-label">打开文件</span>
-      </button>
-      <button
-        onClick={onSaveClick}
-        title={SAVE_BUTTON_TITLE}
-        aria-label={saveButtonLabel(fileState, fileDirty)}
-        data-testid="sql-save-file"
-      >
-        <IconSave size={11} />
-        <span className="sql-btn-label">{saveButtonLabel(fileState, fileDirty)}</span>
-      </button>
-      <button
-        onClick={() => void saveSqlFile({ saveAs: true })}
-        title={SAVE_AS_BUTTON_TITLE}
-        aria-label="另存为 SQL 文件"
-        data-testid="sql-save-as-file"
-      >
-        <IconFileCode size={11} />
-        <span className="sql-btn-label">另存为</span>
-      </button>
-    </>
-  );
+  const staleResult = active !== null && (active.connId !== connId || active.database !== database);
 
   return (
     <div className="sql-editor" data-focus-mode={props.focusMode ?? 'split'} onFocusCapture={(event) => {
@@ -1441,9 +1429,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
         ) : null}
         <div className="sql-toolbar">
           {/*
-           * 0.7.1：按钮内部拆成 图标 / 文案 / 快捷键 三段 span，按容器宽度独立降级。
-           * 0.9.0：工具栏恢复单行；空间不足时横向滚动 + 左右箭头，不换行、不压缩徽标。
-           * 顺序按使用频率：执行组 → 库/执行目标 → 编辑 → 文件 → 片段。
+           * 执行、布局与文件固定，窄窗滚动的只有其余控件。
            */}
           <div className="sql-run-group">
             <button
@@ -1502,6 +1488,43 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
               <option value="grid" disabled={!active}>聚焦结果</option>
             </select>
           ) : null}
+          <button
+            aria-label="更多文件操作"
+            title={fileBadgeText(fileState, fileDirty)}
+            popoverTarget={fileMenuId}
+            data-testid="sql-file-more"
+            disabled={coreLoading}
+          >
+            <IconFolder size={11} />
+            <span className="sql-btn-label">文件</span>
+          </button>
+          <div ref={fileMenuRef} id={fileMenuId} popover="auto" className="sql-recent-pop sql-file-menu">
+            <button onClick={() => fileCommand('open')} title={OPEN_BUTTON_TITLE} aria-label="打开 SQL 文件" data-testid="sql-open-file">
+              <IconFolder size={11} />
+              <span className="sql-btn-label">打开文件</span>
+              <span className="sql-btn-kbd">{displayOf('open-sql-file')}</span>
+            </button>
+            <button
+              onClick={() => fileCommand('save')}
+              title={SAVE_BUTTON_TITLE}
+              aria-label={saveButtonLabel(fileState, fileDirty)}
+              data-testid="sql-save-file"
+            >
+              <IconSave size={11} />
+              <span className="sql-btn-label">{saveButtonLabel(fileState, fileDirty)}</span>
+              <span className="sql-btn-kbd">{displayOf('save')}</span>
+            </button>
+            <button
+              onClick={() => fileCommand('save-as')}
+              title={SAVE_AS_BUTTON_TITLE}
+              aria-label="另存为 SQL 文件"
+              data-testid="sql-save-as-file"
+            >
+              <IconFileCode size={11} />
+              <span className="sql-btn-label">另存为</span>
+              <span className="sql-btn-kbd">{displayOf('save-sql-as')}</span>
+            </button>
+          </div>
           <div
             className="sql-toolbar-scroll"
             ref={toolbarRef}
@@ -1524,22 +1547,6 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
               el.scrollLeft += e.deltaY;
             }}
           >
-            {compactToolbar ? (
-              <>
-                <button aria-label="更多文件操作" popoverTarget={fileMenuId} data-testid="sql-file-more">更多</button>
-                <div
-                  ref={fileMenuRef}
-                  id={fileMenuId}
-                  popover="auto"
-                  className="sql-recent-pop sql-file-menu"
-                  onClick={(event) => {
-                    if ((event.target as HTMLElement).closest('button')) fileMenuRef.current?.hidePopover();
-                  }}
-                >
-                  {fileActions}
-                </div>
-              </>
-            ) : null}
             <span className="sql-toolbar-sep" aria-hidden="true" />
             {onDatabaseChange && databases.length > 0 ? (
               <select
@@ -1589,11 +1596,10 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
               <span className="sql-btn-kbd">⌘I</span>
             </button>
             <span className="sql-toolbar-sep" aria-hidden="true" />
-            {!compactToolbar ? fileActions : null}
             {props.onLoadRecentSql ? (
               <>
                 <button
-                  title="从历史里挑一条插到光标处（不替换已有内容）"
+                  title="从历史选择一条 SQL，追加到编辑器末尾"
                   aria-label="最近 SQL"
                   popoverTarget={recentPopoverId}
                   data-testid="sql-recent"
@@ -1619,20 +1625,26 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
                   ) : !recentList || recentList.length === 0 ? (
                     <div className="sql-recent-empty">还没有执行记录</div>
                   ) : (
-                    recentList.map((it) => (
-                      <button
-                        key={it.id}
-                        className="sql-recent-item"
-                        onClick={() => pickRecent(it)}
-                        title={it.sql}
-                        data-testid="sql-recent-item"
-                      >
-                        <span className={it.success ? 'sql-recent-ok' : 'sql-recent-fail'} role="img" aria-label={it.success ? '成功' : '失败'}>
-                          {it.success ? <IconCheck size={12} /> : <IconX size={12} />}
-                        </span>
-                        <span className="sql-recent-sql">{it.sql.replace(/\s+/g, ' ').trim()}</span>
-                      </button>
-                    ))
+                    recentList.map((it, index) => {
+                      const status = historyOutcome(it);
+                      const details = historyEntryDetails(it, connections);
+                      const Icon = status === '成功' ? IconCheck : status === '已取消' ? IconClock : IconX;
+                      return (
+                        <button
+                          key={it.id ?? `history-${index}`}
+                          className="sql-recent-item"
+                          onClick={() => pickRecent(it)}
+                          title={`${it.sql}\n${details}`}
+                          data-testid="sql-recent-item"
+                        >
+                          <span className="sql-recent-outcome" data-outcome={status} aria-hidden="true"><Icon size={12} /></span>
+                          <span className="sql-recent-text">
+                            <span className="sql-recent-sql">{it.sql.replace(/\s+/g, ' ').trim()}</span>
+                            <small>{details}</small>
+                          </span>
+                        </button>
+                      );
+                    })
                   )}
                   {props.onOpenHistory ? (
                     <button className="sql-recent-item" onClick={() => { recentPopoverRef.current?.hidePopover(); props.onOpenHistory?.(); }}>
@@ -1647,6 +1659,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
               data-testid="sql-file-badge"
               data-dirty={fileDirty ? '1' : '0'}
               data-has-file={fileState.path !== null ? '1' : '0'}
+              title={fileBadgeText(fileState, fileDirty)}
             >
               {fileBadgeText(fileState, fileDirty)}
             </span>
@@ -1771,9 +1784,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
                 }}
                 title={describeResultOrigin({
                   sql: t.sql,
-                  connectionName: describeConnectionTarget(connections, t.connId).known
-                    ? describeConnectionTarget(connections, t.connId).name
-                    : t.connId ?? '',
+                  connectionName: t.connectionName,
                   database: t.database,
                   createdAt: t.createdAt,
                   elapsedMs: t.elapsedMs,
@@ -1846,14 +1857,21 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
         {active ? (
           <>
             <div className="sql-message">
-              <span>{active.message}</span>
-              {/* F6 核对：行数与耗时本就在这里展示（「返回 N 行」+ ms 徽标），维持不动 */}
+              <strong className="sql-result-message">{active.message}</strong>
+              <span className="sql-result-context" title={`执行于 ${active.connectionName} / ${active.database ?? '未指定库'}`}>
+                执行于 {active.connectionName} / {active.database ?? '未指定库'}
+              </span>
+              <span className="sql-result-scope">
+                {active.explain ? (active.scope === 'selection' ? '选中内容' : '当前语句') : runTargetLabel(active.scope).label}
+                {active.statementCount > 1 ? ` · 第 ${active.statementIndex}/${active.statementCount} 条` : null}
+              </span>
               {active.elapsedMs > 0 ? (
                 <span className={active.elapsedMs > 5000 ? 'dur bad' : active.elapsedMs > 1000 ? 'dur warn' : 'dur'}>
-                  {active.elapsedMs}ms
+                  {active.elapsedMs} ms
                 </span>
               ) : null}
-              {active.truncated ? <span className="dur warn">结果已截断</span> : null}
+              {staleResult ? <span className="sql-result-warning">与当前查询目标不同</span> : null}
+              {active.truncated ? <span className="sql-result-warning">结果已截断</span> : null}
               <ResultSnapshots
                 payload={!active.error && !active.explain && active.statementKind === 'select' ? active.payload : null}
                 onToast={onToast}
@@ -1921,6 +1939,8 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
                    上下文传给网格 —— INSERT 复制可用；UPDATE 因结果集没有定位列
                    元数据保持禁用。检测不出（JOIN/聚合/非 SELECT）→ 静默降级 */
                 <ResultGrid
+                  key={active.id}
+                  gridRef={props.gridRef}
                   showCopyFormats
                   payload={active.payload}
                   database={sourceDatabase ?? undefined}
@@ -1966,8 +1986,8 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
 
       {/* T41：未保存保护弹窗（保存 / 不保存 / 取消 —— 取消停在原地，绝不换内容） */}
       {unsavedAsk !== null ? (
-        <div className="modal-overlay" role="dialog" data-testid="sql-unsaved-ask">
-          <div className="modal">
+        <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="SQL 未保存的改动" data-testid="sql-unsaved-ask" onClick={closeFilePrompt}>
+          <div className="modal" onClick={(event) => event.stopPropagation()}>
             <h3>{unsavedAsk.prompt.title}</h3>
             <p className="modal-note">{unsavedAsk.prompt.detail}</p>
             <div className="modal-actions">
@@ -1975,6 +1995,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
                 <button
                   key={c.id}
                   className={c.primary ? 'primary' : ''}
+                  autoFocus={c.id === 'cancel'}
                   data-testid={`sql-unsaved-${c.id}`}
                   onClick={() => answerUnsaved(c.id)}
                 >
@@ -1988,8 +2009,8 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
 
       {/* T41：保存冲突（文件被外部改过）—— 覆盖 / 另存为 / 取消，绝不静默覆盖 */}
       {saveConflict !== null ? (
-        <div className="modal-overlay" role="dialog" data-testid="sql-save-conflict">
-          <div className="modal">
+        <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="SQL 文件保存冲突" data-testid="sql-save-conflict" onClick={closeFilePrompt}>
+          <div className="modal" onClick={(event) => event.stopPropagation()}>
             <h3>文件在磁盘上已被修改</h3>
             <p className="modal-note">
               {saveConflict.path}
@@ -2021,7 +2042,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
               >
                 另存为新文件
               </button>
-              <button data-testid="sql-conflict-cancel" onClick={() => setSaveConflict(null)}>
+              <button autoFocus data-testid="sql-conflict-cancel" onClick={closeFilePrompt}>
                 取消
               </button>
             </div>
@@ -2123,6 +2144,7 @@ function ResultTabMenu({
 // ---------- 结果网格（复用 §6.3 网格能力） ----------
 
 function ResultGrid({
+  gridRef,
   payload,
   database,
   tableName,
@@ -2133,6 +2155,7 @@ function ResultGrid({
   onSnapshotReady,
   showCopyFormats,
 }: {
+  gridRef?: Ref<DataGridHandle>;
   payload: ColumnarPayload;
   database?: string;
   /** A20：单表查询的源表名（QueryOutcomeDto.source），无则 INSERT 复制静默降级 */
@@ -2176,6 +2199,7 @@ function ResultGrid({
     onToast?.('查询结果网格只读，「在表格中打开」后即可编辑/粘贴/删除');
   return (
     <DataGrid
+      ref={gridRef}
       showCopyFormats={showCopyFormats}
       source={source}
       columns={columns}

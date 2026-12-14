@@ -8,8 +8,7 @@
  * 三条语义红线（改之前先看）：
  *  1. **打开 ≠ 执行**：这里只管文本与文件状态，任何一条分支都不触发执行。
  *  2. **保存 ≠ 执行**：保存只写文件；入口文案必须由本文件的 `saveButtonTitle` 提供。
- *  3. **没打开文件就不谈脏**：草稿态的编辑器没有「可保存的文件目标」，
- *     把它算成脏会让每个新查询标签一出生就顶着「未保存」—— 那是谎报。
+ *  3. 未绑定文件的草稿由面板按编辑器的初始正文判断是否有未保存改动。
  */
 
 /** 文件戳 —— 与主进程 SqlFileStamp 同形（渲染层只做搬运与比较，不自判） */
@@ -96,9 +95,10 @@ export function unsavedDecision(
   state: SqlFileState,
   doc: string,
   action: UnsavedAction,
+  draftDirty = false,
 ): UnsavedDecision {
-  if (!isFileDirty(state, doc)) return { kind: 'proceed' };
-  const name = fileDisplayName(state.path ?? null);
+  if (!draftDirty && !isFileDirty(state, doc)) return { kind: 'proceed' };
+  const name = state.path === null ? 'SQL 草稿' : fileDisplayName(state.path);
   return {
     kind: 'ask',
     prompt: {
@@ -157,6 +157,6 @@ export const OPEN_BUTTON_TITLE = '打开 .sql 文件到编辑器（只装载内�
 
 /** 文件状态徽标：告诉用户编辑器里的东西现在属于哪个文件 */
 export function fileBadgeText(state: SqlFileState, dirty: boolean): string {
-  if (state.path === null) return '草稿（未关联文件）';
+  if (state.path === null) return dirty ? '草稿 · 未保存' : '草稿（未关联文件）';
   return dirty ? `${fileDisplayName(state.path)} · 未保存` : fileDisplayName(state.path);
 }

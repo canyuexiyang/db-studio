@@ -76,12 +76,13 @@ extraResources:
   # 放 asar 外同时解决「ESM 不能从 asar 加载」与 .node 原生模块加载
   - { from: node_modules/electron-window-glass, to: node_modules/electron-window-glass }
   # 导入 worker require('@dbstudio/core-import')（workspace 软链包，非 npm 依赖；
-  # 只取运行所需的 package.json + src/runtime.cjs，runtime.cjs 零外部 require）
+  # 只取运行时入口和预演、写入的共享规则）
   - from: packages/core-import
     to: node_modules/@dbstudio/core-import
     filter:
       - package.json
       - src/runtime.cjs
+      - src/preview-runtime.cjs
   # 主进程 bundle require('node-sql-parser')（core-sql-guard 的 AST 只读拦截；
   # vite SSR 构建把它留在外部，但它不在根 dependencies 里 → 依赖收集器不收。
   # 缺失后果：主进程模块求值即抛 "Cannot find module 'node-sql-parser'"，

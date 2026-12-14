@@ -40,6 +40,7 @@
       "@dbstudio/core-history": ["packages/core-history/src/index.ts"],
       "@dbstudio/core-history/snippet-name": ["packages/core-history/src/snippet-name.ts"],
       "@dbstudio/core-table-designer": ["packages/core-table-designer/src/index.ts"],
+      "@dbstudio/core-import/preview": ["packages/core-import/src/preview.ts"],
       "@dbstudio/core-import": ["packages/core-import/src/index.ts"],
       "@dbstudio/shared-ipc": ["apps/desktop/src/shared/renderer-types.ts"]
     }
