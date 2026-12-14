@@ -1,169 +1,136 @@
-# AGENTS.md — DB Studio(database-app 子项目)
+# DB Studio 项目协作规则
 
-> 作用范围:仅本目录(`database-app/`)。供 AI 编码代理在此仓库工作时遵循。
-> 规则分三级:**🔴 红线**(违反即事故)/ **⛔ 禁止**(不做)/ **📋 规范**(默认遵循,偏离需说明理由)。
+适用于 `database-app/` 仓库及其子目录。红线是评审否决项，禁止项不得执行，其他规范默认遵循，偏离时说明理由。命令从仓库根目录运行。
 
-## 一、项目定位(决定取舍的方向盘)
+## 一、项目定位与范围
 
-- **DB Studio = 反应最快的 macOS 数据库查看器**。单机自用、MySQL 优先、目标用户是「间歇性查看/修改数据」的开发者,不是 DBA。
-- 「快」不是口号,是**验收门槛**:性能预算见 `docs/product/PRD-v1.0.md` §7,全部按 M5 Pro + 120Hz 实测口径设定。任何让核心链路(连接 → 定位表 → 查改数据)变慢的设计都应否决。
-- UI 文案**只做简体中文**;只做 macOS,不做跨平台。
-- 非目标(PRD §三,**不要实现**):数据/结构同步、ER 图、定时任务、权限管理、服务器监控、BI 图表、团队协作/云同步/账号体系、存储过程调试器、Windows/Linux。
+DB Studio 面向间歇性查看、修改数据的开发者，单机自用，MySQL 优先，只做 macOS 和简体中文界面。核心路径是「连接 → 定位表 → 查改数据」。按 [PRD 第七章](docs/product/PRD-v1.0.md) 的 M5 Pro、120 Hz 口径验收，否决拖慢这条路径的设计。
+
+新增功能前必查 PRD 第三章和[竞品路线图 §3.5](docs/research/竞品调研与功能路线图.md)。不做数据或结构同步、ER 图、定时任务、权限管理、服务器监控、BI 图表、团队协作、云同步、账号体系、存储过程调试器和 Windows/Linux 客户端。历史建议不代表当前需求。
+
+| 要查什么 | 先看哪里 |
+|---|---|
+| 当前操作与版本差异 | [README](README.md)、[近期迭代与文档索引](docs/README.md#近期迭代)、[发布与验收记录](docs/RELEASES.md) |
+| 功能改动 | 先查 [PRD §6.x](docs/product/PRD-v1.0.md)、对应迭代清单及 `docs/devlog/DEV-PROGRESS-*.md`，按需回查 [技术评审](docs/engineering/TECH-REVIEW-v1.0.md)和 [Spike 实测](docs/engineering/SPIKE-REPORT-v1.0.md) |
+| 视觉、菜单与键位 | [UI 执行手册](docs/design/UI-STYLE-GUIDE.md)、[动作目录](docs/product/ACTION-CATALOG-自动生成.md)、[键盘验收矩阵](docs/engineering/T13-键盘矩阵验收清单.md) |
 
 ## 二、技术栈与工程划分
 
-- Electron **锁定 44.x**(R1:macOS 26+ GPU 空转修复线 + electron-window-glass 要求 + EOL 考量),Node ≥ 22.13。**⛔ 不追 alpha/beta,不随意升级 Electron**。
-- npm workspaces + TypeScript strict(含 `noUnusedLocals/noUnusedParameters`)。
-- **两套 tsconfig,互不包含**:
-  - 根 `tsconfig.json`:packages + 主进程(pure Node lib,无 DOM);
-  - `apps/desktop/renderer/tsconfig.json`:渲染层(DOM lib + JSX)。
-  两边分别 typecheck,由 `npm run typecheck` 串联。**🔴 改动后必须全绿再交付**。
-- `@dbstudio/*` 别名在**四处同步维护**:根 tsconfig `paths`、`vitest.config.ts` alias、renderer tsconfig、renderer vite.config.ts;另 main 进程 vite.config.ts 有一份子集(主进程实际用到的包)。新增包时四处都要加,漏一处会出现「typecheck 过但测试 fallback 到 node_modules」的隐性错位。
-  - 🔴 对象形式 alias(根 tsconfig `paths` 除外、vitest、vite.main)是**前缀匹配 + 插入顺序**,子入口必须排在同名主入口**之前**;renderer vite.config.ts 用数组 + `$` 正则,天然无此问题。改别名后必须跑 `npm test`(仅 typecheck 发现不了)。
-- **测试文件与源码同目录**(`*.test.ts`),`npm test` 跑 `packages/**` + `apps/**`。核心包不依赖 Electron,纯逻辑可离线单测——新逻辑优先做成这种形态。
+- Electron 锁定 44.x，禁止随意升级或使用 alpha、beta。React 19、npm workspaces、Node.js ≥ 22.13，建议使用已验证的 Node 24。依赖版本、可用命令以根 [package.json](package.json) 和锁文件为准。
+- TypeScript 使用严格模式，开启 `noUnusedLocals` 和 `noUnusedParameters`。根 [tsconfig](tsconfig.json) 覆盖核心包和主进程，不含 DOM。渲染层使用[独立配置](apps/desktop/renderer/tsconfig.json)，包含 DOM 和 JSX。代码改动后 `npm run typecheck` 两套检查必须都通过。
+- 新增 `@dbstudio/*` 包或子入口时，同步两套 tsconfig、[Vitest](vitest.config.ts) 和[渲染层 Vite](apps/desktop/renderer/vite.config.ts)。主进程用到的入口另加到[主进程 Vite](apps/desktop/vite.main.config.ts)。对象形式的别名按前缀和插入顺序匹配，子入口排在主入口前。渲染层沿用带 `$` 的精确正则。改别名后必须跑 `npm test`。
+- 核心逻辑优先放到无 Electron、React 依赖的包中。`*.test.ts` 与源码同目录，Vitest 覆盖 `packages/` 和 `apps/`。资源清单另用 Node 测试，见第七节。
 
-## 三、架构地图
+## 三、架构与修改入口
 
-```
-packages/core-*            纯逻辑层(无 Electron/React 依赖,单测覆盖)
-  core-grid-view           网格视图模型:虚拟滚动可视区/选择/键盘/排序三态
-  core-ipc-codec           列式 ArrayBuffer 编解码(只解可视区,内存有界)
-  core-mutation            脏单元格 → INSERT/UPDATE/DELETE(头号红线的落地处)
-  core-sql-guard           SQL 只读守卫/危险分级(node-sql-parser)
-  core-sql-ident           MySQL 标识符转义,零依赖,渲染层可安全引入
-  core-driver-mysql        mysql2 封装:流式/KILL QUERY 取消/元数据
-  core-secret              safeStorage 凭据加密
-  core-ssh-tunnel          SSH direct-tcpip 转发(ssh2 可注入,单测不起真服务)
-  core-schema-cache        schema 磁盘快照 + 行定位策略(主键/唯一键/none)
-  其余:clipboard/command-palette/connection/filter/history/import/export/
-        sql-editor/table-designer/tree-view —— 职责见各包 package.json description
-apps/desktop/src
-  main/                    主进程:window(玻璃窗)/ipc-handlers/session-registry/
-                           connection-store/tunnel-manager/transfer-manager
-  main/workers/            export/import 跑在 utilityProcess(可 kill = 真取消)
-  preload/ + shared/       IPC 通道与类型(ipc-channels 是唯一通道清单)
-apps/desktop/renderer/src  React 19 渲染层
-  backend.ts               双后端:有 IPC 走真实现,纯浏览器 dev 自动降级 demo 后端
-  database/                **0.7.3 全部 DDL 的唯一构造处**(ddlTemplates.ts 零 React 依赖
-                           + DdlDialogs.tsx 建库/删库/改名/复制表/名称输入四类弹窗)
-  grid/ tree/ editor/ workspace/ filter/ transfer/ designer/ danger/ ...
-  ui/icons.tsx             全部 SVG 图标唯一出处
-  styles.css               全部视觉 token 与组件样式(单文件)
-scripts/                   e2e-*.mjs 全家桶 + check-bundle.mjs(体积预算门卫)
-docs/                      文档资产(索引见 docs/README.md,改功能前先查)
-  product/                 PRD v1.0 定稿 + v1.1/v1.2 增量 + REQ 需求文档
-  engineering/             技术评审 / SPIKE 实测报告 / 专项决策实测(代码注释按 §章节号引用)
-  research/                竞品调研与功能路线图(唯一维护版本)
-  devlog/                  每日开发日志(只追加,真机踩坑都在这)
-  design/                  设计系统 + UI/前端风格规范(唯一执行手册)
-  design-mockups/          设计稿 + 双主题真实截图 + 截图脚本
-  archive/                 已被取代的历史文档(⚠️ 不要据此实现功能)
-```
+[核心包](packages/README.md)负责可离线验证的逻辑，[桌面端](apps/desktop/README.md)负责会话、权限、原生资源与交互。以下主进程路径相对 `apps/desktop/src/`，渲染层路径相对 `apps/desktop/renderer/src/`。
 
-**数据流**:主进程 mysql2 拉取 → 列式编码(ArrayBuffer transfer)→ 渲染层**只解码可视区**。网格行 DOM 池化(绝对定位 + `key=全局行号`)。
+| 场景 | 修改入口与职责 |
+|---|---|
+| 查询和连接 | `main/session-registry.ts` 管理选库、串行执行和取消。`core-driver-mysql` 接收行与字段，`main/result-budget.ts` 限制收集量，`core-ipc-codec` 生成列式载荷 |
+| IPC | `shared/ipc-channels.ts` 与 `shared/ipc-channels.cjs` 的通道名要一致。同步核对 `main/ipc-handlers.ts`、`preload/preload.cjs`、共享类型和渲染层 `backend.ts` 的真实与演示实现 |
+| 表格与工作区 | `App.tsx` 协调标签、加载与守卫，`workspace/` 管理修改中心、浏览历史、焦点和结果缓存，`grid/` 负责虚拟网格。选择、定位键和变更计划分别在 `core-grid-view`、`core-schema-cache`、`core-mutation` |
+| SQL 编辑器 | `editor/SqlEditorPanel.tsx` 管理执行和结果标签。`editor/sqlWorkspaceRuntime.ts` 延迟加载编辑器、结果快照和执行计划 |
+| DDL | 库、改名、复制表、表维护与对象模板复用 `database/ddlTemplates.ts`，弹窗在 `database/DdlDialogs.tsx`。表设计器的建表和差异 SQL 由 `core-table-designer` 生成 |
+| 导入、导出和脚本 | `transfer/transferTasks.ts` 汇总窗口任务，`main/transfer-manager.ts` 管理 `main/workers/`，格式和映射逻辑复用 `core-import`、`core-export` |
+| 快捷键与命令 | [action-catalog.ts](apps/desktop/src/shared/action-catalog.ts) 定义动作、键位、入口和可用条件。核对原生菜单、全局处理、局部焦点和输入法组合期，改后运行 `npm run gen:actions`，不要手改生成文档 |
 
-## 四、🔴 红线(代码评审一票否决项)
+## 四、红线（代码评审一票否决项）
 
-1. **只提交被编辑的单元格,绝不整行覆盖**(core-mutation);任何写操作必须先展示可逐条预览的 SQL 原文。
-2. **无主键/唯一键的表 → 只读**(B5 红线)。可编辑判定只问 `isEditable()`,判断逻辑只在 core-mutation/core-schema-cache 一处,UI 不许自判。
-3. **密码绝不明文落盘**:一律经 safeStorage 加密(`passwordEnc`);safeStorage 不可用时强制 `promptEveryTime=true` 且不落密文。connection-store 检测到疑似明文字段会**拒绝保存**。
-4. 只读连接的写语句必须被 core-sql-guard 拦截;渲染层拦截只是体验,不是防线。
-5. SQL 中的标识符转义**必须走 core-sql-ident**,禁止手拼反引号(防注入最后一道)。
-6. 数据保真三件套:**NULL 与空串严格区分;BIGINT > 2^53 不丢精度;DATETIME(6) 微秒不丢**。改动编解码/传输层时先跑 `scripts/e2e-smoke.mjs` 对应断言。
-7. SSH 隧道孤儿进程红线:调用方拿到异常时隧道必须被关闭,`driver.close()` 负责释放。
-8. **虚拟滚动纪律**:只渲染可视区+缓冲;**滚动路径上禁止对象分配**;绝不 `decodeAll()/materialize()` 全量数据。
-9. **CodeMirror 首屏 0 字节**(E2):编辑器/方言/补全作为单个 lazy chunk(≤150KB gzip);lazy 组件(`lazy()` 加载的 SQL 编辑器、连接编辑器、导入导出、表设计器)的**外壳样式必须在 styles.css 首屏就位**,否则懒加载间隙布局塌陷。
-10. **首屏 bundle ≤ 1.5MB 未压缩**(S2),`npm run check:bundle` 是门卫,特征串断言(cm-editor/autocompletion/GROUP_CONCAT 等禁入首屏)。
-11. 渲染层内容区**必须不透明**(方案 A:玻璃只在 Electron 侧 + 侧栏/浮层的 CSS 毛玻璃降级)。
-12. **窗口:原生交通灯的唯一可用组合是 `transparent: true` + `titleBarStyle: 'hidden'` + `trafficLightPosition`**(几何常量 `TRAFFIC_LIGHT_MEASURED`:直径 14/间距 23/x∈[16,76] → 安全区 **78px**)。🔴 `frame:false` 下 Chromium **根本不创建**窗口按钮视图,`setWindowButtonVisibility(true)` 静默无效;再叠加 `roundedCorners:false` 灯直接消失 —— v1.2「灯已存在、只需让位」的结论**已被 v1.3 证伪**,探针对照表见 `docs/product/REQ-v1.3-缺陷清理.md`。**⛔ 不许自绘按钮**;⛔ 仍不开 vibrancy(与 transparent 冲突导致模糊错乱)。改窗口参数后必须跑 `npm run verify:traffic-lights`(像素级门禁;Playwright/DOM 穿不透 darwin 窗口 API)。
-13. SSH 隧道/驱动层的资源释放语义不许改弱:取消 = 真取消(KILL QUERY / kill utilityProcess)。
-14. **门禁必须能证伪**(0.8.0 立):凡是「demo 后端恒真」的断言都不算验收。改 DDL/对象生命周期 → 必跑 `e2e:ddl:real`(真库 + `information_schema` 回读);新增断言时**先在错误实现上确认它会红**(把实现改坏一次,看报红,再改回)。`e2e-ui.mjs` 的 demo `mutationApply` 恒返回 `committed:true`,那一层**测不出 SQL 拼错**。
-15. **CSS 引用未定义的变量不会报错,整条声明静默失效**(0.8.0 实测:`var(--radius-sm)` 应为 `var(--r-sm)`,告警块就是没有圆角)。新增 `var(--x)` 一律确认 `x` 在 `styles.css` 的 `:root` 里定义;`designTokens.test.ts` 已有幽灵 token 门禁(无 fallback 类必须为 0)。
-16. **单槽位 ref 必须证明「同一时刻只有一个」才安全**(0.8.0 实测:`dirtyGuardResolveRef` 被「truncate 成功后遍历所有同表 tab 重载」并发覆盖 → 前一个 promise 永不落定、该 tab 重载静默消失)。凡「存 resolve / 存回滚闭包」的单槽位,先找有没有 `for (const t of ws.tabs)` / 批量循环调用点;有则必须走 `workspace/singleModalGate.ts` 的占用语义。
-17. **改全局并发/状态逻辑前先跑 `e2e:ui`(Meta+w)、`e2e:keys`(K1-K9)、`check:bundle` 三者**(v0.7.5 教训:改 `App.tsx` 的 `e.target` 放行使 ⌘W 关标签失效、且 `.cm-editor` 字面量打进首屏触发 E2 红线)。首屏文件里**连选择器字符串都算泄漏**;识别 CodeMirror 焦点用 `isContentEditable`,不引类名字面量。
+1. **最小写入。** `core-mutation` 只提交被编辑的单元格，绝不整行覆盖。任何写操作都必须先展示可逐条预览的 SQL 原文。
+2. **可编辑性。** 无可用主键或唯一键的表只读。只通过 `isEditable()` 判断，规则集中在 `core-mutation` 和 `core-schema-cache`。UI 不自判。查询结果只读，编辑需进入源表。
+3. **凭据。** 密码只经 `safeStorage` 加密后保存为 `passwordEnc`。不可用时强制 `promptEveryTime=true`，不落密文。`connection-store` 拒绝疑似明文字段。
+4. **只读连接。** 主进程以当前权限和 `core-sql-guard` 拦截写入，在线切换只读后新请求立即生效。UI 禁用仅作提示。
+5. **SQL 构造。** 标识符一律经 `core-sql-ident` 转义，禁止手拼反引号。筛选值和参数随已生效条件一起传递，重查时保持参数绑定。
+6. **数据保真。** 严格区分 NULL、空串和空二进制。BIGINT 超过 2^53 仍保留精度，DATETIME(6) 保留微秒。改编解码或传输层前先用 `npm run e2e` 核对[真库冒烟断言](scripts/e2e-smoke.mjs)。
+7. **隧道释放。** 调用方收到异常时 SSH 隧道必须已关闭。`driver.close()` 负责释放，空闲断开也不能留下驱动或隧道。
+8. **虚拟滚动。** 只渲染可视区和缓冲区，按全局行号复用绝对定位的 DOM 行。滚动路径禁止分配对象，禁止用 `decodeAll()` 或 `materialize()` 全量展开结果。
+9. **编辑器隔离。** CodeMirror 首屏 0 字节。编辑器、方言和补全保持单个延迟加载块，gzip ≤ 150 KiB。编辑器、连接编辑器、导入导出和表设计器等懒加载组件的外壳样式必须在首屏 `styles.css` 就位。
+10. **构建预算。** 首屏未压缩 ≤ 1,500,000 字节，功能弹窗合计 gzip ≤ 68 KiB，SQL 守卫 gzip ≤ 600 KiB。以 [check-bundle.mjs](scripts/check-bundle.mjs) 的分组、特征串和体积检查为准。
+11. **窗口内容。** 渲染层内容区必须不透明。原生玻璃只在 Electron 侧处理，CSS 毛玻璃降级限于侧栏和浮层。
+12. **原生交通灯。** 必须使用 `transparent: true`、`titleBarStyle: 'hidden'` 和 `trafficLightPosition`，按 `TRAFFIC_LIGHT_MEASURED` 留足左侧 78 px。禁止自绘、`frame: false`、`roundedCorners: false` 和 `vibrancy`。缺失的系统按钮无法用 `setWindowButtonVisibility(true)` 补回。改窗口参数必须构建后跑 `npm run verify:traffic-lights`，详见[探针对照](docs/product/REQ-v1.3-缺陷清理.md)。
+13. **真正取消。** 查询使用 `KILL QUERY`，传输使用可终止的 `utilityProcess`。保留流式查询停止超时后的断开与释放逻辑。原查询与停止请求收尾前不得放行同会话下一条语句。不可弱化 SSH 和驱动释放语义。
+14. **验收必须能证伪。** 新增断言先在错误实现上确认会失败，再验证正确实现。演示后端的成功回执不能证明数据库写入成功。改 DDL 模板、弹窗或对象生命周期必须跑 `npm run e2e:ddl:real`，复用生产构造器、回读 `information_schema` 并保留反例。缺少测试库时记为跳过。
+15. **视觉变量。** 新增 `var(--x)` 先确认在 `styles.css` 的 `:root` 已定义。未定义且无回退值的变量会使整条声明失效，[designTokens.test.ts](apps/desktop/renderer/src/theme/designTokens.test.ts) 中此类引用必须为零。
+16. **并发弹窗。** 用单槽位 ref 保存 resolve 或回滚闭包前，必须证明不会并发。检查遍历标签、批量重载等调用点，有并发就用 `workspace/singleModalGate.ts` 的占用语义，不能覆盖上一次操作。
+17. **全局状态改动前的基线。** 改全局并发或状态逻辑前必须先跑 `npm run e2e:ui`、`npm run e2e:keys`、`npm run check:bundle`。关注 ⌘W 和焦点路由。首屏连 `cm-editor`、`autocompletion`、`GROUP_CONCAT` 等特征串都不能引入，识别编辑器焦点用 `isContentEditable`。
 
-## 五、⛔ 禁止操作
+## 五、禁止操作
 
-- ❌ 实现 PRD 非目标清单里的任何功能(§一),哪怕「顺手就做了」。
-- ❌ 未跑 `npm run check:bundle` 就引入新依赖;体积敏感决策参考先例:**sql-formatter 被明确拒绝**(E2:预算紧,锦上添花不值得)。
-- ❌ 导出/导入用 worker_threads —— 必须用 `utilityProcess`(可 kill,崩溃不拖垮主进程)。
-- ❌ 结果集传输改回 JSON —— 列式 ArrayBuffer 是既定决策。正确的反驳理由是「大结果集下 JSON 全量解析卡死渲染进程」(50 万行 ≈ 338ms),不是「JSON 体积大」(实测列式并不更小)。
-- ❌ 手写 sheet XML 替代 exceljs 流式(E4 决策:手写快 2 倍但日期退化为裸数字 `43831.0000115741`,是数据损坏不是观感问题)。xlsx 日期必须保真(Date 类型读回)。
-- ❌ 用 emoji 当图标(🔑✅⚠️ 一律不许),新图标进 `renderer/src/ui/icons.tsx`(lucide 风格内联 SVG,颜色跟 currentColor)。
-- ❌ 界面出现紫色/紫蓝渐变系配色(设计红线,2026-09-26 定稿)。
-- ❌ 在滚动/编码热路径上做对象分配、正则、字符串拼接。
-- ❌ 跳过 `npm run verify` 宣告完成(顺序:typecheck → test → check:bundle → e2e 全家桶)。
+- 禁止实现第一节列出的非目标。引入新依赖前必须先跑 `npm run check:bundle`，沿用拒绝 `sql-formatter` 的体积决策。
+- 禁止将结果集传输改为 JSON。列式 ArrayBuffer 支持按需解码，避免大结果集全量解析阻塞。禁止在滚动或编码热路径分配对象、执行正则或拼接字符串。
+- 导入导出必须使用 `utilityProcess`，禁用 `worker_threads`。禁止用手写 sheet XML 替代 ExcelJS 流式写入，XLSX 日期必须能按 Date 读回。
+- 禁止用 emoji 作图标，禁止紫色及紫蓝渐变配色。视觉细则见第六节。
+- 禁止跳过 `npm run verify` 宣告研发完成。定向测试用于开发反馈，失败、跳过、待运行和人工项分别报告。
 
-## 六、📋 样式与 UI 规范
+## 六、样式与 UI 规范
 
-**风格基调：中性精修**（2026-11-17 定稿）。macOS 原生质感 + DSH 案例验证过的中性灰层级、横向分隔、反色主按钮与浮层尺度；不再使用第二套配色、字体、图标或组件库。
-> 0.8.0 存量代码仍是迁移前基线；新代码按手册目标值，存量按手册 §13 分批迁移，不视为第二种风格。
+视觉基调为中性精修。[UI 执行手册](docs/design/UI-STYLE-GUIDE.md) 是唯一的视觉和组件规范，尺寸、状态、断点及存量迁移按手册执行。工程红线和窗口约束仍按本文执行。
 
-> **唯一执行手册：[`docs/design/UI-STYLE-GUIDE.md`](docs/design/UI-STYLE-GUIDE.md)**。token 值、组件尺寸、状态公式、布局断点、命名、代码组织、迁移与 PR 清单都在那里。
-> 本节只保留不可违反的底线；与手册冲突时，视觉/组件细则按手册，红线、窗口与工程约束仍按本文件。
+- 主题由 `data-theme`（`light` 或 `dark`）决定。`public/theme-boot.js` 在首帧 CSS 前同步写入，媒体查询只作 JS 失效兜底。两处深色调色板必须同步。
+- 生产样式和视觉变量统一在 `styles.css`。不引入第二套 `--dsw-*`、硬编码颜色、CSS Modules、组件库、图标库或外部字体。DSH 案例仅作参考。
+- 界面字体使用 `-apple-system`、SF Pro Text、PingFang SC。数据和数字列用 SF Mono、Menlo 与 `tabular-nums`。图标统一在 `ui/icons.tsx`，使用 lucide 风格的内联 SVG 和 `currentColor`。
+- 每个视图仅一个反色主按钮。蓝色只用于链接、焦点和选中条。按钮 12 px、不换行、不收缩，说明文本可收缩并省略，`.env-tag` 永不收缩。悬停用灰底浮起，焦点用 `--focus-ring`。
+- 树选中用灰底和主文字。网格仅画横向分隔线，无斑马纹或竖线。行高 28、32、36 px，默认 32 px。
+- 改样式必须跑 `npm run e2e:ui` 和 `node docs/design-mockups/verify.mjs`，亲自检查浅深主题截图。仅做验证时用 `DB_STUDIO_SCREENSHOT_DIR` 指向本轮 `.tmp/` 子目录，避免覆盖文档图片。改视觉变量另跑 `npm test`。
 
-**必须遵守：**
+## 七、验证、构建与发布
 
-- 主题唯一权威是 `data-theme` 属性（light|dark），`public/theme-boot.js` 在首帧 CSS 前同步写入防闪烁；媒体查询块只是 JS 失效兜底。**🔴 两处深色调色板必须保持一致，改一处必改另一处**。
-- 字体锁定：`-apple-system / "SF Pro Text" / "PingFang SC"`，数据/数字列 `"SF Mono"`/Menlo + `tabular-nums`。不引入外部字体。
-- 生产只用 `styles.css` 的 token：不新增第二套 `--dsw-*`、不写死颜色、不新增 CSS Modules/组件库/图标库。DSH 案例的 `--dsw-*` 和多 CSS 文件结构只作为设计参考，**不得原样复制进渲染层**。
-- 主按钮反色（浅色黑底白字 / 深色白底黑字），一个视图只有一个主按钮；蓝色只给链接、focus 与选中条。
-- 组件既有模式继续跟随：按钮 12px + `white-space: nowrap` + 禁止收缩；说明文本 `ellipsis` 可收缩；hover 灰底浮起（不是边框变蓝）；focus 用蓝色柔光 ring（`--focus-ring`）；`.env-tag` 永不收缩。
-- 树选中是灰底 + 主文字（不是蓝底白字）；网格只画横向分隔线，不用斑马纹/竖线；行高 28/32/36 三档，默认 32。细则见手册 §7.5 / §7.8。
-- 图标一律从 `ui/icons.tsx` 引；颜色跟 `currentColor`，主题切换零成本。禁止 emoji 当图标。
-- 改样式后的验证动作：`npm run e2e:ui`（行为回归）+ `node docs/design-mockups/verify.mjs`（浅/深双主题真实截图，人工比对）；改 token 另跑 `npm test`（designTokens 守卫）。
+### 验证方法论
 
-## 七、命令速查
+全量入口为 `npm run verify`。顺序以 [scripts/verify.mjs](scripts/verify.mjs) 为准，包含两套类型检查、动作目录一致性、单测、体积、运行时构建、资源核对和端到端验证。失败会中止，跳过或待运行也不能算全绿。仅调整规则或文档时核对受影响的路径、链接、命令和约束，不因文档变更触发真库写入或发版。
 
-```bash
-npm run typecheck        # 根 + renderer 两套 tsconfig
-npm test                 # vitest 全部单测(含包间集成 @dbstudio/integration)
-npm run check:bundle     # 体积预算门卫(会自动先 build:renderer)
-npm run e2e:ui           # 真浏览器 UI 回归(起 vite dev,用 demo 后端)
-npm run e2e:idle         # 空闲断开自动重连(真驱动 + 真 MySQL,只把 idleTimeoutMs 压到秒级)
-npm run e2e:idle:ui      # 状态栏如实显示「已断开」(真 Electron,渲染层订阅那一半)
-npm run verify           # 全量:typecheck + test + check:bundle + e2e 全家桶
-npm run verify:installed # 已安装 .app 的真机验收(22 项,含版本一致性断言)
-npm run verify:traffic-lights # 原生交通灯像素级门禁(6 项)
-npm run start            # build + 起真实 Electron 应用
-npm run dist             # 打包 mac arm64(.dmg + .app)
-npm run dist:dir         # 只打 .app + 逐层 ad-hoc 重签 + 严格深度校验
-```
+| 改动范围 | 定向验证与前置条件 |
+|---|---|
+| 类型、纯逻辑、动作目录 | `npm run typecheck`、`npm test`、`npm run gen:actions -- --check` |
+| 交互与编辑器 | `npm run e2e:ui` 检查演示后端交互，`npm run e2e:query` 检查查询、草稿和文件。先跑 `npm run check:bundle` 构建渲染层，再跑 `npm run e2e:workspace` 验证生产构建 |
+| 键盘与布局 | `npm run e2e:keys` 依赖桌面构建和真库，构建过期时用 `npm run e2e:keys:build`。工具栏用 `npm run verify:toolbar-fit`。原生菜单、真实输入法、系统剪贴板优先级、完整焦点矩阵另行人工核对 |
+| 数据与连接 | `npm run e2e` 为真库冒烟，`npm run e2e:app` 覆盖真实 Electron。按需跑 `npm run e2e:idle`、`npm run e2e:idle:ui`、`npm run e2e:transfer`、`npm run e2e:perf`。DDL 见第四节第 14 条 |
+| 构建与资源 | `npm run build` 构建渲染层和运行时，再跑 `npm run check:resources`。`npm run start` 会先构建再启动 Electron |
 
-- `npm run verify` 的执行顺序由 [scripts/verify.mjs](scripts/verify.mjs) 定义。它从源码构建验收产物，汇总通过、失败、跳过和待运行项。`verify:installed` / `verify:traffic-lights` **不在链里**（前者需要已安装的 .app，后者要像素比对），改对应代码后单独跑。
-- `e2e:ddl:real`（0.8.0 新增）是对象生命周期入口的**真库回放**：复用 `renderer/src/database/ddlTemplates.ts` 的**生产同款构造器**（不另写 SQL），在 fixture 真库执行后回读 `information_schema` 验证结构真变，每个入口带反例断言。**fixture 不在时记 skipped，不算通过**。改任何 DDL 模板/弹窗必跑它——`e2e:ui` 那一层的 demo 后端恒 `committed:true`，**测不出 SQL 拼错**。
-- e2e 脚本(playwright-core)复用本机 Chromium:`~/Library/Caches/ms-playwright/`,缺失时设 `PLAYWRIGHT_CHROMIUM_EXECUTABLE`。
-- e2e:smoke / e2e:app / e2e:idle 需要本地 MySQL fixture;纯 UI 改动跑 `e2e:ui` 即可,数据层改动跑对应专项。
+**独立验证。** 以下三项不在 `verify` 内。改窗口参数后先 `npm run build` 再 `npm run verify:traffic-lights`。验收打包应用时，`npm run verify:installed` 和 `npm run e2e:transfer:ui` 默认指向 `/Applications/DB Studio.app`，可用 `DB_STUDIO_INSTALLED_APP` 指定候选包。前者设置 `DB_STUDIO_VERIFY_PROFILE` 为独立目录，后者会创建和清理测试库。
 
-### 版本号与发版
+**隔离与授权。** 真机测试同时隔离 `--user-data-dir` 和 `DB_STUDIO_E2E_USER_DATA`，后者只隔离主进程文件，无法隔离 Chromium 的 localStorage。浏览器测试复用 `~/Library/Caches/ms-playwright/`，缺失时按对应脚本设置 `PLAYWRIGHT_CHROMIUM_EXECUTABLE`。
 
-- **版本号唯一来源是根 `package.json` 的 `version`**(electron-builder 写入 `Info.plist`;子包 `apps/desktop/package.json` 不参与,不要跟着改)。
-- 覆盖安装前先把旧 `.app` `mv` 到 `apps/desktop/release/.prev-installed-<旧版本>.app` 留回滚,再 `ditto` 新包 + `xattr -dr com.apple.quarantine`。
-- 发版后在 **`docs/RELEASES.md`** 追加一条(主题 + 门禁基线 + 遗留项),GitHub Release 说明从这里摘。
+运行涉及数据库写入的脚本前，按本次授权核对实际主机、端口及库名。项目的[本机测试容器](spike/s5-fixture-ipc/README.md)为 `dbstudio-mysql`（`127.0.0.1:13306`）。部分脚本固定端口，例如 [e2e-keys.mjs](scripts/e2e-keys.mjs) 不读取 `DB_STUDIO_E2E_PORT`。历史测试授权不能当作长期许可。
 
-## 八、🔁 易复发坑（真机踩过，别再犯）
+部分脚本直接执行 `DROP DATABASE IF EXISTS`，涉及的库名包括 `dbstudio_e2e_affected`、`e2e_scriptdata`、`script_ui`、`e2e_conflict_t10` 和 `transfer_ui`。发现已有同名库先停下，结束后只清理本轮测试数据。
 
-细节与探针过程在 `docs/devlog/`,这里只放**结论**:
+### 版本号、打包与安装
 
-- **渲染层必须订阅主进程状态推送**:`connStates` 只在启动读一次 → 连接 idle 断开后仍以为 connected → `ensureConnection` 跳过重连 → 表格空白却报「可编辑:是」。数据拉取统一在 `loadTable` 内 ensure(唯一通道);idle 断开要真释放驱动 + 隧道(`releaseIdleSession`)。
-- **筛选真值只有 `tab.filter` 一处**:弹窗编辑 `filterDraft`,徽标/状态栏/导出全从 `openTab.filter` 派生;生效计数用 `effectiveConditionCount()`(判据与 `buildWhere` 一致,否则「N 条未填完已跳过」永不显示)。
-- **会话恢复要过滤已删连接**:`restorePlan(snapshot, isKnown)`,否则恢复出「连接:未知」的标签 —— 执行按钮可点却必失败,**比不恢复更糟**。
-- **真机 e2e 必须 `--user-data-dir` 隔离**:`DB_STUDIO_E2E_USER_DATA` 只接管主进程文件,**不管渲染层 localStorage**(它走 Chromium user data)→ 上一跑的会话快照被恢复 → **代码没改却上一轮绿、这一轮红**。时红时绿先找**跨运行共享状态**,不是调断言。
-- **装完新包首次跑 `verify-installed` 会撞 CDP 冷启动窗口**:DevTools 地址已打印、`/json/version` 已 200,但 ws 握手还没就绪(主线程忙)。脚本已加固(探活 + 重试 3 次);**别误判成新包有缺陷**,用旧包做基线对照定性。
-- **⛔ 未提交的工作区里 `git checkout <file>` = 回到初始提交**,不是「撤销我的改动」—— 曾一次性丢掉整个 v1.3 的 e2e-app 改动。要撤自己的改动只能手工反向编辑。
-- **写断言前先问「此刻基线是什么」**:恒真断言与**前提不成立**是同一坏习惯的两面 → 断**口径**(不变量/相对变化/双向蕴含)而非具体值;**造不出前置条件的断言宁可不写**(会变成不改代码也通过的假绿);新断言要在**错误输入**上确认它会红。
-- 🔴 **模态必须有退路**:`TableDesigner` 曾是全仓唯一没有 Esc、也没有 footer 取消钩子的模态 → e2e 里关不掉,残留 `.modal-mask` 把后面**所有**点击吃掉,表现为一串 30s 超时(看着像「功能坏了」,其实是上一个模态没退)。新模态一律「Esc(降级前先让内层处理)+ 点遮罩 + 明确的取消按钮」三条都有。
-- 🔴 **DDL 后的三件事顺序固定**:登记定位意图(`pendingRevealRef`,必须在 `await` **之前**)→ `schemaRefresh` → **最后**才 `setToast` 成功回执。`onRefreshConnSchema` 自带「已刷新表结构」toast,回执写早了必被盖掉(用户只看到刷新)。
-- 🔴 **守卫层兜底只能在解析失败之后**:`node-sql-parser` 不认带反引号的 `DROP DATABASE`、完全不认 `OPTIMIZE/ANALYZE/CHECK/REPAIR TABLE` → 文本兜底必须**闭合枚举 + 整串锚定**,显式拒绝多语句(`;`)与 `/`+`*`+`!` 可执行注释。**兜底不能变成后门**,加兜底必配反例测试。
-- 🔴 **demo 后端每次必须返回新对象**:返回同一个常量/同一 ref → `useMemo` 判未变 → 建库/删库/改名在纯浏览器 e2e 里**全是假绿**。
-- **树行断言按 key 不按标签**:demo 两个连接共享同一份库结构,同名表会出现两行;`filter({ hasText })` 又是**子串**匹配(`access_log` 命中 `access_log_zz`)。`data-node-key` + 精确等值,两道都要。
-- **菜单项点击必须精确等值**:`hasText: '复制表'` 会先命中「复制表名」→ 弹窗永不出现,看着像「点了没反应」。
-- 🔴 **同一个外部标识写在多处时必须钉成等式**:`publish.owner`(electron-builder.yml)/ 回退 URL(updater.ts)/ 产物里的 `app-update.yml` 三处都写 GitHub owner,曾把 `canyuexiyang` 写成 `canyuexiang`(少一个 y)→ 应用内检查更新永远 404,而 Release 页是好的,两轮发版都没发现。现在 `package.json.repository` 是第二证据源,`updater.test.ts` 断言三者相等。
+- 根 `package.json` 的 `version` 是唯一版本来源，同步根锁文件，不改 `apps/desktop/package.json`。每版从对应提交构建，核对 `Info.plist`。提交推送、创建标签、公开 Release 和覆盖安装按各自授权执行。
+- `npm run dist` 直接制作 arm64 应用和 DMG。`npm run dist:dir` 通过 [pack-dir.mjs](scripts/pack-dir.mjs) 写入更新配置、逐层 ad-hoc 重签并严格校验。可用 `DB_STUDIO_PACK_DIR` 隔离输出。只用 `--deep` 验证，不用它签名。
+- 两个入口均用 [package-resources.mjs](scripts/package-resources.mjs) 根据 Vite 产物、静态文件和 [worker 清单](scripts/copy-workers.mjs) 选择资源。新增 worker 同步检查复制与打包路径。保留 `--publish never`，构建不自动上传。
+- 正式分发用已验收的签名应用作为 `--prepackaged` 输入，核对 DMG 内应用、签名、版本和更新元数据。每版附 DMG、对应的 `.dmg.blockmap`、`latest-mac.yml` 和 `SHA256SUMS-<版本>.txt`。核对下载文件大小、摘要与 Latest 指向。发布说明取自 [RELEASES.md](docs/RELEASES.md)，发版后同步主题、验证基线和遗留项。
+- 覆盖安装前先将旧应用用 `mv` 移到 `apps/desktop/release/.prev-installed-<旧版本>.app` 留作回滚，重名时保留原备份。再用 `ditto` 安装已核验的新包，仅对目标应用执行 `xattr -dr com.apple.quarantine`。用隔离配置验收，保留用户数据。
 
-## 九、工作习惯约定
+## 八、易复发问题
 
-- **文档索引在 `docs/README.md`**;**发版记录在 `docs/RELEASES.md`**。改功能前先查 `docs/product/PRD-v1.0.md` 对应小节(§6.x 与界面一一对应)与 `docs/devlog/DEV-PROGRESS-*.md` 开发日志——大量决策(E1~E4、D1~D5、R 系)有实测依据,别凭直觉推翻,**推翻决策要给实测数据**。
-- 新增功能前先过 `docs/research/竞品调研与功能路线图.md` §3.5「明确不抄」清单与 PRD §三 非目标——**两份清单是范围红线**,想做的事落在里面要先给实测理由推翻。
-- `docs/archive/` 下的文档**已被取代,不要据此实现功能**(每份顶部有归档声明指向现行版本)。
-- 代码注释是中文,密度高且多为「为什么」;改动时保持既有注释风格,删代码连注释一起删。
-- 提交信息/文档/报错文案均使用简体中文。
+### 连接、工作区和弹窗
+
+- 渲染层订阅主进程连接状态。表数据统一由 `loadTable` 调用 `ensureConnection`，空闲断开走 `releaseIdleSession`。重连清空选库缓存，会话恢复用 `restorePlan(snapshot, isKnown)` 排除已删除连接。
+- `tab.filter` 是生效条件，`filterDraft` 只用于编辑。徽标、状态栏、导出均从当前表的生效条件派生。`effectiveConditionCount()` 与 `buildWhere` 使用相同判据。浏览历史只记录成功切换的位置，不保存载荷。
+- 表标签的 ⌘S 预演修改，查询标签的 ⌘S 保存 SQL 文件。切换、关闭、重载和对象操作都要保留未提交修改与查询草稿的保护。主窗口与任务窗口不能互相覆盖草稿。
+- 新模态必须支持 Esc、点击遮罩和显式取消按钮。Esc 优先让内层处理。操作需要确认或保护进行中任务时，三个入口沿用同一关闭策略。
+- DDL 后定位按固定顺序执行。在 `await` 前登记 `pendingRevealRef`，接着刷新结构，最后 `setToast`，避免成功回执被刷新提示覆盖。
+- SQL 守卫的文本兜底只在解析失败后使用，限定闭合枚举并整串锚定，拒绝多语句和 `/*!` 可执行注释。新增兜底必须补反例。
+
+### 查询与传输
+
+- 可识别且通过只读检查的 SELECT 在原会话逐行读取。区分用户取消、超过预算和断线，失败不自动重发 SQL。预览只发给发起窗口，按 `queryId` 与 `progressId` 匹配并在结束后退订。预览只读，最终回执替换预览，历史只记一次。
+- 单次结果预算见 [result-budget.ts](apps/desktop/src/main/result-budget.ts)。窗口缓存见 [resultMemory.ts](apps/desktop/renderer/src/workspace/resultMemory.ts)，按载荷身份去重，先释放最久未用的后台数据。保护当前、固定、加载中、编辑中数据和快照。返回已释放的标签不自动重跑 SQL。
+- 旧结果导出、重查和定位源表沿用执行时的连接、库及物理列来源，不用当前下拉框或别名猜测。不完整的复合键不能部分定位。按键比对遇空键或重复键要说明原因，截断结果只比较已返回部分。
+- 快照先确定原始列下标再分批解码，保留同名列和本地筛选后的行映射。核对所属窗口与批次偏移，收到 worker 应答后才读取下一批。CSV、TSV 预览与执行共用增量解析，沿用确认的编码和分隔符，重试依据原文件逻辑记录号。
+- 传输任务转后台后仍要接收终态，按最新标签状态刷新。区分完成、部分成功、取消与失败，不把已提交批次显示成已回滚。
+
+### 测试与排障
+
+- 断言先建立可验证的前提，核对不变量并验证错误输入。演示后端每次返回新对象，避免相同引用掩盖刷新。树节点按 `data-node-key` 精确匹配，菜单项按完整名称匹配。
+- 首次启动时 CDP 探活成功不代表 WebSocket 已就绪。保留 [verify-installed.mjs](scripts/verify-installed.mjs) 的握手重试，必要时用旧包对照。剪贴板写入异步完成，等待实际内容再核对行数与列数。
+- 更新通道要核对根 `package.json` 的 `repository`、[electron-builder.yml](electron-builder.yml) 的 `publish`、[updater.ts](apps/desktop/src/main/updater.ts) 回退地址和包内 `app-update.yml`。涉及相同外部标识时用相等性断言防止漂移。
+
+## 九、工作约定
+
+- 保留架构决策及其证据。推翻 E1 至 E4、D1 至 D5、R 系等既有结论需给出可复现实测。历史日志只追加，`docs/archive/` 不作为现行实现依据。
+- 文档、提交信息、报错和界面使用简体中文。代码注释解释约束和原因，移除代码时同步处理相关注释。懒加载组件的首屏外壳约束见第四节第 9 条。
+- 先核对工作区，保留用户未提交内容。仅撤销自己的改动时手工反向编辑，不用 `git checkout <file>` 覆盖工作区。
