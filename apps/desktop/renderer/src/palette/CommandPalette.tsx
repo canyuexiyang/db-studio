@@ -127,7 +127,8 @@ export function CommandPalette({
       if (!hit) return;
       const item = hit.item;
       if (mode === 'command') {
-        const action = (item as PaletteItem & { action?: string }).action;
+        const { action, disabled } = item as Partial<CommandDef>;
+        if (disabled) return;
         if (action) onCommand(action);
       } else if (mode === 'history') {
         onPickHistory(item);
@@ -195,6 +196,7 @@ export function CommandPalette({
             <li
               key={r.item.id}
               className={i === index ? 'active' : ''}
+              aria-disabled={mode === 'command' && (r.item as Partial<CommandDef>).disabled || undefined}
               onMouseEnter={() => setIndex(i)}
               onClick={() => run(i)}
             >

@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { ConnectionStore, PlaintextSecretError } from './connection-store.js';
 import { SecretStore, type SafeStorageLike } from '@dbstudio/core-secret';
 import { defaultConnectionConfig, type ConnectionConfig } from '@dbstudio/core-connection';
+import { buildConnectionBundle, parseConnectionBundle, planConnectionImport, serializeConnectionBundle } from '../../renderer/src/connection/connectionBundle';
 
 /**
  * 可逆的假加密：加个盐前缀，够验证「磁盘上没有原文」。
@@ -86,6 +87,31 @@ afterEach(() => {
 });
 
 describe('连接配置持久化', () => {
+  it.each(['mysql', 'postgresql'] as const)('脱敏导入恢复 %s 直连及两种 SSH 认证', async (type) => {
+    const direct = baseCfg({ type, postgres: type === 'postgresql' ? { sslMode: 'disable' } : undefined });
+    const jump = { ...direct.ssh, enabled: true, host: 'jump.example.test', user: 'dbuser' };
+    const originals: ConnectionConfig[] = [direct, {
+      ...direct, name: 'SSH 密码', ssh: { ...jump, authType: 'password', promptEveryTime: true, passwordEnc: 'c3No' },
+    }, {
+      ...direct, name: 'SSH 私钥', ssh: { ...jump, authType: 'privateKey', privateKeyPath: '/another/mac/key', passphraseEnc: 'cGFzcw==' },
+    }];
+    const packed = serializeConnectionBundle(buildConnectionBundle(originals, 0));
+    for (const secret of ['c3No', 'cGFzcw==', '/another/mac/key']) expect(packed).not.toContain(secret);
+    const parsed = parseConnectionBundle(packed);
+    if (!parsed.ok) throw new Error(parsed.reason);
+    const { toCreate } = planConnectionImport(parsed.bundle, []);
+    const localKey = join(dir, 'local-key');
+    const restored = [];
+    for (const [index, entry] of toCreate.entries()) {
+      // 模拟只返回路径的系统文件选择框。
+      const ssh = index === 2 ? { ...entry.ssh, privateKeyPath: localKey } : entry.ssh;
+      restored.push(await store.save({ config: { ...entry, id: `import-${index}`, ssh }, promptEveryTime: entry.promptEveryTime }, 'create'));
+    }
+    expect(restored[0]).toMatchObject({ promptEveryTime: true, passwordEnc: null, ssh: { enabled: false } });
+    expect(restored[1].ssh).toMatchObject({ enabled: true, authType: 'password', promptEveryTime: true, passwordEnc: null });
+    expect(restored[2].ssh).toMatchObject({ enabled: true, authType: 'privateKey', promptEveryTime: true, privateKeyPath: localKey, passphraseEnc: null });
+  });
+
   it('MongoDB 认证库和 TLS 绑定密码，保持浏览库独立并剔除原始连接地址', async () => {
     const config = baseCfg({ type: 'mongodb', port: 27017, mongoAuth: 'password', defaultDatabase: 'shop', mongoAuthSource: 'accounts' });
     const form = { ...config, uri: 'mongodb://root:fixture-mongo@localhost/shop?authSource=accounts' };

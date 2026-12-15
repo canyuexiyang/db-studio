@@ -28,7 +28,7 @@
  *     `data-field` 属性 —— 这些类名与结构语义不能改。
  */
 
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useId, useMemo, useRef, useState } from 'react';
 import {
   defaultConnectionConfig,
   validateConnectionConfig,
@@ -164,12 +164,15 @@ interface CheckProps {
   onChange: (checked: boolean) => void;
   children: string;
   prominent?: boolean;
+  disabledReason?: string;
 }
 
-function Check({ checked, onChange, children, prominent }: CheckProps) {
+function Check({ checked, onChange, children, prominent, disabledReason }: CheckProps) {
+  const id = useId();
   return <label className={prominent ? 'ce-check prominent' : 'ce-check'}>
-    <input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} />
-    <span>{children}</span>
+    <input type="checkbox" checked={checked} disabled={!!disabledReason} aria-describedby={disabledReason ? id : undefined}
+      onChange={(event) => onChange(event.target.checked)} />
+    <span>{children}{disabledReason && <span id={id} className="ce-hint">{disabledReason}</span>}</span>
   </label>;
 }
 
@@ -243,6 +246,8 @@ export function ConnectionEditor({
   const [showAdvanced, setShowAdvanced] = useState(() =>
     Boolean(form.colorTag || form.note || form.idleTimeoutMs !== DEFAULT_IDLE_TIMEOUT_MS));
   const [busy, setBusy] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const testRevision = useRef(0);
   const [testResult, setTestResult] = useState<{
     ok: boolean;
     text: string;
@@ -252,11 +257,16 @@ export function ConnectionEditor({
   /** 用户是否动过表单 —— 决定蒙层点击关闭时要不要确认（防误点丢数据） */
   const [touched, setTouched] = useState(false);
   const [showIssues, setShowIssues] = useState(false);
+  const invalidateTest = useCallback(() => {
+    testRevision.current++;
+    setTestResult(null);
+    setTesting(false);
+  }, []);
   const editSecret = (setter: (text: string) => void, text: string) => {
     setter(text);
     setTouched(true);
     setShowIssues(true);
-    setTestResult(null);
+    invalidateTest();
   };
 
   const updateForm = useCallback((next: ConnectionConfig, showValidation = true) => {
@@ -269,10 +279,10 @@ export function ConnectionEditor({
       setPassphrase('');
     }
     setForm(next);
-    setTestResult(null);
+    invalidateTest();
     setTouched(true);
     setShowIssues(showValidation);
-  }, [form, password]);
+  }, [form, password, invalidateTest]);
 
   const patch = (next: Partial<ConnectionConfig>, showValidation?: boolean) => updateForm({ ...form, ...next }, showValidation);
   const isPostgres = form.type === 'postgresql';
@@ -377,7 +387,8 @@ export function ConnectionEditor({
   );
 
   const doTest = useCallback(async () => {
-    setBusy(true);
+    const revision = ++testRevision.current;
+    setTesting(true);
     setTestResult(null);
     try {
       const r = await onTest({
@@ -388,6 +399,7 @@ export function ConnectionEditor({
         config: { ...form, id: form.id || 'unsaved' },
         ...secretInput,
       });
+      if (testRevision.current !== revision) return;
       // 测试失败要展示【原始错误原文】，不做翻译（PRD §6.1.1 明确要求）
       setTestResult({
         ok: r.ok,
@@ -397,9 +409,11 @@ export function ConnectionEditor({
           : `连接失败：${r.message ?? '未知错误'}`,
       });
     } catch (e) {
-      setTestResult({ ok: false, text: `连接失败：${e instanceof Error ? e.message : String(e)}` });
+      if (testRevision.current === revision) {
+        setTestResult({ ok: false, text: `连接失败：${e instanceof Error ? e.message : String(e)}` });
+      }
     } finally {
-      setBusy(false);
+      if (testRevision.current === revision) setTesting(false);
     }
   }, [onTest, form, secretInput]);
 
@@ -620,7 +634,10 @@ export function ConnectionEditor({
               <section className="ce-section">
                 <div className="ce-section-title">连接选项</div>
                 <div className="ce-grid">
-                  <Check checked={form.readOnly} onChange={(readOnly) => patch({ readOnly })}>只读模式，禁止写入</Check>
+                  <Check checked={form.readOnly} onChange={(readOnly) => patch({ readOnly })}
+                    disabledReason={isDuplicate && nonSql ? '创建副本时强制只读。保存后可在连接设置中调整。' : undefined}>
+                    只读模式，禁止写入
+                  </Check>
                   {hasPassword && <Check checked={form.promptEveryTime} onChange={(promptEveryTime) => patch({ promptEveryTime })}>每次连接手动输入密码（不落盘）</Check>}
                 </div>
                 <details className="ce-advanced" open={showAdvanced} onToggle={(e) => setShowAdvanced(e.currentTarget.open)}>
@@ -782,15 +799,15 @@ export function ConnectionEditor({
         ) : null}
 
         <footer>
-          <button onClick={() => void doTest()} disabled={busy || blocking}>
-            {busy ? '测试中…' : '测试连接'}
+          <button onClick={() => void doTest()} disabled={busy || testing || blocking}>
+            {testing ? '测试中…' : '测试连接'}
           </button>
           <span className="spacer" />
-          <button onClick={requestClose} disabled={busy}>
+          <button onClick={requestClose} disabled={busy || testing}>
             取消
           </button>
-          <button className={onConnect ? undefined : 'primary'} onClick={() => void doSave()} disabled={busy || blocking || group === undefined}>保存</button>
-          {onConnect && <button className="primary" onClick={() => void doSave(true)} disabled={busy || blocking || group === undefined} title="保存后立即建立连接">保存并连接</button>}
+          <button className={onConnect ? undefined : 'primary'} onClick={() => void doSave()} disabled={busy || testing || blocking || group === undefined}>保存</button>
+          {onConnect && <button className="primary" onClick={() => void doSave(true)} disabled={busy || testing || blocking || group === undefined} title="保存后立即建立连接">保存并连接</button>}
         </footer>
       </div>
       {confirmDialog}

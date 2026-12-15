@@ -267,7 +267,7 @@ async function testPages(a, b) {
     assert.equal(string.entries[0].value.byteLength, REDIS_STRING_CHUNK_BYTES);
     assert.equal(string.entries[0].value[0], 0xf0);
     assert.equal(string.nextOffset, REDIS_STRING_CHUNK_BYTES);
-    await assert.rejects(() => driver.prepareMutation(14, binaryKey, { kind: 'set-string', value: makeBytes('x') }), { code: 'REDIS_EDIT_LIMIT' });
+    await assert.rejects(() => driver.prepareMutation(14, binaryKey, { kind: 'set-string', before: makeBytes(''), value: makeBytes('x') }), { code: 'REDIS_EDIT_LIMIT' });
     assert.equal(decode((await driver.read(15, binaryKey)).entries[0].value), 'other');
     assert.equal(await a('STRLEN', binaryKey), String(REDIS_EDIT_BYTES + 1));
     assert.equal(await a('HSTRLEN', oversized, field), String(12 * 1024 * 1024));
@@ -307,7 +307,10 @@ async function testMutations(a, b) {
   const streamId = '9007199254740993-100';
   await seed(a, 14, hash, 'HSET', 'f', 'original', 'g', 'keep');
   await seed(b, 15, hash, 'HSET', 'f', 'other');
-  await seed(a, 14, string, 'SET', Buffer.alloc(REDIS_STRING_CHUNK_BYTES + 1, 0x40));
+  const originalString = Buffer.alloc(REDIS_STRING_CHUNK_BYTES + 1, 0x40);
+  const externalString = Buffer.alloc(originalString.length, 0x42);
+  await seed(a, 14, string, 'SET', originalString);
+  await seed(b, 15, string, 'SET', 'other-db');
   await seed(a, 14, list, 'RPUSH', 'a', 'b', 'c');
   await seed(a, 14, set, 'SADD', 'a');
   await seed(a, 14, ranked, 'ZADD', '1', 'a', '2', 'b');
@@ -331,13 +334,39 @@ async function testMutations(a, b) {
   await assert.rejects(() => driver.prepareMutation(14, hash, hashEdit), { code: 'REDIS_HASH_TTL' });
   assert.ok(Number((await a('HPTTL', hash, 'FIELDS', '1', 'f'))[0]) > 0);
 
-  const first = await driver.read(14, string);
-  assert.equal(first.entries[0].value.length, REDIS_STRING_CHUNK_BYTES);
-  assert.equal(first.nextOffset, REDIS_STRING_CHUNK_BYTES);
-  const second = await driver.read(14, string, { offset: first.nextOffset });
-  assert.deepEqual(second.entries[0].value, makeBytes([0x40]));
-  assert.equal(second.nextOffset, null);
-  const stringPlan = await driver.prepareMutation(14, string, { kind: 'set-string', value: makeBytes('') });
+  assert.equal(await a('PEXPIREAT', string, largeExpiry), '1');
+  const prepareString = (before, value) => driver.prepareMutation(14, string, { kind: 'set-string', before: makeBytes(before), value: makeBytes(value) });
+  const writeExternal = (value) => a('SET', string, value, 'XX', 'KEEPTTL');
+  for (const betweenChunks of [true, false]) {
+    assert.equal(await writeExternal(originalString), 'OK');
+    const first = await driver.read(14, string);
+    assert.equal(first.entries[0].value.length, REDIS_STRING_CHUNK_BYTES);
+    assert.equal(first.nextOffset, REDIS_STRING_CHUNK_BYTES);
+    if (betweenChunks) assert.equal(await writeExternal(externalString), 'OK');
+    const second = await driver.read(14, string, { offset: first.nextOffset });
+    assert.deepEqual(second.entries[0].value, makeBytes([betweenChunks ? 0x42 : 0x40]));
+    assert.equal(second.nextOffset, null);
+    if (!betweenChunks) assert.equal(await writeExternal(externalString), 'OK');
+    const before = Buffer.concat([first.entries[0].value, second.entries[0].value]);
+    const next = Buffer.from(before);
+    next[next.length - 1] = 0x43;
+    await assert.rejects(() => prepareString(before, next), { code: 'REDIS_MUTATION_CHANGED' });
+    assert.deepEqual(await a('GET', string), externalString);
+  }
+  const nextString = Buffer.from(originalString);
+  nextString[nextString.length - 1] = 0x43;
+  assert.equal(await writeExternal(originalString), 'OK');
+  const stalePlan = await prepareString(originalString, nextString);
+  assert.equal(await writeExternal(externalString), 'OK');
+  assert.equal((await driver.commitMutation(stalePlan)).status, 'conflict');
+  assert.deepEqual(await a('GET', string), externalString);
+  assert.equal(await writeExternal(originalString), 'OK');
+  const stablePlan = await prepareString(originalString, nextString);
+  assert.equal((await driver.commitMutation(stablePlan)).status, 'applied');
+  assert.deepEqual(await a('GET', string), nextString);
+  assert.equal(await a('PEXPIRETIME', string), largeExpiry);
+  assert.equal(decode(await b('GET', string)), 'other-db');
+  const stringPlan = await prepareString(nextString, '');
   assert.equal(stringPlan.preview.before.byteLength, REDIS_STRING_CHUNK_BYTES + 1);
   assert.deepEqual(stringPlan.preview.args.slice(2), ['XX', 'KEEPTTL']);
   assert.equal((await driver.commitMutation(stringPlan)).status, 'applied');
@@ -381,7 +410,7 @@ async function testMutations(a, b) {
   assert.equal(await a('PTTL', ranked), '-1');
   assert.equal(decode(await a('ZSCORE', ranked, 'b')), '3.375');
 
-  const revoked = await driver.prepareMutation(14, string, { kind: 'set-string', value: makeBytes('blocked') });
+  const revoked = await prepareString('', 'blocked');
   let writeChecks = 0;
   await assert.rejects(() => driver.commitMutation(revoked, () => {
     if (++writeChecks === 2) throw new Error('test policy changed');
@@ -423,7 +452,7 @@ async function testFailures(a) {
     beforeSend: () => until(async () => (await a('PTTL', expiring)) === '-2'),
   }, async (proxy, driver) => {
     assert.equal(await a('PEXPIRE', expiring, '1800'), '1');
-    const plan = await driver.prepareMutation(14, expiring, { kind: 'set-string', value: makeBytes('cannot revive') });
+    const plan = await driver.prepareMutation(14, expiring, { kind: 'set-string', before: makeBytes(await a('GET', expiring)), value: makeBytes('cannot revive') });
     assert.equal((await driver.commitMutation(plan)).status, 'conflict');
     await proxy.waitForFault();
     assert.equal(proxy.trace.filter(entry => entry.command === 'EXEC').length, 1);
@@ -589,6 +618,7 @@ async function testIpc(page, independent, a, b, config, hash, set, textKey, stre
   assert.equal(decode(await a('HGET', hash, 'f')), 'ipc-before');
 
   const pending = await prepare();
+  assert.equal(pending.environment.name, config.name);
   assert.deepEqual(pending.preview.before, [...makeBytes('ipc-before')]);
   assert.deepEqual(pending.preview.args, [[...hash], [102], [0, 255, 0x3a]]);
   assert.equal(pending.preview.expiresAtMs, Number(await a('PEXPIRETIME', hash)));
@@ -672,7 +702,7 @@ async function captureWorkspace(page, pane) {
   }
 }
 
-async function testUi(page, a, b, config, hash) {
+async function testUi(page, a, b, config, hash, string) {
   stage = 'Redis 界面前缀搜索、草稿保护、命令预演和主题截图';
   await page.reload();
   await waitForPreload(page);
@@ -688,19 +718,21 @@ async function testUi(page, a, b, config, hash) {
   await passwordPrompt.waitFor({ state: 'hidden' });
   const readyToScan = pane.locator('[data-testid="btn-redis-search"]:enabled');
   await readyToScan.waitFor();
-  await pane.getByTestId('input-redis-search').fill(decode(hash));
-  await pane.getByTestId('select-redis-type').selectOption('hash');
-  await readyToScan.click();
-
-  const matching = pane.locator(`[data-testid="redis-key-row"][data-redis-key="${decode(hash)}"]`);
-  for (let pageIndex = 0; pageIndex < 200; pageIndex++) {
-    await readyToScan.waitFor();
-    if (await matching.isVisible()) break;
-    const next = pane.getByTestId('btn-redis-next');
-    assert.ok(await next.isEnabled(), 'Redis UI 扫描耗尽前必须找到授权前缀的 Hash');
-    await next.click();
+  async function openKey(key, type) {
+    await pane.getByTestId('input-redis-search').fill(decode(key));
+    await pane.getByTestId('select-redis-type').selectOption(type);
+    await readyToScan.click();
+    const matching = pane.locator(`[data-testid="redis-key-row"][data-redis-key="${decode(key)}"]`);
+    for (let pageIndex = 0; pageIndex < 200; pageIndex++) {
+      await readyToScan.waitFor();
+      if (await matching.isVisible()) break;
+      const next = pane.getByTestId('btn-redis-next');
+      assert.ok(await next.isEnabled(), 'Redis UI 扫描耗尽前必须找到授权前缀的键');
+      await next.click();
+    }
+    await matching.click();
   }
-  await matching.click();
+  await openKey(hash, 'hash');
   const field = pane.locator('.redis-value-row').filter({ hasText: 'status' });
   await field.getByTestId('btn-redis-edit').click();
   const value = pane.getByTestId('input-redis-value');
@@ -718,6 +750,9 @@ async function testUi(page, a, b, config, hash) {
   await preview.waitFor();
   const summary = await preview.innerText();
   for (const expected of ['HSET', 'DB 14', 'status', 'open', 'paid']) assert.ok(summary.includes(expected));
+  const previewConnection = preview.getByTestId('redis-preview-connection');
+  assert.equal(await previewConnection.textContent(), `连接 ${config.name}`);
+  assert.equal(await previewConnection.getAttribute('title'), config.name);
   assert.equal(decode(await a('HGET', hash, 'status')), 'open');
   mkdirSync(screenshotDir, { recursive: true });
   await page.screenshot({ animations: 'disabled', path: join(screenshotDir, 'redis-preview.png') });
@@ -730,12 +765,50 @@ async function testUi(page, a, b, config, hash) {
   assert.equal(await a('PEXPIRETIME', hash), '9007199254740995');
   await captureWorkspace(page, pane);
   passed('真实 Electron 打开前缀 Hash，草稿取消保留，⌘S 展示预演，确认后跨库独立回读并保存浅深主题实际画面');
+
+  stage = '真实 Redis String 编辑器拒绝分片混合原值，回读后可新建草稿';
+  await openKey(string, 'string');
+  const nextChunk = pane.getByTestId('btn-redis-next-value');
+  await nextChunk.waitFor();
+  const external = 'B'.repeat(REDIS_STRING_CHUNK_BYTES + 1);
+  const mixed = 'A'.repeat(REDIS_STRING_CHUNK_BYTES) + 'B';
+  const corrected = 'B'.repeat(REDIS_STRING_CHUNK_BYTES) + 'C';
+  assert.equal(await a('SET', string, external, 'XX', 'KEEPTTL'), 'OK');
+  await nextChunk.click();
+  const editString = pane.getByTestId('btn-redis-edit').filter({ hasText: '编辑字符串' });
+  await editString.click();
+  assert.ok(await value.inputValue() === mixed, '测试必须先形成跨版本值');
+  await value.fill(mixed.slice(0, -1) + 'C');
+  await pane.getByTestId('btn-redis-preview').click();
+  await pane.getByTestId('status-redis-error').filter({ hasText: '字符串原值已变化' }).waitFor();
+  assert.equal(await preview.count(), 0);
+  assert.equal(await value.isDisabled(), true);
+  assert.ok(decode(await a('GET', string)) === external, 'Redis 实库应保留外部修改的完整值');
+  await pane.getByTestId('btn-redis-readback').click();
+  await nextChunk.click();
+  await pane.getByTestId('btn-redis-preview').click();
+  await pane.getByTestId('status-redis-error').filter({ hasText: '字符串原值已变化' }).waitFor();
+  assert.equal(await preview.count(), 0);
+  await pane.getByTestId('btn-redis-readback').click();
+  await nextChunk.click();
+  await pane.getByRole('button', { name: '取消编辑', exact: true }).click();
+  await editString.click();
+  assert.ok(await value.inputValue() === external, '新草稿必须从完整回读结果开始');
+  await value.fill(corrected);
+  await pane.getByTestId('btn-redis-preview').click();
+  await preview.getByTestId('btn-redis-confirm').click();
+  await pane.getByTestId('status-redis-result').filter({ hasText: /^已提交 SET$/ }).waitFor();
+  assert.ok(decode(await a('GET', string)) === corrected, '稳定读后只应改最后一个字节');
+  assert.equal(await a('PEXPIRETIME', string), '9007199254740995');
+  assert.equal(decode(await b('GET', string)), 'other-db');
+  passed('真实界面拒绝 65,537 字节的混合草稿，回读不替换旧草稿基线，稳定回读可提交且保持 TTL 与另一 DB');
 }
 
 async function testElectron(a, b) {
   stage = '隔离 Electron 和 Redis 驱动按需加载检查';
   const ipcHash = key('workflow:ipc');
   const uiHash = key('workflow:ui');
+  const uiString = key('workflow:string');
   const set = key('workflow:set');
   const textKey = key('workflow:binary');
   const stream = key('workflow:stream');
@@ -743,11 +816,14 @@ async function testElectron(a, b) {
   await seed(b, 15, ipcHash, 'HSET', 'f', 'other');
   await seed(a, 14, uiHash, 'HSET', 'status', 'open', 'other', 'keep');
   await seed(b, 15, uiHash, 'HSET', 'status', 'other-db');
+  await seed(a, 14, uiString, 'SET', 'A'.repeat(REDIS_STRING_CHUNK_BYTES + 1));
+  await seed(b, 15, uiString, 'SET', 'other-db');
   await seed(a, 14, set, 'SADD', 'last');
   await seed(a, 14, textKey, 'SET', Buffer.alloc(REDIS_STRING_CHUNK_BYTES + 1, 0xff));
   await seed(a, 14, stream, 'XADD', '*', 'v', 'value');
   assert.equal(await a('PEXPIREAT', ipcHash, String(Date.now() + 180_000)), '1');
   assert.equal(await a('PEXPIREAT', uiHash, '9007199254740995'), '1');
+  assert.equal(await a('PEXPIREAT', uiString, '9007199254740995'), '1');
 
   const chromium = join(profile, 'chromium');
   const appData = join(profile, 'app-data');
@@ -769,7 +845,7 @@ async function testElectron(a, b) {
   if (installedApp) assert.equal(before.packaged, true);
 
   const config = testConfig('Redis IPC fixture');
-  const uiConfig = testConfig('Redis UI fixture', { readOnly: false });
+  const uiConfig = testConfig('Redis UI fixture', { name: `Redis 界面测试连接 ${'长名'.repeat(32)}`, readOnly: false });
   const result = checked(await ipc(page, 'connTest', { config, password, promptEveryTime: true }));
   assert.equal(result.ok, true, result.message ?? 'Redis TLS 测试连接失败');
   assert.equal(result.serverVersion, '7.4.12');
@@ -790,7 +866,7 @@ async function testElectron(a, b) {
     await app.evaluate(({ BrowserWindow }, id) => BrowserWindow.fromId(id)?.destroy(), other.id);
   }
   await page.bringToFront();
-  await testUi(page, a, b, uiConfig, uiHash);
+  await testUi(page, a, b, uiConfig, uiHash, uiString);
 }
 
 async function releaseKeys() {

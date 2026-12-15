@@ -93,13 +93,17 @@ writeFileSync(
     `CREATE TABLE \`t_never\` (id INT);\n`,
   'utf8',
 );
+const readScript = join(tmp, 'read-policy.sql');
+writeFileSync(readScript, 'SELECT 1;\n', 'utf8');
+const sentinelScript = join(tmp, 'write-policy.sql');
+writeFileSync(sentinelScript, "UPDATE `items` SET price = 987.65 WHERE name = '商品甲';\n", 'utf8');
 
 // ---------- 起被测应用（一次性 userData + 测试接缝） ----------
 const userData = mkdtempSync(join(tmpdir(), 'dbstudio-script-user-'));
 const childEnv = { ...process.env };
 delete childEnv.ELECTRON_RUN_AS_NODE;
 childEnv.DB_STUDIO_E2E_USER_DATA = userData;
-childEnv.DB_STUDIO_E2E_SCRIPT_FILES = `${goodScript}\n${badScript}`;
+childEnv.DB_STUDIO_E2E_SCRIPT_FILES = [goodScript, badScript, readScript, sentinelScript].join('\n');
 childEnv.DB_STUDIO_NO_SINGLE_LOCK = '1';
 
 const electronApp = await electron.launch({
@@ -123,14 +127,18 @@ function ok(name, pass, detail = '') {
   console.log(`${pass ? '✅' : '❌'} ${name}${detail ? ' — ' + detail : ''}`);
 }
 
-/** 库级入口：右键库节点 → 运行 SQL 脚本 → 选文件 → 摘要 → 确认 → 完成 */
-async function runScriptViaDbNode() {
+async function scanScriptViaDbNode() {
   await page.locator('.tree-row', { hasText: DB_NAME }).first().click({ button: 'right' });
   await page.waitForSelector('.ctx-menu', { timeout: 5_000 });
   await page.locator('.ctx-item', { hasText: '运行 SQL 脚本…' }).click();
   await page.waitForSelector('[data-testid="script-modal"]', { timeout: 10_000 });
   await page.locator('[data-testid="script-pick-file"]').click();
   await page.waitForSelector('[data-testid="script-confirm"]', { timeout: 30_000 });
+}
+
+/** 库级入口：右键库节点 → 运行 SQL 脚本 → 选文件 → 摘要 → 确认 → 完成 */
+async function runScriptViaDbNode() {
+  await scanScriptViaDbNode();
   const stats = await page.locator('[data-testid="script-stats"]').innerText();
   await page.locator('[data-testid="script-confirm-run"]').click();
   await page.waitForSelector('[data-testid="script-done"]', { timeout: 60_000 });
@@ -138,6 +146,41 @@ async function runScriptViaDbNode() {
   await page.locator('[data-testid="script-finish"]').click();
   await page.waitForSelector('[data-testid="script-modal"]', { state: 'detached', timeout: 5_000 });
   return { stats, done };
+}
+
+async function confirmAfterSwitchingToReadOnly(filePath, label) {
+  await scanScriptViaDbNode();
+  const scanStats = page.getByTestId('script-stats');
+  ok(`${label} 已完成扫描并等待确认`, /^1$/.test((await scanStats.locator('td').first().innerText()).trim()));
+  const policy = await page.evaluate(async ({ connName, database, filePath }) => {
+    const api = window.dbStudio;
+    const list = await api.connList();
+    const config = list.data?.connections.find(item => item.name === connName);
+    if (!config || config.readOnly) throw new Error('未找到处于可写状态的脚本测试连接');
+    const changed = await api.connUpdate({ config: { ...config, readOnly: true } });
+    if (!changed.ok || !changed.data.readOnly) throw new Error('脚本测试连接未能切为只读');
+    const fresh = await api.scriptStart({ connId: config.id, filePath, database });
+    if (fresh.ok) await api.scriptCancel(fresh.data.jobId);
+    return fresh.error?.code;
+  }, { connName: CONN_NAME, database: DB_NAME, filePath });
+  ok(`${label} 在线切只读后拒绝新脚本`, policy === 'READ_ONLY');
+  await page.getByTestId('script-confirm-run').click();
+  const outcome = page.locator('[data-testid="script-error"], [data-testid="script-done"]');
+  await outcome.waitFor({ timeout: 30_000 });
+  const texts = await outcome.innerText();
+  ok(`${label} 已扫描任务确认时被拒且无执行回执`,
+    await outcome.getAttribute('data-testid') === 'script-error' && /只读连接不允许执行 SQL 脚本/.test(texts), texts);
+  await page.getByTestId('script-finish').click();
+  await page.getByTestId('script-modal').waitFor({ state: 'hidden' });
+  const restored = await page.evaluate(async (connName) => {
+    const api = window.dbStudio;
+    const list = await api.connList();
+    const config = list.data?.connections.find(item => item.name === connName);
+    if (!config || !config.readOnly) return false;
+    const reply = await api.connUpdate({ config: { ...config, readOnly: false } });
+    return reply.ok && !reply.data.readOnly;
+  }, CONN_NAME);
+  if (!restored) throw new Error('脚本测试连接未能恢复可写');
 }
 
 /**
@@ -271,6 +314,11 @@ try {
     ok('🔴 DATETIME(6) 微秒保真', String(us.rows[0]?.[0] ?? '').endsWith('000001'), String(us.rows[0]?.[0]));
     const never = await verify.query(`SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${DB_NAME}' AND table_name='t_never'`);
     ok('🔴 停止模式：失败后的语句未执行（t_never 不存在）', Number(never.rows[0]?.[0] ?? 1) === 0);
+
+    await confirmAfterSwitchingToReadOnly(readScript, 'D-004 SELECT');
+    await confirmAfterSwitchingToReadOnly(sentinelScript, 'D-004 UPDATE');
+    const sentinel = await verify.query("SELECT price FROM `items` WHERE name = '商品甲'");
+    ok('D-004 独立回读：只读确认未修改哨兵价格', sentinel.rows.length === 1 && Number(sentinel.rows[0][0]) === 12.5);
   } finally {
     await verify.close().catch(() => {});
   }

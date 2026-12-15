@@ -10,7 +10,8 @@ const edit: RedisEdit = { kind: 'remove-set-member', member: Uint8Array.of(0x00)
 const byte = (n: number) => Uint8Array.of(n);
 
 function setup() {
-  const config = defaultConnectionConfig({ type: 'redis', redisAuth: 'none', readOnly: false, group: '生产', colorTag: 'red' });
+  const config = defaultConnectionConfig({ name: '主连接', type: 'redis', redisAuth: 'none', readOnly: false, group: '生产', colorTag: 'red' });
+  const alternate = { ...config, name: '另一个同组连接'.repeat(12) };
   const checkWritable = vi.fn();
   const driver: RedisSessionDriver = {
     engine: 'redis', serverVersion: 'fixture', connected: true,
@@ -30,11 +31,25 @@ function setup() {
       return { status: 'applied', reply: 1 };
     }),
   };
-  const workspace = new RedisWorkspace((_connId, action) => action({ driver, config, checkWritable, policyEpoch: 1 }));
-  return { driver, workspace, checkWritable };
+  const workspace = new RedisWorkspace((connId, action) => action({ driver, config: connId === 'redis-b' ? alternate : config, checkWritable, policyEpoch: 1 }));
+  return { driver, workspace, checkWritable, config, alternate };
 }
 
 describe('Redis 主进程窗口与会话边界', () => {
+  it('同组、同 DB、同键的预演返回各自绑定的完整连接名，且拒绝将预演投递到另一连接', async () => {
+    const { workspace, config, alternate } = setup();
+    const otherDb = { ...db, connId: 'redis-b' };
+    const first = await workspace.prepare({ ...db, key, edit }, 1);
+    const second = await workspace.prepare({ ...otherDb, key, edit }, 1);
+    expect(first.environment).toEqual({ name: config.name, group: '生产', colorTag: 'red', production: true });
+    expect(second.environment).toEqual({ name: alternate.name, group: '生产', colorTag: 'red', production: true });
+    const approval = { acknowledgeKeyRemoval: true, acknowledgeProduction: true };
+    await expect(workspace.confirm({ ...otherDb, ...approval, planId: first.planId }, 1)).rejects.toMatchObject({ code: 'SOURCE_CHANGED' });
+    await expect(workspace.confirm({ ...db, ...approval, planId: second.planId }, 1)).rejects.toMatchObject({ code: 'SOURCE_CHANGED' });
+    await expect(workspace.confirm({ ...db, ...approval, planId: first.planId }, 1)).resolves.toMatchObject({ status: 'applied' });
+    await expect(workspace.confirm({ ...otherDb, ...approval, planId: second.planId }, 1)).resolves.toMatchObject({ status: 'applied' });
+  });
+
   it('命令将纯结果完整交回，空页也保留非零续取句柄', async () => {
     const { driver, workspace } = setup();
     const first: RedisCommandResult = { value: ['77', [key]], cursor: '77', truncated: false };

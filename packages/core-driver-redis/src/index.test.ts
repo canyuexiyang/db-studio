@@ -188,6 +188,39 @@ describe('Redis 浏览与只读命令', () => {
 });
 
 describe('Redis 写入预演与提交', () => {
+  it.each([['两次分片之间', true], ['完整读取后', false]])('拒绝%s被等长覆盖的旧 String 草稿', async (_label, betweenChunks) => {
+    const original = Buffer.alloc(REDIS_STRING_CHUNK_BYTES + 1, 65);
+    const external = Buffer.alloc(original.length, 66);
+    let current = original;
+    const { driver, peer } = await session(([command, key, from, to]) => {
+      switch (command) {
+        case 'TYPE': return 'string';
+        case 'PTTL': return '-1';
+        case 'PEXPIRETIME': return '-1';
+        case 'STRLEN': return String(current.length);
+        case 'GETRANGE': return current.subarray(Number(from), Number(to) + 1);
+        default: return unexpected([command, key]);
+      }
+    });
+    const key = bytes('concurrent');
+    const first = await driver.read(14, key);
+    if (betweenChunks) current = external;
+    const second = await driver.read(14, key, { offset: first.nextOffset! });
+    if (!betweenChunks) current = external;
+    const before = Buffer.concat([first, second].map(({ entries }) => {
+      const entry = entries[0];
+      if (entry.type !== 'string') throw new Error('需要两批 String');
+      return entry.value;
+    }));
+    const value = Buffer.from(before);
+    value[value.length - 1] = 67;
+    const edit = { kind: 'set-string', before, value } as const;
+    const outcome = await driver.prepareMutation(14, key, edit).then(() => 'prepared', (error: { code?: string }) => error.code);
+    expect(outcome).toBe('REDIS_MUTATION_CHANGED');
+    expect(peer.calls.map(args => args[0])).not.toContain('SET');
+    expect(current).toEqual(external);
+  });
+
   it('完整预演分片 String，内部命令独立于可见预演，并回读 SET XX KEEPTTL', async () => {
     const original = Buffer.alloc(REDIS_STRING_CHUNK_BYTES + 1, 7);
     const target = bytes('next');
@@ -206,15 +239,15 @@ describe('Redis 写入预演与提交', () => {
       }
     });
     const key = bytes('binary');
-    const plan = await driver.prepareMutation(14, key, { kind: 'set-string', value: target });
+    const plan = await driver.prepareMutation(14, key, { kind: 'set-string', before: original, value: target });
     expect(plan.preview.before).toEqual(new Uint8Array(original));
     expect(plan.preview.expiresAtMs).toBe('9007199254740993');
     plan.preview.args[1] = bytes('render-side change');
     await expect(driver.commitMutation(plan)).resolves.toEqual({ status: 'applied', reply: 'OK' });
     expect(peer.calls.find(args => args[0] === 'SET')).toEqual(['SET', key, target, 'XX', 'KEEPTTL']);
-    expect(peer.calls.filter(args => args[0] === 'GETRANGE').map(args => args.slice(2))).toEqual([
-      ['0', '65535'], ['65536', '65536'], ['0', '65535'], ['65536', '65536'], ['0', '3'],
-    ]);
+    expect(peer.calls.filter(args => args[0] === 'GETRANGE').map(args => args.slice(2))).toEqual(
+      Array.from({ length: 3 }, () => ['0', String(REDIS_EDIT_BYTES)]),
+    );
     await expect(driver.commitMutation(plan)).rejects.toMatchObject({ code: 'REDIS_STALE_PLAN' });
   });
 
@@ -225,9 +258,22 @@ describe('Redis 写入预演与提交', () => {
       if (command === 'STRLEN') return String(REDIS_EDIT_BYTES + 1);
       return unexpected([command]);
     });
-    await expect(driver.prepareMutation(14, bytes('large'), { kind: 'set-string', value: bytes('new') }))
+    await expect(driver.prepareMutation(14, bytes('large'), { kind: 'set-string', before: bytes(''), value: bytes('new') }))
       .rejects.toMatchObject({ code: 'REDIS_EDIT_LIMIT' });
     expect(peer.calls.map(args => args[0])).not.toContain('GETRANGE');
+  });
+
+  it('String 在长度检查后增长时只读取上限加一字节，拒绝旧草稿', async () => {
+    const { driver, peer } = await session(([command, key, from, to]) => {
+      if (command === 'TYPE') return 'string';
+      if (command === 'PEXPIRETIME') return '-1';
+      if (command === 'STRLEN') return '1';
+      if (command === 'GETRANGE') return Buffer.alloc(Number(to) - Number(from) + 1, 65);
+      return unexpected([command, key]);
+    });
+    await expect(driver.prepareMutation(14, bytes('growing'), { kind: 'set-string', before: bytes('A'), value: bytes('B') }))
+      .rejects.toMatchObject({ code: 'REDIS_EDIT_LIMIT' });
+    expect(peer.calls.filter(args => args[0] === 'GETRANGE').map(args => args.slice(2))).toEqual([['0', String(REDIS_EDIT_BYTES)]]);
   });
 
   it('Hash 字段 TTL 变化导致冲突；绝对过期时刻相差 1 毫秒也不发送 MULTI', async () => {

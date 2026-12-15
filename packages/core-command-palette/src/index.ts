@@ -249,6 +249,7 @@ export function rankItems(
 export interface CommandDef extends PaletteCandidate {
   /** 命令的唯一动作标识，UI 用它分派 */
   action: string;
+  disabled?: boolean;
 }
 
 /**

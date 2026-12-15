@@ -247,7 +247,7 @@ export interface Backend extends RedisBackend, MongoBackend {
   appDiagnostics(): Promise<DiagnosticsDto>;
   secretState(): Promise<SecretStateDto>;
   /** 弹系统选择器选私钥文件，返回绝对路径（取消返回 null） */
-  pickPrivateKey(): Promise<string | null>;
+  pickPrivateKey(connectionName?: string): Promise<string | null>;
   /** BLOB/图片另存（A10）：弹保存框写盘，返回实际路径（取消返回 null） */
   saveBinary(suggestedName: string, data: ArrayBuffer): Promise<string | null>;
   // ---- T41：SQL 文件编辑闭环（打开不执行 / 保存不执行）----
@@ -379,7 +379,7 @@ export const ipcBackend: Backend = {
   appGetMode: () => unwrap(api().appGetMode()),
   appDiagnostics: () => unwrap(api().appDiagnostics()),
   secretState: () => unwrap(api().secretState()),
-  pickPrivateKey: () => unwrap(api().pickPrivateKey()),
+  pickPrivateKey: (connectionName) => unwrap(api().pickPrivateKey(connectionName)),
   saveBinary: (suggestedName, data) => unwrap(api().saveBinary({ suggestedName, data })),
   // T41：SQL 文件（与「执行脚本」是两条链路：这里只读写文件，不执行任何语句）
   sqlFilePick: () => unwrap(api().sqlFilePick()),

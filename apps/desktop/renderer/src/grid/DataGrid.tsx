@@ -543,7 +543,7 @@ export function DataGrid(props: DataGridProps) {
   /**
    * 🔴 `editing` 的同步镜像 —— 用来拦住**同一次编辑被提交两次**。
    *
-   * 现场：Enter 提交 → `commitEditValue` 里 `setEditing(null)` 之后又去
+   * 现场：Enter 提交 → `finishEdit` 里 `setEditing(null)` 之后又去
    * `viewport.focus()`，输入框随即 blur，而 `onBlur` 那个闭包里的 `editing`
    * 还是**上一帧的值**（React 批处理，state 尚未生效）→ 又提交一次。
    * 表现（真机 e2e 抓到）：一次编辑进两次撤销栈 —— 用户按一次 ⌘Z 脏格还在，
@@ -552,6 +552,8 @@ export function DataGrid(props: DataGridProps) {
    * 所以：判定与清空都以这个 ref 为准（state 只负责渲染）。
    */
   const editingRef = useRef<CellPos | null>(null);
+  // 文本框可用同一空串显示 NULL、空串和空字节，是否动过输入必须单独记录。
+  const editInputChanged = useRef(false);
   /**
    * P1-9：Esc 取消编辑时暂存的草稿（`row:col` → 文本）。
    *
@@ -1602,16 +1604,20 @@ export function DataGrid(props: DataGridProps) {
    *    还是旧值 —— 用「陈旧状态」决定是否移动焦点，会在第一次提交失败后
    *    把焦点错误地推走（真机上表现为「表达式写错还跳了格」）。
    */
-  /**
-   * 提交一个值（不含校验）—— 编辑器/下拉/右键动作共用这一条出口。
-   * 返回值语义与 commitEdit 一致（true = 已提交并关闭编辑态）。
-   */
-  const commitEditValue = useCallback(
-    (value: string | null, valueKind: 'literal' | 'sql-expr'): boolean => {
+  const finishEdit = useCallback(
+    (value?: string | null, valueKind: 'literal' | 'sql-expr' = 'literal'): boolean => {
       // 防重入：同一格的一次编辑只能落一次（见 editingRef 的说明）
-      if (!editing || editingRef.current === null) return false;
+      const pos = editingRef.current;
+      if (!pos) return false;
       editingRef.current = null;
-      onCellEdited(editing.row, editing.col, value, valueKind);
+      const { row, col } = pos;
+      if (value !== undefined) {
+        draftRef.current.delete(draftKeyOf(pos));
+        if ((row >= source.rowCount && !source.isDirty(row, col)) ||
+          valueKind !== source.valueKindOf(row, col) || value !== source.value(row, col)) {
+          onCellEdited(row, col, value, valueKind);
+        }
+      }
       setEditing(null);
       setEditExprMode(false);
       setEditExprError(null);
@@ -1620,11 +1626,16 @@ export function DataGrid(props: DataGridProps) {
       viewportRef.current?.focus();
       return true;
     },
-    [editing, onCellEdited, bumpSelection],
+    [source, onCellEdited, bumpSelection],
   );
 
   const commitEdit = useCallback((): boolean => {
-    if (!editing) return false;
+    const pos = editingRef.current;
+    if (!pos) return false;
+    const valueKind = editExprMode ? 'sql-expr' : 'literal';
+    if (!editInputChanged.current && valueKind === source.valueKindOf(pos.row, pos.col)) {
+      return finishEdit();
+    }
     const raw = editValue;
 
     // V10：表达式模式先过结构校验，不合法就**不提交**（fail-closed）——
@@ -1635,12 +1646,12 @@ export function DataGrid(props: DataGridProps) {
         setEditExprError(reason);
         return false; // 留在编辑态，让用户改（Esc 才是放弃）
       }
-      return commitEditValue(raw.trim(), 'sql-expr');
+      return finishEdit(raw.trim(), 'sql-expr');
     }
 
     const isNullLiteral = raw.trim().toUpperCase() === 'NULL' || raw.trim() === '\\N';
-    return commitEditValue(isNullLiteral ? null : raw, 'literal');
-  }, [editing, editValue, editExprMode, validateExpr, commitEditValue]);
+    return finishEdit(isNullLiteral ? null : raw);
+  }, [editValue, editExprMode, source, validateExpr, finishEdit]);
 
   /** 退出编辑态的统一收尾（Esc / 切换单元格都要清表达式模式，避免状态泄漏到下一格） */
   const cancelEdit = useCallback(() => {
@@ -1702,6 +1713,7 @@ export function DataGrid(props: DataGridProps) {
       const useExpr = !postgres && (exprMode || kind === 'sql-expr');
       // P1-9：优先级 = 用户刚敲的字符 > 暂存草稿 > 库中原值
       const draft = draftRef.current.get(draftKeyOf(pos));
+      editInputChanged.current = initial !== undefined;
       setEditValue(initial ?? draft ?? (cur === null || cur === undefined ? '' : String(cur)));
       setEditExprMode(useExpr);
       setEditExprError(null);
@@ -3230,7 +3242,7 @@ export function DataGrid(props: DataGridProps) {
                                  */
                                 value={editingCurrentIsNull ? null : editValue}
                                 nullable={columns[editing!.col]?.nullable ?? null}
-                                onChange={(v) => void commitEditValue(v, 'literal')}
+                                onChange={(v) => void finishEdit(v)}
                               />
                             ) : (
                               <input
@@ -3241,19 +3253,15 @@ export function DataGrid(props: DataGridProps) {
                                 value={editValue}
                                 placeholder={editExprMode ? 'SQL 表达式' : undefined}
                                 onChange={(e) => {
+                                  editInputChanged.current = true;
                                   setEditValue(e.target.value);
                                   if (editExprError) setEditExprError(null);
-                              }}
-                              onBlur={() => {
-                                // 表达式模式且非法 → 不提交也不关（点外面不能悄悄丢掉报错）；
-                                // 合法则照常提交。字面量模式保持既有 blur 提交语义。
-                                if (editExprMode && validateExpr(editValue)) return;
-                                // V9：下拉打开时点选候选值会先触发 input blur —— 此时不提交，
-                                // 交给候选值的 onPick（否则下拉还没填值就把旧值提交了）
-                                if (fkPicker) return;
-                                commitEdit();
-                              }}
-                            />
+                                }}
+                                onBlur={() => {
+                                  // 下拉打开时，等候选值填回编辑框再处理失焦。
+                                  if (!fkPicker) commitEdit();
+                                }}
+                              />
                             )}
                             {/* V9：外键列的候选值下拉入口（表达式模式下隐藏，两种输入意图互斥） */}
                             {fk && onLookupForeignKeyValues && !editExprMode ? (
@@ -3381,6 +3389,7 @@ export function DataGrid(props: DataGridProps) {
           lookup={lookupFkValues}
           onPick={(value) => {
             // 填进编辑框但**不立刻提交** —— 用户可能还要改，Enter/失焦才落脏标记
+            editInputChanged.current = true;
             setEditValue(value ?? '');
             setFkPicker(null);
             editorInputRef.current?.focus();

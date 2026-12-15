@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { ConnectionConfig } from '@dbstudio/core-connection';
+import { usesNoDatabaseAuth } from '../../src/shared/connection-target';
 import { SingleModalGate } from './workspace/singleModalGate';
 import { isImeComposing } from './ui/imeGuard';
 
@@ -7,7 +8,7 @@ export type Credentials = { password?: string; sshPassword?: string; passphrase?
 
 export function credentialFields(config: ConnectionConfig): (keyof Credentials)[] {
   const fields: (keyof Credentials)[] = [];
-  if (config.promptEveryTime) fields.push('password');
+  if (config.promptEveryTime && !usesNoDatabaseAuth(config)) fields.push('password');
   const ssh = config.ssh;
   if (ssh.enabled) {
     if (ssh.authType === 'password' && (ssh.promptEveryTime || ssh.passwordEnc == null)) fields.push('sshPassword');
@@ -16,7 +17,8 @@ export function credentialFields(config: ConnectionConfig): (keyof Credentials)[
   return fields;
 }
 
-type Request = { cfg: ConnectionConfig; task: boolean; fields: (keyof Credentials)[] };
+type Purpose = 'connect' | 'task' | 'test';
+type Request = { cfg: ConnectionConfig; purpose: Purpose; fields: (keyof Credentials)[] };
 let ask: ((id: string) => Promise<Credentials>) | undefined;
 
 // 每个窗口有自己独立的 renderer。worker 使用一次性凭据，不能复用其它窗口的授权。
@@ -29,12 +31,12 @@ const labels = { password: '数据库密码', sshPassword: 'SSH 密码', passphr
 export function useCredentialPrompt(connections: ConnectionConfig[]) {
   const [request, setRequest] = useState<Request | null>(null);
   const gate = useRef(new SingleModalGate<Credentials | null>());
-  const prompt = useRef((cfg: ConnectionConfig, task = false): Promise<Credentials | null> => {
+  const prompt = useRef((cfg: ConnectionConfig, purpose: Purpose = 'connect'): Promise<Credentials | null> => {
     const fields = credentialFields(cfg);
     if (!fields.length) return Promise.resolve({});
     return new Promise(resolve => {
       if (!gate.current.tryAcquire(resolve)) return resolve(null);
-      setRequest({ cfg, fields, task });
+      setRequest({ cfg, fields, purpose });
     });
   }).current;
   const latest = useRef(connections);
@@ -43,7 +45,7 @@ export function useCredentialPrompt(connections: ConnectionConfig[]) {
     ask = async id => {
       const cfg = latest.current.find(c => c.id === id);
       if (!cfg) throw new Error('连接已删除，请重新选择');
-      const credentials = await prompt(cfg, true);
+      const credentials = await prompt(cfg, 'task');
       if (!credentials) throw new Error('未提供本次任务的凭据，传输未启动');
       return credentials;
     };
@@ -74,7 +76,7 @@ export function useCredentialPrompt(connections: ConnectionConfig[]) {
         }}>
         <header id="password-title">输入密码 — {request.cfg.name}</header>
         <div className="body">
-          {request.task && <p>仅用于本次传输，不保存到连接。</p>}
+          {request.purpose !== 'connect' && <p>仅用于本次{request.purpose === 'task' ? '传输' : '测试'}，不保存到连接。</p>}
           {request.fields.map((name, index) => (
             <label key={name} className="ce-field" data-field={name === 'password' ? 'connect-password' : name}>
               <span className="ce-label">{labels[name]}</span>
@@ -87,7 +89,7 @@ export function useCredentialPrompt(connections: ConnectionConfig[]) {
         </div>
         <footer>
           <button type="button" onClick={() => finish(null)}>取消</button>
-          <button className="primary" type="submit">{request.task ? '继续' : '连接'}</button>
+          <button className="primary" type="submit">{request.purpose === 'task' ? '继续' : request.purpose === 'test' ? '测试连接' : '连接'}</button>
         </footer>
       </form>
     </div>

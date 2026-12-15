@@ -301,7 +301,7 @@ export type RedisPrepareMutationRequest = RedisOperationRequest & { key: Uint8Ar
 export interface RedisPrepareMutationResult {
   planId: string;
   preview: RedisMutationPreview;
-  environment: Pick<ConnectionConfig, 'group' | 'colorTag'> & { production: boolean };
+  environment: Pick<ConnectionConfig, 'name' | 'group' | 'colorTag'> & { production: boolean };
 }
 export type RedisConfirmMutationRequest = RedisOperationRequest & {
   planId: string;
@@ -1122,7 +1122,7 @@ export interface DbStudioApi {
   secretState(): Promise<IpcResult<SecretStateDto>>;
 
   /** 弹系统文件选择器，返回绝对路径；用户取消返回 null */
-  pickPrivateKey(): Promise<IpcResult<string | null>>;
+  pickPrivateKey(connectionName?: string): Promise<IpcResult<string | null>>;
 
   /** BLOB/图片另存（A10）：弹保存框并写入磁盘，返回实际路径；取消返回 null */
   saveBinary(req: { suggestedName: string; data: ArrayBuffer }): Promise<IpcResult<string | null>>;

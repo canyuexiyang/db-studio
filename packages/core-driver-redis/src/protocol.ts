@@ -64,7 +64,7 @@ export interface RedisCommandResult {
 }
 
 export type RedisEdit =
-  | { kind: 'set-string'; value: Uint8Array }
+  | { kind: 'set-string'; before: Uint8Array; value: Uint8Array }
   | { kind: 'set-hash-field'; field: Uint8Array; value: Uint8Array }
   | { kind: 'set-list-item'; index: number; value: Uint8Array }
   | { kind: 'add-set-member' | 'remove-set-member'; member: Uint8Array }

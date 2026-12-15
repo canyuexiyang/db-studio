@@ -64,6 +64,9 @@ const TARGET_LABEL = {
   window: '窗口',
 };
 
+function keyLabels(action) {
+  return [action.display, ...action.displayAliases].filter(Boolean).map((key) => `\`${key}\``).join(' 或 ');
+}
 
 function render() {
   const conflicts = findAcceleratorConflicts();
@@ -100,7 +103,7 @@ function render() {
     lines.push('| 动作 | 键位 | 目标对象 | 入口 | 可用条件 | 只改草稿 | 需确认 SQL |');
     lines.push('| --- | --- | --- | --- | --- | :---: | :---: |');
     for (const a of list) {
-      const acc = a.display ? `\`${a.display}\`` : '—';
+      const acc = keyLabels(a) || '—';
       const surfaces = a.surfaces.map((s) => SURFACE_LABEL[s] ?? s).join('、');
       const target = TARGET_LABEL[a.target] ?? a.target;
       lines.push(
@@ -120,7 +123,7 @@ function render() {
     for (const a of notes) {
       lines.push(`### ${a.label}（\`${a.id}\`）`);
       lines.push('');
-      lines.push(`- 键位：${a.display ? `\`${a.display}\`` : '无'}`);
+      lines.push(`- 键位：${keyLabels(a) || '无'}`);
       lines.push(`- ${a.note}`);
       lines.push('');
     }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { createConnection, createServer } from 'node:net';
 import { join, resolve } from 'node:path';
@@ -155,7 +155,11 @@ async function seed(fixture) {
   await a.createCollection('empty');
   await a.createCollection('active_view', { viewOn: records, pipeline: [{ $match: { state: 'open' } }] });
   await a.collection('pages').insertMany(Array.from({ length: samples }, (_, seq) => ({ _id: seq, group: seq % 2, seq })));
-  await a.collection(uiCollection).insertOne({ _id: id, state: 'open', keep: 'preserve', big: Long.fromString(longText) });
+  await a.collection(uiCollection).insertMany([
+    { _id: id, state: 'open', keep: 'preserve', big: Long.fromString(longText) },
+    { _id: 'unique-state-control', state: 'duplicate' },
+  ]);
+  await a.collection(uiCollection).createIndex({ state: 1 }, { unique: true });
   await b.collection(uiCollection).insertOne({ _id: id, state: 'other-database', keep: 'alternate' });
 }
 
@@ -248,6 +252,16 @@ async function testReads(driver, fixture) {
   assert.equal((await driver.query(ref, { filter: '{"state":"open"}' })).rows.length, 1);
 
   const pagesRef = target(database, 'pages');
+  const fields = Array.from({ length: 33 }, (_, index) => `f${index + 1}`);
+  const allowed = fields.slice(0, 31);
+  for (const [paths, expected] of [[allowed, ['_id', ...allowed]], [[...allowed, '_id'], [...allowed, '_id']],
+    [[...allowed, allowed[0]], ['_id', ...allowed]]]) {
+    const result = await driver.query(pagesRef, { filter: '{"_id":0}', paths });
+    assert.deepEqual(result.payload.columns.map(({ name }) => name), expected);
+  }
+  for (const paths of [fields.slice(0, 32), fields]) {
+    await assert.rejects(() => driver.query(pagesRef, { paths }), { code: 'MONGO_INVALID_INPUT' });
+  }
   const seen = [];
   let page = await driver.query(pagesRef, { sort: '{"group":1}', paths: ['seq'] });
   assert.equal(page.sampleSize, MONGO_PAGE_DOCUMENTS);
@@ -536,6 +550,19 @@ async function testIpc(page, secondary, fixture, config) {
   denied(await ipc(page, 'mongoConfirmMutation', { ...req, planId: blocked.planId }), 'SOURCE_CHANGED');
   assert.equal((await reader.findOne({ _id: id })).keep, 'ipc-confirmed');
 
+  const uniqueReq = { ...req, workspaceId: randomUUID(), target: target(database, uiCollection) };
+  const uniquePage = checked(await ipc(page, 'mongoQuery', { ...uniqueReq, options: { filter: JSON.stringify({ _id: { $oid: idText } }) } }));
+  const uniqueRow = { ...uniqueReq, rowToken: uniquePage.rows[0].token };
+  const uniqueDetail = checked(await ipc(page, 'mongoReadDocument', uniqueRow));
+  const duplicate = checked(await ipc(page, 'mongoPrepareMutation', {
+    ...uniqueRow, detailToken: uniqueDetail.token, edits: [{ path: ['state'], value: '"duplicate"' }],
+  }));
+  const duplicateConfirm = { ...uniqueReq, planId: duplicate.planId };
+  denied(await ipc(page, 'mongoConfirmMutation', duplicateConfirm), 'MONGO_DUPLICATE_KEY');
+  denied(await ipc(page, 'mongoConfirmMutation', duplicateConfirm), 'SOURCE_CHANGED');
+  assert.equal((await fixtureCollection(fixture.reader, database, uiCollection).findOne({ _id: id })).state, 'open');
+  checked(await ipc(page, 'mongoReleaseWorkspace', { connId: req.connId, workspaceId: uniqueReq.workspaceId }));
+
   const cursorReq = { ...req, workspaceId: randomUUID(), target: target(database, 'pages') };
   const first = checked(await ipc(page, 'mongoQuery', { ...cursorReq, options: {} }));
   assert.equal(first.payload.rowCount, MONGO_PAGE_DOCUMENTS);
@@ -583,7 +610,7 @@ async function testUi(page, fixture, config) {
   if (!(await collection.isVisible())) await db.click();
   await collection.dblclick();
   const pane = page.locator('[data-testid="mongo-workspace"]:visible');
-  await pane.getByTestId('mongo-document-row').click();
+  await pane.getByTestId('mongo-document-row').filter({ hasText: idText }).click();
   await pane.getByTestId('mongo-canonical').click();
   const canonicalValue = pane.getByTestId('mongo-canonical-value');
   assert.equal(JSON.parse(await canonicalValue.innerText()).state, 'open');
@@ -618,6 +645,94 @@ async function testUi(page, fixture, config) {
   assert.equal((await fixtureCollection(fixture.reader, alternateDatabase, uiCollection).findOne({ _id: id })).state, 'other-database');
   await captureWorkspace(page, pane);
   pass('真实界面打开集合、切换文档树与 Canonical EJSON，预演后最小写入经独立连接回读，保存浅深主题和预演截图');
+
+  stage = '唯一索引拒绝后原地回读、保留草稿并重新预演';
+  await pane.getByTestId('mongo-tree').click();
+  const editState = pane.getByTestId('mongo-edit-leaf').and(pane.locator(`[data-mongo-path='["state"]']`));
+  const draft = pane.getByTestId('mongo-leaf-input');
+  await editState.click();
+  await draft.fill('"duplicate"');
+  await pane.getByTestId('mongo-preview').click();
+  await preview.getByTestId('mongo-confirm').click();
+  await pane.getByRole('alert').filter({ hasText: '违反唯一索引约束' }).waitFor();
+  assert.deepEqual(canonical(await reader.findOne({ _id: id })), { ...before, state: 'paid' });
+  assert.equal(await pane.getByTestId('mongo-preview').count(), 0);
+  await pane.getByTestId('mongo-reread').click();
+  const readback = pane.getByTestId('mongo-readback');
+  await readback.locator('pre').filter({ hasText: /"state":\s*"paid"/ }).waitFor();
+  await pane.getByTestId('mongo-accept-readback').click();
+  await draft.waitFor();
+  assert.equal(await draft.inputValue(), '"duplicate"');
+  assert.deepEqual(canonical(await reader.findOne({ _id: id })), { ...before, state: 'paid' });
+  await draft.fill('"corrected"');
+  await pane.getByTestId('mongo-preview').click();
+  await changes.waitFor();
+  assert.deepEqual(await changes.locator('li pre').allInnerTexts(), ['"paid"', '"corrected"']);
+  await preview.getByTestId('mongo-confirm').click();
+  await pane.getByTestId('mongo-canonical').click();
+  await canonicalValue.filter({ hasText: /"state":\s*"corrected"/ }).waitFor();
+  assert.deepEqual(canonical(await reader.findOne({ _id: id })), { ...before, state: 'corrected' });
+  assert.equal((await reader.findOne({ _id: 'unique-state-control' })).state, 'duplicate');
+  assert.equal((await fixtureCollection(fixture.reader, alternateDatabase, uiCollection).findOne({ _id: id })).state, 'other-database');
+  pass('唯一索引拒绝后旧预演不可复用，回读保留草稿；修正后新预演只改目标叶子，独立回读通过');
+}
+
+async function testKeyboardRows(page) {
+  stage = '默认与窄窗口的 MongoDB 列表上下键、粘性表头及详情同步';
+  await page.locator(`[data-testid="mongo-collection-node"][data-mongo-database="${database}"][data-mongo-collection="pages"]`).dblclick();
+  const pane = page.locator('[data-testid="mongo-workspace"]:visible');
+  const list = pane.getByRole('listbox', { name: '已加载的文档' });
+  const selected = list.getByRole('option', { selected: true });
+  const canonicalValue = pane.getByTestId('mongo-canonical-value');
+  const expectRow = async (index) => {
+    await canonicalValue.filter({ hasText: new RegExp(`"_id":\\s*\\{\\s*"\\$numberInt":\\s*"${index}"`) }).waitFor();
+    const bounds = await selected.evaluate((row) => {
+      const viewport = row.closest('[role="listbox"]');
+      const head = viewport.querySelector('.mongo-document-head').getBoundingClientRect();
+      const view = viewport.getBoundingClientRect();
+      const rect = row.getBoundingClientRect();
+      return { top: rect.top, bottom: rect.bottom, headerBottom: head.bottom, viewportBottom: view.top + viewport.clientHeight,
+        active: viewport.getAttribute('aria-activedescendant') === row.id };
+    });
+    assert.ok(bounds.active && bounds.top >= bounds.headerBottom - 0.5 && bounds.bottom <= bounds.viewportBottom + 0.5,
+      `MongoDB 第 ${index} 行未完整可见：${JSON.stringify(bounds)}`);
+  };
+  await list.press('ArrowDown');
+  await pane.getByTestId('mongo-canonical').click();
+  await expectRow(0);
+  for (const [width, height, theme] of [[1280, 800, 'light'], [900, 600, 'dark']]) {
+    await app.evaluate(({ BrowserWindow }, size) => BrowserWindow.getAllWindows()[0].setContentSize(...size), [width, height]);
+    await page.waitForFunction(([width, height]) => window.innerWidth === width && window.innerHeight === height, [width, height]);
+    await page.keyboard.press('Meta+,');
+    const preferences = page.getByTestId('prefs-panel');
+    await preferences.getByTestId(`prefs-theme-${theme}`).click();
+    await page.keyboard.press('Escape');
+    await preferences.waitFor({ state: 'hidden' });
+    await page.waitForFunction(value => document.documentElement.dataset.theme === value, theme);
+    const end = await list.evaluate((viewport) => Math.ceil(viewport.clientHeight / 32) + 3);
+    for (let index = 1; index <= end; index++) {
+      await list.press('ArrowDown');
+      await expectRow(index);
+    }
+    const screenshot = await app.evaluate(async ({ BrowserWindow }) => {
+      const image = await BrowserWindow.getAllWindows()[0].webContents.capturePage();
+      return image.toPNG().toString('base64');
+    });
+    writeFileSync(join(screenshotDir, `mongodb-keys-${theme}-${width}.png`), Buffer.from(screenshot, 'base64'));
+    for (let index = end - 1; index >= 0; index--) {
+      await list.press('ArrowUp');
+      await expectRow(index);
+    }
+    await list.press('ArrowUp');
+    await expectRow(0);
+  }
+  const finalIndex = MONGO_PAGE_DOCUMENTS - 1;
+  await list.evaluate((viewport) => { viewport.scrollTop = viewport.scrollHeight; });
+  await list.getByRole('option').filter({ has: page.getByText(String(finalIndex), { exact: true }) }).click();
+  await expectRow(finalIndex);
+  await list.press('ArrowDown');
+  await expectRow(finalIndex);
+  pass('默认与窄窗方向键双向跨过粘性表头，首尾行完整可见且详情 _id 一致');
 }
 
 async function testElectron(fixture, replica) {
@@ -683,6 +798,7 @@ async function testElectron(fixture, replica) {
   }
   await page.bringToFront();
   await testUi(page, replica, uiConfig);
+  await testKeyboardRows(page);
 }
 
 async function cleanupFixture(fixture) {

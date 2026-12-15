@@ -100,6 +100,7 @@ interface TaskEntry {
   process?: ReturnType<ForkFn>;
   output?: { directory: string; staging: string; destination: string };
   detachOwner?: () => void;
+  scriptPhase?: 'scanning' | 'awaiting-confirmation' | 'executing';
   snapshot?: {
     rowCount: number;
     columnCount: number;
@@ -180,6 +181,10 @@ export class TransferManager {
         if (this.tasks.get(jobId) !== entry || !message || typeof message !== 'object') return;
         const msg = message as { jobId?: string; type?: string; offset?: number; message?: string };
         if (msg.jobId !== jobId) return;
+        if (entry.kind === 'script' && msg.type === 'scan') {
+          if (entry.scriptPhase !== 'scanning') return;
+          entry.scriptPhase = 'awaiting-confirmation';
+        }
         if (msg.type === 'snapshot-ack') {
           const snapshot = entry.snapshot;
           const pending = snapshot?.pending;
@@ -466,14 +471,23 @@ export class TransferManager {
     return this.startOnConnection(req.connId, () => this.startScript(req, owner));
   }
 
+  private assertScriptWritable(connId: string): void {
+    const cfg = this.deps.connections.get(connId);
+    if (!cfg) throw Object.assign(new Error('连接不存在'), { code: 'NOT_FOUND' });
+    if (cfg.type !== 'mysql') throw Object.assign(new Error('该操作只适用于 MySQL 连接'), { code: 'NOT_IMPLEMENTED' });
+    if (cfg.readOnly) throw Object.assign(new Error('只读连接不允许执行 SQL 脚本'), { code: 'READ_ONLY' });
+  }
+
   private async startScript(req: ScriptStartRequest, owner?: WebContents): Promise<{ jobId: string }> {
+    this.assertScriptWritable(req.connId);
     if (!existsSync(req.filePath)) {
       throw Object.assign(new Error('脚本文件不存在'), { code: 'NOT_FOUND' });
     }
     const connection = await this.connectionFor(req);
+    this.assertScriptWritable(req.connId);
     const jobId = randomUUID();
 
-    return this.launch({ kind: 'script', jobId, connId: req.connId, owner }, 'sql-script-worker.cjs', {
+    return this.launch({ kind: 'script', jobId, connId: req.connId, owner, scriptPhase: 'scanning' }, 'sql-script-worker.cjs', {
       jobId,
       filePath: req.filePath,
       encoding: req.encoding ?? 'utf8',
@@ -486,9 +500,20 @@ export class TransferManager {
   /** 用户确认扫描摘要后放行 worker 继续执行 */
   scriptConfirm(jobId: string, owner?: WebContents): boolean {
     const entry = this.tasks.get(jobId);
-    if (entry?.kind !== 'script' || entry.owner !== owner) return false;
-    entry.process?.postMessage({ type: 'execute' });
-    return true;
+    if (entry?.kind !== 'script' || entry.owner !== owner || entry.scriptPhase !== 'awaiting-confirmation' || !entry.process) {
+      return false;
+    }
+    try {
+      this.assertScriptWritable(entry.connId);
+      entry.scriptPhase = 'executing';
+      entry.process.postMessage({ type: 'execute' });
+      return true;
+    } catch (error) {
+      this.finish(entry);
+      // 快照已经 unlink，结束 worker 后内核释放其文件描述符。
+      entry.process.kill();
+      throw error;
+    }
   }
 
   async scriptCancel(jobId: string, owner?: WebContents): Promise<boolean> {

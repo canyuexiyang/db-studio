@@ -42,7 +42,7 @@ import { dialog } from 'electron';
 import { registerIpcHandlers } from './ipc-handlers.js';
 import { ConnectionStore } from './connection-store.js';
 import { SessionRegistry, realDriverFactory, type DriverLike, type DriverFactory } from './session-registry.js';
-import { EVENT_EXPORT, TransferManager, type ForkFn } from './transfer-manager.js';
+import { EVENT_EXPORT, EVENT_SCRIPT, TransferManager, type ForkFn } from './transfer-manager.js';
 import { WindowManager } from './window-manager.js';
 import { registerCloseGuardIpc } from './window.js';
 import { IPC, ERROR_CODES, EVENT_QUERY_PROGRESS } from '../shared/ipc-channels.js';
@@ -158,7 +158,7 @@ class FakeIpcMain {
   }
 }
 
-let workerJobs: { payload: any; emit: (message: unknown) => void }[];
+let workerJobs: { payload: any; emit: (message: unknown) => void; kill: () => boolean; postMessage: (message: unknown) => void }[];
 
 /**
  * 假窗口 —— 只实现 WindowManager 真正用到的那几个成员。
@@ -278,12 +278,17 @@ beforeEach(async () => {
   // 假 fork：worker 永远不会真的跑（这里测的是 handler 契约，不是导出本身）
   workerJobs = [];
   const fakeFork: ForkFn = () => {
-    const job = { payload: null, emit: (_message: unknown) => {} };
+    const job = {
+      payload: null,
+      emit: (_message: unknown) => {},
+      kill: vi.fn(() => true),
+      postMessage: vi.fn((payload: unknown) => Object.assign(job, { payload })),
+    };
     workerJobs.push(job);
     return {
-      kill: () => true,
+      kill: job.kill,
       on(event, listener) { if (event === 'message') job.emit = listener; },
-      postMessage(payload) { Object.assign(job, { payload }); },
+      postMessage: job.postMessage,
     };
   };
   const transfers = new TransferManager({
@@ -1330,6 +1335,60 @@ describe('Schema 与诊断', () => {
       expect(res.error.code).toBe(ERROR_CODES.READ_ONLY);
     }
     expect(workerJobs).toHaveLength(0);
+  });
+
+  describe('脚本扫描与确认', () => {
+    async function scriptFixture() {
+      const config = cfg();
+      await connections.save({ config, password: 'pwd' });
+      expect(await ipc.call(IPC.CONN_CONNECT, { id: config.id })).toMatchObject({ ok: true });
+      const filePath = join(dir, 'read.sql');
+      writeFileSync(filePath, 'SELECT 1;');
+      const request = { connId: config.id, database: 'app_db', filePath };
+      const sender = () => ({ sender: Object.assign(new EventEmitter(), { isDestroyed: () => false, send: vi.fn() }) });
+      const owner = sender();
+      const other = sender();
+      const start = ipc.handlers.get(IPC.SCRIPT_START)!;
+      const confirm = ipc.handlers.get(IPC.SCRIPT_CONFIRM)!;
+      const cancel = ipc.handlers.get(IPC.SCRIPT_CANCEL)!;
+      const started = await start(owner, request) as { ok: boolean; data: { jobId: string } };
+      expect(started.ok).toBe(true);
+      const { jobId } = started.data;
+      const worker = workerJobs.at(-1)!;
+      const scan = () => worker.emit({ type: 'scan', jobId, stats: { statements: 1 } });
+      return { config, request, owner, other, start, confirm, cancel, jobId, worker, scan };
+    }
+
+    it('切只读后拒绝启动和已扫描确认，只允许发起窗口处置并释放任务', async () => {
+      const { config, request, owner, other, start, confirm, cancel, jobId, worker, scan } = await scriptFixture();
+      scan();
+      expect(owner.sender.send).toHaveBeenCalledWith(EVENT_SCRIPT, expect.objectContaining({ type: 'scan', jobId }));
+      expect(other.sender.send).not.toHaveBeenCalled();
+      expect(await ipc.call(IPC.CONN_UPDATE, { config: { ...config, readOnly: true } })).toMatchObject({ ok: true });
+      expect(await start(owner, request)).toMatchObject({ ok: false, error: { code: ERROR_CODES.READ_ONLY } });
+      expect(await confirm(other, jobId)).toEqual({ ok: true, data: false });
+      expect(worker.kill).not.toHaveBeenCalled();
+      expect(await confirm(owner, jobId)).toMatchObject({ ok: false, error: { code: ERROR_CODES.READ_ONLY } });
+      expect(worker.postMessage).toHaveBeenCalledTimes(1);
+      expect(worker.kill).toHaveBeenCalledOnce();
+      expect(owner.sender.listenerCount('destroyed')).toBe(0);
+      expect(await confirm(owner, jobId)).toEqual({ ok: true, data: false });
+      expect(await cancel(owner, jobId)).toEqual({ ok: true, data: false });
+    });
+
+    it('只允许发起窗口确认已完成扫描的脚本一次，正常取消仍可停止任务', async () => {
+      const { owner, other, confirm, cancel, jobId, worker, scan } = await scriptFixture();
+      expect(await confirm(owner, jobId)).toEqual({ ok: true, data: false });
+      scan();
+      expect(await confirm(other, jobId)).toEqual({ ok: true, data: false });
+      expect(await cancel(other, jobId)).toEqual({ ok: true, data: false });
+      expect(await confirm(owner, jobId)).toEqual({ ok: true, data: true });
+      expect(await confirm(owner, jobId)).toEqual({ ok: true, data: false });
+      expect(worker.postMessage).toHaveBeenCalledTimes(2);
+      expect(worker.postMessage).toHaveBeenLastCalledWith({ type: 'execute' });
+      expect(await cancel(owner, jobId)).toEqual({ ok: true, data: true });
+      expect(worker.kill).toHaveBeenCalledOnce();
+    });
   });
 
   it('任务进度只通知发起窗口，其他窗口无法取消，发起方销毁后清理临时文件', async () => {

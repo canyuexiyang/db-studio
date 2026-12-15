@@ -7,7 +7,7 @@ import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { useEscapeClose } from '../ui/useEscapeClose';
 import { isImeComposing } from '../ui/imeGuard';
 import {
-  addMongoCondition, editableLeafIndex, MONGO_CONDITION_OPERATORS, MONGO_CONDITION_TYPES,
+  addMongoCondition, editableLeafIndex, mongoRowScrollTop, MONGO_CONDITION_OPERATORS, MONGO_CONDITION_TYPES,
   type MongoConditionLogic, type MongoConditionOperator, type MongoConditionType,
 } from './mongoWorkspace';
 import { useMongoBrowser } from './useMongoBrowser';
@@ -40,6 +40,7 @@ function MongoDocumentList({ id, page, selected, onSelect, busy }: {
   const [firstVisible, setFirstVisible] = useState(0);
   const [endVisible, setEndVisible] = useState(16);
   const scroll = useRef<HTMLDivElement | null>(null);
+  const header = useRef<HTMLDivElement | null>(null);
   const updateWindow = useCallback((viewport: HTMLDivElement) => {
     const top = viewport.scrollTop;
     setFirstVisible(Math.max(0, Math.floor(top / ROW_HEIGHT) - ROW_OVERSCAN));
@@ -72,16 +73,14 @@ function MongoDocumentList({ id, page, selected, onSelect, busy }: {
           : event.key === 'ArrowUp' ? Math.max(selectedIndex - 1, 0) : -1;
         if (index < 0) return;
         event.preventDefault();
+        if (busy) return;
         choose(index);
-        const visibleTop = index * ROW_HEIGHT;
         const viewport = event.currentTarget;
-        if (visibleTop < viewport.scrollTop) viewport.scrollTop = visibleTop;
-        else if (visibleTop + ROW_HEIGHT > viewport.scrollTop + viewport.clientHeight) {
-          viewport.scrollTop = visibleTop + ROW_HEIGHT - viewport.clientHeight;
-        }
+        viewport.scrollTop = mongoRowScrollTop(index * ROW_HEIGHT, ROW_HEIGHT,
+          viewport.scrollTop, viewport.clientHeight, header.current?.getBoundingClientRect().height ?? 0);
       }}>
       <div className="mongo-document-table" style={{ '--mongo-columns': Math.max(1, reader.columnCount) } as React.CSSProperties}>
-        <div className="mongo-document-head" aria-hidden="true">
+        <div className="mongo-document-head" aria-hidden="true" ref={header}>
           {page.payload.columns.map((column) => <span key={column.name} title={column.name}>{column.name}</span>)}
         </div>
         <div className="mongo-document-track" style={{ height: page.rows.length * ROW_HEIGHT }}>

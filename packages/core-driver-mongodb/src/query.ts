@@ -46,7 +46,8 @@ export function validateQuery(bson: BsonApi, options: MongoQueryOptions): Valida
     }
     return { mode: 'aggregate', pipeline: validatePipeline(bson, parseJson(pipeline)), paths: browsePaths };
   }
-  const displayPaths = browsePaths.includes('_id') ? browsePaths : ['_id', ...browsePaths].slice(0, MAX_PATHS);
+  const displayPaths = browsePaths.includes('_id') ? browsePaths : ['_id', ...browsePaths];
+  if (displayPaths.length > MAX_PATHS) badInput(`显示路径包含自动添加的 _id，最多允许 ${MAX_PATHS} 列`);
   const ordering = sort === undefined ? {} : validateSort(parseJson(sort));
   if (!Object.hasOwn(ordering, '_id')) ordering._id = 1;
   return {

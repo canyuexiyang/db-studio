@@ -31,11 +31,11 @@ webPreferences: {
 
 ### 连接编辑与诊断
 
-[连接表单](renderer/src/connection/ConnectionEditor.tsx)按引擎和认证方式展示字段并提示缺项。PostgreSQL、Redis 和 MongoDB 的「常规」页与「SSL/TLS」页共用一份传输加密设置。
+[连接表单](renderer/src/connection/ConnectionEditor.tsx)按引擎和认证方式展示字段并提示缺项。PostgreSQL、Redis 和 MongoDB 的「常规」页与「SSL/TLS」页共用一份传输加密设置。修改连接设置后，表单清除已有测试结果，忽略晚到的旧请求回执。
 
 [分组选择器](renderer/src/connection/ConnectionGroupField.tsx)列出已有连接所在的分组、空分组及其父路径。新路径通过[分组校验](renderer/src/workspace/connectionGroups.ts)后随连接保存，[工作区](renderer/src/App.tsx)逐级展开该连接所在的分组。
 
-测试连接和正式建连共用引擎对应的错误提示。PostgreSQL 在主进程识别拒绝 TLS 和 `3D000`，并按是否填写默认数据库给出提示。Redis 由驱动依据认证模式和 TLS 设置生成诊断，主进程传递整理后的错误。 [测试连接](src/main/ipc-handlers.ts) · [正式建连](src/main/session-registry.ts) · [PostgreSQL 诊断](src/main/pg-workspace.ts) · [0.19.1 使用与排障](../../docs/product/PLAN-0.19.1-迭代清单.md#使用与排障)
+连接树右键测试按认证方式复用凭据弹窗，主进程使用临时会话测试并关闭，本次凭据不落盘。测试连接和正式建连共用引擎对应的错误提示。PostgreSQL 在主进程识别拒绝 TLS 和 `3D000`，Redis 依据认证模式和 TLS 设置生成诊断。 [测试连接](src/main/ipc-handlers.ts) · [正式建连](src/main/session-registry.ts) · [用户操作与排障](../../README.md#新建连接)
 
 ### 结构、批次和文件
 
@@ -43,7 +43,7 @@ MySQL 的 `schemaGet` 成功时返回 `{ databases, capturedAt }`。树结构与
 
 多语句执行读取每句返回的 `currentDatabase`，后续语句与失败续跑沿用实际会话库。[批次执行](renderer/src/editor/queryBatch.ts)保留原始 SQL 和先前结果。后台结果被释放后，切回标签不会自动重新执行。
 
-[导入源校验](src/main/workers/import-source.cjs)用于限定预检和后续写入对应的文件版本。[脚本进程](src/main/workers/sql-script-worker.cjs)区分已执行、已提交、已回滚及结果未知。核对测试时用独立连接回读目标库。
+[导入源校验](src/main/workers/import-source.cjs)用于限定预检和后续写入对应的文件版本。脚本扫描完成后，[传输管理](src/main/transfer-manager.ts)在确认时核对发起窗口、任务阶段和当前可写权限。[脚本进程](src/main/workers/sql-script-worker.cjs)区分已执行、已提交、已回滚及结果未知。
 
 ### PostgreSQL IPC
 
@@ -57,7 +57,7 @@ PG 的 `exportStart` 只接受已完成结果的 CSV 快照。结果返回的 `s
 
 `redisScan`、`redisRead` 和 `redisRunCommand` 在同一会话排他区内按请求 DB 执行，键和值保留原始字节。主进程签发的游标绑定窗口、连接、DB 和查询目标，单次使用。`redisCancel` 仅接受发起窗口当前操作的句柄，在途读取通过释放该连接停止。 [通道授权](src/main/redis-ipc.ts) · [窗口与请求归属](src/main/redis-workspace.ts)
 
-`redisPrepareMutation` 根据单键编辑意图生成命令和参数。`redisConfirmMutation` 复核一次性计划、在线权限和环境确认，驱动在 `WATCH` 后核对旧值及 TTL，由 `EXEC` 返回实际结果。`redisDiscardMutation` 主动作废预演。断开或确认结果未知时，界面可保留草稿供回读。 [会话注册表](src/main/session-registry.ts) · [最小修改事务](../../packages/core-driver-redis/src/mutation.ts)
+`redisPrepareMutation` 根据单键编辑意图生成命令和参数，预演显示绑定的连接名。字符串草稿携带编辑时的原始字节，驱动用一次有界的 `GETRANGE` 核对完整原值。`redisConfirmMutation` 复核一次性计划、在线权限和环境确认，驱动在 `WATCH` 后核对旧值及 TTL，由 `EXEC` 返回实际结果。`redisDiscardMutation` 主动作废预演。断开或确认结果未知时，界面可保留草稿供回读。 [会话注册表](src/main/session-registry.ts) · [最小修改事务](../../packages/core-driver-redis/src/mutation.ts)
 
 ### MongoDB IPC
 
@@ -65,7 +65,7 @@ PG 的 `exportStart` 只接受已完成结果的 CSV 快照。结果返回的 `s
 
 `mongoPrepareMutation` 接收单文档的已编辑叶子路径与带类型的新值，由主进程生成一次性预演。`mongoConfirmMutation` 按目标和计划 ID 提交，复核生产环境确认、在线可写权限及计划有效期。驱动复核节点和集合，执行一次禁止 upsert 的 `updateOne`，区分冲突、应用成功与结果未知。`mongoDiscardMutation` 作废预演。来源引用失效后，回读路径重新核对 BSON `_id` 与集合 UUID。 [会话注册表](src/main/session-registry.ts) · [驱动执行](../../packages/core-driver-mongodb/src/index.ts) · [首版边界与验收](../../docs/product/PLAN-0.19.0-迭代清单.md)
 
-安装 0.19.0 后可按迭代清单核对连接、分页浏览、只读限制和单文档修改。 [升级后核对](../../docs/product/PLAN-0.19.0-迭代清单.md#升级后核对)
+写入被唯一索引拒绝时保留草稿。用户回读并核对源文档后，可修正草稿并生成新预演。旧预演仍为一次性。 [MongoDB 使用流程](../../README.md#mongodb-上手)
 
 ## 窗口配置
 

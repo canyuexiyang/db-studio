@@ -1096,20 +1096,59 @@ try {
     !document.querySelector('.tree-empty')?.textContent.includes('加载连接'), null, { timeout: 5000 });
   const beforeMain = await page.locator('.ws-tab').count();
   const beforeExtra = await extraPage.locator('.ws-tab').count();
-  await electronApp.evaluate(({ BrowserWindow }, ids) => {
-    BrowserWindow.getAllWindows().find((w) => !ids.includes(w.id)).focus();
-  }, beforeWinIds);
-  await extraPage.waitForFunction(() => document.hasFocus(), null, { timeout: 5000 });
-  await electronApp.evaluate(({ Menu }) => {
-    const items = Menu.getApplicationMenu().items.find((i) => i.label === '文件').submenu.items;
-    items.find((i) => i.label === '新建查询标签').click();
+  const targetWindow = await electronApp.browserWindow(extraPage);
+  const targetId = await targetWindow.evaluate((w) => w.id);
+  const subscribeMenu = (renderer) => renderer.evaluateHandle(() => {
+    let count = 0;
+    const unsubscribe = window.dbStudio.on('event:menuCommand', (event) => {
+      if (event.command === 'new-query') count++;
+    });
+    return { get count() { return count; }, unsubscribe };
   });
-  await extraPage.waitForFunction((n) => document.querySelectorAll('.ws-tab').length > n, beforeExtra,
-    { timeout: 2500 }).catch(() => {});
-  ok('V23 原生菜单只在当前焦点窗口新建查询',
-    await page.locator('.ws-tab').count() === beforeMain &&
-    await extraPage.locator('.ws-tab').count() === beforeExtra + 1,
-    `主窗口 ${beforeMain} → ${await page.locator('.ws-tab').count()}，任务窗口 ${beforeExtra} → ${await extraPage.locator('.ws-tab').count()}`);
+  const [mainMenu, extraMenu] = await Promise.all([subscribeMenu(page), subscribeMenu(extraPage)]);
+  try {
+    await electronApp.evaluate(({ app, BrowserWindow }, id) => {
+      const w = BrowserWindow.fromId(id);
+      app.focus({ steal: true });
+      w.moveTop();
+      w.focus();
+    }, targetId);
+    const deadline = Date.now() + 5_000;
+    let menuAttempt;
+    do {
+      menuAttempt = await electronApp.evaluate(({ BrowserWindow, Menu }, id) => {
+        const windows = BrowserWindow.getAllWindows().map((w) => ({ id: w.id, focused: w.isFocused() }));
+        const focusedId = BrowserWindow.getFocusedWindow()?.id ?? null;
+        if (focusedId !== id || !windows.some((w) => w.id === id && w.focused)) {
+          return { windows, focusedId, clicked: false };
+        }
+        const items = Menu.getApplicationMenu().items.find((i) => i.label === '文件').submenu.items;
+        items.find((i) => i.label === '新建查询标签').click();
+        return { windows, focusedId, clicked: true };
+      }, targetId);
+      if (!menuAttempt.clicked) await new Promise((r) => setTimeout(r, 100));
+    } while (!menuAttempt.clicked && Date.now() < deadline);
+    if (menuAttempt.clicked) {
+      await extraPage.waitForFunction((n) => document.querySelectorAll('.ws-tab').length > n, beforeExtra,
+        { timeout: 2500 }).catch(() => {});
+    }
+    const [mainReceived, extraReceived, afterMain, afterExtra] = await Promise.all([
+      mainMenu.evaluate((probe) => probe.count), extraMenu.evaluate((probe) => probe.count),
+      page.locator('.ws-tab').count(), extraPage.locator('.ws-tab').count(),
+    ]);
+    const focusDetail = `目标窗口 ${targetId}，原生焦点 ${menuAttempt.focusedId ?? '无'}，窗口 ${JSON.stringify(menuAttempt.windows)}`;
+    const deliveryDetail = `菜单事件 主窗口 ${mainReceived} / 任务窗口 ${extraReceived}；标签 主窗口 ${beforeMain} → ${afterMain} / 任务窗口 ${beforeExtra} → ${afterExtra}`;
+    ok('V23 原生菜单只在当前焦点窗口新建查询',
+      menuAttempt.clicked && mainReceived === 0 && extraReceived === 1 &&
+      afterMain === beforeMain && afterExtra === beforeExtra + 1,
+      `${menuAttempt.clicked ? '' : '环境未就绪，5 秒内任务窗口未获原生焦点；'}${focusDetail}；${deliveryDetail}`);
+  } finally {
+    await Promise.all([mainMenu, extraMenu].map(async (handle) => {
+      await handle.evaluate((probe) => probe.unsubscribe());
+      await handle.dispose();
+    }));
+    await targetWindow.dispose();
+  }
 
   // 关掉新开的窗口，避免污染后续断言（窗口数上限 = 4，多留一个不影响，但保持干净）
   // 🔴 按 id 差集认定"新窗口"，不用数组顺序；用 destroy() 而不是 close() ——
@@ -1187,6 +1226,63 @@ try {
   ok('F05 首屏列式结果符合 64 MiB 单次结果预算', firstPayloadBytes > 0 && firstPayloadBytes <= 64 * 1024 * 1024,
     `${(firstPayloadBytes / 1024 / 1024).toFixed(2)} MiB`);
   console.log(`  Electron 各进程工作集合计 ${workSetBefore.toFixed(1)} → ${workSetAfter.toFixed(1)} MiB（即时采样）`);
+
+  {
+    const verify = new MySqlDriver({ ...FIXTURE, database: dbName }, {});
+    const pane = page.locator('.ws-tab-pane:not(.hidden)');
+    const row = pane.locator('.grid-row[data-row="7"]');
+    const note = row.locator('.grid-cell[data-col="3"]');
+    const editor = pane.getByTestId('cell-editor');
+    const preview = page.getByTestId('save-preview-mask');
+    const dirty = pane.locator('.grid-cell.dirty');
+    const readNote = async () => (await verify.query('SELECT note FROM `order` WHERE id = 8')).rows;
+    try {
+      await verify.connect();
+      await row.waitFor();
+      const before = await readNote();
+      const verifiedTarget = (await row.locator('[data-col="0"]').innerText()).trim() === '8' &&
+        before.length === 1 && before[0][0] === null;
+      ok('D-002 MySQL UI 与独立会话定位同一个原始 NULL', verifiedTarget);
+      if (!verifiedTarget) throw new Error('D-002 测试目标与哨兵行不符');
+      for (const exit of ['Enter', 'Tab', 'blur']) {
+        await note.dblclick();
+        await editor.waitFor();
+        if (exit === 'blur') await editor.blur();
+        else await editor.press(exit);
+        await editor.waitFor({ state: 'hidden' });
+        const untouched = (await dirty.count()) === 0 && await page.getByTestId('btn-save').getAttribute('data-pending') === '0';
+        ok(`D-002 MySQL NULL 无输入 ${exit} 后零脏格`, untouched);
+        if (!untouched) throw new Error(`D-002 MySQL 无输入 ${exit} 产生待提交修改`);
+      }
+      await pane.locator('.grid-viewport').dispatchEvent('keydown', { key: 's', metaKey: true, bubbles: true });
+      await page.getByTestId('toast').filter({ hasText: '没有待保存的改动' }).waitFor();
+      const untouched = await readNote();
+      ok('D-002 MySQL 无输入后无 SQL 预演且独立回读仍为 NULL',
+        !(await preview.isVisible()) && untouched.length === 1 && untouched[0][0] === null);
+
+      for (const [input, literal, expected] of [['', "''", ''], ['\\N', 'NULL', null]]) {
+        await note.dblclick();
+        await editor.waitFor();
+        if (input === '') await editor.fill('清空前的输入');
+        await editor.fill(input);
+        await editor.press('Enter');
+        await dirty.waitFor();
+        await page.getByTestId('btn-save').click();
+        const statement = preview.getByTestId('preview-sql');
+        await statement.waitFor();
+        const sql = await statement.locator('pre').innerText();
+        const targetOnly = (await statement.count()) === 1 && sql.includes(`SET \`note\` = ${literal} WHERE`);
+        ok(`D-002 MySQL 显式写入 ${literal} 预演只更新 note`, targetOnly);
+        if (!targetOnly) throw new Error('D-002 拒绝提交与目标不符的 SQL');
+        await preview.getByTestId('preview-confirm').click();
+        await preview.waitFor({ state: 'hidden' });
+        const after = await readNote();
+        ok(`D-002 MySQL 独立回读显式写入 ${literal}`, after.length === 1 && after[0][0] === expected);
+      }
+    } finally {
+      await verify.close().catch(() => {});
+    }
+  }
 
   const connTotal =
     (await page.evaluate(() => window.dbStudio.connList())).data?.connections?.length ?? 0;

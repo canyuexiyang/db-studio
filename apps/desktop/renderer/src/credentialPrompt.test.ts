@@ -18,3 +18,8 @@ it('按连接与认证方式独立询问一次性凭据', () => {
   config.ssh.promptEveryTime = false;
   expect(credentialFields(config)).toEqual([]);
 });
+
+it.each(['redis', 'mongodb'] as const)('无认证 %s 不使用旧的手输标记', (type) => {
+  const config = defaultConnectionConfig({ type, redisAuth: 'none', mongoAuth: 'none', promptEveryTime: true });
+  expect(credentialFields(config)).toEqual([]);
+});

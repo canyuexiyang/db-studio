@@ -125,7 +125,7 @@ type Raw = Omit<ActionEntry, 'display' | 'displayAliases'>;
 const RAW: Raw[] = [
   // ===== 文件 =====
   { id: 'new-connection', target: 'connection', label: '新建连接…', accelerator: 'CmdOrCtrl+N', surfaces: ['menu', 'palette', 'tree-context'], scope: 'global', availableWhen: '始终可用', localDraftOnly: false, requiresSqlConfirm: false },
-  { id: 'new-query', target: 'tab', label: '新建查询标签', accelerator: 'CmdOrCtrl+T', surfaces: ['menu', 'palette', 'toolbar', 'tree-context'], scope: 'global', availableWhen: '始终可用', localDraftOnly: true, requiresSqlConfirm: false },
+  { id: 'new-query', target: 'tab', label: '新建查询标签', accelerator: 'CmdOrCtrl+T', surfaces: ['menu', 'palette', 'toolbar', 'tree-context'], scope: 'global', availableWhen: '当前不是 Redis 键浏览器或 MongoDB 文档浏览器', localDraftOnly: true, requiresSqlConfirm: false },
   { id: 'close-tab', target: 'tab', label: '关闭标签', accelerator: 'CmdOrCtrl+W', surfaces: ['menu', 'tab-context'], scope: 'global', availableWhen: '有激活标签；有未保存改动时先确认', localDraftOnly: false, requiresSqlConfirm: false },
   { id: 'open-palette', target: 'app', label: '命令面板…', accelerator: 'CmdOrCtrl+K', aliases: ['Shift+CmdOrCtrl+P'], surfaces: ['menu', 'toolbar', 'palette'], scope: 'global', availableWhen: '始终可用', localDraftOnly: true, requiresSqlConfirm: false, note: '0.11.0 UX-02：补 ⌘⇧P 别名（VS Code / JetBrains 肌肉记忆）。别名不进原生菜单（Electron 菜单项只认一个 accelerator），只在页面 keydown 生效，与 ⌘K 并存无冲突' },
 

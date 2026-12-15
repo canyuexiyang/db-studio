@@ -380,6 +380,96 @@ async function testGridConflict(page, pane, independentA, valueFor) {
   passed('真实 PostgreSQL 冲突按原键只读回查，原值、草稿、库中现值分开显示且草稿保留');
 }
 
+async function testUntouchedGridCells(page, pane, independentA) {
+  testStage = 'PostgreSQL 网格无输入退出，保留 NULL、字面量与二进制';
+  const cell = (row, col) => pane.locator(`.grid-row[data-row="${row}"] .grid-cell[data-col="${col}"]`);
+  const editor = pane.getByTestId('cell-editor');
+  const readCells = async () => (await independentA.query(
+    `SELECT id, note, auxiliary, uid, encode(bytes, 'hex') AS hex FROM ${primaryTable} ORDER BY id`,
+  )).rows;
+  const before = await readCells();
+  assert.deepEqual(before.map(value => [value.auxiliary, value.hex, value.uid === null]), [
+    ['', '00ff', false], ['\\N', '', true],
+  ]);
+  const preview = page.getByTestId('save-preview-mask');
+  const dirty = pane.locator('.grid-cell.dirty');
+  for (const [row, col] of [[1, 8], [1, 2], [0, 7], [1, 7], [0, 1]]) {
+    for (const exit of ['Enter', 'Tab', 'blur']) {
+      await cell(row, col).dblclick();
+      await editor.waitFor();
+      if (exit === 'blur') await editor.blur();
+      else await editor.press(exit);
+      await editor.waitFor({ state: 'hidden' });
+      assert.equal(await dirty.count(), 0, `无输入退出不应标脏：第 ${row + 1} 行第 ${col + 1} 列 ${exit}`);
+    }
+  }
+  assert.equal(await page.getByTestId('btn-save').getAttribute('data-pending'), '0');
+  await pane.locator('.grid-viewport').dispatchEvent('keydown', { key: 's', metaKey: true, bubbles: true });
+  await page.getByTestId('toast').filter({ hasText: '没有待保存的改动' }).waitFor();
+  assert.equal(await preview.isVisible(), false);
+  assert.deepEqual(await readCells(), before);
+
+  await cell(0, 1).dblclick();
+  await editor.fill('保留暂存草稿');
+  await editor.press('Escape');
+  await editor.waitFor({ state: 'hidden' });
+  assert.match(await cell(0, 1).getAttribute('class'), /gd-draft/);
+  await cell(0, 1).dblclick();
+  assert.equal(await editor.inputValue(), '保留暂存草稿');
+  await editor.press('Enter');
+  await editor.waitFor({ state: 'hidden' });
+  assert.match(await cell(0, 1).getAttribute('class'), /gd-draft/);
+  assert.equal(await dirty.count(), 0);
+
+  for (const [row, col, draft, parameter] of [[0, 1, '', '""'], [1, 2, 'NULL', 'NULL']]) {
+    await cell(row, col).dblclick();
+    await editor.fill(draft);
+    await editor.press('Enter');
+    await dirty.waitFor();
+    assert.equal(await dirty.count(), 1);
+    assert.doesNotMatch(await cell(row, col).getAttribute('class'), /gd-draft/);
+    await page.getByTestId('btn-save').click();
+    const statement = preview.getByTestId('preview-sql');
+    await statement.waitFor();
+    assert.equal(await statement.count(), 1);
+    const lines = await statement.locator('pre').allInnerTexts();
+    assert.ok(lines[0].includes(`SET "${col === 1 ? 'note' : 'auxiliary'}" = $1 WHERE`));
+    assert.equal(lines[1], `$1 · text ${parameter}`);
+    await preview.getByRole('button', { name: '取消', exact: true }).click();
+    await preview.waitFor({ state: 'hidden' });
+    await pane.getByTestId('btn-undo').click();
+    await dirty.waitFor({ state: 'hidden' });
+  }
+  assert.deepEqual(await readCells(), before);
+  passed('PostgreSQL 无输入 Enter、Tab、失焦零修改，独立读回含空字节；暂存草稿、显式清空和 NULL 均保留语义');
+}
+
+async function testReadOnlyPgArray(page, pane) {
+  testStage = 'PostgreSQL 数组列拦截编辑、直接输入和粘贴';
+  const array = pane.locator('.grid-row[data-row="0"] .grid-cell[data-col="6"]');
+  const editor = pane.getByTestId('cell-editor');
+  const notice = page.getByTestId('toast');
+  await array.dblclick();
+  await notice.filter({ hasText: '该 PostgreSQL 单元格当前不可写' }).waitFor();
+  assert.equal(await editor.count(), 0);
+  await array.click();
+  await page.keyboard.press('x');
+  assert.equal(await editor.count(), 0);
+
+  // 只替换剪贴板读取，仍经过网格键盘入口、粘贴计划和列权限检查。
+  await page.evaluate(() => {
+    Object.defineProperty(navigator.clipboard, 'readText', { configurable: true, value: async () => '{改动}' });
+  });
+  try {
+    await pane.locator('.grid-viewport').dispatchEvent('keydown', { key: 'v', metaKey: true, bubbles: true });
+    await notice.filter({ hasText: '粘贴范围包含 PostgreSQL 只读字段' }).waitFor();
+    assert.equal(await pane.locator('.grid-cell.dirty').count(), 0);
+  } finally {
+    await page.evaluate(() => { delete navigator.clipboard.readText; });
+  }
+  passed('PostgreSQL 数组列在双击、打字和粘贴入口均保持只读');
+}
+
 async function testDesktopWorkflow(page, call, independentA, independentB, valueFor) {
   const name = `PG 界面验收 ${suffix}`;
   testStage = '界面填写连接表单与 TLS 模式';
@@ -442,6 +532,8 @@ async function testDesktopWorkflow(page, call, independentA, independentB, value
   };
   await open(audit, 'audit-' + databaseA);
   const { pane, note } = await open(schema, 'new-value');
+  await testUntouchedGridCells(page, pane, independentA);
+  await testReadOnlyPgArray(page, pane);
   testStage = '界面修改一格并核对保存预演绑定';
   const newValue = '界面已核对';
   await note.dblclick();
@@ -449,6 +541,9 @@ async function testDesktopWorkflow(page, call, independentA, independentB, value
   await editor.fill(newValue);
   await editor.press('Enter');
   await pane.locator('.grid-cell.dirty').waitFor();
+  await note.dblclick();
+  assert.equal(await editor.inputValue(), newValue);
+  await editor.press('Tab');
   assert.equal(await pane.locator('.grid-cell.dirty').count(), 1);
   await page.getByTestId('btn-save').click();
   const preview = page.getByTestId('save-preview-mask');

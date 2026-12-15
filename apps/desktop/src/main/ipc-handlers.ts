@@ -717,7 +717,7 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
 
   // ---------- 文件选择（渲染层沙箱无 fs） ----------
 
-  ipcMain.handle(IPC.FILE_PICK_PRIVATE_KEY, (e) =>
+  ipcMain.handle(IPC.FILE_PICK_PRIVATE_KEY, (e, connectionName?: string) =>
     wrap<string | null>(async () => {
       /**
        * 弹系统文件选择框拿私钥路径。
@@ -734,6 +734,9 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
       try {
         const res = await dialog.showOpenDialog(win, {
           title: '选择 SSH 私钥文件',
+          message: typeof connectionName === 'string' && connectionName
+            ? `为「${connectionName}」重新选择 SSH 私钥文件`
+            : undefined,
           properties: ['openFile', 'showHiddenFiles'],
           // macOS 下允许用户手动导航到 ~/.ssh
           defaultPath: process.env.HOME ?? undefined,
@@ -1027,15 +1030,7 @@ ipcMain.handle(IPC.SNIPPET_LIST, () => wrap(async () => history.listSnippets()))
   // ---------- 运行 SQL 脚本（utilityProcess，见 transfer-manager.ts） ----------
 
   ipcMain.handle(IPC.SCRIPT_START, (_e, req: ScriptStartRequest) =>
-    wrap(async () => {
-      ensureMysql(req.connId);
-      // 🔴 只读连接不允许执行脚本（脚本几乎必然含 DDL/DML，UI 已挡，这里纵深兜底）
-      const cfg = connections.get(req.connId);
-      if (cfg?.readOnly) {
-        throw Object.assign(new Error('只读连接不允许执行 SQL 脚本'), { code: ERROR_CODES.READ_ONLY });
-      }
-      return transfers.scriptStart(req, _e?.sender);
-    }),
+    wrap(async () => transfers.scriptStart(req, _e?.sender)),
   );
   ipcMain.handle(IPC.SCRIPT_CONFIRM, (_e, jobId: string) =>
     wrap(async () => transfers.scriptConfirm(jobId, _e?.sender)),

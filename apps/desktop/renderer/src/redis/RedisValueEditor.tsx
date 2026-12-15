@@ -20,7 +20,11 @@ export function redisEntryForm(entry: RedisValueEntry, fullString?: Uint8Array):
     value && value.length <= REDIS_EDIT_BYTES ? { label, fields: [valueField('值', value)], edit: ([input]) => edit(bytesOf(input)) } : null
   );
   switch (entry.type) {
-    case 'string': return single('编辑字符串', fullString, (value) => ({ kind: 'set-string', value }));
+    case 'string': return fullString && fullString.byteLength <= REDIS_EDIT_BYTES ? {
+      label: '编辑字符串',
+      fields: [valueField('值', fullString)],
+      edit: ([input]) => ({ kind: 'set-string', before: fullString, value: bytesOf(input) }),
+    } : null;
     case 'hash': return single('修改字段', entry.field.length <= REDIS_EDIT_BYTES ? entry.value : undefined,
       (value) => ({ kind: 'set-hash-field', field: entry.field, value }));
     case 'list': return single('修改此项', entry.value, (value) => ({ kind: 'set-list-item', index: entry.index, value }));

@@ -239,7 +239,8 @@ export class ConnectionStore {
       this.seal({ password: input.sshPassword, passphrase: input.passphrase }),
     ]);
     const promptEveryTime = dbPrompt || dbSecrets.promptEveryTime;
-    const sshPrompt = input.sshPassword === undefined && input.passphrase === undefined && previousSsh?.promptEveryTime;
+    const sshPrompt = input.sshPassword === undefined && input.passphrase === undefined &&
+      (previousSsh?.promptEveryTime || (!secretBase && base.ssh.enabled && base.ssh.promptEveryTime === true));
     const changedSshNeedsPassword = sshTargetChanged && base.ssh.enabled && base.ssh.authType === 'password' && !input.sshPassword;
     const changedSshNeedsPassphrase = sshTargetChanged && base.ssh.enabled && base.ssh.authType === 'privateKey' &&
       secretBase?.ssh.privateKeyPath === base.ssh.privateKeyPath && !input.passphrase &&

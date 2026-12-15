@@ -78,6 +78,22 @@ function toRows(actions: readonly ActionEntry[]): Row[] {
   return rows;
 }
 
+const SHORTCUT_ROWS = toRows(ACTIONS);
+
+export function shortcutGroups(query: string, currentScope?: ActionScope | null) {
+  const q = query.trim().toLowerCase();
+  const hit = q ? SHORTCUT_ROWS.filter((row) =>
+    row.label.toLowerCase().includes(q) ||
+    row.keys.toLowerCase().includes(q) ||
+    row.aliasKeys.some((key) => key.toLowerCase().includes(q)) ||
+    row.when.toLowerCase().includes(q)) : SHORTCUT_ROWS;
+  return SCOPE_ORDER.map((scope) => ({
+    scope,
+    title: SCOPE_LABELS[scope],
+    rows: hit.filter((row) => row.scope === scope && (!currentScope || scope === currentScope || scope === 'global')),
+  })).filter((group) => group.rows.length > 0);
+}
+
 export interface ShortcutPanelProps {
   onClose: () => void;
   focusScope?: ActionScope | null;
@@ -93,24 +109,7 @@ export function ShortcutPanel({ onClose, focusScope }: ShortcutPanelProps) {
   }, []);
   useEscapeClose(onClose, true, '[data-testid="shortcut-panel"]');
 
-  const all = useMemo(() => toRows(ACTIONS), []);
-
-  const grouped = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const hit = q
-      ? all.filter(
-          (r) =>
-            r.label.toLowerCase().includes(q) ||
-            r.keys.toLowerCase().includes(q) ||
-            r.when.toLowerCase().includes(q),
-        )
-      : all;
-    return SCOPE_ORDER.map((scope) => ({
-      scope,
-      title: SCOPE_LABELS[scope],
-      rows: hit.filter((r) => r.scope === scope && (!currentOnly || scope === focusScope || scope === 'global')),
-    })).filter((g) => g.rows.length > 0);
-  }, [all, query, currentOnly, focusScope]);
+  const grouped = useMemo(() => shortcutGroups(query, currentOnly ? focusScope : null), [query, currentOnly, focusScope]);
 
   const total = grouped.reduce((n, g) => n + g.rows.length, 0);
 

@@ -126,6 +126,43 @@ async function clearDirtyByReload(page) {
   return true;
 }
 
+async function openPaletteCommand(page, query, title = query) {
+  const input = page.locator('.palette input');
+  await input.waitFor({ state: 'hidden', timeout: 5_000 });
+  await page.keyboard.press('Meta+k');
+  await input.fill(`:${query}`, { timeout: 5_000 });
+  const row = page.locator('.palette li').filter({ has: page.getByText(title, { exact: true }) });
+  await row.waitFor({ timeout: 5_000 });
+  return { input, row };
+}
+
+/** 核对命令实际写入的演示连接列表，独立于渲染层回执。 */
+async function demoReadOnlyPolicy(page) {
+  return page.evaluate(async () => {
+    const { pickBackend } = await import('/src/backend.ts');
+    const { connections } = await pickBackend().connList();
+    return Object.fromEntries(connections.map(({ id, readOnly }) => [id, readOnly]));
+  });
+}
+
+async function toggleActiveConnectionReadOnly(page, readOnly) {
+  const status = page.locator('.statusbar[data-conn-id]');
+  const id = await status.getAttribute('data-conn-id');
+  if (!id) throw new Error('切换只读回归需要活动表标签');
+  const conn = page.locator(`.tree-row[data-node-key="conn:${id}"]`);
+  await conn.click();
+  const name = (await conn.locator('.tree-label').innerText()).trim();
+  const { input, row } = await openPaletteCommand(page, '切换只读模式');
+  const direction = readOnly ? '开启' : '关闭';
+  const expected = `${name} · ${direction}只读模式`;
+  const targetShown = await row.locator('.sub').innerText() === expected && await row.getAttribute('aria-disabled') !== 'true';
+  await input.press('Enter');
+  await input.waitFor({ state: 'hidden', timeout: 5_000 });
+  await page.getByTestId('toast').filter({ hasText: `${name} 已${direction}只读模式` }).waitFor({ timeout: 5_000 });
+  await page.locator(`.statusbar[data-conn-id="${id}"][data-conn-readonly="${readOnly ? '1' : '0'}"]`).waitFor({ timeout: 5_000 });
+  return { id, name, targetShown };
+}
+
 const browser = await chromium.launch({ executablePath, headless: HEADLESS });
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
 const errors = [];
@@ -1701,18 +1738,48 @@ try {
     await page.waitForTimeout(800);
     ok('V4 「刷新当前对象」有真实副作用（toast 已刷新）', /已刷新/.test(await page.locator('.app').innerText()));
 
-    // 切换只读 → 连接级只读翻转；再切回，避免影响后续断言
-    for (const round of [1, 2]) {
-      await page.keyboard.press('Meta+k');
-      await page.waitForTimeout(300);
-      await page.locator('.palette input').fill(':切换只读模式');
-      await page.waitForTimeout(300);
-      await page.keyboard.press('Enter');
-      await page.waitForTimeout(800);
-      if (round === 1) {
-        ok('V4 「切换只读模式」有真实副作用（连接配置变更）',
-          /只读模式/.test(await page.locator('.app').innerText()));
-      }
+    // 先保留活动表标签，选另一个连接，证实歧义不会触发配置写入。
+    const tabConnection = await page.locator('.statusbar').getAttribute('data-conn-id');
+    const otherConnection = tabConnection === 'c1' ? 'c2' : 'c1';
+    const otherTreeRow = page.locator(`.tree-row[data-node-key="conn:${otherConnection}"]`);
+    const before = await demoReadOnlyPolicy(page);
+    await otherTreeRow.click();
+    const retainedTab = await page.locator('.statusbar').getAttribute('data-conn-id');
+    const blocked = await openPaletteCommand(page, '切换只读模式');
+    await blocked.input.press('Enter');
+    const blockedByKeyboard = await blocked.input.isVisible();
+    if (blockedByKeyboard) await blocked.row.click();
+    ok('V4 树选中与活动标签冲突时，键盘与点击均不执行切换',
+      !!tabConnection && retainedTab === tabConnection && await otherTreeRow.evaluate((node) => node.classList.contains('active')) &&
+      await blocked.row.getAttribute('aria-disabled', { timeout: 1_000 }).catch(() => null) === 'true' &&
+      blockedByKeyboard && await blocked.input.isVisible() && JSON.stringify(await demoReadOnlyPolicy(page)) === JSON.stringify(before));
+    if (await blocked.input.isVisible()) await blocked.input.press('Escape');
+
+    // 树和标签指向同一连接，检查具体目标、实际持久状态及侧面的建库权限。
+    const target = await toggleActiveConnectionReadOnly(page, true);
+    ok('V4 「切换只读模式」有真实副作用（连接配置变更）',
+      before[target.id] === false && target.targetShown &&
+      JSON.stringify(await demoReadOnlyPolicy(page)) === JSON.stringify({ ...before, [target.id]: true }));
+
+    const blockedDdl = await openPaletteCommand(page, '建库', '新建数据库…');
+    await blockedDdl.input.press('Enter');
+    ok('V4 同一连接改为只读后，命令面板禁用建库且不打开对话框',
+      await blockedDdl.row.getAttribute('aria-disabled', { timeout: 1_000 }).catch(() => null) === 'true' &&
+      await blockedDdl.input.isVisible() && !await page.getByTestId('create-db-modal').isVisible());
+    if (await blockedDdl.input.isVisible()) await blockedDdl.input.press('Escape');
+    const restored = await toggleActiveConnectionReadOnly(page, false);
+    ok('V4 切回后目标恢复可写，其他连接权限未变化',
+      restored.id === target.id && restored.targetShown && JSON.stringify(await demoReadOnlyPolicy(page)) === JSON.stringify(before));
+    const enabledDdl = await openPaletteCommand(page, '建库', '新建数据库…');
+    const writableDdl = await enabledDdl.row.getAttribute('aria-disabled') !== 'true';
+    await enabledDdl.input.press('Enter');
+    const createDb = page.getByTestId('create-db-modal');
+    const ddlOpened = await createDb.waitFor({ timeout: 5_000 }).then(() => true, () => false);
+    ok('V4 恢复可写后建库打开同一连接的对话框',
+      writableDdl && ddlOpened && (await createDb.locator('header').innerText()).includes(target.name));
+    if (ddlOpened) {
+      await createDb.getByRole('button', { name: '取消', exact: true }).click();
+      await createDb.waitFor({ state: 'hidden' });
     }
 
     await page.keyboard.press('Meta+k');
@@ -3619,12 +3686,7 @@ try {
     await clearDirtyByReload(page);
 
     // 组合 3：只读连接 → 编辑/粘贴/批量 全禁并给原因
-    await page.keyboard.press('Meta+k');
-    await page.waitForTimeout(300);
-    await page.locator('.palette input').fill(':切换只读模式');
-    await page.waitForTimeout(300);
-    await page.keyboard.press('Enter');
-    await page.waitForTimeout(600);
+    await toggleActiveConnectionReadOnly(page, true);
     ok('T49-3 连接已切到只读（状态栏可观测）',
       (await page.locator('.statusbar[data-dirty-count]').getAttribute('data-conn-readonly')) === '1');
 
@@ -3639,12 +3701,7 @@ try {
     }
 
     // 切回可写，别把只读状态留给后续
-    await page.keyboard.press('Meta+k');
-    await page.waitForTimeout(300);
-    await page.locator('.palette input').fill(':切换只读模式');
-    await page.waitForTimeout(300);
-    await page.keyboard.press('Enter');
-    await page.waitForTimeout(600);
+    await toggleActiveConnectionReadOnly(page, false);
     ok('T49-3 切回后恢复可写', (await page.locator('.statusbar[data-dirty-count]').getAttribute('data-conn-readonly')) === '0');
 
     // 组合 5：查询结果 → 打开源表 → 文案不暗示继承了查询条件
@@ -4285,6 +4342,7 @@ try {
     }
 
     // 14.6 命令面板入口（P0-19 第三入口）
+    await connRow.click();
     await page.keyboard.press('Meta+k');
     await page.waitForTimeout(300);
     await page.locator('.palette input').fill(':建库');

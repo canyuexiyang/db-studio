@@ -114,6 +114,7 @@ function RedisPreview({ plan, onClose, onCommit }: {
     <div className="modal redis-preview" role="dialog" aria-modal="true" aria-label="Redis 命令预演" onClick={(event) => event.stopPropagation()}>
       <header>Redis 命令预演</header>
       <div className="body">
+        <p data-testid="redis-preview-connection" title={environment.name}>连接 {environment.name}</p>
         <p>{environment.group || '未分组'} · {environment.production ? '生产环境' : '普通连接'} · DB {preview.db} · {preview.type}</p>
         <p>键 <RedisBytes value={preview.key} complete /></p>
         <p>原到期时刻 {preview.expiresAtMs === -1 ? '永久' : `${preview.expiresAtMs} ms（Unix 时间戳）`}</p>

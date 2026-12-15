@@ -155,7 +155,11 @@ export default defineConfig({
           // 仅合并已延迟加载的模块，避免把首屏也引用的依赖吸进弹窗分组。
           includeDependenciesRecursively: false,
           groups: [
-            { name: 'transfer-modals', test: /\/transfer\/(ImportWizard|ExportModal|SqlScriptModal)\.tsx$/ },
+            {
+              name: 'transfer-modals',
+              // 向导与它独用的预览和 SQL 助手一并按需发布，减少单独分块的 gzip 开销。
+              test: /\/(transfer\/(ImportWizard|ExportModal|SqlScriptModal|exportScope|exportSql)\.tsx?|core-import\/src\/(preview\.ts|preview-runtime\.cjs))$/,
+            },
             { name: 'text-detail', test: /\/detail\/(JsonTreeView|TextValueEditor|textSearch|jsonTreeModel)\.tsx?$/ },
           ],
         },

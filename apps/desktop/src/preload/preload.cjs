@@ -158,7 +158,7 @@ contextBridge.exposeInMainWorld('dbStudio', {
   secretState: () => invoke(IPC.SECRET_STATE, null),
 
   // ---- 文件选择（渲染层沙箱无 fs，必须经这里） ----
-  pickPrivateKey: () => invoke(IPC.FILE_PICK_PRIVATE_KEY, null),
+  pickPrivateKey: (connectionName) => invoke(IPC.FILE_PICK_PRIVATE_KEY, connectionName),
   // BLOB/图片另存（A10）
   saveBinary: (req) => invoke(IPC.FILE_SAVE_BINARY, req),
 

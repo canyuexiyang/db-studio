@@ -4,20 +4,12 @@
 
 版本号读取根 `package.json`，同步根锁文件，无需变更 `apps/desktop/package.json`。参见[构建与打包](../README.md#打包与构建)、[下载与升级](../README.md#下载与升级)和[历次迭代清单](README.md#近期迭代)。
 
-## 0.19.1 新建连接优化（源码，未发布）
-
-新建连接时可选择已有分组或新建多级分组，保存后自动展开对应路径。四种数据库都会标出当前必填项，颜色、备注和空闲超时默认收起。
-
-手动新建 Redis 连接时预选「仅密码」。PostgreSQL 提示默认数据库留空时的选库规则。两者都可直接在「常规」页设置传输加密。连接失败时，客户端会针对认证方式、TLS 端口或数据库名给出排查建议。[使用与排障](product/PLAN-0.19.1-迭代清单.md#使用与排障)
-
-离线验收通过。Electron 使用实际驱动连接本机模拟服务，覆盖握手失败场景。未执行完整的 `npm run verify`，真库认证、权限和读写未验证。[验收范围](product/PLAN-0.19.1-迭代清单.md#验收范围)
-
-本轮仅交付源码。正式下载和校验请使用 [v0.19.0](#v0190-mongodb-文档浏览器与单文档修改)。
-
 ## 版本总览
 
 | 版本 | 日期 | 主题 | 门禁 | 分发 |
 |---|---|---|---|---|
+| **0.19.2** | 2026-12-15 | 四引擎的数据编辑、连接可靠性与键盘操作，包含 0.19.1 连接表单改进 | 开发阶段源码 29/29，隔离候选包通过专项验收。正式分发跳过测试与验证 | [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.19.2) |
+| **0.19.1** | 2026-12-15 | 四引擎连接表单、连接分组和认证排障 | 源码离线验收通过，无独立安装包验收 | 未单独分发，连接表单改进随 v0.19.2 首次分发 |
 | **0.19.0** | 2026-12-15 | MongoDB 文档浏览器、受限查询与单文档修改预演 | 开发阶段源码 29/29，隔离候选包 MongoDB 真库 11/11。正式发版跳过测试与验证 | [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.19.0) |
 | **0.18.0** | 2026-12-15 | Redis 键浏览器、受限只读命令与单键修改预演 | 开发阶段源码 28/28，隔离候选包四组通过。正式包未单独复验 | [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.18.0) |
 | **0.17.0** | 2026-12-14 | PostgreSQL 连接、查询与数据编辑 | 发版前源码 27/27，候选包 PostgreSQL 20/20，MySQL 手输密码 22/22 和 43/43。正式包未重测 | [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.17.0) |
@@ -46,6 +38,45 @@
 
 > 0.1.0~0.3.0 只在本地打了 dmg、未发 GitHub Release，也没有留下门禁数字；
 > 主题按同期 `devlog/` 与 dmg 产物时间对应，未做追溯补录。
+
+---
+
+## v0.19.2 数据编辑与连接可靠性
+
+从 v0.19.0 升级时，会同时获得 0.19.1 源码阶段的连接表单改进。可以选择或新建多级连接分组，按认证方式识别必填项，在常规页设置 PostgreSQL、Redis 和 MongoDB 的传输加密，并按失败提示排查配置。这批改进随 v0.19.2 首次提供安装包。
+
+### 主要变更
+
+- **连接与权限**　右键「测试连接」会按认证方式询问本次所需凭据。修改表单后，旧测试回执即时失效。导入脱敏的 MySQL、PostgreSQL 连接时，可重新选择本机 SSH 私钥，所需密码和口令在连接时输入。
+- **只读保护**　切换只读前会显示连接名。树与活动标签指向不同连接时，命令不可执行。MySQL 已扫描的脚本在确认时复查只读状态，建库命令也会核对连接类型和权限。
+- **MySQL 与 PostgreSQL**　打开网格编辑后直接按 Enter、Tab 或移开焦点，保留原始 NULL、空串、文本和二进制，也保留原有草稿。PostgreSQL 数组等无法安全比较原值的列在编辑入口就会提示不可写。
+- **Redis**　分段读取期间原值发生变化时，旧草稿无法进入提交预演。预演会显示绑定的连接名，便于核对连接和 DB。
+- **MongoDB**　唯一索引拒绝修改后可以保留草稿、回读并重新预演。方向键选中的文档保持可见，列表列数上限计入自动显示的 `_id`。
+
+### 安装与下载
+
+面向 Apple Silicon 和 macOS 26 或以上，采用 ad-hoc 签名，未经 Apple 公证。升级前保存查询、处理未提交的改动并结束后台任务。按 SHA-256 清单核对 DMG，退出旧版后将新应用拖入「应用程序」。
+
+v0.19.2 的 GitHub Release 资产如下。手动安装使用 DMG，更新清单和分块映射供应用更新使用。
+
+- [DB-Studio-0.19.2-arm64.dmg](https://github.com/canyuexiyang/db-studio/releases/download/v0.19.2/DB-Studio-0.19.2-arm64.dmg)
+- [SHA256SUMS-0.19.2.txt](https://github.com/canyuexiyang/db-studio/releases/download/v0.19.2/SHA256SUMS-0.19.2.txt)
+- [latest-mac.yml](https://github.com/canyuexiyang/db-studio/releases/download/v0.19.2/latest-mac.yml)
+- [DB-Studio-0.19.2-arm64.dmg.blockmap](https://github.com/canyuexiyang/db-studio/releases/download/v0.19.2/DB-Studio-0.19.2-arm64.dmg.blockmap)
+
+### 验收范围
+
+开发阶段源码自动验收通过 29/29 项，隔离候选包通过应用 22/22 项、传输 43/43 项，以及 PostgreSQL、Redis 和 MongoDB 真库回归。正式发版按要求跳过测试与验证。[修复及验收记录](https://github.com/canyuexiyang/db-studio/blob/v0.19.2/docs/product/REQ-0.19.2-%E7%BC%BA%E9%99%B7%E4%B8%8E%E4%BC%98%E5%8C%96%E8%90%BD%E5%9C%B0.md)
+
+---
+
+## 0.19.1 新建连接优化
+
+这一阶段交付源码，未单独发布安装包。新建连接时可选择已有分组或新建多级分组，保存后自动展开对应路径。四种数据库都会标出当前必填项，颜色、备注和空闲超时默认收起。
+
+手动新建 Redis 连接时预选「仅密码」。PostgreSQL 提示默认数据库留空时的选库规则。PostgreSQL、Redis 和 MongoDB 都可在「常规」页设置传输加密。连接失败时，客户端会针对认证方式、TLS 端口或数据库名给出排查建议。[使用与排障](product/PLAN-0.19.1-迭代清单.md#使用与排障)
+
+离线验收通过。隔离 Electron 使用实际驱动连接本机模拟服务，覆盖握手失败场景。该阶段未运行完整的 `npm run verify`，也未验证真库认证、权限和读写。[0.19.1 验收范围](product/PLAN-0.19.1-迭代清单.md#验收范围)
 
 ---
 

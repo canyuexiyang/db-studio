@@ -252,8 +252,11 @@ export function planConnectionImport(
     const name = uniqueConnectionName(src.name, taken);
     taken.push(name); // 同一文件里的重名也要递增，否则导入后两条同名
     if (name !== src.name) renamed.push({ from: src.name, to: name });
+    const config = exportConnection(src);
     toCreate.push({
-      ...exportConnection(src),
+      ...config,
+      // 旧版备份也没有凭据。SSH 密码必须手输，私钥口令允许留空。
+      ssh: config.ssh.enabled ? { ...config.ssh, promptEveryTime: true } : config.ssh,
       // 空 id = 新建（主进程按 config.id 有无决定 create/update）
       id: '',
       name,

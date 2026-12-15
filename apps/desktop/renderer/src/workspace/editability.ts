@@ -25,7 +25,7 @@
  *   （AGENTS.md 已定：可编辑判定只在一处）。
  */
 
-import { isEditable } from '@dbstudio/core-mutation';
+import { isComparableColumn, isEditable } from '@dbstudio/core-mutation';
 import type { TableMeta } from '@dbstudio/core-schema-cache';
 
 export type EditabilityReason = 'ok' | 'no-locate-key' | 'read-only-conn' | 'read-only-role' | 'partial-role';
@@ -98,6 +98,8 @@ export function resolveEditability(
 export function canWritePgCell(table: TableMeta, col: number, insert: boolean): boolean {
   const pg = table.postgres;
   if (!pg) return true;
-  const column = table.columns[col]?.postgres;
-  return !!column && !column.generated && (insert ? pg.canInsert && column.insertable : pg.canUpdate && column.updatable);
+  const column = table.columns[col];
+  const details = column?.postgres;
+  if (!details || details.generated) return false;
+  return insert ? pg.canInsert && details.insertable : pg.canUpdate && details.updatable && isComparableColumn(column);
 }

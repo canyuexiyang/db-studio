@@ -143,8 +143,8 @@ export class RedisWorkspace {
       context.checkWritable(context.policyEpoch);
       const planId = randomUUID();
       this.plans.set(planId, { ...scope, mutation, policyEpoch: context.policyEpoch, expiresAt: Date.now() + PLAN_LIFETIME_MS });
-      const { group, colorTag } = context.config;
-      return { planId, preview: structuredClone(mutation.preview), environment: { group, colorTag, production: isProduction(context.config) } };
+      const { name, group, colorTag } = context.config;
+      return { planId, preview: structuredClone(mutation.preview), environment: { name, group, colorTag, production: isProduction(context.config) } };
     });
   }
 

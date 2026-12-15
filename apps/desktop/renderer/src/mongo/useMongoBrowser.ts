@@ -332,7 +332,11 @@ export function useMongoBrowser({ backend, id, connId, target, active, readOnly,
     latestPlan.current = null;
     setPreview(null);
     run(async (request, isCurrent) => {
-      const result = await backend.mongoConfirmMutation({ ...request, planId: plan.planId, acknowledgeProduction });
+      const result = await backend.mongoConfirmMutation({ ...request, planId: plan.planId, acknowledgeProduction }).catch((error: unknown) => {
+        // 唯一索引拒绝了写入，但确认入口已经消费预演并使旧详情失效。
+        if (isCurrent() && (error as { code?: string } | null)?.code === 'MONGO_DUPLICATE_KEY') setNeedsReadback(true);
+        throw error;
+      });
       if (!isCurrent()) return;
       if (result.status === 'applied') {
         updateDraft(emptyDraft);

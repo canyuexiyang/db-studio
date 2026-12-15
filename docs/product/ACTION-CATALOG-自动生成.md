@@ -13,11 +13,11 @@
 | 动作 | 键位 | 目标对象 | 入口 | 可用条件 | 只改草稿 | 需确认 SQL |
 | --- | --- | --- | --- | --- | :---: | :---: |
 | 新建连接…<br><sub>`new-connection`</sub> | `⌘N` | 连接 | 原生菜单、命令面板、树右键 | 始终可用 | 否 | 否 |
-| 新建查询标签<br><sub>`new-query`</sub> | `⌘T` | 标签 | 原生菜单、命令面板、顶部工具栏、树右键 | 始终可用 | 是 | 否 |
+| 新建查询标签<br><sub>`new-query`</sub> | `⌘T` | 标签 | 原生菜单、命令面板、顶部工具栏、树右键 | 当前不是 Redis 键浏览器或 MongoDB 文档浏览器 | 是 | 否 |
 | 关闭标签<br><sub>`close-tab`</sub> | `⌘W` | 标签 | 原生菜单、标签右键 | 有激活标签；有未保存改动时先确认 | 否 | 否 |
-| 命令面板…<br><sub>`open-palette`</sub> | `⌘K` | 应用本身 | 原生菜单、顶部工具栏、命令面板 | 始终可用 | 是 | 否 |
+| 命令面板…<br><sub>`open-palette`</sub> | `⌘K` 或 `⇧⌘P` | 应用本身 | 原生菜单、顶部工具栏、命令面板 | 始终可用 | 是 | 否 |
 | 保存修改…<br><sub>`save`</sub> | `⌘S` | 表 | 原生菜单、命令面板、顶部工具栏 | 表、Redis 和 MongoDB 标签预演待提交改动，查询标签保存 SQL 文件 | 否 | 是 |
-| 筛选…<br><sub>`filter`</sub> | `⇧⌘F` | 表 | 原生菜单、命令面板、顶部工具栏、列头右键 | 表标签 | 否 | 否 |
+| 筛选…<br><sub>`filter`</sub> | `⇧⌘F` 或 `⇧⌘L` | 表 | 原生菜单、命令面板、顶部工具栏、列头右键 | 表标签 | 否 | 否 |
 | 导出数据…<br><sub>`export`</sub> | `⇧⌘E` | 表 | 原生菜单、命令面板、顶部工具栏、树右键、SQL 工具栏 | 表标签 / 查询结果 | 否 | 否 |
 | 导入数据…<br><sub>`import`</sub> | `⇧⌘I` | 表 | 原生菜单、命令面板、顶部工具栏、树右键 | 表标签；只读连接禁用 | 否 | 是 |
 | 设计表…<br><sub>`design-table`</sub> | `⇧⌘D` | 表 | 原生菜单、命令面板、顶部工具栏、树右键 | 表标签 / 树表对象；只读连接禁用 | 否 | 是 |
@@ -35,7 +35,7 @@
 | 前进到下一个数据视图<br><sub>`data-forward`</sub> | `⌘]` | 表 | 命令面板、顶部工具栏 | 表标签有可用的浏览记录 | 是 | 否 |
 | 快速打开对象<br><sub>`open-object`</sub> | `⌘P` | 窗口 | 命令面板、顶部工具栏 | 搜索对象，空输入优先显示最近打开 | 是 | 否 |
 | 显示或隐藏对象树<br><sub>`toggle-sidebar`</sub> | `⌘B` | 窗口 | 命令面板、顶部工具栏 | 工作区 | 是 | 否 |
-| 显示或隐藏详情<br><sub>`toggle-detail`</sub> | `⌥⌘B` | 窗口 | 命令面板 | 工作区 | 是 | 否 |
+| 显示或隐藏详情<br><sub>`toggle-detail`</sub> | `⌥⌘B` 或 `⌘J` | 窗口 | 命令面板 | 工作区 | 是 | 否 |
 | 最大化或还原工作区<br><sub>`maximize-workspace`</sub> | `⌘\` | 窗口 | 命令面板、顶部工具栏 | 保留此前的侧栏与详情状态 | 是 | 否 |
 | 下一个工作区域<br><sub>`cycle-focus`</sub> | `F6` | 窗口 | 命令面板 | 跳过当前不可见区域 | 是 | 否 |
 | 上一个工作区域<br><sub>`cycle-focus-back`</sub> | `⇧F6` | 窗口 | 命令面板 | 跳过当前不可见区域 | 是 | 否 |
@@ -86,7 +86,7 @@
 | --- | --- | --- | --- | --- | :---: | :---: |
 | 打开键浏览器<br><sub>`redis-open-browser`</sub> | — | 连接 | 树右键、命令面板 | 选中 Redis 连接或逻辑 DB | 否 | 否 |
 | 查找 Redis 键<br><sub>`redis-search`</sub> | `⌘F` | 标签 | Redis 工具栏、命令面板 | Redis 标签 | 是 | 否 |
-| 执行 Redis 只读命令<br><sub>`redis-command`</sub> | `⌘⏎` | 标签 | Redis 工具栏 | 焦点在 Redis 只读命令区域 | 否 | 否 |
+| 执行 Redis 只读命令<br><sub>`redis-command`</sub> | `⌘⏎` 或 `⌘R` | 标签 | Redis 工具栏 | 焦点在 Redis 只读命令区域 | 否 | 否 |
 | 停止 Redis 读取<br><sub>`redis-stop`</sub> | `⌘.` | 标签 | Redis 工具栏 | Redis 读取正在处理 | 否 | 否 |
 
 ## MongoDB 文档浏览器（scope: `mongo`）
@@ -95,7 +95,7 @@
 | --- | --- | --- | --- | --- | :---: | :---: |
 | 打开文档浏览器<br><sub>`mongo-open-browser`</sub> | — | 标签 | 树右键、命令面板 | 选中 MongoDB 集合或视图 | 否 | 否 |
 | 编辑 MongoDB 筛选<br><sub>`mongo-filter`</sub> | `⌘F` | 标签 | MongoDB 工具栏、命令面板 | MongoDB 文档标签 | 是 | 否 |
-| 执行 MongoDB 查询<br><sub>`mongo-query`</sub> | `⌘⏎` | 标签 | MongoDB 工具栏 | MongoDB 文档标签 | 否 | 否 |
+| 执行 MongoDB 查询<br><sub>`mongo-query`</sub> | `⌘⏎` 或 `⌘R` | 标签 | MongoDB 工具栏 | MongoDB 文档标签 | 否 | 否 |
 | 停止 MongoDB 读取<br><sub>`mongo-stop`</sub> | `⌘.` | 标签 | MongoDB 工具栏 | MongoDB 正在读取 | 否 | 否 |
 
 ## 对象树（scope: `tree`）
@@ -112,7 +112,7 @@
 
 ### 命令面板…（`open-palette`）
 
-- 键位：`⌘K`
+- 键位：`⌘K` 或 `⇧⌘P`
 - 0.11.0 UX-02：补 ⌘⇧P 别名（VS Code / JetBrains 肌肉记忆）。别名不进原生菜单（Electron 菜单项只认一个 accelerator），只在页面 keydown 生效，与 ⌘K 并存无冲突
 
 ### 保存修改…（`save`）

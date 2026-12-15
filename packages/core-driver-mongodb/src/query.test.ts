@@ -37,4 +37,15 @@ describe('MongoDB 查询边界', () => {
     const pipeline = '[{"$group":{"_id":"$region","count":{"$sum":1},"total":{"$sum":"$cost"}}},{"$limit":10}]';
     expect(validateQuery(bson, { pipeline })).toMatchObject({ mode: 'aggregate', pipeline: JSON.parse(pipeline) });
   });
+
+  it('显示路径的 32 列上限计入隐式 _id，显式 _id 与重复路径只计算一次', () => {
+    const fields = Array.from({ length: 33 }, (_, index) => `f${index + 1}`);
+    const allowed = fields.slice(0, 31);
+    expect(validateQuery(bson, { paths: allowed }).paths).toEqual(['_id', ...allowed]);
+    expect(validateQuery(bson, { paths: [...allowed, '_id'] }).paths).toEqual([...allowed, '_id']);
+    expect(validateQuery(bson, { paths: [...allowed, allowed[0]] }).paths).toEqual(['_id', ...allowed]);
+    expect(() => validateQuery(bson, { paths: fields.slice(0, 32) })).toThrow(/_id.*32/);
+    expect(() => validateQuery(bson, { paths: fields })).toThrow(/字段路径/);
+    expect(validateQuery(bson, { pipeline: '[{"$limit":1}]', paths: fields.slice(0, 32) }).paths).toEqual(fields.slice(0, 32));
+  });
 });

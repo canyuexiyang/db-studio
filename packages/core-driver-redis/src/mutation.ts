@@ -2,7 +2,7 @@ import { isStreamId } from './command-guard';
 import { RedisDriverError, redisError } from './errors';
 import { array, badReply, binary, commandValue, integer, keyType, size, streamEntry, text } from './replies';
 import {
-  REDIS_EDIT_BYTES, REDIS_PAGE_ITEMS, REDIS_STRING_CHUNK_BYTES,
+  REDIS_EDIT_BYTES, REDIS_PAGE_ITEMS,
   type RedisArg, type RedisEdit, type RedisMutationPreview, type RedisMutationResult,
   type RedisMutationValue, type RedisValueType,
 } from './protocol';
@@ -27,7 +27,11 @@ const TYPE_BY_EDIT: Partial<Record<RedisEdit['kind'], RedisValueType>> = {
 
 export async function prepareMutation(send: Send, db: number, key: Uint8Array, input: RedisEdit): Promise<RedisMutation> {
   const edit = validateEdit(input);
-  return readMutation(send, db, Uint8Array.from(key), edit);
+  const mutation = await readMutation(send, db, Uint8Array.from(key), edit);
+  if (edit.kind === 'set-string' && !sameValue(mutation.preview.before, edit.before)) {
+    return changed('Redis 字符串原值已变化，请回读当前值并基于回读结果重新编辑');
+  }
+  return mutation;
 }
 
 async function readMutation(send: Send, db: number, key: Uint8Array, edit: RedisEdit): Promise<RedisMutation> {
@@ -205,8 +209,9 @@ function validateEdit(edit: RedisEdit): RedisEdit {
   if (typeof edit !== 'object' || !edit) return invalid();
   switch (edit.kind) {
     case 'set-string':
+      return { kind: edit.kind, before: editBytes(edit.before), value: editBytes(edit.value) };
     case 'set-list-item':
-      if (edit.kind === 'set-list-item' && (!Number.isSafeInteger(edit.index) || edit.index < 0)) return invalid();
+      if (!Number.isSafeInteger(edit.index) || edit.index < 0) return invalid();
       return { ...edit, value: editBytes(edit.value) };
     case 'set-hash-field':
       return { kind: edit.kind, field: editBytes(edit.field), value: editBytes(edit.value) };
@@ -242,14 +247,11 @@ function validateEdit(edit: RedisEdit): RedisEdit {
 async function readString(send: Send, key: Uint8Array): Promise<Uint8Array> {
   const length = size(await send(['STRLEN', key]));
   if (length > REDIS_EDIT_BYTES) return tooLarge();
-  const bytes = new Uint8Array(length);
-  for (let offset = 0; offset < length; offset += REDIS_STRING_CHUNK_BYTES) {
-    const end = Math.min(length, offset + REDIS_STRING_CHUNK_BYTES);
-    const value = binary(await send(['GETRANGE', key, String(offset), String(end - 1)]));
-    if (value.byteLength !== end - offset) return changed('Redis String 长度已变化，请重新读取');
-    bytes.set(value, offset);
-  }
-  return bytes;
+  // 单条命令得到同一版本的全部字节，多读一个字节检测 STRLEN 之后的增长。
+  const value = binary(await send(['GETRANGE', key, '0', String(REDIS_EDIT_BYTES)]));
+  if (value.byteLength > REDIS_EDIT_BYTES) return tooLarge();
+  if (value.byteLength !== length) return changed('Redis String 长度已变化，请重新读取');
+  return Uint8Array.from(value);
 }
 
 async function readHashField(send: Send, key: Uint8Array, field: Uint8Array): Promise<Uint8Array | null> {

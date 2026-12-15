@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, it, expect, vi } from 'vitest';
 
 // 拦掉 electron：menu.ts 顶层有 value import（只为拿 MENU_COMMANDS 这份命令枚举）
@@ -118,6 +119,14 @@ describe('action-catalog：R05 冲突裁定（报告 §4.2）', () => {
 });
 
 describe('action-catalog：键位归一化', () => {
+  it('生成的事实表展示各作用域别名与新建 SQL 标签的真实条件', () => {
+    const doc = readFileSync(new URL('../../../../docs/product/ACTION-CATALOG-自动生成.md', import.meta.url), 'utf8');
+    expect(doc).toMatch(/命令面板….*`⌘K`.*`⇧⌘P`/);
+    expect(doc).toMatch(/执行 Redis 只读命令.*`⌘⏎`.*`⌘R`.*焦点在 Redis 只读命令区域/);
+    expect(doc).toMatch(/执行 MongoDB 查询.*`⌘⏎`.*`⌘R`.*MongoDB 文档标签/);
+    expect(doc).toMatch(/新建查询标签.*`⌘T`.*当前不是 Redis 键浏览器或 MongoDB 文档浏览器/);
+  });
+
   it('Cmd/Ctrl/Command 等价，Return/Enter 等价，修饰符顺序无关', () => {
     expect(keySignature('CmdOrCtrl+Return')).toBe(keySignature('Cmd+Enter'));
     expect(keySignature('Shift+CmdOrCtrl+E')).toBe(keySignature('Cmd+Shift+E'));

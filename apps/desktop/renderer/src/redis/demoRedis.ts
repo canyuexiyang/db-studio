@@ -50,6 +50,9 @@ function makePlan(db: number, row: Row, edit: RedisEdit): { preview: RedisMutati
     case 'set-string': {
       const entry = next.entries[0];
       if (entry?.type !== 'string') throw new Error('请重新读取键类型');
+      if (compareRedisBytes(entry.value, edit.before) !== 0) {
+        throw Object.assign(new Error('Redis 字符串原值已变化，请回读当前值并基于回读结果重新编辑'), { code: 'REDIS_MUTATION_CHANGED' });
+      }
       preview.command = 'SET';
       preview.before = entry.value;
       preview.after = edit.value;
@@ -235,7 +238,7 @@ export function redisDemo(connection: (id: string) => ConnectionConfig | undefin
       if (!before) throw new Error('键已不存在');
       const planId = crypto.randomUUID();
       const data = { planId, preview: makePlan(req.db, before, req.edit).preview,
-        environment: { group: config.group, colorTag: config.colorTag, production: isProduction(config) } };
+        environment: { name: config.name, group: config.group, colorTag: config.colorTag, production: isProduction(config) } };
       plans.set(planId, { req, key, before, edit: req.edit, data });
       return structuredClone(data);
     },

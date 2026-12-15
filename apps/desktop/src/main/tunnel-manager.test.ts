@@ -6,7 +6,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, statSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -127,7 +127,10 @@ describe('连接配置 → 隧道配置', () => {
 
   it('🔴 私钥权限过宽 → 拒绝并给出 chmod 命令（默认读文件器）', async () => {
     const loose = join(dir, 'loose_key');
-    writeFileSync(loose, 'K', { mode: 0o644 });
+    writeFileSync(loose, 'K', { mode: 0o600 });
+    // 创建时的 mode 受 umask 影响，实际权限过宽才是这个反例的前提。
+    chmodSync(loose, 0o644);
+    expect(statSync(loose).mode & 0o777).toBe(0o644);
     const cfg = sshCfg();
     cfg.ssh.authType = 'privateKey';
     cfg.ssh.privateKeyPath = loose;
@@ -135,6 +138,8 @@ describe('连接配置 → 隧道配置', () => {
   });
 
   it('权限 0600 可用', async () => {
+    chmodSync(keyPath, 0o600);
+    expect(statSync(keyPath).mode & 0o777).toBe(0o600);
     const cfg = sshCfg();
     cfg.ssh.authType = 'privateKey';
     cfg.ssh.privateKeyPath = keyPath;

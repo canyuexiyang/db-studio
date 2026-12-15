@@ -2,22 +2,21 @@
 
 [常用操作](../README.md#常用操作) · [快捷键和动作目录](product/ACTION-CATALOG-自动生成.md) · [各版下载与验收](RELEASES.md#版本总览) · [桌面端](../apps/desktop/README.md) · [核心模块](../packages/README.md)
 
-## 使用 0.19.0
+## 使用 0.19.2
 
-[下载与升级](../README.md#下载与升级) · [升级后核对](product/PLAN-0.19.0-迭代清单.md#升级后核对) · [MongoDB 上手](../README.md#mongodb-上手) · [Redis 上手](../README.md#redis-上手) · [PostgreSQL 上手](../README.md#postgresql-上手)
+[下载与升级](../README.md#下载与升级) · [新建与测试连接](../README.md#新建连接) · [PostgreSQL 上手](../README.md#postgresql-上手) · [Redis 上手](../README.md#redis-上手) · [MongoDB 上手](../README.md#mongodb-上手)
 
-MongoDB 首版支持单机或指定副本集主节点直连。文档浏览器支持 BSON 详情、受限查询和单文档字段修改预演。新连接默认只读，手工新建时默认开启 TLS。 [MongoDB 首版范围](product/PLAN-0.19.0-迭代清单.md#首版范围) · [键盘矩阵](engineering/T13-键盘矩阵验收清单.md)
+相比 0.19.0，本版包含 0.19.1 的连接表单与分组选项，并修复只读切换目标、关系型网格原值保护、Redis 字符串预演，以及 MongoDB 唯一约束冲突后的草稿恢复。连接测试、SSH 备份恢复和快捷键搜索也有调整。 [本版改动](product/PLAN-0.19.2-迭代清单.md) · [多引擎能力边界](product/PLAN-多引擎接入.md)
 
 ## 近期迭代
 
 按版本倒序列出功能、操作边界和对应源码验收。各版安装包的校验、下载和未验收项统一见[发布记录](RELEASES.md)。
 
-0.19.0 沿用开发阶段的源码与隔离候选包验收记录，发布阶段跳过测试与复验。 [0.19.0 验收证据](product/PLAN-0.19.0-迭代清单.md#开发与候选包验收证据)
-
 | 迭代 | 重点 | 源码验收 |
 |---|---|---|
-| [0.19.1 新建连接优化](product/PLAN-0.19.1-迭代清单.md) | 分组选择与多级路径、常规表单、PostgreSQL 和 Redis 连接诊断。仅交付源码，未发布 | [离线验收通过，真库与全量验证未运行](product/PLAN-0.19.1-迭代清单.md#验收范围) |
-| [0.19.0 MongoDB 首版](product/PLAN-0.19.0-迭代清单.md) | 单机和副本集主节点直连、BSON 文档浏览、受限查询和单文档字段修改 | 开发阶段 29/29，隔离候选包通过 |
+| [0.19.2 缺陷修复](product/PLAN-0.19.2-迭代清单.md) | 四引擎的数据保护、连接表单、交互一致性和门禁 | [逐项修复与验证](product/REQ-0.19.2-缺陷与优化落地.md) |
+| [0.19.1 新建连接优化](product/PLAN-0.19.1-迭代清单.md) | 分组选择与多级路径、常规表单、PostgreSQL 和 Redis 连接诊断，随 0.19.2 分发 | [当时的离线验收范围](product/PLAN-0.19.1-迭代清单.md#验收范围) |
+| [0.19.0 MongoDB 首版](product/PLAN-0.19.0-迭代清单.md) | 单机和副本集主节点直连、BSON 文档浏览、受限查询和单文档字段修改 | [开发阶段 29/29，隔离候选包通过](product/PLAN-0.19.0-迭代清单.md#开发与候选包验收证据) |
 | [0.18.0 Redis 首版](product/PLAN-0.18.0-迭代清单.md) | 单实例直连、按 DB 浏览键、TTL、受限命令和最小写入 | 开发阶段 28/28，隔离候选包通过，发布阶段跳过测试与验证 |
 | [0.17.0 PostgreSQL 首版](product/PLAN-0.17.0-迭代清单.md) | PostgreSQL 连接、按 schema 浏览、查询、修改预演和 CSV 结果导出 | 开发阶段 27/27，发布产物另有隔离补验 |
 | [0.16.0 查改与执行反馈](product/PLAN-0.16.0-迭代清单.md) | 连接隔离、表格查改、批次执行、传输回执、键盘与验证 | 26/26，另列内存与人工项 |

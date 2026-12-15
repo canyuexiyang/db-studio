@@ -2,6 +2,12 @@ import { MONGO_BSON_TYPES, type MongoBsonType, type MongoDocumentDetail, type Mo
 
 const appendPointer = (parent: string, field: string) => `${parent}/${field.replace(/~/g, '~0').replace(/\//g, '~1')}`;
 
+export function mongoRowScrollTop(rowTop: number, rowHeight: number, scrollTop: number, viewportHeight: number, headerHeight: number): number {
+  if (rowTop < scrollTop) return rowTop;
+  const bottom = Math.ceil(rowTop + rowHeight + headerHeight - viewportHeight);
+  return Math.max(scrollTop, bottom);
+}
+
 const SCALAR_WRAPPERS = {
   int: '$numberInt', long: '$numberLong', double: '$numberDouble', decimal: '$numberDecimal',
   objectId: '$oid', date: '$date',

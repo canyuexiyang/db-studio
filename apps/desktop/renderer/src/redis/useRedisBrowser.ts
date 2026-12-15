@@ -252,7 +252,13 @@ export function useRedisBrowser({ backend, id, connId, db, active, deferred, rea
     try {
       const edit = draft.form.edit(draft.values);
       run(async (target, operation) => {
-        const prepared = await backend.redisPrepareMutation({ ...target, key: selected.key, edit });
+        const prepared = await backend.redisPrepareMutation({ ...target, key: selected.key, edit }).catch((error: unknown) => {
+          if (alive.current && !operation.stopped && edit.kind === 'set-string' &&
+              (error as { code?: string } | null)?.code === 'REDIS_MUTATION_CHANGED') {
+            setNeedsReadback(true);
+          }
+          throw error;
+        });
         if (!alive.current || operation.stopped || !canPreview.current) { discard(prepared); return; }
         latestPreview.current = prepared;
         setPreview(prepared);

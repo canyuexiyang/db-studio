@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { addMongoCondition, editableLeafIndex, mongoDraftEdits, rebaseMongoEdits, exactReadbackFilter, sameMongoCollection } from './mongoWorkspace';
+import { addMongoCondition, editableLeafIndex, mongoDraftEdits, mongoRowScrollTop, rebaseMongoEdits, exactReadbackFilter, sameMongoCollection } from './mongoWorkspace';
 
 const leaves = [
   { path: ['nested', 'a/b'], type: 'long' as const, value: '{"$numberLong":"9007199254740993"}' },
@@ -7,6 +7,13 @@ const leaves = [
 ];
 
 describe('MongoDB 工作区文档定位与类型', () => {
+  it('方向键滚动为粘性表头留出空间，保留已可见、首行和向上移动的位置', () => {
+    expect(mongoRowScrollTop(512, 32, 0, 520, 32.5)).toBe(57);
+    expect(mongoRowScrollTop(512, 32, 57, 520, 32.5)).toBe(57);
+    expect(mongoRowScrollTop(32, 32, 57, 520, 32.5)).toBe(32);
+    expect(mongoRowScrollTop(0, 32, 32, 520, 32.5)).toBe(0);
+    expect(mongoRowScrollTop(3168, 32, 3072, 112, 32.5)).toBe(3121);
+  });
   it('组合条件时不会把长整数字面量解码成 JS Number，也不会把同形 ObjectId 字符串自动转型', () => {
     const filter = '{"large":9007199254740993}';
     expect(addMongoCondition(filter, '_id', '$eq', 'objectId', '64b000000000000000000042', '$and'))

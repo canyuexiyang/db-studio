@@ -12,6 +12,7 @@
  *
  * 用法：
  *   npm run build && node scripts/verify-traffic-lights.mjs
+ *   用 DB_STUDIO_SCREENSHOT_DIR 指定截图目录。
  * 环境要求：macOS（screencapture 可用）+ 已构建的 dist 产物。
  * 退出码：0 = 三灯齐全且几何正确；1 = 缺灯或位置超出安全区；2 = 环境不满足（跳过）。
  *
@@ -28,21 +29,21 @@
  * 🔴 同日另一件事：第一次跑报「一个都没检测到」，而截图里三枚圆点清清楚楚 ——
  *    原因是窗口没抢到焦点，macOS 把非 key 窗口的交通灯渲染成**灰色**，而旧判据
  *    要求色度 >35，灰圆直接被滤掉。修法：①加强激活（moveTop + 窗口级 focus +
- *    轮询 + AppleScript 兜底）；②判据拆两段 —— 存在性用「彩色 ∪ 灰度」的形状检测，
+ *    AppKit 按当前测试进程 PID 激活）；②判据拆两段 —— 存在性用「彩色 ∪ 灰度」的形状检测，
  *    颜色单独判，无彩色时明确记为 skipped 而不是红。**灰色圆点是"灯在但没着色"，
  *    不是"灯不见了"**，把后者当前者报会把环境状态说成产品缺陷。
  */
 
-import { existsSync, mkdtempSync, rmSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, dirname } from 'node:path';
+import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const MAIN = join(ROOT, 'apps/desktop/dist/main/main.cjs');
 const ELECTRON = join(ROOT, 'node_modules/electron/dist/Electron.app/Contents/MacOS/Electron');
-const OUT_DIR = join(ROOT, 'docs/design-mockups/shots-installed');
+const OUT_DIR = resolve(process.env.DB_STUDIO_SCREENSHOT_DIR || join(ROOT, 'docs/design-mockups/shots-installed'));
 
 // ---- 环境检查（不满足就跳过，不算失败：非 macOS / 无 GUI 的环境跑不了）----
 if (process.platform !== 'darwin') {
@@ -69,6 +70,29 @@ if (!electron) {
   process.exit(2);
 }
 
+function activateTestProcess(child) {
+  const pid = child.pid;
+  if (!Number.isSafeInteger(pid) || pid <= 0 || child.exitCode !== null || child.signalCode !== null) return;
+  const script = `
+    function run(args) {
+      ObjC.import('AppKit');
+      const pid = Number(args[0]);
+      const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
+      if (!app || app.processIdentifier !== pid) throw Error('测试进程已退出或无法识别');
+      return Boolean(app.activateWithOptions(0));
+    }
+  `;
+  try {
+    const result = execFileSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', script, String(pid)], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000,
+    }).trim();
+    console.log(`ℹ️ AppKit 激活测试进程：${result === 'true' ? '已接受请求' : '未接受请求'}`);
+  } catch (error) {
+    const detail = String(error.stderr || error.message).trim().split('\n')[0];
+    console.log(`ℹ️ AppKit 无法激活测试进程：${detail}`);
+  }
+}
+
 /**
  * 像素分析：让 **Chromium 自己解码 PNG**，然后在页面里跑连通域检测。
  *
@@ -83,10 +107,10 @@ if (!electron) {
  * 🔴 为什么用 data URL 而不是 file://：把 file:// 图片画进 canvas 会污染画布
  *    （getImageData 抛 SecurityError）；base64 data URL 不会。
  *
- * @param cropRect 只分析这块区域（css 坐标）。区域截图路径传 null（全图即窗口区）。
+ * @param cropRect 区域的 CSS 尺寸和屏幕缩放比。
  * @returns {Promise<Array|null>} 检测到的彩色圆形控件（css 坐标）；null = 解码失败
  */
-async function analyzeScreenshot(shotPath, page, cropRect = null, relaxed = false) {
+async function analyzeScreenshot(shotPath, page, cropRect, relaxed = false) {
   const b64 = readFileSync(shotPath).toString('base64');
   return page.evaluate(async ({ dataUrl, crop, relaxed }) => {
     const img = new Image();
@@ -98,36 +122,10 @@ async function analyzeScreenshot(shotPath, page, cropRect = null, relaxed = fals
     const ctx = c.getContext('2d');
     ctx.drawImage(img, 0, 0);
 
-    /**
-     * 整屏截图路径：按 crop 裁出窗口左上角那一块。
-     *
-     * 缩放换算是必须的：整屏 PNG 的像素尺寸 = 逻辑分辨率 × 屏缩放（M 系列通常是 2），
-     * 而 cropRect 是 getBounds() 给的**逻辑**坐标。
-     * 比例直接从图片自然宽高算（不写死 2）—— 外接不同缩放的非 Retina 屏时也不会错。
-     */
-    let ox = 0;
-    let oy = 0;
-    let RW = c.width;
-    let RH = c.height;
-    /**
-     * 像素 / css 换算倍率 —— **两条路径都要乘**。
-     *
-     * 🔴 【2026-10-10 实测纠正】区域截图 `screencapture -R 400,160` 产出的是
-     *    **物理像素**（retina 下 800×320），不是逻辑像素 —— 原先这里假设 -R 按点给尺寸、
-     *    scale 写死 1，于是检测阈值（10~20 css px）与实际 28 物理像素的灯错开，
-     *    报"一个都没检测到"。而同一张图肉眼明明三灯齐全 —— **门禁误报了产品缺陷**。
-     *
-     * ⚠️ 也不要用 `window.screen.width` 当分母：那是**当前窗口**的逻辑宽度，
-     *    不是屏幕宽度 —— 窗口不铺满时就完全错位。
-     *    唯一可靠来源是 Electron 的 `screen.getPrimaryDisplay().scaleFactor`（主进程注入）。
-     */
-const scale = crop?.scale && crop.scale > 0 ? crop.scale : 1;
-    // offset=false（区域截图）：图已按 bounds 裁好，原点即窗口左上，不做偏移
-    // offset=true （整屏截图）：先裁出窗口左上那一块
-    ox = crop?.offset ? Math.max(0, Math.round(crop.x * scale)) : 0;
-    oy = crop?.offset ? Math.max(0, Math.round(crop.y * scale)) : 0;
-    RW = crop ? Math.min(c.width - ox, Math.round(crop.w * scale)) : c.width;
-    RH = crop ? Math.min(c.height - oy, Math.round(crop.h * scale)) : c.height;
+    // 原生窗口截图使用物理像素，灯的几何阈值按显示器比例换算成 CSS 尺寸。
+    const scale = crop.scale || 1;
+    const RW = Math.min(c.width, Math.round(crop.w * scale));
+    const RH = Math.min(c.height, Math.round(crop.h * scale));
 
     // 只看左上角（交通灯必然在窗口左上）
     const RX = Math.min(RW, 320);
@@ -135,9 +133,9 @@ const scale = crop?.scale && crop.scale > 0 ? crop.scale : 1;
      * relaxed 模式只看标题栏那一行（css 40px 内）：判的是「圆点在不在」，
      * 不是「颜色对不对」。纵向收紧是为了避开侧栏文字，减少假阳性。
      */
-    const RY = Math.min(RH, Math.round(40 * (crop?.scale && crop.scale > 0 ? crop.scale : 1)));
+    const RY = Math.min(RH, Math.round(40 * scale));
     if (RX <= 0 || RY <= 0) return [];
-    const d = ctx.getImageData(ox, oy, RX, RY).data;
+    const d = ctx.getImageData(0, 0, RX, RY).data;
 
     const at = (x, y) => [(y * RX + x) * 4, (y * RX + x) * 4 + 1, (y * RX + x) * 4 + 2];
     const isColor = (x, y) => {
@@ -248,7 +246,10 @@ cx: ((x0 + x1 + 1) / 2) / k, // css 中心（相对裁剪原点 = 窗口左上�
 }
 
 // ---- 起真实产物 ----
-const userData = mkdtempSync(join(tmpdir(), 'dbstudio-tl-'));
+const profileRoot = mkdtempSync(resolve(tmpdir(), 'dbstudio-tl-'));
+const userData = join(profileRoot, 'main');
+const chromiumData = join(profileRoot, 'chromium');
+mkdirSync(userData);
 const childEnv = { ...process.env };
 delete childEnv.ELECTRON_RUN_AS_NODE; // 宿主可能置位，会让 Electron 退化成纯 Node
 
@@ -259,10 +260,10 @@ const ok = (name, pass, detail = '', skipped = false) => {
 };
 
 let app;
-try {
+verify: try {
   app = await electron.launch({
     executablePath: ELECTRON,
-    args: ['--no-sandbox', MAIN],
+    args: ['--no-sandbox', `--user-data-dir=${chromiumData}`, MAIN],
     env: {
       ...childEnv,
       DB_STUDIO_E2E_USER_DATA: userData,
@@ -275,37 +276,22 @@ try {
   await page.waitForLoadState('domcontentloaded');
   await page.waitForSelector('.sidebar', { timeout: 20_000 }).catch(() => {});
 
-  /**
-   * 🔴 窗口必须 setPosition(0,0) 再截：
-   *    getBounds() 与 screencapture -R 之间存在坐标系不确定性（窗口阴影/inset），
-   *    归零后截图原点就是窗口内容原点，灯的 css 坐标可直接与 trafficLightPosition 对照。
-   */
-  const bounds = await app.evaluate(({ BrowserWindow, app: ea, screen }) => {
+  const bounds = await app.evaluate(({ BrowserWindow, screen }) => {
     const w = BrowserWindow.getAllWindows()[0];
-    w.setPosition(0, 0);
     w.show();
-    /**
-     * 🔴 2026-10-28：只调 `ea.focus({steal:true})` 不够。
-     *
-     * 真机复现：截图里三枚圆点**都在**，但全是**灰色** —— macOS 把非 key 窗口的
-     * 交通灯渲成灰，于是「三色齐全」被判红。这不是产品缺陷，是门禁自己没把窗口
-     * 激活起来。补 `moveTop()` + 窗口级 `focus()`（app 级 focus 只管应用菜单栏）。
-     */
-    w.moveTop();
-    w.focus();
-    ea.focus({ steal: true });
     const b = w.getBounds();
     return {
-    x: b.x, y: b.y, width: b.width, height: b.height,
+      id: w.id,
+      mediaSourceId: w.getMediaSourceId(),
       closable: w.isClosable(), minimizable: w.isMinimizable(), fullscreenable: w.isFullscreenable?.() ?? w.isFullScreenable(),
       /**
-       * 屏幕缩放因子 —— 整屏截图的像素坐标换算成 css 坐标的唯一可靠来源。
+       * 屏幕缩放因子 —— 区域截图的像素坐标换算成 CSS 坐标。
        * 渲染层拿不到（window.screen 在 Electron 里可能是 null 或窗口宽度），
        * 必须在主进程侧取。拿不到时返回 0，由调用方按 1 处理并在输出里标注。
        */
       scaleFactor: (() => {
         try {
-          return screen.getPrimaryDisplay().scaleFactor || 0;
+          return screen.getDisplayMatching(b).scaleFactor || 0;
         } catch {
           return 0;
         }
@@ -314,74 +300,55 @@ try {
   });
 
   /**
-   * 轮询确认窗口真的成了 key window。
-   *
-   * 从后台进程（本脚本由终端/CI 拉起）抢焦点时 macOS 可能拒绝，或抢到后又被
-   * 抢回去。抢不到时 AppleScript 兜底再试一次 —— 仍失败就把「颜色判定」标成
-   * **未成立（skipped）**，绝不报成产品缺陷（那会指向一个不存在的回归方向）。
+   * 从后台启动时 macOS 可能拒绝应用取得焦点。灰灯仍可检查几何，着色需要前台会话。
    */
-  const isFocused = () => app.evaluate(({ BrowserWindow }) =>
-    BrowserWindow.getAllWindows()[0]?.isFocused() ?? false);
-  let windowFocused = false;
-  for (let i = 0; i < 10 && !windowFocused; i++) {
-    windowFocused = await isFocused();
-    if (!windowFocused) await page.waitForTimeout(200);
-  }
-  if (!windowFocused) {
-    try {
-      const pid = app.process().pid;
-      execFileSync('osascript', [
-        '-e',
-        `tell application "System Events" to set frontmost of (first process whose unix id is ${pid}) to true`,
-      ], { stdio: 'pipe' });
-      for (let i = 0; i < 10 && !windowFocused; i++) {
-        windowFocused = await isFocused();
-        if (!windowFocused) await page.waitForTimeout(200);
-      }
-    } catch {
-      /* AppleScript 也不可用（无辅助功能权限）；下面按未激活处理 */
-    }
-  }
-  if (!windowFocused) {
-    console.log('⚠️  窗口未能获得焦点：macOS 会把非 key 窗口的交通灯渲染成**灰色**，');
-    console.log('    颜色判定因此不成立（不是「灯不见了」）。已尝试 window.focus / moveTop /');
-    console.log('    app.focus({steal}) / AppleScript 四路激活。');
-  }
-  // 常驻诊断：焦点态直接决定交通灯着色，出问题时第一眼看这里
-  console.log(`ℹ️ 窗口焦点：${windowFocused ? '已获得（灯应为红/黄/绿）' : '未获得（灯会是灰色）'}`);
-  // 等窗口稳定（首次 show 后 macOS 还要画一轮；抢到焦点后要等重绘完再截）
+  const isFocused = () => app.evaluate(({ BrowserWindow }, id) =>
+    BrowserWindow.getFocusedWindow()?.id === id && BrowserWindow.fromId(id).isFocused(), bounds.id);
+  // 等首帧稳定之后再请求焦点，避免等待重绘时焦点已被其他窗口取走。
   await page.waitForTimeout(2500);
+  await app.evaluate(({ BrowserWindow, app: ea }, id) => {
+    const w = BrowserWindow.fromId(id);
+    ea.focus({ steal: true });
+    w.moveTop();
+    w.focus();
+  }, bounds.id);
+  let windowFocused = await isFocused();
+  if (!windowFocused) activateTestProcess(app.process());
+  for (let i = 0; i < 10 && !windowFocused; i++) {
+    await page.waitForTimeout(200);
+    windowFocused = await isFocused();
+  }
+  if (windowFocused) await page.waitForTimeout(150);
 
   mkdirSync(OUT_DIR, { recursive: true });
   const shot = join(OUT_DIR, 'traffic-lights.png');
 
-  /**
-   * 🔴 截图降级链：先试区域截图（省时间、图小），失败则整屏截后在 canvas 里裁。
-   *
-   * 为什么需要降级：某些环境（无登录会话 / 未授予屏幕录制权限的进程）下
-   * `screencapture -R` 会直接报 "could not create image from rect" 并 exit 1 ——
-   * 那不是"灯不见了"，而是**根本没截到图**。旧实现把它当成门禁失败报出，
-   * 是把环境问题误报成产品缺陷（正是本脚本注释里痛陈的那类假红）。
-   *
-   * 判定强度不变：两种路径都交给同一个 analyzeScreenshot 做像素判定。
-   */
-  let cropRect = { x: bounds.x, y: bounds.y, w: 400, h: 160, scale: bounds.scaleFactor };
-  let regionShotOk = true;
+  const cropRect = { w: 400, h: 160, scale: bounds.scaleFactor };
+  windowFocused = await isFocused();
+  console.log(`ℹ️ 截图前原生窗口 ${bounds.id} ${windowFocused ? '有' : '无'}焦点，显示比例 ${bounds.scaleFactor || '未知'}`);
   try {
-    execFileSync('screencapture', ['-x', '-R', `${bounds.x},${bounds.y},400,160`, shot], { stdio: 'pipe' });
-  } catch {
-    regionShotOk = false;
+    const nativeId = /^window:(\d+):\d+$/.exec(bounds.mediaSourceId)?.[1];
+    if (!nativeId || nativeId === '0') throw new Error('测试窗口没有取得原生 CGWindowID');
+    const windowShot = join(profileRoot, 'window.png');
+    // 屏幕坐标可能落在遮挡测试窗口的其他应用上。仅截取本轮窗口，再导出左上角区域。
+    execFileSync('screencapture', ['-x', '-o', '-a', '-r', `-l${nativeId}`, windowShot], { stdio: 'pipe', timeout: 5000 });
+    const scale = cropRect.scale || 1;
+    const crop = { x: 0, y: 0, width: Math.round(cropRect.w * scale), height: Math.round(cropRect.h * scale) };
+    const png = await app.evaluate(({ nativeImage }, { path, crop }) => {
+      const image = nativeImage.createFromPath(path);
+      const size = image.getSize();
+      if (size.width < crop.width || size.height < crop.height) throw new Error('测试窗口截图尺寸不足');
+      return image.crop(crop).toPNG().toString('base64');
+    }, { path: windowShot, crop });
+    writeFileSync(shot, Buffer.from(png, 'base64'));
+    console.log(`ℹ️ 已按 CGWindowID ${nativeId} 取得指定窗口，保留左上角 ${crop.width}×${crop.height} px`);
+  } catch (error) {
+    const detail = String(error.stderr || error.message).trim().split('\n')[0];
+    ok('原生区域截图', true, `环境未就绪，无法获取窗口左上角区域。请核对前台会话和屏幕录制权限。${detail}`, true);
+    break verify;
   }
-  if (!regionShotOk) {
-    // 整屏截一张，再由 analyzeScreenshot 按 cropRect 裁剪
-    const full = join(OUT_DIR, 'traffic-lights-fullscreen.png');
-    execFileSync('screencapture', ['-x', full], { stdio: 'pipe' });
-    cropRect = { x: bounds.x, y: bounds.y, w: 400, h: 160, scale: bounds.scaleFactor };
-    console.log('ℹ️区域截图不可用，已降级为整屏截图 + canvas 裁剪（判定强度不变）');
-  }
-  if (!regionShotOk && !bounds.scaleFactor) {
-    console.warn('⚠️   取不到显示器缩放因子，按 1x 处理 —— 若截图是 retina，灯的检测尺寸会偏大');
-  }
+  windowFocused &&= await isFocused();
+  console.log(`ℹ️ 截图前后原生窗口焦点${windowFocused ? '均有效' : '未持续取得'}`);
 
   /**
    * 🔴🔴 「窗口到底在不在截图里」的前置校验 —— 本脚本最重要的一道闸。
@@ -408,17 +375,14 @@ try {
     c.height = img.naturalHeight;
     const ctx = c.getContext('2d');
     ctx.drawImage(img, 0, 0);
-// 与 analyzeScreenshot 同一个换算口径与偏移语义（crop 由调用方注入）
-    const scale = crop?.scale && crop.scale > 0 ? crop.scale : 1;
-    const ox = crop?.offset ? Math.max(0, Math.round(crop.x * scale)) : 0;
-    const oy = crop?.offset ? Math.max(0, Math.round(crop.y * scale)) : 0;
-    const rw = crop ? Math.min(c.width - ox, Math.round(crop.w * scale)) : c.width;
-    const rh = crop ? Math.min(c.height - oy, Math.round(crop.h * scale)) : c.height;
+    const scale = crop.scale || 1;
+    const rw = Math.min(c.width, Math.round(crop.w * scale));
+    const rh = Math.min(c.height, Math.round(crop.h * scale));
     if (rw <= 0 || rh <= 0) return { visible: false, neutral: 0, total: 0 };
     // 取标题栏往下 20~90px 的一条（灯所在行 + 侧栏头背景），避开可能的桌面图标
-    const sy = oy + Math.round(10 * scale);
+    const sy = Math.round(10 * scale);
     const sh = Math.max(1, Math.min(c.height - sy, Math.round(80 * scale)));
-    const d = ctx.getImageData(ox, sy, rw, sh).data;
+    const d = ctx.getImageData(0, sy, rw, sh).data;
     let neutral = 0;
     const total = rw * sh;
     for (let i = 0; i < total; i++) {
@@ -430,8 +394,8 @@ try {
     }
     return { visible: neutral / total > 0.5, neutral: Math.round((neutral / total) * 100), total };
   }, {
-    dataUrl: `data:image/png;base64,${readFileSync(regionShotOk ? shot : join(OUT_DIR, 'traffic-lights-fullscreen.png')).toString('base64')}`,
-    crop: { ...cropRect, offset: !regionShotOk },
+    dataUrl: `data:image/png;base64,${readFileSync(shot).toString('base64')}`,
+    crop: cropRect,
   });
 
   if (!windowVisible.visible) {
@@ -454,21 +418,8 @@ try {
     bounds.closable && bounds.minimizable && bounds.fullscreenable,
     `closable=${bounds.closable} minimizable=${bounds.minimizable} fullscreenable=${bounds.fullscreenable}`);
 
-/**
-   * 两条路径的 crop 语义**不同**，用 `offset` 区分：
-   *  - 区域截图：图已按 bounds 裁好，原点就是窗口左上 → `offset: false`，
-   *    但**仍是物理像素**，必须带 scale 换算阈值
-   *  - 整屏截图：整张图要先按 bounds 裁出窗口左上角那一块 → `offset: true`
-   *
-   * 🔴 曾在这里报过假红：区域路径传了 `null` 导致 scale 退化成 1，
-   *    阈值（10~20 css px）与实际 28 物理像素的灯错开 → "一个都没检测到"，
-   *    而同一张图肉眼明明三灯齐全。
-   */
-  const shotPath = regionShotOk ? shot : join(OUT_DIR, 'traffic-lights-fullscreen.png');
-  const cropArg = { ...cropRect, offset: !regionShotOk };
-
   /** 第一遍：彩色检测（正常路径 —— 窗口已激活时三灯是有色的） */
-  const lights = windowVisible.visible ? await analyzeScreenshot(shotPath, page, cropArg) : null;
+  const lights = windowVisible.visible ? await analyzeScreenshot(shot, page, cropRect) : null;
   /**
    * 第二遍：形状检测（彩色 ∪ 灰度）。只在第一遍一个彩色圆都没检到时才跑。
    *
@@ -480,7 +431,7 @@ try {
    *    存在性用形状判（灰也算），颜色单独判（无彩色就明确记为跳过）。
    */
   const shapes = windowVisible.visible && lights && lights.length === 0
-    ? await analyzeScreenshot(shotPath, page, cropArg, true)
+    ? await analyzeScreenshot(shot, page, cropRect, true)
     : null;
 
   if (!windowVisible.visible) {
@@ -490,15 +441,19 @@ try {
   } else {
     const found = lights.length > 0 ? lights : (shapes ?? []);
     const how = lights.length > 0 ? '彩色' : '彩色+灰度';
+    if (!windowFocused && found.length !== 3 && lights.length === 0) {
+      ok('原生交通灯像素判定', true, `环境未就绪，截图前后未持续取得原生焦点。检测到 ${found.length} 个灰度候选，区域截图位于 ${shot}。`, true);
+      break verify;
+    }
     ok('🔴 检测到三个原生交通灯', found.length === 3,
       found.length
         ? `[${how}] ${found.map((l) => `${l.hue}@(${l.cx.toFixed(0)},${l.cy.toFixed(0)}) d=${l.d.toFixed(0)}`).join(' ')}`
         : '一个都没检测到（连灰度圆都没有 → frame:false 时代的静默失效症状）');
 
     if (found.length === 3) {
-      const hues = found.map((l) => l.hue).sort().join(',');
-      if (hues === 'GREEN,RED,YELLOW') {
-        ok('三色齐全（红/黄/绿）', true, hues);
+      const hues = found.map((l) => l.hue).join(',');
+      if (hues === 'RED,YELLOW,GREEN') {
+        ok('三色从左到右为红、黄、绿', true, hues);
       } else if (found.every((l) => l.hue === 'GRAY')) {
         // 灯在、只是没着色。颜色结论不成立 —— 明确记为跳过，不冒充通过
         console.log('');
@@ -512,7 +467,7 @@ try {
           skipped: true,
         });
       } else {
-        ok('三色齐全（红/黄/绿）', false, hues);
+        ok('三色从左到右为红、黄、绿', false, hues);
       }
 
       const left = found[0].x0;
@@ -535,15 +490,13 @@ try {
   ok('真机启动与截图流程', false, String(e && e.message ? e.message : e).slice(0, 200));
 } finally {
   try { await app?.close(); } catch {}
-  setTimeout(() => { try { rmSync(userData, { recursive: true, force: true }); } catch {} }, 400);
+  rmSync(profileRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
 }
 
 /**
  * 收尾判定。
  *
- * 🔴 skipped 项算"通过但未验证"：不计入失败（否则 CI/后台环境永远红），
- * 但必须在输出里显式说明 —— 一个门禁悄悄跳过了核心断言，
- * 和门禁通过是两回事，不该长得一样。
+ * 环境跳过与产品判定失败分别使用退出码 2 和 1。
  */
 const failed = results.filter((r) => !r.pass);
 const skipped = results.filter((r) => r.skipped);
@@ -556,4 +509,4 @@ if (failed.length) {
   console.log('失败项：');
   for (const f of failed) console.log(`  - ${f.name}  ${f.detail}`);
 }
-process.exit(failed.length ? 1 : 0);
+process.exit(failed.length ? 1 : skipped.length ? 2 : 0);

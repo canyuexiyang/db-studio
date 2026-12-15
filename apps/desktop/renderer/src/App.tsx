@@ -46,6 +46,7 @@ import { FilterBuilder } from './filter/FilterBuilder';
 import { pickBackend, hasIpc, type Backend } from './backend';
 // P1-8：创建副本的命名（重名递增）—— 纯函数，单测钉住
 import { duplicateConnectionName } from './connection/duplicate';
+import { createDatabaseCommandTarget, readOnlyCommandTarget, supportsDatabaseCreation, treeCommandConnectionId } from './connection/commandTargets';
 import {
   buildConnectionBundle,
   serializeConnectionBundle,
@@ -3704,8 +3705,8 @@ export function App() {
         setToast('该连接已不存在（可能刚被删除）');
         return;
       }
-      if (cfg.type === 'postgresql') {
-        setToast('PostgreSQL 结构只读');
+      if (!supportsDatabaseCreation(cfg)) {
+        setToast('当前连接不支持新建数据库');
         return;
       }
       if (cfg.readOnly) {
@@ -4228,9 +4229,16 @@ export function App() {
    *    「真的连到目标实例」和「连到了本机另一个 3306」—— 这在多环境机器上是真事故。
    */
   const onTestStoredConnection = useCallback(async (cfg: ConnectionConfig) => {
+    const credentials = await promptCredentials(cfg, 'test');
+    if (!credentials) return;
+    const current = connectionsRef.current.find((item) => item.id === cfg.id);
+    if (!current || connectionTargetChanged(cfg, current)) {
+      setToast('连接目标已更改，请重新测试');
+      return;
+    }
     setToast(`正在测试 ${cfg.name}…`);
     try {
-      const r = await backend.connTest({ config: cfg });
+      const r = await backend.connTest({ config: current, ...credentials });
       if (r.ok) {
         setToast(`${cfg.name}：连接成功（${r.serverVersion ?? '版本未知'}，${r.elapsedMs} ms）`);
       } else {
@@ -4239,7 +4247,7 @@ export function App() {
     } catch (e) {
       setToast(`${cfg.name}：测试失败 —— ${e instanceof Error ? e.message : String(e)}`);
     }
-  }, []);
+  }, [promptCredentials]);
 
   /**
    * v0.6.0：批量删除选中的表。
@@ -4510,17 +4518,13 @@ export function App() {
    *  ③ 导入的连接一律没有密码 → 说清"首次连接需重输"。
    * 中途某条保存失败 → **不静默续跑**，直接报出已完成条数（与 ALTER 失败同口径）。
    */
+  const importingConnections = useRef(false);
   const onImportConnections = useCallback(async () => {
-    let path: string | null = null;
+    if (importingConnections.current) return;
+    importingConnections.current = true;
     try {
-      path = await backend.connBundlePick();
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      setToast(`导入连接需要桌面应用环境：${msg}`);
-      return;
-    }
-    if (!path) return; // 取消
-    try {
+      const path = await backend.connBundlePick();
+      if (!path) return;
       // 复用 SQL 文件的读取实现：它在主进程做了编码探测（GBK/UTF-8/BOM），
       // 手工改过的配置常常是 GBK —— 自己用 fs.readFile('utf8') 会读成乱码再报 JSON 解析失败
       const file = await backend.sqlFileRead(path);
@@ -4533,7 +4537,17 @@ export function App() {
         setToast('该文件里没有任何连接配置');
         return;
       }
-      const plan = planConnectionImport(parsed.bundle, connections);
+      const plan = planConnectionImport(parsed.bundle, connectionsRef.current);
+      // 先选齐私钥，再保存任何条目，取消选档时不会留下半批连接。
+      for (const config of plan.toCreate) {
+        if (!config.ssh.enabled || config.ssh.authType !== 'privateKey') continue;
+        const privateKeyPath = await backend.pickPrivateKey(config.name);
+        if (!privateKeyPath) {
+          setToast(`已取消导入：未为「${config.name}」选择 SSH 私钥，未保存连接`);
+          return;
+        }
+        config.ssh.privateKeyPath = privateKeyPath;
+      }
       let done = 0;
       for (const config of plan.toCreate) {
         try {
@@ -4544,7 +4558,7 @@ export function App() {
            * `prevFields`（新建 = 没有密文 + promptEveryTime:false）→ 校验器直接拒绝
            * 「未保存密码且未勾选每次手动输入」。只传 config 的话，导入**必然全条失败**。
            */
-          await backend.connSave({ config, promptEveryTime: true });
+          await backend.connSave({ config, promptEveryTime: config.promptEveryTime });
           done += 1;
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
@@ -4560,12 +4574,14 @@ export function App() {
             .map((r) => `${r.from} → ${r.to}`)
             .join('、')}${plan.renamed.length > 3 ? ' 等' : ''}`
         : '';
-      setToast(`已导入 ${done} 条连接${renamed}。密码未随文件带过来，首次连接时需重新输入`);
+      setToast(`已导入 ${done} 条连接${renamed}。连接时将按所选认证方式询问凭据`);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       setToast(`导入连接配置失败：${msg}`);
+    } finally {
+      importingConnections.current = false;
     }
-  }, [connections, reloadConnections, setToast]);
+  }, [reloadConnections, setToast]);
 
   /**
    * 树节点右键菜单（Navicat 式，按级别出操作）。
@@ -4627,7 +4643,7 @@ export function App() {
          * 放在「新建查询」之后、「编辑连接」之前 —— 它是**对象生命周期**的第一环，
          * 与后面的「编辑/复制/连接维护」分开；Navicat 的连接右键也是这个次序。
          */
-        if (supportsSql(cfg)) push('newdb', '新建数据库…', <IconPlus size={12} />, () => void openCreateDb(cfg.id), roGuard(cfg.id));
+        if (supportsDatabaseCreation(cfg)) push('newdb', '新建数据库…', <IconPlus size={12} />, () => void openCreateDb(cfg.id), roGuard(cfg.id));
         push('edit', '编辑连接…', <IconGear size={12} />, () =>
           setEditorState({ config: cfg, duplicateOf: null }),
         );
@@ -5590,6 +5606,13 @@ if (table.kind === 'table') {
     [openTableTab, openColumnFinder, toggleGroupStripeCurrent, openCurrentInNewWindow, onOpenObject, treeRoots],
   );
 
+  const treeConnectionId = useMemo(() => treeCommandConnectionId(treeRoots, activeKey), [treeRoots, activeKey]);
+  const tabConnectionId = activeTab?.connId;
+  const readOnlyTarget = readOnlyCommandTarget(connections, treeConnectionId, tabConnectionId);
+  const readOnlyContext = useRef({ treeConnectionId, tabConnectionId });
+  readOnlyContext.current = { treeConnectionId, tabConnectionId };
+  const createDatabaseTarget = createDatabaseCommandTarget(connections, treeConnectionId, tabConnectionId, sqlConnId);
+
   // ---- 命令面板：命令集 = 内置 + 片段（P1-3 最小版：列表 + 插入） ----
   const paletteCommands: CommandDef[] = useMemo(
     () => {
@@ -5599,7 +5622,24 @@ if (table.kind === 'table') {
         : activeTab?.kind === 'query' ? ['open-history', 'save', 'save-sql-as', 'open-sql-file']
           : ['newConnection', 'newQuery', 'open-object']);
       const commands: CommandDef[] = [
-        ...BUILTIN_COMMANDS,
+        ...BUILTIN_COMMANDS.flatMap((command) => {
+          if (command.action === 'toggleReadOnly') return [{
+            ...command,
+            disabled: !readOnlyTarget,
+            subtitle: readOnlyTarget
+              ? `${readOnlyTarget.name} · ${readOnlyTarget.readOnly ? '关闭' : '开启'}只读模式`
+              : '请选择一个明确的连接。树选中与当前标签冲突时无法切换',
+          }];
+          if (command.action === 'createDatabase') {
+            if (!createDatabaseTarget) return [];
+            return [{
+              ...command,
+              disabled: createDatabaseTarget.readOnly,
+              subtitle: `${createDatabaseTarget.name} · ${createDatabaseTarget.readOnly ? '只读连接不允许建库' : '新建数据库'}`,
+            }];
+          }
+          return [command];
+        }),
         ...workspaceFocusCommands(),
         ...workspaceCommands.map(cmd => cmd.action === 'open-history' ? { ...cmd, keywords: ['历史', 'history'] } : cmd),
         ...snippets.map((s) => snippetToCommand(s, nameOf.get(s.connectionId))),
@@ -5645,7 +5685,7 @@ if (table.kind === 'table') {
       ].includes(action)) : commands;
       return available.map(c => preferred.has(c.action) ? { ...c, preferred: true } : c);
     },
-    [snippets, connections, !!openTab, openTab?.dirtyCount, activeTab?.kind, documentTab, mongoTab, redisTab, activeKey, treeRoots],
+    [snippets, connections, !!openTab, openTab?.dirtyCount, activeTab?.kind, documentTab, mongoTab, redisTab, activeKey, treeRoots, readOnlyTarget, createDatabaseTarget],
   );
 
   /**
@@ -5669,34 +5709,24 @@ if (table.kind === 'table') {
     void onRefreshSchemas();
   }, [openTab, loadTable, onRefreshSchemas]);
 
-  /**
-   * V4：命令面板 `toggleReadOnly` 的真实副作用。
-   *
-   * 只读是**连接级**配置（D6），作用对象 = 当前上下文连接（激活 tab 的连接，
-   * 否则 sqlConnId）。切换后落盘（connSave 不回传密码）并刷新连接列表 ——
-   * UI 置灰 + 主进程 AST 双层拦截都会随之生效。
-   * ⚠️ 真正的安全层始终是主进程 core-sql-guard（红线 4），这里只是开关入口。
-   */
   const toggleReadOnlyCurrent = useCallback(async () => {
-    const connId = activeTab?.connId ?? sqlConnId;
-    if (!connId) {
-      setToast('没有可用于切换只读的连接');
-      return;
-    }
-    const cfg = connections.find((c) => c.id === connId);
-    if (!cfg) {
-      setToast('找不到当前连接配置');
-      return;
-    }
-    const next = !cfg.readOnly;
+    if (!readOnlyTarget) return;
     try {
+      const { connections: current } = await backend.connList();
+      const { treeConnectionId, tabConnectionId } = readOnlyContext.current;
+      const cfg = readOnlyCommandTarget(current, treeConnectionId, tabConnectionId);
+      if (!cfg || cfg.id !== readOnlyTarget.id || cfg.readOnly !== readOnlyTarget.readOnly || connectionTargetChanged(readOnlyTarget, cfg)) {
+        setToast('连接目标或只读状态已改变，请重新选择命令');
+        return;
+      }
+      const next = !cfg.readOnly;
       await backend.connSave({ config: { ...cfg, readOnly: next } });
       await reloadConnections();
       setToast(`${cfg.name} 已${next ? '开启' : '关闭'}只读模式${next ? '（所有写操作将被主进程拦截）' : ''}`);
     } catch (e) {
       setToast(`切换只读失败：${e instanceof Error ? e.message : String(e)}`);
     }
-  }, [activeTab, sqlConnId, connections, reloadConnections]);
+  }, [readOnlyTarget, reloadConnections]);
 
   const onPaletteCommand = useCallback(
     (action: string) => {
@@ -5742,18 +5772,10 @@ if (table.kind === 'table') {
         if (openTab) openFilter();
         else setToast('筛选需要先打开一张表标签');
       }
-      /**
-       * 0.7.3（P0-19 第三入口）：命令面板「新建数据库」。
-       * 目标连接按**当前上下文**推：树上选中的节点所属连接 > 激活标签的连接 > 第一个连接
-       * （与「刷新当前对象」同一口径）。推不出来就明说，不静默无反应。
-       */
       else if (action === 'createDatabase') {
-        const cid = (activeKey ? parseTreeKeyContext(activeKey)?.connId : null) ?? sqlConnId;
-        if (!cid) {
-          setToast('还没有可用连接：先新建并连接一个连接');
-          return;
+        if (createDatabaseTarget && !createDatabaseTarget.readOnly) {
+          void openCreateDb(createDatabaseTarget.id);
         }
-        void openCreateDb(cid);
       }
       /**
        * 0.7.5：两条最小 IPC 入口。契约与 handler 都在，但 backend.ts 没有包装方法
@@ -5808,7 +5830,7 @@ if (table.kind === 'table') {
         setToast(s.database ? `已插入片段：${s.name}（${s.database}）` : `已插入片段：${s.name}`);
       } else setToast(`执行命令：${action}`);
     },
-    [newQueryTab, cycleTheme, snippets, fillSqlToEditor, zoomStep, refreshCurrent, toggleReadOnlyCurrent, checkUpdate, openCurrentInNewWindow, openFilter, openTab, activeKey, sqlConnId, openCreateDb, focusRegion, runWorkspaceAction, treeRoots, onOpenObject, documentTab],
+    [newQueryTab, cycleTheme, snippets, fillSqlToEditor, zoomStep, refreshCurrent, toggleReadOnlyCurrent, checkUpdate, openCurrentInNewWindow, openFilter, openTab, activeKey, createDatabaseTarget, openCreateDb, focusRegion, runWorkspaceAction, treeRoots, onOpenObject, documentTab],
   );
 
   // ---- F1 原生菜单命令订阅 ----

@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
 import {
+  canWritePgCell,
   resolveEditability,
   NO_LOCATE_KEY_MESSAGE,
   READ_ONLY_CONN_MESSAGE,
@@ -99,5 +100,21 @@ describe('resolveEditability（T14）', () => {
       .toMatchObject({ locatable: true, writable: false, reason: 'read-only-role' });
     expect(resolveEditability({ ...pg, postgres: { ...pg.postgres!, key: null } }, false))
       .toMatchObject({ locatable: false, writable: false, reason: 'no-locate-key', message: '该 PostgreSQL 对象没有可用的定位键，数据只读。' });
+  });
+});
+
+describe('canWritePgCell', () => {
+  it('更新要求可比较的 PostgreSQL 类型，保持插入权限判定', () => {
+    const text = col('note', { postgres: {
+      oid: 25, attributeNumber: 1, typeKind: 'b', generated: false, insertable: true, updatable: true,
+    } });
+    const array = col('items', { postgres: { ...text.postgres!, oid: 1009, attributeNumber: 2 } });
+    const pg: TableMeta = {
+      ...table([text, array]),
+      postgres: { schema: 'audit', oid: 10, key: null, canInsert: true, canUpdate: true, canDelete: false },
+    };
+    expect(canWritePgCell(pg, 0, false)).toBe(true);
+    expect(canWritePgCell(pg, 1, true)).toBe(true);
+    expect(canWritePgCell(pg, 1, false)).toBe(false);
   });
 });
