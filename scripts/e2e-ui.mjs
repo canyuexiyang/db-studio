@@ -1071,6 +1071,98 @@ try {
   ok('常规分区含关键字段', /连接名/.test(ceText) && /主机/.test(ceText) && /只读模式/.test(ceText));
   ok('三个分区页签齐全', /常规/.test(ceText) && /SSH 隧道/.test(ceText) && /SSL/.test(ceText));
 
+  const connectionForm = page.locator('.connection-editor');
+  const connectionField = (field, control = 'input') => connectionForm.locator(`[data-field="${field}"] ${control}`);
+  const connectionButton = (name) => connectionForm.getByRole('button', { name, exact: true });
+  const connectionGroups = connectionField('group', 'select');
+
+  // 认证、TLS 和分组都在一次草稿中切换，放弃后重新打开给原 MySQL 用例。
+  {
+    const save = connectionButton('保存');
+    const required = async (...fields) => (await Promise.all(fields.map((field) =>
+      connectionField(field).getAttribute('aria-required'),
+    ))).every((value) => value === 'true');
+    const dbType = connectionField('type', 'select');
+    const user = connectionField('user');
+    const password = connectionField('password');
+    const promptPassword = connectionForm.getByLabel('每次连接手动输入密码（不落盘）', { exact: true });
+    const newGroup = connectionField('newGroup');
+    const discardedPath = '界面回归草稿/嵌套分组';
+
+    await connectionField('name').fill('连接表单草稿');
+    await user.fill('root');
+    ok('MySQL 必填项标记，空密码时阻止保存', await required('name', 'host', 'port', 'user', 'password') && await save.isDisabled());
+    await promptPassword.check();
+    const promptAllowsSave = await password.getAttribute('aria-required') !== 'true' && await save.isEnabled();
+    await promptPassword.uncheck();
+    ok('MySQL 每次询问开关同步密码必填与保存状态', promptAllowsSave && await required('password') && await save.isDisabled());
+    await promptPassword.check();
+
+    await connectionGroups.selectOption('开发环境');
+    ok('已有分组直接选择且不展示新分组输入', await connectionGroups.inputValue() === '开发环境' && await newGroup.count() === 0);
+    await connectionGroups.selectOption({ label: '新建分组…' });
+    const emptyGroupBlocked = await save.isDisabled() && await required('newGroup');
+    await newGroup.fill('不合法:分组');
+    const invalidGroupBlocked = await save.isDisabled() && await connectionButton('保存并连接').isDisabled() &&
+      await newGroup.getAttribute('aria-invalid') === 'true';
+    await newGroup.fill(discardedPath);
+    ok('新建分组仅在路径合法时允许保存', emptyGroupBlocked && invalidGroupBlocked && await save.isEnabled());
+
+    await dbType.selectOption('redis');
+    const redisAuth = connectionField('redisAuth', 'select');
+    ok('手动新建 Redis 预选仅密码，无需用户名',
+      await redisAuth.inputValue() === 'password' && await user.count() === 0 && await required('password'));
+    await password.fill('demo-pwd');
+    const redisPasswordAllowsSave = await save.isEnabled();
+    await redisAuth.selectOption('acl');
+    const aclRequiresCredentials = await required('user', 'password') && await password.inputValue() === '' && await save.isDisabled();
+    await user.fill('demo-acl');
+    await password.fill('demo-pwd');
+    const aclAllowsSave = await save.isEnabled();
+    await redisAuth.selectOption('none');
+    const noAuthAllowsSave = await user.count() === 0 && await password.count() === 0 && await save.isEnabled();
+    await redisAuth.selectOption('password');
+    ok('Redis 认证方式切换联动必填并清空旧密码', redisPasswordAllowsSave && aclRequiresCredentials && aclAllowsSave &&
+      noAuthAllowsSave && await password.inputValue() === '' && await save.isDisabled());
+
+    const tls = connectionField('ssl.enabled', 'select');
+    const redisTlsOn = await tls.inputValue() === 'true';
+    await tls.selectOption('false');
+    await connectionButton('SSL/TLS').click();
+    const redisTlsMirrored = await tls.inputValue() === 'false';
+    await tls.selectOption('true');
+    await connectionButton('常规').click();
+    ok('Redis TLS 默认开启，常规页与 SSL/TLS 页双向同步', redisTlsOn && redisTlsMirrored && await tls.inputValue() === 'true');
+
+    await dbType.selectOption('postgresql');
+    const pgMode = connectionField('postgres.sslMode', 'select');
+    const pgStrictTls = await pgMode.inputValue() === 'verify-full';
+    await pgMode.selectOption('disable');
+    await connectionButton('SSL/TLS').click();
+    const pgDisableMirrored = await pgMode.inputValue() === 'disable';
+    await pgMode.selectOption('verify-ca');
+    await connectionButton('常规').click();
+    ok('PostgreSQL 默认 verify-full，常规页与 SSL/TLS 页双向同步', pgStrictTls && pgDisableMirrored && await pgMode.inputValue() === 'verify-ca');
+
+    await dbType.selectOption('mongodb');
+    const mongoAuth = connectionField('mongoAuth', 'select');
+    const mongoRequiresAuthChoice = await mongoAuth.inputValue() === '' && await save.isDisabled();
+    await mongoAuth.selectOption('password');
+    const mongoRequiresCredentials = await required('user', 'password') && await save.isDisabled();
+    await mongoAuth.selectOption('none');
+    ok('MongoDB 先选认证方式，按认证方式要求用户名和密码', mongoRequiresAuthChoice && mongoRequiresCredentials &&
+      await user.count() === 0 && await password.count() === 0 && await save.isEnabled());
+
+    await connectionButton('取消').click();
+    await page.getByTestId('confirm-ok-btn').click();
+    await connectionForm.waitFor({ state: 'hidden' });
+    await page.getByTestId('btn-new-connection').click();
+    await connectionForm.waitFor({ state: 'visible' });
+    ok('取消后新分组未进入列表，新建恢复为未分组的 MySQL', await dbType.inputValue() === 'mysql' &&
+      await connectionGroups.inputValue() === '' && await newGroup.count() === 0 &&
+      await connectionGroups.locator(`option[value="${discardedPath}"]`).count() === 0);
+  }
+
   // 未填连接名 → 保存按钮禁用（校验真的接到 UI 上了，不是只存在于 core 层）
   const saveDisabledEmpty = await page
     .locator('.connection-editor footer button.primary')
@@ -1174,6 +1266,32 @@ try {
   ok('🔴 新连接出现在树里（保存→刷新闭环）', /真机验证连接/.test(treeText), treeText.split('\n')[0]?.slice(0, 20) ?? '');
   const connCountAfter = await page.locator('.tree-row').count();
   ok('树节点数增加（不是只弹了个 toast）', connCountAfter > connCountBefore, `${connCountBefore} → ${connCountAfter}`);
+
+  // 复用已保存的演示连接验证分组回读，再移回未分组给后续副本用例。
+  {
+    const source = page.locator('.tree-row[data-node-key^="conn:"]').filter({
+      has: page.locator('.tree-label', { hasText: /^真机验证连接$/ }),
+    });
+    const editSource = async () => {
+      await source.click({ button: 'right' });
+      await page.locator('.ctx-menu').getByRole('menuitem', { name: '编辑连接…', exact: true }).click();
+      await connectionForm.waitFor({ state: 'visible' });
+    };
+    const savedGroup = '界面回归分组/嵌套/订单';
+    await editSource();
+    await connectionGroups.selectOption({ label: '新建分组…' });
+    await connectionField('newGroup').fill(` / ${savedGroup} / `);
+    await connectionButton('保存').click();
+    await connectionForm.waitFor({ state: 'hidden' });
+    const nestedGroup = page.locator(`.tree-row[data-node-key="group:${savedGroup}"]`);
+    ok('保存到新建多级分组后自动展开并显示连接', await nestedGroup.isVisible() && await source.isVisible());
+    await editSource();
+    ok('保存后重开连接，选中已归一化的新分组', await connectionGroups.inputValue() === savedGroup &&
+      await connectionField('newGroup').count() === 0);
+    await connectionGroups.selectOption('');
+    await connectionButton('保存').click();
+    await connectionForm.waitFor({ state: 'hidden' });
+  }
 
   /**
    * P1-8 创建副本。

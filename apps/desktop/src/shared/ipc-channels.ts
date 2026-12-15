@@ -1007,7 +1007,7 @@ export interface DbStudioApi {
   connDelete(id: string): Promise<IpcResult<boolean>>;
   connConnect(id: string, password?: string | null, sshPassword?: string | null, passphrase?: string | null): Promise<IpcResult<ConnectResult>>;
   connDisconnect(id: string): Promise<IpcResult<null>>;
-  connTest(input: SaveConnectionRequest): Promise<IpcResult<{ ok: boolean; serverVersion: string | null; elapsedMs: number; message: string | null; mongoRole?: MongoRole }>>;
+  connTest(input: SaveConnectionRequest): Promise<IpcResult<{ ok: boolean; serverVersion: string | null; elapsedMs: number; message: string | null; code?: string; mongoRole?: MongoRole }>>;
 
   // ---- Schema ----
   schemaGet(connId: string): Promise<IpcResult<SchemaRefreshResult>>;

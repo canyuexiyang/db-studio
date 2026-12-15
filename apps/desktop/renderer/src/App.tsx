@@ -171,6 +171,7 @@ import { CopyTableModal } from './database/DdlDialogs';
 import {
   addEmptyGroup,
   childGroupPath,
+  collectConnectionGroupPaths,
   groupDisplayName,
   isInGroup,
   loadEmptyGroups,
@@ -346,20 +347,6 @@ function persistTreeMemory(memory: ReturnType<typeof saveExpansion>) {
   } catch {
     // 写不进去就算了：记忆只是体验增强，不值得为它打扰用户
   }
-}
-
-/** 找到包含指定连接的【最外层】分组节点的 key（保存连接后自动展开用） */
-function findGroupKeyOfConnection(roots: TreeNode[], connId: string): string | null {
-  const contains = (nodes: TreeNode[]): boolean =>
-    nodes.some(
-      (n) =>
-        n.key === `conn:${connId}` ||
-        (n.kind === 'group' && contains(n.children ?? [])),
-    );
-  for (const n of roots) {
-    if (n.kind === 'group' && contains(n.children ?? [])) return n.key;
-  }
-  return null;
 }
 
 /** 历史条目 → 面板候选。标题取 SQL 首行，sql 原文挂在自定义字段供回填 */
@@ -3538,17 +3525,9 @@ export function App() {
       setSchemas(r.schemas);
       setCaptureTimes(r.capturedAt ?? {});
 
-      /**
-       * D1 补全：保存后自动展开新连接所在的组。
-       *
-       * 🔴 不能只靠展开记忆：组的 key 含成员 id 集合（`group:ungrouped:id1,id2`），
-       *    新建连接会让 key 变化 —— 记忆里的旧 key 失效，新组是折叠的，
-       *    用户"保存完看不到刚建的连接"（真机抓到的缺陷）。
-       *    这里用保存后的列表重算树，找到包含该连接的组节点并展开。
-       */
-      const roots = buildTree({ connections: r.connections, schemas: r.schemas });
-      const groupKey = findGroupKeyOfConnection(roots, saved.id);
-      if (groupKey) setExpanded((prev) => new Set(prev).add(groupKey));
+      // 保存可能创建多级分组，展开每一级才能显示连接。
+      const roots = buildTree({ connections: r.connections });
+      setExpanded((prev) => expandAncestors(prev, roots, `conn:${saved.id}`));
 
       setToast(input.config.id ? '连接已保存' : '连接已创建');
       // 返回保存后的配置（含主进程生成的 id）：连接编辑器「保存并连接」要用它发起握手
@@ -7037,6 +7016,7 @@ if (table.kind === 'table') {
           <ConnectionEditor
             editing={editorTarget}
             initialUrl={editorSeedUrl}
+            groupPaths={collectConnectionGroupPaths(connections, emptyGroups)}
             /* P1-8：非空 = 创建副本（保存为新建 + 密文沿用源连接） */
             duplicateOf={editorDuplicateOf}
             onCancel={closeEditor}

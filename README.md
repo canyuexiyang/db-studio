@@ -15,7 +15,7 @@ Electron 44 · React 19 · TypeScript strict · CodeMirror 6 · 列式 IPC · �
 
 [下载 0.19.0 · Apple Silicon](https://github.com/canyuexiyang/db-studio/releases/download/v0.19.0/DB-Studio-0.19.0-arm64.dmg) · [SHA-256 校验清单](https://github.com/canyuexiyang/db-studio/releases/download/v0.19.0/SHA256SUMS-0.19.0.txt) · [版本说明](https://github.com/canyuexiyang/db-studio/releases/tag/v0.19.0)
 
-[MongoDB 上手](#mongodb-上手) · [0.19.0 迭代清单](docs/product/PLAN-0.19.0-迭代清单.md)
+[0.19.1 连接优化（源码，未发布）](docs/product/PLAN-0.19.1-迭代清单.md) · [MongoDB 上手](#mongodb-上手) · [0.19.0 迭代清单](docs/product/PLAN-0.19.0-迭代清单.md)
 
 </div>
 
@@ -48,7 +48,7 @@ Electron 44 · React 19 · TypeScript strict · CodeMirror 6 · 列式 IPC · �
 ## 目录
 
 - [常用操作](#常用操作)
-  - [PostgreSQL 上手](#postgresql-上手) · [Redis 上手](#redis-上手) · [MongoDB 上手](#mongodb-上手)
+  - [新建连接](#新建连接) · [PostgreSQL 上手](#postgresql-上手) · [Redis 上手](#redis-上手) · [MongoDB 上手](#mongodb-上手)
 - [版本变化](#版本变化)
 - [性能实测](#性能实测)
 - [核心特性](#核心特性)
@@ -85,9 +85,23 @@ Electron 44 · React 19 · TypeScript strict · CodeMirror 6 · 列式 IPC · �
 
 用 `⌘K` 搜索命令，`⇧⌘/` 查看快捷键。完整入口和焦点限制见[动作目录](docs/product/ACTION-CATALOG-自动生成.md)。
 
+### 新建连接
+
+以下表单操作适用于尚未发布的 0.19.1 源码。更多连接失败提示见[使用与排障](docs/product/PLAN-0.19.1-迭代清单.md#使用与排障)。
+
+**常规信息。** 填写连接名，选择数据库类型，核对主机和端口。带 `*` 的字段必填，用户名和密码随认证方式显示。先选认证方式和传输加密，再输入密码。更换认证目标后，按提示重新输入密码。
+
+**分组。** 直接选择已有分组或「未分组」。也可选「新建分组…」，输入名称或多级路径，如 `开发/订单`。保存连接时才会创建分组并展开对应路径。
+
+**PostgreSQL。** 「默认数据库」留空时会尝试连接与用户名同名的库。也可填写有权连接的现有库，例如 `postgres`。
+
+**Redis。** 手工新建时预选「仅密码」，使用服务端的 `default` 用户。服务端配置的是命名账号时，选「ACL 用户名与密码」并填写实际用户名。只在服务端确实配置了名为 `root` 的 ACL 用户时填写 `root`。确认服务端无需认证时，选「无认证」。
+
+**传输加密。** PostgreSQL、Redis 和 MongoDB 可在「常规」页选择加密方式。确认可信本机 Docker 容器的映射端口未启用 TLS 时，PostgreSQL 选「关闭（disable）」，Redis 和 MongoDB 选「关闭 TLS（明文）」。配置完成后先点「测试连接」，核对结果再保存。
+
 ### PostgreSQL 上手
 
-新建连接时选择 PostgreSQL，填写主机、用户和初始数据库。新连接默认只读，TLS 默认使用 `verify-full` 校验证书链和主机名。需要手输密码时，勾选「每次连接手动输入密码（不落盘）」。
+新建连接时选择 PostgreSQL，填写主机和用户。新连接默认只读，TLS 默认使用 `verify-full` 校验证书链和主机名。需要手输密码时，勾选「每次连接手动输入密码（不落盘）」。
 
 连接后按「数据库 → schema → 表」浏览。SQL 编辑器中的基础表使用 `"schema"."table"` 限定，例如 `SELECT * FROM "public"."orders" LIMIT 100;`。可写连接在有可靠定位键的普通表中修改，按 `⌘S` 预演并确认。
 
@@ -111,6 +125,7 @@ PostgreSQL 首版的文件导出仅支持将已加载的表格或查询结果保
 
 | 版本 | 适合解决的问题 | 迭代记录 |
 |---|---|---|
+| 0.19.1（源码，未发布） | 选择或创建多级连接分组，简化认证与加密设置，按提示排查连接失败 | [新建连接优化](docs/product/PLAN-0.19.1-迭代清单.md) |
 | 0.19.0 | 直连 MongoDB，查找、筛选和浏览文档，预演单文档字段修改 | [MongoDB 首版](docs/product/PLAN-0.19.0-迭代清单.md) |
 | 0.18.0 | 直连 Redis，按 DB 浏览键，查看类型与 TTL，预演一次最小修改 | [Redis 首版](docs/product/PLAN-0.18.0-迭代清单.md) |
 | 0.17.0 | 连接 PostgreSQL，按 schema 浏览、执行查询、预演修改与导出 CSV 结果 | [PostgreSQL 首版](docs/product/PLAN-0.17.0-迭代清单.md) |

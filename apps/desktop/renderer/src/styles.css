@@ -2713,7 +2713,7 @@ pre.detail-ddl {
 /* 连接编辑器字段多（三分区卡片 + 校验错误区），放宽高度上限 ——
    基类 70vh 在 900px 高视口下会把「连接选项」卡片挤出可视区（视觉验收抓到） */
 .connection-editor { width: 640px; max-height: 88vh; }
-.connection-editor .body { padding: 10px 14px; }
+.connection-editor .body { min-height: 0; padding: 10px 14px; }
 
 /* 2026-09-27 布局重排：字段按关联性进分区卡片（对齐 TablePlus/Navicat 的表单分区），
    label 上置 + 两列栅格，替代旧的 118px 左标签平铺。
@@ -2735,12 +2735,12 @@ pre.detail-ddl {
 }
 .connection-editor .ce-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px 14px;
   margin-bottom: 8px;
 }
 .connection-editor .ce-grid:last-child { margin-bottom: 0; }
-.connection-editor .ce-grid.cols-3 { grid-template-columns: 1fr 1.7fr 0.7fr; }
+.connection-editor .ce-grid.cols-3 { grid-template-columns: minmax(0, 1fr) minmax(0, 1.7fr) minmax(0, 0.7fr); }
 .connection-editor .ce-grid .span-2 { grid-column: span 2; }
 .connection-editor .ce-field {
   flex-direction: column;
@@ -2750,6 +2750,22 @@ pre.detail-ddl {
 }
 .connection-editor .ce-label { flex: none; text-align: left; }
 .connection-editor .ce-check { padding-left: 0; margin: 0; align-self: center; }
+
+/* 输入框本身已描边，去掉外壳从通用类继承的第二圈边框。
+   必填图例与标签共用颜色，避免依赖错误提示才能识别要填写的字段。 */
+.connection-editor .ce-input { flex: none; border: 0; background: transparent; }
+.connection-editor .ce-required { margin-inline-start: var(--sp-1); color: var(--error-bar); }
+.connection-editor .ce-required-key { margin-inline-start: auto; align-self: center; color: var(--text-dim); font-size: var(--fs-xs); }
+.connection-editor .ce-test-code { margin-inline-start: var(--sp-2); color: var(--text-dim); font-size: var(--fs-xs); }
+
+/* 低频字段折叠仍沿用分区标题。错误回执保留高度，由表单主体独立滚动。 */
+.connection-editor .ce-advanced { border-top: 1px solid var(--border-subtle); padding-top: 8px; }
+.connection-editor .ce-advanced:not([open]) summary { margin-bottom: 0; }
+.connection-editor .body > .ce-note { margin: 0 0 8px; }
+.connection-editor .ce-issues { flex-shrink: 0; overflow-wrap: anywhere; }
+.connection-editor .ce-missing { padding: 0; border: 0; background: transparent; color: var(--text-dim); }
+.connection-editor .ce-field:has(> .ce-msg.error) .ce-input :is(input, select) { border-color: var(--error-bar); }
+.connection-editor footer button:disabled { opacity: 0.42; cursor: not-allowed; }
 
 /* promptEveryTime 密码弹窗：小而聚焦 */
 .password-modal { width: 420px; }

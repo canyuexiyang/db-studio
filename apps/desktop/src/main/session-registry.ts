@@ -36,7 +36,7 @@ import type { PgCatalogCache } from './pg-catalog-cache.js';
 import { logger } from './logger.js';
 import { executePgPlan, preparePgPlan, type PgMutationPlan } from './pg-mutation-plan.js';
 import {
-  buildPgOpenTable, describePgError, pgConnectionLost, pgForeignKeys, pgObjectInfo,
+  buildPgOpenTable, describePgConnectionError, describePgError, pgConnectionLost, pgForeignKeys, pgObjectInfo,
   requirePgDatabase, requirePgRelation, runPgRead,
 } from './pg-workspace.js';
 import { readFile } from 'node:fs/promises';
@@ -1037,7 +1037,7 @@ export class SessionRegistry {
         // 归属已变的失败不再推进状态机（状态归新的持有者管）
         if (e instanceof SessionError && e.code === 'CONNECT_ABORTED') throw e;
         if ((driver.engine === 'redis' || driver.engine === 'mongodb') && s.driver === driver) s.driver = null;
-        const engineError = cfg.type === 'postgresql' ? describePgError(e) : cfg.type === 'redis' ? describeRedisError(e)
+        const engineError = cfg.type === 'postgresql' ? describePgConnectionError(e, cfg) : cfg.type === 'redis' ? describeRedisError(e)
           : cfg.type === 'mongodb' ? describeMongoError(e) : null;
         const msg = engineError?.message ?? (e instanceof DriverError ? e.message : String(e instanceof Error ? e.message : e));
         if (s.gen === genAtStart) {

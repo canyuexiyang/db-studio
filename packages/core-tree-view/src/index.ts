@@ -388,17 +388,16 @@ export function flattenTree(
  */
 export function defaultExpanded(roots: TreeNode[]): Set<string> {
   const set = new Set<string>();
-  const walk = (nodes: TreeNode[], depth: number) => {
+  const walk = (nodes: TreeNode[]) => {
     for (const n of nodes) {
-      const hasChildren = (n.children ?? []).length > 0;
-      if (hasChildren && depth < 2) {
-        // depth 0=分组 1=连接 2=数据库 → 展开 0/1，把"数据库层"露出来
-        set.add(n.key);
-      }
-      if (n.kind === 'group' || n.kind === 'connection') walk(n.children ?? [], depth + 1);
+      if (n.kind !== 'group' && n.kind !== 'connection') continue;
+      const children = n.children ?? [];
+      if (children.length === 0) continue;
+      set.add(n.key);
+      walk(children);
     }
   };
-  walk(roots, 0);
+  walk(roots);
   return set;
 }
 

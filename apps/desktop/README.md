@@ -29,6 +29,14 @@ webPreferences: {
 | [传输管理](src/main/transfer-manager.ts) | 快照写入校验所属窗口与批次偏移。worker 应答后再发送下一批。凭据按需询问，任务启动阶段也参与关闭保护 |
 | [窗口结果缓存](renderer/src/workspace/resultMemory.ts) | 以列式载荷的对象身份去重，按最近使用时间回收后台数据。预算和保留规则见[数据流](../../README.md#数据流) |
 
+### 连接编辑与诊断
+
+[连接表单](renderer/src/connection/ConnectionEditor.tsx)按引擎和认证方式展示字段并提示缺项。PostgreSQL、Redis 和 MongoDB 的「常规」页与「SSL/TLS」页共用一份传输加密设置。
+
+[分组选择器](renderer/src/connection/ConnectionGroupField.tsx)列出已有连接所在的分组、空分组及其父路径。新路径通过[分组校验](renderer/src/workspace/connectionGroups.ts)后随连接保存，[工作区](renderer/src/App.tsx)逐级展开该连接所在的分组。
+
+测试连接和正式建连共用引擎对应的错误提示。PostgreSQL 在主进程识别拒绝 TLS 和 `3D000`，并按是否填写默认数据库给出提示。Redis 由驱动依据认证模式和 TLS 设置生成诊断，主进程传递整理后的错误。 [测试连接](src/main/ipc-handlers.ts) · [正式建连](src/main/session-registry.ts) · [PostgreSQL 诊断](src/main/pg-workspace.ts) · [0.19.1 使用与排障](../../docs/product/PLAN-0.19.1-迭代清单.md#使用与排障)
+
 ### 结构、批次和文件
 
 MySQL 的 `schemaGet` 成功时返回 `{ databases, capturedAt }`。树结构与采集时间按连接保存，同一结构再次回源可只更新采集时间。结构过期或结果列与定义不符时，先刷新核实再提交修改。

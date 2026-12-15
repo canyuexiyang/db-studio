@@ -163,7 +163,7 @@ export interface Backend extends RedisBackend, MongoBackend {
   connList(): Promise<ConnListResult>;
   connConnect(id: string, password?: string | null, sshPassword?: string | null, passphrase?: string | null): Promise<ConnectResult>;
   connDisconnect(id: string): Promise<void>;
-  connTest(input: SaveConnectionRequest): Promise<{ ok: boolean; serverVersion: string | null; elapsedMs: number; message: string | null }>;
+  connTest(input: SaveConnectionRequest): Promise<{ ok: boolean; serverVersion: string | null; elapsedMs: number; message: string | null; code?: string }>;
   connSave(input: SaveConnectionRequest): Promise<ConnectionConfig>;
   connDelete(id: string): Promise<boolean>;
 

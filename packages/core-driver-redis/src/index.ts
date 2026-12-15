@@ -2,7 +2,7 @@ import { isIP } from 'node:net';
 import type { ConnectionOptions } from 'node:tls';
 import { isRedisDb, type DriverHandshake, type RedisAuthMode, type SessionDriver } from '@dbstudio/core-connection';
 import { guardRedisCommand, isCursor, isStreamId, prefixPattern } from './command-guard';
-import { RedisDriverError, redisError } from './errors';
+import { RedisDriverError, redisConnectError, redisError } from './errors';
 import { array, badReply, binary, boundedPage, commandValue, integer, keyType, scanReply, size, streamEntry, text } from './replies';
 import { applyMutation, prepareMutation, type RedisMutation } from './mutation';
 import {
@@ -114,7 +114,7 @@ export class RedisDriver implements SessionDriver {
       this.ready = true;
       return { serverVersion: version, redisDb, elapsedMs: performance.now() - started };
     } catch (error) {
-      const failure = redisError(error, this.client?.isReady === true);
+      const failure = redisConnectError(error, this.client?.isReady === true, redisAuth, ssl !== false);
       if (sequence === this.connectSequence) await this.close();
       throw failure;
     }

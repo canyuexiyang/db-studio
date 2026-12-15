@@ -56,6 +56,43 @@ function unexpected(args: ReadonlyArray<string | Buffer>): never {
 
 beforeEach(() => createClient.mockReset());
 
+describe('Redis 建连错误指引', () => {
+  it.each([
+    [new Error('Connection timeout'), 'REDIS_TIMEOUT', /连接超时.*检查网络和端口.*确认目标端口支持 TLS/],
+    [Object.assign(new Error('socket details'), { code: 'ETIMEDOUT' }), 'ETIMEDOUT', /连接超时.*检查网络和端口.*确认目标端口支持 TLS/],
+    [Object.assign(new Error('socket details'), { code: 'ECONNRESET' }), 'ECONNRESET', /连接已重置.*检查网络和端口.*确认目标端口支持 TLS/],
+    [Object.assign(new Error('socket details'), { code: 'ERR_TLS_CERT_ALTNAME_INVALID' }), 'ERR_TLS_CERT_ALTNAME_INVALID', /^Redis TLS 证书与目标主机名不匹配$/],
+    [new Error('WRONGPASS socket details'), 'WRONGPASS', /^Redis ACL 认证失败。请核对用户名、密码及该用户是否已启用。若服务端只设了密码，请选择「仅密码」。$/],
+  ])('按握手信号提示并脱敏：%s', async (error, code, message) => {
+    const peer = new RedisPeer(unexpected);
+    vi.spyOn(peer, 'connect').mockRejectedValueOnce(error);
+    createClient.mockReturnValueOnce(peer);
+    const driver = new RedisDriver({ ...options, ssl: { rejectUnauthorized: true }, redisAuth: 'acl', user: 'root', password: 'fixture-only' });
+    await expect(driver.connect()).rejects.toMatchObject({ code, message: expect.stringMatching(message) });
+    expect(createClient).toHaveBeenCalledOnce();
+  });
+
+  it('默认用户明确不需要密码时保留 ERR，指引选择认证方式', async () => {
+    const peer = new RedisPeer(unexpected);
+    vi.spyOn(peer, 'connect').mockRejectedValueOnce(new Error(
+      'ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?',
+    ));
+    createClient.mockReturnValueOnce(peer);
+    const driver = new RedisDriver({ ...options, redisAuth: 'password', password: 'fixture-only' });
+    await expect(driver.connect()).rejects.toMatchObject({ code: 'ERR', message: expect.stringMatching(/default 用户未配置密码.*无认证.*ACL/) });
+  });
+
+  it('无认证的客户端在读取服务信息时收到 NOAUTH 也能提示所需认证', async () => {
+    const peer = new RedisPeer(unexpected);
+    vi.spyOn(peer, 'sendCommand').mockRejectedValueOnce(new Error('NOAUTH fixture-only'));
+    createClient.mockReturnValueOnce(peer);
+    const driver = new RedisDriver(options);
+    await expect(driver.connect()).rejects.toMatchObject({
+      code: 'NOAUTH', message: 'Redis 要求认证。请按服务端配置选择「仅密码」或「ACL 用户名与密码」。',
+    });
+  });
+});
+
 describe('Redis 浏览与只读命令', () => {
   it('保留非零空页、重复键及超 COUNT 的键，随后原样发送 64 位游标', async () => {
     const cursor = '18446744073709551615';

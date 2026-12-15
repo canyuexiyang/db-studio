@@ -43,6 +43,32 @@ export function normalizeGroupPath(raw: string): string | null {
   return parts.join('/');
 }
 
+/** 收集可选分组路径。父级按连接树的分段规则补齐，历史路径保留原值。 */
+export function collectConnectionGroupPaths(
+  connections: readonly { group: string | null }[],
+  emptyGroups: readonly string[],
+): string[] {
+  const paths = new Set<string>();
+  for (const path of [...connections.map((connection) => connection.group), ...emptyGroups]) {
+    if (!path) continue;
+    paths.add(path);
+    const parts = path.split('/').filter(Boolean);
+    for (let depth = 1; depth < parts.length; depth++) paths.add(parts.slice(0, depth).join('/'));
+  }
+  return [...paths].sort();
+}
+
+export interface ConnectionGroupSelection {
+  kind: 'existing' | 'new';
+  path: string;
+}
+
+/** 无效的新分组返回 undefined，和提交未分组的 null 区分。 */
+export function resolveConnectionGroup(selection: ConnectionGroupSelection): string | null | undefined {
+  if (selection.kind === 'new') return normalizeGroupPath(selection.path) ?? undefined;
+  return selection.path || null;
+}
+
 /** 路径最后一段（树行的显示名）；空路径 = 未分组 */
 export function groupDisplayName(path: string): string {
   const parts = (path ?? '').split('/').filter(Boolean);

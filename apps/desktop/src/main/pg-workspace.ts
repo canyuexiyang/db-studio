@@ -4,6 +4,7 @@ import { buildMutationPlan, isEditable, locateColumns, type EditWithLocate } fro
 import { toPgTableMeta, type PgRelation } from '@dbstudio/core-schema-cache';
 import { checkPgEditorMutation, checkReadOnly, extractSingleTable } from '@dbstudio/core-sql-guard';
 import { splitStatements } from '@dbstudio/core-sql-editor';
+import type { ConnectionConfig } from '@dbstudio/core-connection';
 import type { PgCommand, PgDriver, PgField } from '@dbstudio/core-driver-postgresql';
 import { PgDriverError, readPgCatalog, readPgRelation } from '@dbstudio/core-driver-postgresql/metadata';
 import { encodeColumnar, type ColumnDescriptor, type ColumnarPayload } from '@dbstudio/core-ipc-codec';
@@ -50,6 +51,23 @@ export function describePgError(error: unknown): PgDriverError {
   const reason = pgConnectionLost(error) ? 'PostgreSQL 连接已中断' : known[code] ?? 'PostgreSQL 操作失败';
   const position = Number((error as { position?: unknown } | null)?.position);
   return new PgDriverError(code, Number.isSafeInteger(position) && position > 0 ? `${reason}（位置 ${position}）` : reason);
+}
+
+export function describePgConnectionError(
+  error: unknown, config: Pick<ConnectionConfig, 'postgres' | 'defaultDatabase'>,
+): PgDriverError {
+  const problem = describePgError(error);
+  if (config.postgres?.sslMode !== 'disable' && problem.code === 'POSTGRES_ERROR' &&
+      error instanceof Error && error.message === 'The server does not support SSL connections') {
+    return new PgDriverError(problem.code, 'PostgreSQL 服务端不支持 TLS。请核对提供 TLS 的服务端口。若确认是可信本地实例的明文端口，可将「传输加密」设为「关闭（disable）」。');
+  }
+  if (problem.code === '3D000') {
+    const reason = config.defaultDatabase
+      ? '目标 PostgreSQL 库不存在。请核对库名并选择有权连接的已有数据库。'
+      : '「默认数据库」留空时，PostgreSQL 会尝试与用户名同名的库，该库不存在。请填写有权连接的数据库，例如已授权的 postgres 库。';
+    return new PgDriverError(problem.code, reason);
+  }
+  return problem;
 }
 
 export function requirePgDatabase(driver: PgDriver, database: string): void {

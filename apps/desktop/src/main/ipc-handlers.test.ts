@@ -9,8 +9,9 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -40,7 +41,7 @@ vi.mock('electron', () => ({
 import { dialog } from 'electron';
 import { registerIpcHandlers } from './ipc-handlers.js';
 import { ConnectionStore } from './connection-store.js';
-import { SessionRegistry, type DriverLike, type DriverFactory } from './session-registry.js';
+import { SessionRegistry, realDriverFactory, type DriverLike, type DriverFactory } from './session-registry.js';
 import { EVENT_EXPORT, TransferManager, type ForkFn } from './transfer-manager.js';
 import { WindowManager } from './window-manager.js';
 import { registerCloseGuardIpc } from './window.js';
@@ -227,6 +228,7 @@ let pushed: { channel: string; payload: unknown }[] = [];
 let windows: WindowManager;
 let openedWindows: { initialTab: { connId: string; database: string; table: string } | null; title?: string }[];
 let aliveWindows: FakeWin[];
+let useRealDriver: boolean;
 
 function cfg(over: Partial<ConnectionConfig> = {}): ConnectionConfig {
   return defaultConnectionConfig({
@@ -240,10 +242,11 @@ function cfg(over: Partial<ConnectionConfig> = {}): ConnectionConfig {
 }
 
 function factory(): DriverFactory {
-  return () => driver;
+  return (...args) => useRealDriver ? realDriverFactory(...args) : driver;
 }
 
 beforeEach(async () => {
+  useRealDriver = false;
   dir = mkdtempSync(join(tmpdir(), 'dbstudio-ipc-'));
   driver = new FakeDriver();
   driver.introspectResult = [
@@ -532,6 +535,81 @@ describe('连接 handler', () => {
     expect(r.ok).toBe(true);
     expect(r.data.ok).toBe(true);
     expect(r.data.serverVersion).toBe('8.4.0-fake');
+  });
+
+  async function checkHandshake(
+    options: Partial<ConnectionConfig>,
+    respond: (socket: Socket, request: Buffer) => void,
+    expected: { code: string; message: RegExp },
+  ) {
+    useRealDriver = true;
+    const sockets = new Set<Socket>();
+    const handshakes: Buffer[] = [];
+    const server = createServer(socket => {
+      sockets.add(socket);
+      socket.once('close', () => sockets.delete(socket));
+      socket.on('error', () => {});
+      socket.once('data', request => {
+        handshakes.push(request);
+        respond(socket, request);
+      });
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('测试监听地址不可用');
+    const config = cfg({ ...options, port: address.port });
+    const password = config.redisAuth === 'none' ? undefined : 'fixture-only';
+    try {
+      const test = await ipc.call(IPC.CONN_TEST, { config, password });
+      expect(test).toMatchObject({ ok: true, data: { ok: false, code: expected.code, message: expect.stringMatching(expected.message) } });
+      expect(test.data.message).not.toContain('fixture-only');
+      expect(connections.get(config.id)).toBeNull();
+      await connections.save({ config, password });
+      const saved = await ipc.call(IPC.CONN_CONNECT, { id: config.id });
+      expect(saved).toMatchObject({ ok: false, error: { code: expected.code, message: test.data.message } });
+      expect(sessions.lastError(config.id)).toBe(test.data.message);
+      expect(handshakes).toHaveLength(2);
+      return test.data.message as string;
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  }
+
+  it('PostgreSQL SSLRequest 收到 N 时提示核对 TLS 服务端口及可信本地明文配置', async () => {
+    await checkHandshake({ type: 'postgresql', postgres: { sslMode: 'verify-full' } }, (socket, request) => {
+      expect(request.equals(Buffer.from([0, 0, 0, 8, 4, 210, 22, 47]))).toBe(true);
+      socket.write('N');
+    }, { code: 'POSTGRES_ERROR', message: /不支持 TLS.*可信本地.*传输加密.*关闭（disable）/ });
+  });
+
+  it('PostgreSQL 初始库不存在时保留 SQLSTATE 并解释留空行为', async () => {
+    await checkHandshake({ type: 'postgresql', defaultDatabase: '', postgres: { sslMode: 'disable' } }, (socket, request) => {
+      expect(request.includes(Buffer.from('database\0root\0'))).toBe(true);
+      const body = Buffer.from('SFATAL\0C3D000\0Mfixture-only\0\0');
+      const header = Buffer.from([0x45, 0, 0, 0, 0]);
+      header.writeUInt32BE(body.length + 4, 1);
+      socket.end(Buffer.concat([header, body]));
+    }, { code: '3D000', message: /「默认数据库」留空.*用户名同名.*postgres/ });
+  });
+
+  it('Redis TLS 握手收到明文时保留握手错误码并提示核对端口协议', async () => {
+    await checkHandshake({ type: 'redis', redisAuth: 'none', user: '', ssl: { ...cfg().ssl, enabled: true } },
+      (socket, request) => {
+        expect(request[0]).toBe(0x16);
+        socket.end('-ERR Protocol error\r\n');
+      }, { code: 'ERR_SSL_WRONG_VERSION_NUMBER', message: /TLS 握手失败.*核对.*端口.*TLS/ });
+  });
+
+  it('Redis 仅密码认证被拒时保留 WRONGPASS 并说明 ACL 用户应选择的模式', async () => {
+    const message = await checkHandshake({
+      type: 'redis', redisAuth: 'password', user: '', ssl: { ...cfg().ssl, enabled: false },
+    }, (socket, request) => {
+      expect(request.toString().startsWith('*2\r\n$4\r\nAUTH\r\n')).toBe(true);
+      socket.write('-WRONGPASS fixture-only\r\n+OK\r\n+OK\r\n');
+    }, { code: 'WRONGPASS', message: /仅密码.*default.*ACL 用户名与密码/ });
+    expect(message).not.toContain('TLS');
   });
 
   it('测试连接不会把旧凭据自动发送给编辑后的数据库地址或 SSH 跳板', async () => {

@@ -54,7 +54,7 @@ import type { SessionRegistry, QueryOutcome, DriverFactory } from './session-reg
 import type { TransferManager } from './transfer-manager.js';
 import type { WindowManager } from './window-manager.js';
 import { PgDriverError } from '@dbstudio/core-driver-postgresql/metadata';
-import { describePgError } from './pg-workspace.js';
+import { describePgConnectionError } from './pg-workspace.js';
 import { registerPgIpcHandlers } from './pg-ipc.js';
 import { registerRedisIpcHandlers } from './redis-ipc.js';
 import { describeRedisError, RedisWorkspaceError } from './redis-errors.js';
@@ -320,7 +320,7 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
       } catch (e: any) {
         // 测试失败是预期内的正常结果 —— 不算 handler 异常，把原因带回给 UI
         if (cfg.type === 'postgresql') {
-          const problem = describePgError(e);
+          const problem = describePgConnectionError(e, cfg);
           return { ok: false, serverVersion: null, elapsedMs: 0, message: problem.message, code: problem.code };
         }
         if (cfg.type === 'redis') {

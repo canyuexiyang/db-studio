@@ -10,12 +10,14 @@ import { describe, it, expect } from 'vitest';
 import {
   addEmptyGroup,
   childGroupPath,
+  collectConnectionGroupPaths,
   groupDisplayName,
   isInGroup,
   normalizeGroupPath,
   removeEmptyGroupSubtree,
   renameEmptyGroups,
   renameGroupPatch,
+  resolveConnectionGroup,
 } from './connectionGroups';
 
 describe('路径归一化', () => {
@@ -42,6 +44,34 @@ describe('路径归一化', () => {
     expect(childGroupPath('生产', '订单')).toBe('生产/订单');
     expect(childGroupPath('', '订单')).toBe('订单');
     expect(childGroupPath('生产', '')).toBe('生产');
+  });
+});
+
+describe('连接编辑器的分组选择', () => {
+  it('合并连接分组和空分组，补全父路径，并去重', () => {
+    const connections = [
+      { group: '生产/订单/只读' },
+      { group: '生产/订单' },
+      { group: '归档/订单' },
+      { group: null },
+    ];
+    const emptyGroups = ['生产/订单', '归档/库存', '空分组'];
+
+    expect(collectConnectionGroupPaths(connections, emptyGroups)).toEqual([
+      '归档', '归档/库存', '归档/订单', '生产', '生产/订单', '生产/订单/只读', '空分组',
+    ]);
+  });
+
+  it('保留历史分组原值，并区分未分组与无效的新分组', () => {
+    const legacyPath = '历史:名称/ 自定义路径 ';
+    expect(collectConnectionGroupPaths([{ group: legacyPath }], [])).toEqual(['历史:名称', legacyPath]);
+    expect(resolveConnectionGroup({ kind: 'existing', path: legacyPath })).toBe(legacyPath);
+    expect(resolveConnectionGroup({ kind: 'existing', path: '' })).toBeNull();
+    expect(resolveConnectionGroup({ kind: 'new', path: ' 生产 // 库存 / ' })).toBe('生产/库存');
+    expect(resolveConnectionGroup({ kind: 'new', path: '' })).toBeUndefined();
+    expect(resolveConnectionGroup({ kind: 'new', path: ' / ' })).toBeUndefined();
+    expect(resolveConnectionGroup({ kind: 'new', path: 'a:b' })).toBeUndefined();
+    expect(resolveConnectionGroup({ kind: 'new', path: 'a'.repeat(65) })).toBeUndefined();
   });
 });
 

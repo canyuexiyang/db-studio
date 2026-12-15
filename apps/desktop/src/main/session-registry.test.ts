@@ -310,6 +310,17 @@ describe('PostgreSQL 窗口与权限归属', () => {
     return { config, pg, reg: new SessionRegistry(cache, () => pg, null, null, 0) };
   }
 
+  it('PostgreSQL 切换显式库名遇到 3D000 时提示目标库不存在', async () => {
+    const { config, pg, reg } = setupPg();
+    const initial = { ...config, user: 'fixtures', defaultDatabase: null };
+    await reg.connect(initial, null);
+    vi.spyOn(pg, 'query').mockResolvedValue({ command: 'SELECT', rowCount: 1, rows: [['another_db']], fields: [], oid: 0 });
+    vi.mocked(pg.connect).mockRejectedValueOnce(Object.assign(new Error('fixture-only'), { code: '3D000' }));
+    await expect(reg.pgSwitchDatabase(initial, 'another_db', null, {})).rejects.toMatchObject({
+      code: '3D000', message: '目标 PostgreSQL 库不存在。请核对库名并选择有权连接的已有数据库。',
+    });
+  });
+
   function mockLiveRelation(pg: PgDriver, beforeRead?: () => Promise<void>) {
     vi.spyOn(pg, 'query').mockImplementation(async sql => {
       let rows: unknown[][] = [];

@@ -18,6 +18,7 @@ import {
   selectAllTables,
   OBJECT_KIND_LABELS,
   EXPANSION_MEMORY_VERSION,
+  type TreeNode,
 } from './index.js';
 import { defaultConnectionConfig } from '@dbstudio/core-connection';
 import type { DatabaseMeta, TableMeta } from '@dbstudio/core-schema-cache';
@@ -237,6 +238,25 @@ describe('展开记忆（D1）', () => {
     // 压平后能看到库这一层
     const flat = flattenTree(roots, set);
     expect(flat.map((f) => f.node.label)).toEqual(['生产环境', 'prod', 'order_db']);
+  });
+
+  it.each([
+    { source: '默认展开', expand: defaultExpanded },
+    { source: '没有展开记忆', expand: (tree: TreeNode[]) => restoreExpansion(null, tree, ['c1']) },
+    { source: '已有空白展开记忆', expand: (tree: TreeNode[]) => restoreExpansion(emptyMemory(), tree, ['c1']) },
+  ])('$source 时显示深层分组的连接和数据库，数据库保持折叠', ({ expand }) => {
+    const nested = buildTree({
+      connections: [conn('c1', 'dev', '本地环境-docker/开发/测试')],
+      schemas: { c1: [db('order_db')] },
+    });
+
+    expect(flattenTree(nested, expand(nested)).map(({ node, expanded }) => [node.key, expanded])).toEqual([
+      ['group:本地环境-docker', true],
+      ['group:本地环境-docker/开发', true],
+      ['group:本地环境-docker/开发/测试', true],
+      ['conn:c1', true],
+      ['db:c1:order_db', false],
+    ]);
   });
 
   it('记住用户展开的节点，下次恢复', () => {
