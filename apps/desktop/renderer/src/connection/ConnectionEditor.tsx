@@ -190,8 +190,9 @@ export function ConnectionEditor({
         defaultDatabase: seed.database,
         ...(seed.type === 'postgresql' ? { postgres: seed.postgres } : {}),
         ...(seed.type === 'redis' ? { redisDb: seed.redisDb, redisAuth: seed.redisAuth === 'none' ? undefined : seed.redisAuth } : {}),
+        ...(seed.type === 'mongodb' ? { mongoAuth: seed.mongoAuth === 'none' ? undefined : seed.mongoAuth, mongoAuthSource: seed.mongoAuthSource } : {}),
       });
-      if (seed.type === 'redis') base.ssl.enabled = seed.sslEnabled;
+      if (seed.type === 'redis' || seed.type === 'mongodb') base.ssl.enabled = seed.sslEnabled;
     }
     /**
      * 编辑时把凭据字段归一成 `string | null`，但**必须保留 '' 这个区分**：
@@ -252,7 +253,11 @@ export function ConnectionEditor({
   const patch = (next: Partial<ConnectionConfig>) => updateForm({ ...form, ...next });
   const isPostgres = form.type === 'postgresql';
   const isRedis = form.type === 'redis';
-  const hasPassword = !isRedis || (form.redisAuth !== undefined && form.redisAuth !== 'none');
+  const isMongo = form.type === 'mongodb';
+  const nonSql = isRedis || isMongo;
+  const authField = isMongo ? 'mongoAuth' : 'redisAuth';
+  const authMode = form[authField];
+  const hasPassword = !nonSql || (authMode !== undefined && authMode !== 'none');
   const pgMode = form.postgres?.sslMode ?? 'verify-full';
   const sslEnabled = isPostgres ? pgMode !== 'disable' : form.ssl.enabled;
   const patchPgMode = (sslMode: PgSslMode) => patch({
@@ -270,7 +275,8 @@ export function ConnectionEditor({
       type, port: form.port === DEFAULT_PORTS[form.type] ? DEFAULT_PORTS[type] : form.port,
       readOnly: defaults.readOnly, ssl: defaults.ssl, postgres: defaults.postgres,
       redisDb: defaults.redisDb, redisAuth: defaults.redisAuth,
-      ...(isRedis || type === 'redis' ? { user: '', defaultDatabase: null, ssh: defaults.ssh, promptEveryTime: false } : {}),
+      mongoAuth: defaults.mongoAuth, mongoAuthSource: defaults.mongoAuthSource,
+      ...(nonSql || type === 'redis' || type === 'mongodb' ? { user: '', defaultDatabase: null, ssh: defaults.ssh, promptEveryTime: false } : {}),
     });
   };
   const patchSsh = useCallback((next: Partial<ConnectionConfig['ssh']>) => updateForm({ ...form, ssh: { ...form.ssh, ...next } }),
@@ -292,8 +298,8 @@ export function ConnectionEditor({
   const effective: ConnectionConfig = useMemo(() => {
     return {
       ...form,
-      passwordEnc: storedPassword || password ? 'CIPHER' : null,
-      promptEveryTime: form.promptEveryTime || (dbTargetChanged && !password),
+      passwordEnc: hasPassword && (storedPassword || password) ? 'CIPHER' : null,
+      promptEveryTime: hasPassword && (form.promptEveryTime || (dbTargetChanged && !password)),
       ssh: {
         ...form.ssh,
         passwordEnc: storedSshPassword || sshPassword ? 'CIPHER' : null,
@@ -301,13 +307,13 @@ export function ConnectionEditor({
         promptEveryTime: form.ssh.promptEveryTime || (sshTargetChanged && form.ssh.authType === 'password' && !sshPassword),
       },
     };
-  }, [form, password, sshPassword, passphrase, storedPassword, storedSshPassword, storedPassphrase, dbTargetChanged, sshTargetChanged]);
+  }, [form, password, sshPassword, passphrase, hasPassword, storedPassword, storedSshPassword, storedPassphrase, dbTargetChanged, sshTargetChanged]);
 
   const issues = useMemo(() => validateConnectionConfig(effective), [effective]);
   const blocking = hasBlockingError(issues);
 
   const errorList = issues.filter((i) => i.level === 'error');
-  const tlsField = isRedis ? 'ssl.enabled' : 'postgres.sslMode';
+  const tlsField = nonSql ? 'ssl.enabled' : 'postgres.sslMode';
   const warnList = issues.filter((i) => i.level === 'warning');
   const tlsWarning = warnList.find((i) => i.field === tlsField)?.message;
 
@@ -421,7 +427,7 @@ export function ConnectionEditor({
         <header>{isNew ? '新建连接' : isDuplicate ? `创建副本 — ${form.name}` : `编辑连接 — ${form.name}`}</header>
 
         <div className="ce-tabs">
-          {(['basic', 'ssh', 'ssl'] as Tab[]).filter((t) => t !== 'ssh' || !isRedis).map((t) => (
+          {(['basic', 'ssh', 'ssl'] as Tab[]).filter((t) => t !== 'ssh' || !nonSql).map((t) => (
             <button key={t} className={tab === t ? 'active' : ''} onClick={() => setTab(t)}>
               {TAB_LABELS[t]}
               {t === 'ssh' && form.ssh.enabled ? <span className="ce-dot" title="已启用隧道" /> : null}
@@ -480,18 +486,17 @@ export function ConnectionEditor({
                   </Field>
                 </div>
                 <div className="ce-grid">
-                  {isRedis ? <Field label="认证方式" field="redisAuth" issues={issues} touched={touched}>
-                    <select value={form.redisAuth ?? ''} onChange={(e) => {
-                      const redisAuth = (e.target.value || undefined) as ConnectionConfig['redisAuth'];
-                      patch({ redisAuth, user: '', promptEveryTime: false });
-                    }}>
+                  {nonSql && <Field label="认证方式" field={authField} issues={issues} touched={touched}>
+                    <select value={authMode ?? ''} onChange={(e) => patch({ [authField]: e.target.value,
+                      user: '', mongoAuthSource: undefined, promptEveryTime: false,
+                      ...(e.target.value === 'none' ? { passwordEnc: null } : {}) })}>
                       <option value="" disabled>请选择认证方式</option>
                       <option value="none">无认证</option>
-                      <option value="password">仅密码</option>
-                      <option value="acl">ACL 用户名与密码</option>
+                      <option value="password">{isMongo ? '用户名与密码' : '仅密码'}</option>
+                      {isRedis && <option value="acl">ACL 用户名与密码</option>}
                     </select>
-                  </Field> : null}
-                  {(!isRedis || form.redisAuth === 'acl') && <Field label="用户名" field="user" issues={issues} touched={touched}>
+                  </Field>}
+                  {(!nonSql || isRedis && authMode === 'acl' || isMongo && hasPassword) && <Field label="用户名" field="user" issues={issues} touched={touched}>
                     <input value={form.user} onChange={(e) => patch({ user: e.target.value })} />
                   </Field>}
                   {hasPassword && <Field label="密码" field="password" issues={issues} touched={touched}>
@@ -510,13 +515,17 @@ export function ConnectionEditor({
                   {isRedis ? <Field label="默认 DB 编号" field="redisDb" issues={issues} touched={touched}>
                     <input type="number" min={0} step={1} value={form.redisDb ?? 0}
                       onChange={(e) => patch({ redisDb: Number(e.target.value) })} />
-                  </Field> : <Field label="默认数据库" field="defaultDatabase" issues={issues} touched={touched}
+                  </Field> : <Field label={isMongo ? '默认浏览库' : '默认数据库'} field="defaultDatabase" issues={issues} touched={touched}
                     hint={isPostgres ? '留空则连接与用户同名的库' : '留空则连接后展示全部库'}
-                    className={isPostgres ? undefined : 'span-2'}>
+                    className={isPostgres || isMongo && hasPassword ? undefined : 'span-2'}>
                     <input
                       value={form.defaultDatabase ?? ''}
                       onChange={(e) => patch({ defaultDatabase: e.target.value || null })}
                     />
+                  </Field>}
+                  {isMongo && hasPassword && <Field label="认证数据库" field="mongoAuthSource" issues={issues} touched={touched}>
+                    <input value={form.mongoAuthSource ?? ''} placeholder={form.defaultDatabase || 'admin'}
+                      onChange={(e) => patch({ mongoAuthSource: e.target.value || undefined })} />
                   </Field>}
                   {isPostgres ? <Field label="默认 schema" field="postgres.schema" issues={issues} touched={touched}>
                     <input value={form.postgres?.schema ?? ''}
@@ -673,6 +682,7 @@ export function ConnectionEditor({
                 </select>
               </Field> : <Check prominent checked={form.ssl.enabled} onChange={(enabled) => patchSsl({ enabled })}>启用 SSL/TLS</Check>}
 
+              {isMongo && <p className="ce-note">校验证书和主机名。本地 Docker 未配置 TLS 时，请关闭此选项。</p>}
               {sslEnabled ? (
                 <section className="ce-section">
                   <div className="ce-section-title">证书</div>
@@ -684,9 +694,9 @@ export function ConnectionEditor({
                       <input value={form.ssl[field] ?? ''} onChange={(e) => patchSsl({ [field]: e.target.value || null })} placeholder={`/path/to/${file}.pem`} />
                     </Field>)}
                   </div>
-                  {!isPostgres && !isRedis && <Check checked={form.ssl.rejectUnauthorized}
+                  {!isPostgres && !nonSql && <Check checked={form.ssl.rejectUnauthorized}
                     onChange={(rejectUnauthorized) => patchSsl({ rejectUnauthorized })}>校验证书（关闭后连接不安全）</Check>}
-                  {!isPostgres && !isRedis && !form.ssl.rejectUnauthorized ? (
+                  {!isPostgres && !nonSql && !form.ssl.rejectUnauthorized ? (
                     <div className="ce-note warn">
                       证书校验关闭后可被中间人攻击，仅用于测试。
                     </div>

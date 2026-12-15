@@ -1,6 +1,11 @@
-import type { ConnectionConfig } from '@dbstudio/core-connection';
+import { mongoAuthDatabase, type ConnectionConfig } from '@dbstudio/core-connection';
 
-type ConnectionTarget = Pick<ConnectionConfig, 'type' | 'host' | 'port' | 'user' | 'defaultDatabase' | 'ssh' | 'ssl' | 'postgres' | 'redisDb' | 'redisAuth'>;
+type ConnectionTarget = Pick<ConnectionConfig, 'type' | 'host' | 'port' | 'user' | 'defaultDatabase' | 'ssh' | 'ssl' |
+  'postgres' | 'redisDb' | 'redisAuth' | 'mongoAuth' | 'mongoAuthSource'>;
+
+export function usesNoDatabaseAuth(config: Pick<ConnectionTarget, 'type' | 'redisAuth' | 'mongoAuth'>): boolean {
+  return (config.type === 'redis' && config.redisAuth === 'none') || (config.type === 'mongodb' && config.mongoAuth === 'none');
+}
 
 function sshRoute(config: ConnectionTarget) {
   return config.ssh.enabled ? [config.ssh.host, config.ssh.port, config.ssh.user] : null;
@@ -29,6 +34,9 @@ export function databaseAuthTargetChanged(before: ConnectionTarget, after: Conne
       sshAuthTargetChanged(before, after)
     )) || (before.type === 'redis' && after.type === 'redis' && (
       before.redisAuth !== after.redisAuth || JSON.stringify(tlsTarget(before)) !== JSON.stringify(tlsTarget(after))
+    )) || (before.type === 'mongodb' && after.type === 'mongodb' && (
+      before.mongoAuth !== after.mongoAuth || mongoAuthDatabase(before) !== mongoAuthDatabase(after) ||
+      JSON.stringify(tlsTarget(before)) !== JSON.stringify(tlsTarget(after))
     ));
 }
 
@@ -46,5 +54,6 @@ export function connectionTargetIdentity(config: ConnectionTarget): string {
     config.type, config.host, config.port, config.user, config.defaultDatabase || null,
     sshAuthTarget(config), tlsTarget(config), config.type === 'postgresql' ? config.postgres?.schema || null : null,
     ...(config.type === 'redis' ? [config.redisDb ?? 0, config.redisAuth] : []),
+    ...(config.type === 'mongodb' ? [config.mongoAuth, mongoAuthDatabase(config)] : []),
   ]);
 }

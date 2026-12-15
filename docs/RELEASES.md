@@ -8,6 +8,7 @@
 
 | 版本 | 日期 | 主题 | 门禁 | 分发 |
 |---|---|---|---|---|
+| **0.19.0** | 2026-12-15 | MongoDB 文档浏览器、受限查询与单文档修改预演 | 开发阶段源码 29/29，隔离候选包 MongoDB 真库 11/11。正式发版跳过测试与验证 | [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.19.0) |
 | **0.18.0** | 2026-12-15 | Redis 键浏览器、受限只读命令与单键修改预演 | 开发阶段源码 28/28，隔离候选包四组通过。正式包未单独复验 | [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.18.0) |
 | **0.17.0** | 2026-12-14 | PostgreSQL 连接、查询与数据编辑 | 发版前源码 27/27，候选包 PostgreSQL 20/20，MySQL 手输密码 22/22 和 43/43。正式包未重测 | [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.17.0) |
 | **0.16.0** | 2026-12-14 | 表格查改、SQL 续跑、连接保护和传输回执 | 源码 26/26，隔离应用 22/22，传输 43/43 | [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.16.0) |
@@ -35,6 +36,26 @@
 
 > 0.1.0~0.3.0 只在本地打了 dmg、未发 GitHub Release，也没有留下门禁数字；
 > 主题按同期 `devlog/` 与 dmg 产物时间对应，未做追溯补录。
+
+---
+
+## v0.19.0 MongoDB 文档浏览器与单文档修改
+
+新建连接时选择 MongoDB，填写单个主机和端口，或粘贴单主机 `mongodb://` 地址。支持 MongoDB 单机和指定副本集主节点直连。新连接默认只读，手工创建时默认开启 TLS 并验证证书链与主机名。粘贴地址时，可用 `tls=true` 或 `ssl=true` 显式开启 TLS。
+
+在对象树中打开集合或视图，即可分页浏览文档、查看可见索引，并从已加载样本中选择字段加入列表。文档详情支持 BSON 类型树和 Canonical Extended JSON，可辨别 ObjectId、Long、Decimal128、日期和二进制等类型。查询支持 JSON 筛选、投影、排序和受限聚合。
+
+在可写连接中打开普通集合的源文档，可修改已有标量字段，每次最多 32 处。按 `⌘S` 核对目标集合、过滤器、补丁和新旧值后确认提交。视图、投影和聚合结果只读。遇到并发冲突或结果未知时，先回读源文档并核对差异，再决定是否重新预演。
+
+首版范围限单主机直连，暂未支持 SRV、多主机发现、自动切主、分片集群和 SSH。MongoDB 工作区暂未提供 Shell、任意数据库命令、文档插入或删除、批量修改、导入导出和管理操作。
+
+开发阶段 `npm run verify` 通过 29/29 项，隔离 arm64 候选包通过应用 22/22、传输 43/43、PostgreSQL 真库 20/20、Redis 真库 7/7 和 MongoDB 双拓扑真库 11/11。正式发版流程跳过测试与验证。
+
+安装包适用于 Apple Silicon 和 macOS 26 或以上，使用 ad-hoc 签名，未经 Apple 公证。升级前请保存查询、处理未提交的改动并结束后台任务。下载后按 SHA-256 校验清单核对 DMG，再退出旧版并替换应用。
+
+[下载 DMG](https://github.com/canyuexiyang/db-studio/releases/download/v0.19.0/DB-Studio-0.19.0-arm64.dmg) · [SHA-256 校验清单](https://github.com/canyuexiyang/db-studio/releases/download/v0.19.0/SHA256SUMS-0.19.0.txt) · [更新清单](https://github.com/canyuexiyang/db-studio/releases/download/v0.19.0/latest-mac.yml) · [分块映射](https://github.com/canyuexiyang/db-studio/releases/download/v0.19.0/DB-Studio-0.19.0-arm64.dmg.blockmap)
+
+[迭代清单与使用边界](https://github.com/canyuexiyang/db-studio/blob/v0.19.0/docs/product/PLAN-0.19.0-%E8%BF%AD%E4%BB%A3%E6%B8%85%E5%8D%95.md)
 
 ---
 

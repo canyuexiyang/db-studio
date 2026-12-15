@@ -119,6 +119,7 @@ export default defineConfig({
       { find: /^@dbstudio\/core-driver-postgresql\/metadata$/, replacement: resolve(root, 'packages/core-driver-postgresql/src/metadata.ts') },
       { find: /^@dbstudio\/core-driver-postgresql$/, replacement: resolve(root, 'packages/core-driver-postgresql/src/index.ts') },
       { find: /^@dbstudio\/core-driver-redis\/protocol$/, replacement: resolve(root, 'packages/core-driver-redis/src/protocol.ts') },
+      { find: /^@dbstudio\/core-driver-mongodb\/protocol$/, replacement: resolve(root, 'packages/core-driver-mongodb/src/protocol.ts') },
       { find: '@dbstudio/core-grid-view', replacement: resolve(root, 'packages/core-grid-view/src/index.ts') },
       { find: '@dbstudio/core-clipboard', replacement: resolve(root, 'packages/core-clipboard/src/index.ts') },
       { find: '@dbstudio/core-filter', replacement: resolve(root, 'packages/core-filter/src/index.ts') },
@@ -148,6 +149,18 @@ export default defineConfig({
     // 超过此值构建失败，把 S2 的硬约束变成 CI 可见的红线
     chunkSizeWarningLimit: 700,
     reportCompressedSize: true,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          // 仅合并已延迟加载的模块，避免把首屏也引用的依赖吸进弹窗分组。
+          includeDependenciesRecursively: false,
+          groups: [
+            { name: 'transfer-modals', test: /\/transfer\/(ImportWizard|ExportModal|SqlScriptModal)\.tsx$/ },
+            { name: 'text-detail', test: /\/detail\/(JsonTreeView|TextValueEditor|textSearch|jsonTreeModel)\.tsx?$/ },
+          ],
+        },
+      },
+    },
     /**
      * 🔴 关掉 Vite 的自动清空 outDir。
      *

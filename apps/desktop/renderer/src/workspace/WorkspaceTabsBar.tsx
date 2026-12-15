@@ -239,7 +239,7 @@ export const WorkspaceTabsBar = memo(function WorkspaceTabsBar({
                     <IconPin size={10} />
                   </span>
                 ) : null}
-                <span className="ws-tab-icon">{t.kind === 'table' ? <IconTable size={11} /> : t.kind === 'redis' ? <IconDatabase size={11} /> : <IconTerminal size={11} />}</span>
+                <span className="ws-tab-icon">{t.kind === 'table' ? <IconTable size={11} /> : (t.kind === 'redis' || t.kind === 'mongo') ? <IconDatabase size={11} /> : <IconTerminal size={11} />}</span>
                 <span className="ws-tab-label">
                   {t.kind === 'table' && t.temporary && <span className="tab-preview-label" title="双击标签或开始编辑即可固定">预览</span>}
                   {label}

@@ -11,7 +11,7 @@
  * 本文件不 import React、不碰 DOM —— 纯数据进、纯数据出。
  */
 
-import { pgTreeKey, redisTreeKey } from '@dbstudio/core-tree-view';
+import { mongoTreeKey, pgTreeKey, redisTreeKey } from '@dbstudio/core-tree-view';
 import type { WorkspaceTab } from './useWorkspaceTabs';
 
 /** 菜单动作；同时用作 data-testid 后缀（`tab-menu-<key>`） */
@@ -151,7 +151,7 @@ export function dirtyEntriesOf(
       title: t.title,
       connId: t.connId,
       database: t.kind === 'redis' ? t.title : t.database,
-      name: t.kind === 'table' ? t.tableName : t.kind === 'redis' ? t.title : null,
+      name: t.kind === 'table' ? t.tableName : t.kind === 'redis' || t.kind === 'mongo' ? t.title : null,
       dirtyCount,
       objectLabel: t.kind === 'table' ? [t.database, t.table?.postgres?.schema, t.tableName].filter(Boolean).join('.') : t.title,
     });
@@ -263,6 +263,7 @@ export function findTabByIdentity(
  */
 export function treeKeyOfTab(tab: WorkspaceTab): string | null {
   if (tab.kind === 'redis') return redisTreeKey(tab.connId, tab.db);
+  if (tab.kind === 'mongo') return mongoTreeKey(tab.connId, tab.database, tab.collection);
   if (tab.kind === 'table') {
     if (!tab.connId || !tab.database || !tab.tableName) return null;
     const pgTab = tab as WorkspaceTab & { pgNodeKey?: string };

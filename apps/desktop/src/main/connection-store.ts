@@ -27,9 +27,10 @@ import {
   scanForPlaintextSecrets,
 } from '@dbstudio/core-secret';
 import type { ConnectionCredentials } from '../shared/ipc-channels.js';
-import { databaseAuthTargetChanged, sshAuthTargetChanged } from '../shared/connection-target.js';
+import { databaseAuthTargetChanged, sshAuthTargetChanged, usesNoDatabaseAuth } from '../shared/connection-target.js';
 import { readPgTlsOptions } from './pg-driver-factory.js';
 import { readRedisTlsOptions } from './redis-driver-factory.js';
+import { readMongoTlsOptions } from './mongo-driver-factory.js';
 
 export const CONNECTIONS_FILE = 'connections.json';
 export const CONNECTIONS_VERSION = 1;
@@ -206,6 +207,11 @@ export class ConnectionStore {
    * 明文密码在这里加密，之后就不再以明文形式存在于任何持久化路径。
    */
   async save(input: SaveConnectionInput, intent: 'create' | 'upsert' = 'upsert'): Promise<ConnectionConfig> {
+    if (input.config.type === 'mongodb') {
+      const leaked = scanForPlaintextSecrets(input.config);
+      if (leaked.length) throw new PlaintextSecretError(leaked);
+      if (input.sshPassword != null || input.passphrase != null) throw new Error('MongoDB 首版仅支持直连，不能保存 SSH 凭据');
+    }
     const duplicate = () => Object.assign(new Error('连接 ID 已存在，无法新建连接'), { code: 'VALIDATION' });
     const existing = this.list.find((c) => c.id === input.config.id);
     if (intent === 'create' && existing) throw duplicate();
@@ -220,13 +226,13 @@ export class ConnectionStore {
     const copyFrom = existing ? undefined : this.resolveCopySource(input.copySecretsFrom);
     const secretBase = existing ?? copyFrom;
     const base = normalizeConfig(input.config as ConnectionConfig);
-    const noRedisAuth = base.type === 'redis' && base.redisAuth === 'none';
-    if (noRedisAuth && input.password != null) throw new Error('无认证 Redis 连接不能传入密码');
+    const noDatabaseAuth = usesNoDatabaseAuth(base);
+    if (noDatabaseAuth && input.password != null) throw new Error(`无认证 ${base.type === 'mongodb' ? 'MongoDB' : 'Redis'} 连接不能传入密码`);
     const dbTargetChanged = !!secretBase && databaseAuthTargetChanged(secretBase, base);
     const sshTargetChanged = !!secretBase && sshAuthTargetChanged(secretBase, base);
     const previousDb = dbTargetChanged ? undefined : secretBase;
-    const previousSsh = sshTargetChanged ? undefined : secretBase?.ssh;
-    const dbPrompt = !noRedisAuth && ((dbTargetChanged && !input.password) ||
+    const previousSsh = sshTargetChanged || base.type === 'mongodb' ? undefined : secretBase?.ssh;
+    const dbPrompt = !noDatabaseAuth && ((dbTargetChanged && !input.password) ||
       (input.promptEveryTime ?? (input.password === undefined && previousDb?.promptEveryTime === true)));
     const [dbSecrets, sshSecrets] = await Promise.all([
       this.seal({ password: dbPrompt ? null : input.password }),
@@ -240,8 +246,8 @@ export class ConnectionStore {
       Boolean(secretBase?.ssh.passphraseEnc || secretBase?.ssh.promptEveryTime);
     const cfg: ConnectionConfig = {
       ...base,
-      ...(copyFrom && base.type === 'redis' ? { readOnly: true } : {}),
-      passwordEnc: noRedisAuth || promptEveryTime ? null : input.password === undefined ? previousDb?.passwordEnc ?? null : dbSecrets.passwordEnc,
+      ...(copyFrom && (base.type === 'redis' || base.type === 'mongodb') ? { readOnly: true } : {}),
+      passwordEnc: noDatabaseAuth || promptEveryTime ? null : input.password === undefined ? previousDb?.passwordEnc ?? null : dbSecrets.passwordEnc,
       promptEveryTime,
       ssh: {
         ...base.ssh,
@@ -266,6 +272,7 @@ export class ConnectionStore {
 
     if (cfg.type === 'postgresql') await readPgTlsOptions(cfg);
     if (cfg.type === 'redis') await readRedisTlsOptions(cfg);
+    if (cfg.type === 'mongodb') await readMongoTlsOptions(cfg);
 
     const next = [...this.list];
     const idx = next.findIndex((c) => c.id === cfg.id);
@@ -303,7 +310,7 @@ export class ConnectionStore {
   /** 取明文密码用于建连。promptEveryTime 的连接返回 null（由 UI 弹窗索取） */
   async passwordFor(id: string): Promise<string | null> {
     const cfg = this.get(id);
-    if (!cfg || (cfg.type === 'redis' && cfg.redisAuth === 'none')) return null;
+    if (!cfg || usesNoDatabaseAuth(cfg)) return null;
     const { password } = await openSecrets(this.secrets, {
       passwordEnc: cfg.passwordEnc,
       passphraseEnc: null,
@@ -384,17 +391,28 @@ export class ConnectionStore {
 export function normalizeConfig(c: Partial<ConnectionConfig>): ConnectionConfig {
   const type = (Object.prototype.hasOwnProperty.call(c, 'type') ? c.type : 'mysql') as DbType;
   const base = defaultConnectionConfig({ type });
+  // MongoDB 的配置仅保留结构化字段，原始 URI 和其他请求字段不会随表单落盘。
+  const values = type === 'mongodb' ? Object.fromEntries(Object.entries(c).filter(([field]) => Object.hasOwn(base, field))) : c;
+  const mongoSsl = type === 'mongodb' && c.ssl ? {
+    enabled: c.ssl.enabled ?? base.ssl.enabled,
+    rejectUnauthorized: c.ssl.rejectUnauthorized ?? base.ssl.rejectUnauthorized,
+    caPath: c.ssl.caPath ?? null,
+    certPath: c.ssl.certPath ?? null,
+    keyPath: c.ssl.keyPath ?? null,
+  } : null;
   return {
     ...base,
-    ...c,
+    ...values,
     id: c.id ?? base.id,
     name: c.name ?? base.name,
     type,
     postgres: type === 'postgresql' ? { ...base.postgres, ...c.postgres } : undefined,
     redisAuth: type === 'redis' ? c.redisAuth : undefined,
     redisDb: type !== 'redis' ? undefined : c.redisDb === undefined ? base.redisDb : c.redisDb,
-    ...(type === 'postgresql' || type === 'redis' ? { readOnly: c.readOnly !== false } : {}),
-    ssh: { ...base.ssh, ...(c.ssh ?? {}) },
-    ssl: { ...base.ssl, ...(c.ssl ?? {}) },
+    mongoAuth: type === 'mongodb' ? c.mongoAuth : undefined,
+    mongoAuthSource: type === 'mongodb' ? c.mongoAuthSource : undefined,
+    ...(type === 'postgresql' || type === 'redis' || type === 'mongodb' ? { readOnly: c.readOnly !== false } : {}),
+    ssh: type === 'mongodb' ? { ...base.ssh, enabled: c.ssh?.enabled ?? false } : { ...base.ssh, ...(c.ssh ?? {}) },
+    ssl: mongoSsl ?? { ...base.ssl, ...(c.ssl ?? {}) },
   } as ConnectionConfig;
 }

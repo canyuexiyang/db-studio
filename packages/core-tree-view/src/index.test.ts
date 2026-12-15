@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   buildTree,
+  mongoTreeKey,
   flattenTree,
   defaultExpanded,
   saveExpansion,
@@ -526,4 +527,21 @@ describe('Redis 连接树', () => {
       { key: 'redis:cache%3Aprod:3', kind: 'database', label: 'DB 3', redis: { connId: 'cache:prod', db: 3 } },
     ]);
   });
+});
+
+
+it('MongoDB 数据库懒加载，集合与视图名称按原始分段定位并独立保存展开状态', () => {
+  const conn = defaultConnectionConfig({ id: 'conn:tree', name: 'MongoDB', type: 'mongodb' });
+  const collection = { database: 'shop', collection: 'orders.daily', kind: 'collection' as const };
+  const view = { ...collection, kind: 'view' as const };
+  const dbKey = mongoTreeKey(conn.id, 'shop');
+  const build = (collections: Record<string, (typeof collection | typeof view)[]>) => buildTree({ connections: [conn],
+    mongoCatalogs: { [conn.id]: { databases: ['shop'], collections } } });
+  const expanded = new Set(['group-root:ungrouped', `conn:${conn.id}`, dbKey]);
+  expect(flattenTree(build({}), expanded).at(-1)).toMatchObject({ hasChildren: true, node: { loaded: false, kind: 'database' } });
+  const roots = build({ shop: [collection, view] });
+  const nodes = flattenTree(roots, expanded).slice(-2).map(({ node }) => node);
+  expect(nodes.map((node) => node.key)).toEqual([mongoTreeKey(conn.id, 'shop', collection), mongoTreeKey(conn.id, 'shop', view)]);
+  expect(nodes.map((node) => node.mongo?.target)).toEqual([collection, view]);
+  expect(restoreExpansion(saveExpansion(emptyMemory(), expanded, [conn.id]), roots, [conn.id])).toContain(dbKey);
 });

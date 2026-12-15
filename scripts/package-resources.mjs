@@ -53,6 +53,10 @@ export function auditRedisPackages(lockPackages, packaged) {
   auditRuntimePackages('Redis', ['node_modules/@redis/client'], lockPackages, packaged);
 }
 
+export function auditMongoPackages(lockPackages, packaged) {
+  auditRuntimePackages('MongoDB', ['node_modules/mongodb'], lockPackages, packaged);
+}
+
 function auditRuntimePackages(engine, paths, lockPackages, packaged) {
   const archive = new Set(packaged.map(path => path.replace(/^\//, '')));
   const checked = new Set();
@@ -98,6 +102,7 @@ export default function createConfig() {
       const lock = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8'));
       auditPgPackages(lock.packages, packaged);
       auditRedisPackages(lock.packages, packaged);
+      auditMongoPackages(lock.packages, packaged);
       console.log('已逐项核对 app.asar 中的应用文件');
     },
   };

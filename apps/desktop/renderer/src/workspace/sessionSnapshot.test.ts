@@ -351,3 +351,14 @@ it('临时预览不挤占会话恢复名额，保留普通标签的激活下标'
   expect(snapshot.tabs).toHaveLength(1);
   expect(snapshot.activeIndex).toBe(0);
 });
+
+it('MongoDB 恢复记录仅存集合身份，并跳过未知版本而保留旧 MySQL 标签', () => {
+  const collection = { database: 'shop', collection: 'orders.v2', kind: 'view' as const };
+  const mysql = tableTab();
+  const mongo = { id: 'm1', kind: 'mongo' as const, title: 'orders.v2', connId: 'mongo', database: 'shop',
+    collection, target: 'target-v1', dirtyCount: 2, canonical: '{"secret":"not persisted"}' };
+  const snapshot = serializeSession([mysql, mongo], mongo.id);
+  expect(snapshot.tabs[1]).toEqual({ kind: 'mongo', version: 1, connId: 'mongo', collection, target: 'target-v1' });
+  expect(restorePlan(snapshot)).toEqual(snapshot.tabs);
+  expect(restorePlan({ ...snapshot, tabs: [snapshot.tabs[0], { ...snapshot.tabs[1], version: 9 }] })).toEqual([snapshot.tabs[0]]);
+});

@@ -11,7 +11,7 @@
  * 「格式化 ↔ 树」的切换开关在 CellValueModal；本组件只渲染树这一侧。
  */
 
-import { useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
 import {
   parseJsonRoot,
   flattenVisible,
@@ -33,12 +33,13 @@ const TREE_SEARCH_CHUNK_CHARS = 200_000;
 export interface JsonTreeViewProps {
   /** JSON 原文（只读，绝不改写） */
   source: string;
+  renderAction?: (pointer: string) => ReactNode;
   onToast?: (message: string) => void;
   /** 让宿主（CellValueModal）在 Esc 时优先交给树（关闭搜索框而不是关弹窗） */
   escHookRef?: MutableRefObject<(() => void) | null>;
 }
 
-export default function JsonTreeView({ source, onToast, escHookRef }: JsonTreeViewProps) {
+export default function JsonTreeView({ source, onToast, escHookRef, renderAction }: JsonTreeViewProps) {
   const root = useMemo(() => parseJsonRoot(source), [source]);
 
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
@@ -272,6 +273,7 @@ export default function JsonTreeView({ source, onToast, escHookRef }: JsonTreeVi
                 <span className={`dt-tree-val dt-tree-kind-${node.kind}`}>{node.valueText}</span>
               )}
               <span className="dt-json-bar-spacer" />
+              {renderAction?.(node.pointer)}
               <button
                 type="button"
                 className="dt-tree-copy"

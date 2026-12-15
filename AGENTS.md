@@ -28,6 +28,7 @@ DB Studio 面向间歇性查看、修改数据的开发者，单机自用，MySQ
 | 场景 | 修改入口与职责 |
 |---|---|
 | 查询和连接 | `main/session-registry.ts` 管理选库、串行执行和取消。`core-driver-mysql` 接收行与字段，`main/result-budget.ts` 限制收集量，`core-ipc-codec` 生成列式载荷 |
+| MongoDB | `main/mongo-ipc.ts` 校验调用与目标，`main/mongo-workspace.ts` 管理游标、文档句柄和预演，`main/session-registry.ts` 管理物理会话与在线权限，`core-driver-mongodb` 负责查询约束、BSON 保真与写入 |
 | IPC | `shared/ipc-channels.ts` 与 `shared/ipc-channels.cjs` 的通道名要一致。同步核对 `main/ipc-handlers.ts`、`preload/preload.cjs`、共享类型和渲染层 `backend.ts` 的真实与演示实现 |
 | 表格与工作区 | `App.tsx` 协调标签、加载与守卫，`workspace/` 管理修改中心、浏览历史、焦点和结果缓存，`grid/` 负责虚拟网格。选择、定位键和变更计划分别在 `core-grid-view`、`core-schema-cache`、`core-mutation` |
 | SQL 编辑器 | `editor/SqlEditorPanel.tsx` 管理执行和结果标签。`editor/sqlWorkspaceRuntime.ts` 延迟加载编辑器、结果快照和执行计划 |
@@ -54,6 +55,7 @@ DB Studio 面向间歇性查看、修改数据的开发者，单机自用，MySQ
 15. **视觉变量。** 新增 `var(--x)` 先确认在 `styles.css` 的 `:root` 已定义。未定义且无回退值的变量会使整条声明失效，[designTokens.test.ts](apps/desktop/renderer/src/theme/designTokens.test.ts) 中此类引用必须为零。
 16. **并发弹窗。** 用单槽位 ref 保存 resolve 或回滚闭包前，必须证明不会并发。检查遍历标签、批量重载等调用点，有并发就用 `workspace/singleModalGate.ts` 的占用语义，不能覆盖上一次操作。
 17. **全局状态改动前的基线。** 改全局并发或状态逻辑前必须先跑 `npm run e2e:ui`、`npm run e2e:keys`、`npm run check:bundle`。关注 ⌘W 和焦点路由。首屏连 `cm-editor`、`autocompletion`、`GROUP_CONCAT` 等特征串都不能引入，识别编辑器焦点用 `isContentEditable`。
+18. **MongoDB 单文档写入。** 视图、投影和聚合结果只读。仅允许可写集合的源文档提交已编辑的标量叶子。主进程展示实际过滤器、补丁与选项，预演绑定窗口、标签、连接、目标和物理会话并限用一次。提交时重新核对在线权限、节点角色及集合 UUID，按带类型的 BSON `_id`、原值及路径条件执行一次 `updateOne`，禁止 upsert 和自动重试写入。结果未知时先回读。
 
 ## 五、禁止操作
 
@@ -86,6 +88,7 @@ DB Studio 面向间歇性查看、修改数据的开发者，单机自用，MySQ
 | 交互与编辑器 | `npm run e2e:ui` 检查演示后端交互，`npm run e2e:query` 检查查询、草稿和文件。先跑 `npm run check:bundle` 构建渲染层，再跑 `npm run e2e:workspace` 验证生产构建 |
 | 键盘与布局 | `npm run e2e:keys` 依赖桌面构建和真库，构建过期时用 `npm run e2e:keys:build`。工具栏用 `npm run verify:toolbar-fit`。原生菜单、真实输入法、系统剪贴板优先级、完整焦点矩阵另行人工核对 |
 | 数据与连接 | `npm run e2e` 为真库冒烟，`npm run e2e:app` 覆盖真实 Electron。按需跑 `npm run e2e:idle`、`npm run e2e:idle:ui`、`npm run e2e:transfer`、`npm run e2e:perf`。DDL 见第四节第 14 条 |
+| MongoDB | `npm run e2e:mongodb` 覆盖 TLS 单机、副本集主节点、Electron IPC 与独立连接回读。照 [MongoDB fixture 指南](spike/mongodb-fixture/README.md) 核对本轮目标与写入授权 |
 | 构建与资源 | `npm run build` 构建渲染层和运行时，再跑 `npm run check:resources`。`npm run start` 会先构建再启动 Electron |
 
 **独立验证。** `verify:traffic-lights` 和 `verify:installed` 不在 `verify` 内。改窗口参数后先 `npm run build` 再 `npm run verify:traffic-lights`。`verify` 内的 `e2e:transfer:ui` 使用当次桌面构建（`DB_STUDIO_USE_DIST=1`）。独立验收打包应用时，不设该变量，`npm run verify:installed` 和 `npm run e2e:transfer:ui` 默认指向 `/Applications/DB Studio.app`，可用 `DB_STUDIO_INSTALLED_APP` 指定候选包。前者设置 `DB_STUDIO_VERIFY_PROFILE` 为独立目录，后者会创建和清理测试库。

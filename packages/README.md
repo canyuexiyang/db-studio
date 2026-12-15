@@ -11,6 +11,7 @@ npm run typecheck  # 全项目 TS 严格模式，0 error
 npm run e2e        # 真库端到端（需 fixture 在 13306）
 npm run e2e:pg     # PostgreSQL 16 真库与 Electron 回读（fixture 在 15432）
 npm run e2e:redis  # Redis 7.4 真库与 Electron 回读（fixture 在 16379、16380）
+npm run e2e:mongodb # MongoDB 8.0 TLS 真库与 Electron 回读（fixture 在 37017、37018）
 npm run e2e:perf   # 真库性能预算（1000 万行表）
 ```
 
@@ -20,13 +21,14 @@ npm run e2e:perf   # 真库性能预算（1000 万行表）
 |---|---|
 | 发起和停止查询 | 会话注册表按引擎选择驱动，负责选库、只读检查、结果预算和连接释放。MySQL 逐行读取，PostgreSQL 按游标分批读取并通过独立管理连接取消。 [会话注册表](../apps/desktop/src/main/session-registry.ts) · [MySQL 驱动](core-driver-mysql/src/index.ts) · [PostgreSQL 驱动](core-driver-postgresql/src/index.ts) |
 | Redis 键浏览与修改 | 驱动串行选库，按页返回原始键和值，限制只读命令并复核单键写入的旧值和 TTL。桌面端负责窗口归属、在线权限和一次性预演。 [Redis 驱动](core-driver-redis/src/index.ts) · [Redis 工作区](../apps/desktop/src/main/redis-workspace.ts) |
+| MongoDB 文档浏览与修改 | 驱动按页读取原始 BSON，保留缺失位图与 BSON 类型，限制查询表达式。主进程绑定窗口、标签、集合和会话，生成一次性预演。确认提交时，驱动核对集合 UUID，并用带类型的 `_id`、原值和路径条件限定单文档 `$set`。 [MongoDB 驱动](core-driver-mongodb/src/index.ts) · [写入构造](core-driver-mongodb/src/mutation.ts) · [MongoDB 工作区](../apps/desktop/src/main/mongo-workspace.ts) |
 | 解码和比对 | 列式协议为 PostgreSQL 列保留 OID，并按结果列的位置标注可核实的物理来源。网格按可视区解码，结果快照支持按行序或唯一键比对。 [列式协议](core-ipc-codec/src/index.ts) · [结果快照](../apps/desktop/renderer/src/editor/ResultSnapshots.tsx) |
 | 从数据定位来源 | MySQL 沿用结构缓存。PostgreSQL 按库、schema 和表维护目录及可靠定位键。导航历史保存浏览位置。 [结构缓存](core-schema-cache/src/index.ts) · [PostgreSQL 元数据](core-schema-cache/src/postgresql.ts) · [数据导航](../apps/desktop/renderer/src/workspace/dataNavigation.ts) |
 | 表格查找与筛选 | [网格视图](core-grid-view/src/index.ts)提供导航和选区逻辑，[筛选](core-filter/src/index.ts)区分 SQL NULL、空串与文本。[网格分析](../apps/desktop/renderer/src/grid/gridAnalysis.ts)分片读取可见列和未提交的修改 |
 | 写入 | 修改计划按原定位键生成参数化 SQL，只更新改过的单元格。PostgreSQL 由主进程生成一次性预演，确认时复核窗口归属、当前权限及表结构。 [修改计划](core-mutation/src/index.ts) · [PostgreSQL 预演](../apps/desktop/src/main/pg-mutation-plan.ts) |
 | 传输 | MySQL 导入导出由 worker 处理。PostgreSQL 首版只开放本窗已完成结果的 CSV 快照，保留 NULL、空串和空二进制的区别。 [导入预检](core-import/src/preview-runtime.cjs) · [导入执行](core-import/src/runtime.cjs) · [导出](core-export/src/index.ts) |
 
-完整版本边界见[桌面端 IPC 契约](../apps/desktop/README.md#ipc-契约)和[版本总览](../docs/RELEASES.md#版本总览)。下文保留开发时的批次及实测条件。
+完整版本边界见[桌面端 IPC 契约](../apps/desktop/README.md#ipc-契约)和[版本总览](../docs/RELEASES.md#版本总览)。MongoDB 驱动、真库与桌面候选包的实测结果见 [0.19.0 开发与候选包验收证据](../docs/product/PLAN-0.19.0-迭代清单.md#开发与候选包验收证据)。下文保留开发时的批次及实测条件。
 
 ## 第一批：6 个不依赖 Spike 的纯逻辑模块（事项 rhhxcK）
 

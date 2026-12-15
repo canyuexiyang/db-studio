@@ -30,6 +30,7 @@ const stages = [
   ['e2e:perf'],
   ['e2e:pg'],
   ['e2e:redis'],
+  ['e2e:mongodb'],
 ];
 
 const outcomes = { 通过: [], 失败: [], 跳过: [] };

@@ -38,6 +38,8 @@ const CORE_ALIAS: Record<string, string> = {
   '@dbstudio/core-driver-postgresql': resolve(root, 'packages/core-driver-postgresql/src/index.ts'),
   '@dbstudio/core-driver-redis/protocol': resolve(root, 'packages/core-driver-redis/src/protocol.ts'),
   '@dbstudio/core-driver-redis': resolve(root, 'packages/core-driver-redis/src/index.ts'),
+  '@dbstudio/core-driver-mongodb/protocol': resolve(root, 'packages/core-driver-mongodb/src/protocol.ts'),
+  '@dbstudio/core-driver-mongodb': resolve(root, 'packages/core-driver-mongodb/src/index.ts'),
   '@dbstudio/core-sql-editor/tokens': resolve(root, 'packages/core-sql-editor/src/tokens.ts'),
   '@dbstudio/core-sql-editor': resolve(root, 'packages/core-sql-editor/src/index.ts'),
   '@dbstudio/core-filter': resolve(root, 'packages/core-filter/src/index.ts'),
@@ -133,6 +135,7 @@ export default defineConfig({
         'pg',
         'pg-cursor',
         '@redis/client',
+        'mongodb',
         // ssh2 必须 external：它在 install 阶段会尝试编译可选原生依赖
         // （cpu-features / nan），打包进 bundle 会丢失这些路径，
         // 而且它会 require 内部 lib/*.js —— 打进去必然找不到。

@@ -106,6 +106,18 @@ contextBridge.exposeInMainWorld('dbStudio', {
   redisConfirmMutation: (req) => invoke(IPC.REDIS_CONFIRM_MUTATION, req),
   redisDiscardMutation: (req) => invoke(IPC.REDIS_DISCARD_MUTATION, req),
   redisCancel: (req) => invoke(IPC.REDIS_CANCEL, req),
+  mongoListDatabases: (req) => invoke(IPC.MONGO_LIST_DATABASES, req),
+  mongoListCollections: (req) => invoke(IPC.MONGO_LIST_COLLECTIONS, req),
+  mongoListIndexes: (req) => invoke(IPC.MONGO_LIST_INDEXES, req),
+  mongoQuery: (req) => invoke(IPC.MONGO_QUERY, req),
+  mongoNextPage: (req) => invoke(IPC.MONGO_NEXT_PAGE, req),
+  mongoCloseCursor: (req) => invoke(IPC.MONGO_CLOSE_CURSOR, req),
+  mongoReadDocument: (req) => invoke(IPC.MONGO_READ_DOCUMENT, req),
+  mongoPrepareMutation: (req) => invoke(IPC.MONGO_PREPARE_MUTATION, req),
+  mongoConfirmMutation: (req) => invoke(IPC.MONGO_CONFIRM_MUTATION, req),
+  mongoDiscardMutation: (req) => invoke(IPC.MONGO_DISCARD_MUTATION, req),
+  mongoCancel: (req) => invoke(IPC.MONGO_CANCEL, req),
+  mongoReleaseWorkspace: (req) => invoke(IPC.MONGO_RELEASE_WORKSPACE, req),
 
   // ---- 导出/导入（D3 + §6.6） ----
   exportStart: (req) => invoke(IPC.EXPORT_START, req),

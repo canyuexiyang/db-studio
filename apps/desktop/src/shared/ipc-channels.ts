@@ -20,6 +20,10 @@ import type { HistoryEntry, HistoryListOptions, Snippet } from '@dbstudio/core-h
 import type { ImportCell } from '@dbstudio/core-import';
 import type { PendingDelete, PendingEdit, PendingInsert, SqlStatement } from '@dbstudio/core-mutation';
 import type {
+  MongoCollectionRef, MongoDocumentDetail, MongoEdit, MongoIndex, MongoMutationPreview, MongoMutationResult,
+  MongoPage, MongoQueryOptions, MongoRole,
+} from '@dbstudio/core-driver-mongodb/protocol';
+import type {
   RedisArg, RedisCommandResult, RedisEdit, RedisKeyDetail, RedisMutationPreview, RedisMutationResult,
   RedisScanOptions, RedisScanPage,
 } from '@dbstudio/core-driver-redis/protocol';
@@ -78,6 +82,19 @@ export const IPC = {
   REDIS_CONFIRM_MUTATION: 'redis:confirmMutation',
   REDIS_DISCARD_MUTATION: 'redis:discardMutation',
   REDIS_CANCEL: 'redis:cancel',
+
+  MONGO_LIST_DATABASES: 'mongo:listDatabases',
+  MONGO_LIST_COLLECTIONS: 'mongo:listCollections',
+  MONGO_LIST_INDEXES: 'mongo:listIndexes',
+  MONGO_QUERY: 'mongo:query',
+  MONGO_NEXT_PAGE: 'mongo:nextPage',
+  MONGO_CLOSE_CURSOR: 'mongo:closeCursor',
+  MONGO_READ_DOCUMENT: 'mongo:readDocument',
+  MONGO_PREPARE_MUTATION: 'mongo:prepareMutation',
+  MONGO_CONFIRM_MUTATION: 'mongo:confirmMutation',
+  MONGO_DISCARD_MUTATION: 'mongo:discardMutation',
+  MONGO_CANCEL: 'mongo:cancel',
+  MONGO_RELEASE_WORKSPACE: 'mongo:releaseWorkspace',
 
   // 导出/导入
   EXPORT_START: 'export:start',
@@ -222,7 +239,7 @@ export interface ConnListResult {
   /** 连接列表（扁平，树由渲染层用 buildTree 组装） */
   connections: ConnectionConfig[];
   /** 连接 id → 运行时状态 */
-  states: Record<string, { state: ConnectionState; lastError: string | null }>;
+  states: Record<string, { state: ConnectionState; lastError: string | null; mongoRole?: MongoRole | null }>;
   /** 可立即渲染的 schema 快照（磁盘缓存），没有的不出现在 key 里 */
   schemas: Record<string, DatabaseMeta[]>;
   /** 已持有的结构快照各自的采集时间。 */
@@ -248,6 +265,25 @@ export interface ConnectResult {
   elapsedMs: number;
   currentDatabase?: string;
   redisDb?: number;
+  mongoRole?: MongoRole;
+}
+
+export interface MongoRequest { connId: string; operationId?: string }
+export type MongoDatabaseRequest = MongoRequest & { database: string };
+export type MongoTargetRequest = MongoRequest & { target: MongoCollectionRef };
+export type MongoWorkspaceRequest = MongoRequest & { workspaceId: string };
+export type MongoWorkspaceTargetRequest = MongoWorkspaceRequest & MongoTargetRequest;
+export type MongoQueryRequest = MongoWorkspaceTargetRequest & { options: MongoQueryOptions };
+export type MongoCursorRequest = MongoWorkspaceTargetRequest & { cursor: string };
+export type MongoDocumentRequest = MongoWorkspaceTargetRequest & { rowToken: string };
+export type MongoPrepareMutationRequest = MongoDocumentRequest & { edits: MongoEdit[]; detailToken: string };
+export type MongoDiscardMutationRequest = MongoWorkspaceTargetRequest & { planId: string };
+export type MongoConfirmMutationRequest = MongoDiscardMutationRequest & { acknowledgeProduction?: boolean };
+export type MongoCancelRequest = MongoRequest & { operationId: string };
+export interface MongoPrepareMutationResult {
+  planId: string;
+  preview: MongoMutationPreview;
+  environment: Pick<ConnectionConfig, 'group' | 'colorTag'> & { production: boolean };
 }
 
 export interface RedisOperationRequest {
@@ -971,7 +1007,7 @@ export interface DbStudioApi {
   connDelete(id: string): Promise<IpcResult<boolean>>;
   connConnect(id: string, password?: string | null, sshPassword?: string | null, passphrase?: string | null): Promise<IpcResult<ConnectResult>>;
   connDisconnect(id: string): Promise<IpcResult<null>>;
-  connTest(input: SaveConnectionRequest): Promise<IpcResult<{ ok: boolean; serverVersion: string | null; elapsedMs: number; message: string | null }>>;
+  connTest(input: SaveConnectionRequest): Promise<IpcResult<{ ok: boolean; serverVersion: string | null; elapsedMs: number; message: string | null; mongoRole?: MongoRole }>>;
 
   // ---- Schema ----
   schemaGet(connId: string): Promise<IpcResult<SchemaRefreshResult>>;
@@ -1015,6 +1051,18 @@ export interface DbStudioApi {
   redisConfirmMutation(req: RedisConfirmMutationRequest): Promise<IpcResult<RedisMutationResult>>;
   redisDiscardMutation(req: RedisDiscardMutationRequest): Promise<IpcResult<boolean>>;
   redisCancel(req: RedisCancelRequest): Promise<IpcResult<boolean>>;
+  mongoListDatabases(req: MongoRequest): Promise<IpcResult<string[]>>;
+  mongoListCollections(req: MongoDatabaseRequest): Promise<IpcResult<MongoCollectionRef[]>>;
+  mongoListIndexes(req: MongoTargetRequest): Promise<IpcResult<MongoIndex[]>>;
+  mongoQuery(req: MongoQueryRequest): Promise<IpcResult<MongoPage>>;
+  mongoNextPage(req: MongoCursorRequest): Promise<IpcResult<MongoPage>>;
+  mongoCloseCursor(req: MongoCursorRequest): Promise<IpcResult<boolean>>;
+  mongoReadDocument(req: MongoDocumentRequest): Promise<IpcResult<MongoDocumentDetail>>;
+  mongoPrepareMutation(req: MongoPrepareMutationRequest): Promise<IpcResult<MongoPrepareMutationResult>>;
+  mongoConfirmMutation(req: MongoConfirmMutationRequest): Promise<IpcResult<MongoMutationResult>>;
+  mongoDiscardMutation(req: MongoDiscardMutationRequest): Promise<IpcResult<boolean>>;
+  mongoCancel(req: MongoCancelRequest): Promise<IpcResult<boolean>>;
+  mongoReleaseWorkspace(req: MongoWorkspaceRequest): Promise<IpcResult<boolean>>;
 
   // ---- 导出/导入 ----
   exportStart(req: ExportStartRequest): Promise<IpcResult<{ jobId: string }>>;

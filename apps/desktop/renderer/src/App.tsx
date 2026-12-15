@@ -2,6 +2,9 @@ import { loadRedisVisits, redisDbsForConnections, saveRedisVisits } from './redi
 import { connectionTargetIdentity } from '../../src/shared/connection-target';
 import { displayOf, labelOf } from '../../src/shared/action-catalog';
 import { RedisPane, type RedisPaneHandle } from './redis/RedisPane';
+import { MongoPane, type MongoPaneHandle } from './mongo/MongoPane';
+import { useMongoCatalog } from './mongo/useMongoCatalog';
+import type { MongoRole } from '@dbstudio/core-driver-mongodb/protocol';
 /**
  * 应用外壳：三栏布局 + 多标签工作区 + 网格 + 保存预演 + 命令面板。
  *
@@ -49,7 +52,7 @@ import {
   parseConnectionBundle,
   planConnectionImport,
 } from './connection/connectionBundle';
-import { useWorkspaceTabs, type TableTabState, type WorkspaceTab } from './workspace/useWorkspaceTabs';
+import { isDocumentTab, useWorkspaceTabs, type TableTabState, type WorkspaceTab } from './workspace/useWorkspaceTabs';
 import { dirtyEntriesOf } from './workspace/tabContextMenuModel';
 // 0.8.0（#46）：表数据拉取的并发闸门（同一 tab 只有最新请求的结果能写入）
 import { RequestGate } from './workspace/requestGate';
@@ -60,7 +63,7 @@ import { SingleModalGate } from './workspace/singleModalGate';
 import { useCredentialPrompt } from './credentialPrompt';
 import { connectionTargetChanged } from '../../src/shared/connection-target';
 import { useWorkspaceClose } from './workspace/useWorkspaceClose';
-import { cycleWorkspaceFocus, workspaceActionForKey, workspaceCommands, type WorkspaceAction, focusWorkspaceTarget, workspaceFocusCommands, workspaceFocusHotkey, redisActionForKey, WORKSPACE_TARGETS, type WorkspaceTarget } from './workspace/workspaceFocus';
+import { cycleWorkspaceFocus, workspaceActionForKey, workspaceCommands, type WorkspaceAction, focusWorkspaceTarget, workspaceFocusCommands, workspaceFocusHotkey, redisActionForKey, mongoActionForKey, WORKSPACE_TARGETS, type WorkspaceTarget } from './workspace/workspaceFocus';
 import { WorkspaceTabsBar } from './workspace/WorkspaceTabsBar';
 import { TablePane, type TablePaneHandlers } from './workspace/TablePane';
 import { resultMetaLabel } from './workspace/resultMeta';
@@ -87,7 +90,7 @@ import {
   type LayoutState,
 } from './workspace/layoutClamp';
 // T27：expandAncestors 用于「标签右键 → 在树中定位」（组节点 key 含成员 id 集合，拼不出来，必须走真实树）
-import { buildTree, buildColumnIndex, expandAncestors, emptyMemory, saveExpansion, restoreExpansion, parsePgTreeKey, pgTreeKey, redisTreeKey, PG_OBJECT_LABELS, type TreeNode } from '@dbstudio/core-tree-view';
+import { buildTree, buildColumnIndex, expandAncestors, emptyMemory, saveExpansion, restoreExpansion, parsePgTreeKey, pgTreeKey, redisTreeKey, mongoTreeKey, PG_OBJECT_LABELS, type TreeNode } from '@dbstudio/core-tree-view';
 import {
   emptyFilter,
   blankFilter,
@@ -508,11 +511,15 @@ const PanelResizer = memo(function PanelResizer({
   );
 });
 
+const MONGO_ROLE_LABEL: Record<MongoRole, string> = { standalone: '单机', primary: '主节点', secondary: '从节点', unknown: '角色未知' };
+const supportsSql = (connection: ConnectionConfig) => connection.type === 'mysql' || connection.type === 'postgresql';
+
 export function App() {
   // ---- 连接与树 ----
   const [connections, setConnections] = useState<ConnectionConfig[]>([]);
   const [schemas, setSchemas] = useState<Record<string, DatabaseMeta[]>>({});
   const { catalogs: pgCatalogs, latest: pgCatalogRef, refresh: refreshPgCatalog, invalidate: invalidatePgCatalog, switchDatabase: switchPgDatabase } = usePgCatalogs(backend);
+  const { catalogs: mongoCatalogs, refresh: refreshMongoCatalog, loadCollections: loadMongoCollections, invalidate: invalidateMongoCatalog } = useMongoCatalog(backend);
   const pgHistory = useRef<QueryHistoryItem[]>([]);
   const recordPgHistory = useCallback((entry: QueryHistoryItem) => {
     pgHistory.current = [entry, ...pgHistory.current.slice(0, 499)];
@@ -522,7 +529,7 @@ export function App() {
     setSchemas(prev => ({ ...prev, [id]: value.databases }));
     setCaptureTimes(prev => ({ ...prev, [id]: value.capturedAt }));
   }, []);
-  const [connStates, setConnStates] = useState<Record<string, { state: string; lastError: string | null }>>({});
+  const [connStates, setConnStates] = useState<Record<string, { state: string; lastError: string | null; mongoRole?: MongoRole | null }>>({});
   /** onConnectNode 的守卫要同步读最新状态，不经 state 闭包（setState 异步） */
   const connStatesRef = useRef(connStates);
   connStatesRef.current = connStates;
@@ -540,6 +547,7 @@ export function App() {
   } | null>(null);
 
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [initialTreeMemory] = useState(loadTreeMemory);
   /**
    * 0.7.3（P2-29）：空分组路径清单。
    *
@@ -589,6 +597,9 @@ export function App() {
   const openTab: TableTabState | null = ws.active?.kind === 'table' ? ws.active : null;
   const activeTab = ws.active;
   const redisTab = activeTab?.kind === 'redis' ? activeTab : null;
+  const mongoTab = activeTab?.kind === 'mongo' ? activeTab : null;
+  const documentTab = isDocumentTab(activeTab) ? activeTab : null;
+  const mongoPaneRef = useRef<MongoPaneHandle>(null);
   const redisPaneRef = useRef<RedisPaneHandle>(null);
   const [redisVisits, setRedisVisits] = useState(loadRedisVisits);
   const redisDatabases = useMemo(() => redisDbsForConnections(connections, redisVisits), [connections, redisVisits]);
@@ -1043,7 +1054,7 @@ export function App() {
   const [filterOpen, setFilterOpen] = useState(false);
 
   /** 编辑器用的连接上下文：当前打开的 tab 所属连接，否则第一个连接 */
-  const sqlConnId = (redisTab ? null : activeTab?.connId) ?? connections.find((c) => c.type !== 'redis')?.id ?? null;
+  const sqlConnId = (documentTab ? null : activeTab?.connId) ?? connections.find(supportsSql)?.id ?? null;
   const unboundSqlConnId = connections.find((connection) => connection.type === 'mysql')?.id ?? null;
   const sqlDatabases = useMemo(() => (sqlConnId ? (schemas[sqlConnId] ?? []) : []), [schemas, sqlConnId]);
   const readOnlyConn = useMemo(
@@ -1170,7 +1181,7 @@ export function App() {
       const state = typeof ev.state === 'string' ? ev.state : '';
       if (!state) return;
       const lastError = typeof ev.lastError === 'string' ? ev.lastError : null;
-      setConnStates((prev) => ({ ...prev, [ev.id]: { state, lastError } }));
+      setConnStates((prev) => ({ ...prev, [ev.id]: { state, lastError, mongoRole: ev.mongoRole } }));
     });
     return unsub;
   }, []);
@@ -1197,8 +1208,8 @@ export function App() {
   const treeRoots: TreeNode[] = useMemo(() => {
     if (connections.length === 0) return [];
     // 0.7.3：extraGroups 让"空分组"也能出现在树里（分组是派生的，没连接就不存在）
-    return buildTree({ connections, schemas, pgCatalogs, redisDatabases, extraGroups: emptyGroups });
-  }, [connections, schemas, pgCatalogs, redisDatabases, emptyGroups]);
+    return buildTree({ connections, schemas, pgCatalogs, redisDatabases, mongoCatalogs, extraGroups: emptyGroups });
+  }, [connections, schemas, pgCatalogs, redisDatabases, mongoCatalogs, emptyGroups]);
 
   // Q2：字段名 → 含该字段的表。搜索框输入字段名时反查表（内存 Map，schema 变化才重建）
   const columnIndex = useMemo(() => buildColumnIndex(schemas), [schemas]);
@@ -1626,7 +1637,7 @@ export function App() {
     setConnStates((s) => ({ ...s, [cfg.id]: { state: 'connecting', lastError: null } }));
     try {
       const r = await backend.connConnect(cfg.id, credentials.password, credentials.sshPassword, credentials.passphrase);
-      setConnStates((s) => ({ ...s, [cfg.id]: { state: r.state, lastError: null } }));
+      setConnStates((s) => ({ ...s, [cfg.id]: { state: r.state, lastError: null, mongoRole: r.mongoRole } }));
       setToast(`已连接 ${cfg.name}：${r.serverVersion ?? ''}（${Math.round(r.elapsedMs)} ms）`);
       /**
        * 🔴 握手与读结构是两件事，不能共用一个 catch。
@@ -1638,13 +1649,21 @@ export function App() {
       try {
         if (cfg.type === 'postgresql') await refreshPgCatalog(cfg.id);
         else if (cfg.type === 'redis') recordRedisDb(cfg.id, r.redisDb ?? cfg.redisDb ?? 0);
-        else updateSchema(cfg.id, await backend.schemaGet(cfg.id));
+        else if (cfg.type === 'mongodb') {
+          if (r.mongoRole !== 'secondary' && r.mongoRole !== 'unknown') {
+            const remembered = [...(initialTreeMemory?.byConnection[cfg.id] ?? [])];
+            if (cfg.defaultDatabase) remembered.push(mongoTreeKey(cfg.id, cfg.defaultDatabase));
+            await refreshMongoCatalog(cfg.id, remembered);
+          }
+        } else updateSchema(cfg.id, await backend.schemaGet(cfg.id));
         setExpanded((prev) => {
           const key = `conn:${cfg.id}`;
           const next = new Set(prev);
           next.add(key);
-          if (cfg.type === 'postgresql') {
-            for (const expandedKey of loadTreeMemory()?.byConnection[cfg.id] ?? []) next.add(expandedKey);
+          if (cfg.type === 'postgresql' || cfg.type === 'mongodb') {
+            const remembered = cfg.type === 'mongodb' ? initialTreeMemory : loadTreeMemory();
+            for (const expandedKey of remembered?.byConnection[cfg.id] ?? []) next.add(expandedKey);
+            if (cfg.type === 'mongodb' && cfg.defaultDatabase) next.add(mongoTreeKey(cfg.id, cfg.defaultDatabase));
           }
           return next;
         });
@@ -1659,7 +1678,7 @@ export function App() {
       setToast(`连接失败：${msg}`);
       return false;
     }
-  }, [refreshPgCatalog, promptCredentials, recordRedisDb]);
+  }, [refreshPgCatalog, refreshMongoCatalog, promptCredentials, recordRedisDb, initialTreeMemory]);
 
   /**
    * 确保会话可用（Navicat 语义：看到了库表就应该能直接用）。
@@ -1934,7 +1953,10 @@ export function App() {
      *    下一次冷启动恢复出 connId 已失效的 query 标签 → 状态栏「连接：未知」。
      *    过滤放在纯逻辑层 `restorePlan`（可单测），不藏在这个 effect 里。
      */
-    const alive = (connId: string, tab: RestoredTab) => connections.some((c) => c.id === connId && (tab.kind === 'redis' ? c.type === 'redis' && connectionTargetIdentity(c) === tab.target : matchesWorkspaceTarget(c, tab.pg)));
+    const alive = (connId: string, tab: RestoredTab) => connections.some((c) => c.id === connId && (
+      tab.kind === 'redis' || tab.kind === 'mongo'
+        ? c.type === (tab.kind === 'mongo' ? 'mongodb' : 'redis') && connectionTargetIdentity(c) === tab.target
+        : matchesWorkspaceTarget(c, tab.pg)));
     const snapshot = loadSessionSnapshot(alive);
     if (!snapshot) {
       setSessionReady(true);
@@ -1945,6 +1967,7 @@ export function App() {
         recordRedisDb(t.connId, t.db);
         return ws.openRedis(t.connId, t.db, t.target, true);
       }
+      if (t.kind === 'mongo') return ws.openMongo(t.connId, t.collection, t.target, true);
       if (t.kind === 'table') return queueRestoredTable(t.connId, t.database, t.tableName, t.pg);
       if (t.sqlOmitted) setToast('有查询文本超出会话恢复容量，未能恢复');
       return ws.newQuery(t.connId ?? connections.find((c) => c.type === 'mysql')?.id ?? null, t.database, t.initialSql, t.draftDirty, t.pg);
@@ -1993,6 +2016,20 @@ export function App() {
     setActiveKey(db === undefined ? `conn:${connId}` : redisTreeKey(connId, database));
     ws.openRedis(connId, database, connectionTargetIdentity(config));
   }, [ws.openRedis]);
+  const loadMongoDatabase = useCallback(async (connId: string, database: string) => {
+    try {
+      if (await ensureConnection(connId) !== 'ready') return;
+      await loadMongoCollections(connId, database);
+    } catch (error) { setToast(`无法读取集合：${error instanceof Error ? error.message : String(error)}`); }
+  }, [ensureConnection, loadMongoCollections]);
+  const onTreeExpansion = useCallback((next: Set<string>) => {
+    setExpanded(next);
+    for (const key of next) {
+      if (!key.startsWith('mongo:') || expanded.has(key)) continue;
+      const node = findTreeNode(treeRoots, key);
+      if (node?.mongo && !node.mongo.target && !node.loaded) void loadMongoDatabase(node.mongo.connId, node.mongo.database);
+    }
+  }, [expanded, treeRoots, loadMongoDatabase]);
   const [visitMenu, setVisitMenu] = useState(false);
   const [pgObject, setPgObject] = useState<{ title: string; details: string; definition?: string | null } | null>(null);
   const pgObjectRequest = useRef(0);
@@ -2023,6 +2060,25 @@ export function App() {
         openRedis(node.redis?.connId ?? node.connection!.id, node.redis?.db);
         return;
       }
+      if (node.connection?.type === 'mongodb') {
+        const config = node.connection;
+        const state = connStatesRef.current[config.id];
+        const ready = state?.state === 'connected' || state?.state === 'busy';
+        if (ready && mongoCatalogs[config.id]) setExpanded((current) => new Set(current).add(node.key));
+        else void (ready ? refreshMongoCatalog(config.id, expanded) : onConnectNode(config)).then(() => {
+          setExpanded((current) => new Set(current).add(node.key));
+        }).catch((error) => setToast(`无法读取 MongoDB 目录：${error.message}`));
+        return;
+      }
+      if (node.mongo?.target) {
+        const { connId, target } = node.mongo;
+        const config = connectionsRef.current.find((item) => item.id === connId && item.type === 'mongodb');
+        if (config) {
+          setBrowseMode(false);
+          ws.openMongo(connId, target, connectionTargetIdentity(config));
+        }
+        return;
+      }
       if (node.kind === 'object' && node.postgres && !node.table) {
         void showPgObject(node);
         return;
@@ -2035,7 +2091,7 @@ export function App() {
       setBrowseMode(false);
       openTableTab(connId, node.database, node.table.name, undefined, temporary, node.postgres?.schema);
     },
-    [openTableTab, showPgObject, openRedis],
+    [openTableTab, showPgObject, openRedis, ws.openMongo, mongoCatalogs, refreshMongoCatalog, onConnectNode, expanded],
   );
 
   const onOpenTableRef = useCallback((connId: string, database: string, tableName: string, schema?: string) => {
@@ -2045,8 +2101,8 @@ export function App() {
 
   const newBoundQuery = useCallback((connId: string | null, database: string | null, sql?: string, schema?: string | null) => {
     const config = connectionsRef.current.find((c) => c.id === connId);
-    if (config?.type === 'redis') {
-      setToast('Redis 连接使用键浏览器中的只读命令');
+    if (config && !supportsSql(config)) {
+      setToast(config.type === 'redis' ? 'Redis 连接使用键浏览器中的只读命令' : 'MongoDB 连接使用文档浏览器查询');
       return;
     }
     if (config?.type !== 'postgresql') return ws.newQuery(connId, database, sql);
@@ -2056,11 +2112,11 @@ export function App() {
 
   /** 新建查询 tab：连接上下文跟随当前激活 tab，其次左树选中的库（Navicat 习惯），否则第一个连接 */
   const newQueryTab = useCallback(() => {
-    if (activeTab?.kind === 'redis') return;
+    if (isDocumentTab(activeTab)) return;
     const selected = activeKey ? parseTreeKeyContext(activeKey) : null;
-    const sel = selected && connections.some((c) => c.id === selected.connId && c.type !== 'redis') ? selected : null;
+    const sel = selected && connections.some((c) => c.id === selected.connId && supportsSql(c)) ? selected : null;
     const pgSelection = sel && connections.some((c) => c.id === sel.connId && c.type === 'postgresql') ? sel : null;
-    const connId = pgSelection?.connId ?? activeTab?.connId ?? sel?.connId ?? connections.find((c) => c.type !== 'redis')?.id ?? null;
+    const connId = pgSelection?.connId ?? activeTab?.connId ?? sel?.connId ?? connections.find(supportsSql)?.id ?? null;
     const database = pgSelection?.database ??
       (activeTab ? activeTab.database : sel?.connId === connId ? sel?.database ?? null : null);
     setBrowseMode(false);
@@ -2459,6 +2515,7 @@ export function App() {
       setToast('上一次保存正在进行，请稍候…');
       return;
     }
+    if (mongoTab) { mongoPaneRef.current?.save(); return; }
     if (redisTab) {
       redisPaneRef.current?.save();
       return;
@@ -2474,7 +2531,7 @@ export function App() {
       return;
     }
     setToast('当前标签没有可保存的内容');
-  }, [openTab, sources, onRequestSave, ws, setToast, redisTab]);
+  }, [openTab, sources, onRequestSave, ws, setToast, redisTab, mongoTab]);
 
   /** 预演确认 → 真写库 */
   const onConfirmSave = useCallback(async () => {
@@ -3424,7 +3481,7 @@ export function App() {
       e.preventDefault();
       setDragActive(false);
       const file = e.dataTransfer?.files?.[0];
-      if (file && !redisTab) void handleDroppedFile(file);
+      if (file && !documentTab) void handleDroppedFile(file);
     };
     window.addEventListener('dragover', onDragOver);
     window.addEventListener('dragleave', onDragLeave);
@@ -3434,7 +3491,7 @@ export function App() {
       window.removeEventListener('dragleave', onDragLeave);
       window.removeEventListener('drop', onDrop);
     };
-  }, [handleDroppedFile, redisTab]);
+  }, [handleDroppedFile, documentTab]);
 
   // ---- 连接编辑器（§6.1）----
   const closeEditor = useCallback(() => setEditorState('closed'), []);
@@ -3471,6 +3528,7 @@ export function App() {
       const saved = await backend.connSave(input);
       if (changingTarget) {
         invalidatePgCatalog(saved.id);
+        invalidateMongoCatalog(saved.id);
         setFkCache(cache => Object.fromEntries(Object.entries(cache).filter(([k]) => !k.startsWith(saved.id + ':'))));
         setActiveKey(null);
       }
@@ -3497,7 +3555,7 @@ export function App() {
       return saved;
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [invalidatePgCatalog],
+    [invalidatePgCatalog, invalidateMongoCatalog],
   );
 
   const onTestConnection: ConnectionEditorProps['onTest'] = useCallback(
@@ -3545,8 +3603,8 @@ export function App() {
   /** 删除连接：不可逆动作，先确认（生产红标连接依旧要求先摘标签） */
   const onDeleteConnection = useCallback(
     async (cfg: ConnectionConfig) => {
-      const redisTabs = cfg.type === 'redis' ? tabsRef.current.filter((tab) => tab.kind === 'redis' && tab.connId === cfg.id) : [];
-      if (blockDirtyDdl(redisTabs)) return;
+      const documentTabs = tabsRef.current.filter((tab) => isDocumentTab(tab) && tab.connId === cfg.id);
+      if (blockDirtyDdl(documentTabs)) return;
       if (cfg.colorTag === 'red') {
         setToast('生产连接删除需再次确认：请先把颜色标签改为非红色');
         return;
@@ -3561,12 +3619,13 @@ export function App() {
       });
       if (!ok) return;
       await backend.connDelete(cfg.id);
-      for (const tab of redisTabs) ws.closeTab(tab.id);
+      for (const tab of documentTabs) ws.closeTab(tab.id);
+      if (cfg.type === 'mongodb') invalidateMongoCatalog(cfg.id);
       if (cfg.type === 'redis') setRedisVisits((visits) => Object.fromEntries(Object.entries(visits).filter(([id]) => id !== cfg.id)));
       await reloadConnections();
       setToast(`已删除连接 ${cfg.name}`);
     },
-    [reloadConnections, confirm, blockDirtyDdl, ws.closeTab],
+    [reloadConnections, confirm, blockDirtyDdl, ws.closeTab, invalidateMongoCatalog],
   );
 
   /**
@@ -3575,7 +3634,7 @@ export function App() {
   const onRefreshSchemas = useCallback(async () => {
     const live = connections
       .filter((c) => {
-        if (c.type === 'redis') return false;
+        if (!supportsSql(c)) return false;
         const st = connStates[c.id]?.state;
         return st === 'connected' || st === 'busy';
       });
@@ -3765,7 +3824,7 @@ export function App() {
         return;
       }
       const isProduction = connections.find((c) => c.id === connId)?.colorTag === 'red';
-      const affected = ws.tabs.filter((t) => t.kind !== 'redis' && t.connId === connId && t.database === database);
+      const affected = ws.tabs.filter((t) => !isDocumentTab(t) && t.connId === connId && t.database === database);
       if (blockDirtyDdl(affected)) return;
       const tabsInDb = affected.length;
       const confirmed = await confirmDanger(connId, {
@@ -4582,14 +4641,14 @@ export function App() {
           onToggleConnectionNode(cfg, live),
         );
         if (cfg.type === 'redis') push('redis-browse', labelOf('redis-open-browser'), <IconDatabase size={12} />, () => openRedis(cfg.id));
-        else push('newquery', '新建查询', <IconTerminal size={12} />, () => newBoundQuery(cfg.id, null));
+        else if (supportsSql(cfg)) push('newquery', '新建查询', <IconTerminal size={12} />, () => newBoundQuery(cfg.id, null));
         /**
          * 0.7.3（P0-19）：新建数据库。
          *
          * 放在「新建查询」之后、「编辑连接」之前 —— 它是**对象生命周期**的第一环，
          * 与后面的「编辑/复制/连接维护」分开；Navicat 的连接右键也是这个次序。
          */
-        if (cfg.type !== 'redis') push('newdb', '新建数据库…', <IconPlus size={12} />, () => void openCreateDb(cfg.id), roGuard(cfg.id));
+        if (supportsSql(cfg)) push('newdb', '新建数据库…', <IconPlus size={12} />, () => void openCreateDb(cfg.id), roGuard(cfg.id));
         push('edit', '编辑连接…', <IconGear size={12} />, () =>
           setEditorState({ config: cfg, duplicateOf: null }),
         );
@@ -4611,7 +4670,7 @@ export function App() {
         // 0.7.3（P1-25）：测试连接 —— 与编辑器内那颗按钮同一个后端调用，结果带版本与耗时
         push('testconn', '测试连接', <IconPlug size={12} />, () => void onTestStoredConnection(cfg));
         // V7：连接级「运行 SQL 脚本…」入口 —— 先弹目标库选择（连接可能挂多个库）
-        if (cfg.type !== 'redis') push('runscript', '运行 SQL 脚本…', <IconFileCode size={12} />, () =>
+        if (supportsSql(cfg)) push('runscript', '运行 SQL 脚本…', <IconFileCode size={12} />, () =>
           void openConnScriptPick(cfg.id, cfg.name),
           cfg.type === 'postgresql' ? { disabled: true, disabledReason: 'PostgreSQL 暂不支持运行脚本' } : {},
         );
@@ -4625,7 +4684,10 @@ export function App() {
             `${cfg.name}\t${cfg.user}@${cfg.host}:${cfg.port}${cfg.defaultDatabase ? `/${cfg.defaultDatabase}` : ''}`,
           ),
         );
-        if (cfg.type !== 'redis') push('refresh', '刷新表结构', <IconRefresh size={12} />, () => void onRefreshConnSchema(cfg.id));
+        if (cfg.type === 'mongodb') push('mongo-refresh', '刷新数据库目录', <IconRefresh size={12} />, () => {
+          void (live ? refreshMongoCatalog(cfg.id, expanded) : onConnectNode(cfg)).catch((error) => setToast(`刷新失败：${error.message}`));
+        });
+        if (supportsSql(cfg)) push('refresh', '刷新表结构', <IconRefresh size={12} />, () => void onRefreshConnSchema(cfg.id));
         // P2-18j：连接配置的搬迁入口。放在连接级（而不是全局设置里）——
         // 用户想到"备份连接"时，手就在某个连接上。
         push('exportconns', '导出全部连接…', <IconExport size={12} />, () => void onExportConnections(), {
@@ -4638,6 +4700,9 @@ export function App() {
         });
       } else if (node.redis) {
         push('redis-browse', labelOf('redis-open-browser'), <IconDatabase size={12} />, () => onOpenObject(node));
+      } else if (node.mongo) {
+        if (node.mongo.target) push('mongo-browse', labelOf('mongo-open-browser'), <IconTable size={12} />, () => onOpenObject(node));
+        else push('refresh', '刷新集合', <IconRefresh size={12} />, () => void loadMongoDatabase(node.mongo!.connId, node.mongo!.database));
       } else if (node.postgres && node.database) {
         const { connId, schema } = node.postgres;
         const qualified = node.table && schema ? quotePgQualified([schema, node.table.name], node.table.postgres?.maxIdentifierLength) : null;
@@ -4904,7 +4969,7 @@ if (table.kind === 'table') {
 
       if (items.length > 0) setCtxMenu({ x, y, title: node.label, items });
     },
-    [connStates, connections, onToggleConnectionNode, onDeleteConnection, onRefreshConnSchema, onOpenObject, insertTreeSql, ws, copyText, onTableDestructive, openScriptModal, openConnScriptPick, treeSelection, resolveSelectedTables, dropSelectedTables, onExportConnections, onImportConnections, openCreateDb, onDropDatabase, onTestStoredConnection, openObjectTemplate, onOpenViewDefinition, onMaintainTable, commitEmptyGroups, emptyGroups, openRedis],
+    [connStates, connections, onToggleConnectionNode, onDeleteConnection, onRefreshConnSchema, onOpenObject, insertTreeSql, ws, copyText, onTableDestructive, openScriptModal, openConnScriptPick, treeSelection, resolveSelectedTables, dropSelectedTables, onExportConnections, onImportConnections, openCreateDb, onDropDatabase, onTestStoredConnection, openObjectTemplate, onOpenViewDefinition, onMaintainTable, commitEmptyGroups, emptyGroups, openRedis, loadMongoDatabase, refreshMongoCatalog, onConnectNode, expanded],
   );
 
   /** 树空白区右键：新建连接 */
@@ -5129,8 +5194,8 @@ if (table.kind === 'table') {
   }, [ws, setToast]);
 
   const runWorkspaceAction = useCallback((action: WorkspaceAction) => {
-    if (redisTab) {
-      if (action === 'refresh-data') { redisPaneRef.current?.refresh(); return; }
+    if (documentTab) {
+      if (action === 'refresh-data') { (mongoPaneRef.current ?? redisPaneRef.current)?.refresh(); return; }
       if (['open-history', 'open-sql-file', 'save-sql-as', 'grid-column-finder', 'open-object', 'data-forward', 'data-back', 'export', 'filter'].includes(action)) return;
     }
     switch (action) {
@@ -5179,7 +5244,7 @@ if (table.kind === 'table') {
         break;
     }
   }, [navigation, openTab, openFilter, activeCellByTab, pendingChanges, revealChange, setToast, toggleDetail,
-    reloadTableData, onRefreshSchemas, openColumnFinder, requestSaveActive, redisTab]);
+    reloadTableData, onRefreshSchemas, openColumnFinder, requestSaveActive, documentTab]);
 
   // ---- 全局快捷键（§9.2 键盘优先）----
   // 必须挂在 window 上：焦点可能在树、工具栏、弹窗里，
@@ -5223,9 +5288,18 @@ if (table.kind === 'table') {
         e.preventDefault();
         return;
       }
-      if (redisTab && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && !document.querySelector('.modal-mask')) {
+      if (documentTab && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && !document.querySelector('.modal-mask')) {
         const key = e.key.toLowerCase();
-        const redisAction = redisActionForKey(key);
+        if (mongoTab) {
+          const mongoAction = mongoActionForKey(key);
+          if (mongoAction === 'mongo-query') mongoPaneRef.current?.query();
+          else if (mongoAction === 'mongo-stop') mongoPaneRef.current?.cancel();
+          else if (mongoAction === 'mongo-filter') mongoPaneRef.current?.focusFilter();
+          else if (key === 's') requestSaveActive();
+          else if (key === 'w' && ws.activeId) requestCloseTab(ws.activeId);
+          if (mongoAction || ['s', 'w', 't'].includes(key)) { e.preventDefault(); return; }
+        }
+        const redisAction = redisTab ? redisActionForKey(key) : undefined;
         if (redisAction === 'redis-stop') redisPaneRef.current?.cancel();
         else if (redisAction === 'redis-search') redisPaneRef.current?.focusSearch();
         else if (redisAction === 'redis-command' && (e.target as HTMLElement)?.closest('.redis-command')) redisPaneRef.current?.runCommand();
@@ -5323,7 +5397,7 @@ if (table.kind === 'table') {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [newQueryTab, requestCloseTab, ws, requestSaveActive, openColumnFinder, openFilter, openTab, focusRegion, runWorkspaceAction, redisTab]);
+  }, [newQueryTab, requestCloseTab, ws, requestSaveActive, openColumnFinder, openFilter, openTab, focusRegion, runWorkspaceAction, documentTab, redisTab, mongoTab]);
 
   // ---- 命令面板候选项 ----
   const paletteItems: PaletteItem[] = useMemo(() => {
@@ -5580,13 +5654,19 @@ if (table.kind === 'table') {
       if (redisTab) commands.push({
         id: 'cmd.redis-search', action: 'redis-search', title: labelOf('redis-search'), subtitle: displayOf('redis-search') ?? '', badge: '命令', preferred: true,
       });
-      const available = redisTab ? commands.filter(({ action }) => !action.startsWith('snippet:') && ![
+      if (redisNode?.mongo?.target) commands.push({
+        id: 'cmd.mongo-open-browser', action: 'mongo-open-browser', title: labelOf('mongo-open-browser'), subtitle: 'MongoDB', badge: '命令', preferred: true,
+      });
+      if (mongoTab) commands.push({
+        id: 'cmd.mongo-filter', action: 'mongo-filter', title: labelOf('mongo-filter'), subtitle: displayOf('mongo-filter') ?? '', badge: '命令', preferred: true,
+      });
+      const available = documentTab ? commands.filter(({ action }) => !action.startsWith('snippet:') && ![
         'newQuery', 'open-history', 'open-sql-file', 'save-sql-as', 'openInNewWindow', 'createDatabase', 'clearHistory', 'showRunningQueries', 'grid-column-finder',
         'open-object', 'data-forward', 'data-back', 'export', 'filter', 'refresh-schema', 'focus-sql', 'focus-detail', 'toggle-detail', 'next-change', 'prev-change',
       ].includes(action)) : commands;
       return available.map(c => preferred.has(c.action) ? { ...c, preferred: true } : c);
     },
-    [snippets, connections, !!openTab, openTab?.dirtyCount, activeTab?.kind, redisTab, activeKey, treeRoots],
+    [snippets, connections, !!openTab, openTab?.dirtyCount, activeTab?.kind, documentTab, mongoTab, redisTab, activeKey, treeRoots],
   );
 
   /**
@@ -5656,14 +5736,15 @@ if (table.kind === 'table') {
       setPaletteOpen(false);
       if (action === 'newConnection') setEditorState('new');
       else if (action === 'newQuery') newQueryTab();
+      else if (action === 'mongo-filter') requestAnimationFrame(() => mongoPaneRef.current?.focusFilter());
       else if (action === 'redis-search') requestAnimationFrame(() => redisPaneRef.current?.focusSearch());
-      else if (action === 'redis-open-browser') {
+      else if (action === 'redis-open-browser' || action === 'mongo-open-browser') {
         const node = activeKey ? findTreeNode(treeRoots, activeKey) : null;
         if (node) onOpenObject(node);
       }
       else if (action === 'toggleTheme') cycleTheme();
       // V4：三条假命令治理 —— 全部接线到真实副作用
-      else if (action === 'refresh') { if (redisTab) redisPaneRef.current?.refresh(); else refreshCurrent(); }
+      else if (action === 'refresh') { if (documentTab) (mongoPaneRef.current ?? redisPaneRef.current)?.refresh(); else refreshCurrent(); }
       else if (action === 'toggleReadOnly') void toggleReadOnlyCurrent();
       else if (action === 'openPreferences') setPrefsOpen(true);
       // V21 / V23：应用维护与多窗口（与原生菜单同一动作，口径唯一）
@@ -5748,7 +5829,7 @@ if (table.kind === 'table') {
         setToast(s.database ? `已插入片段：${s.name}（${s.database}）` : `已插入片段：${s.name}`);
       } else setToast(`执行命令：${action}`);
     },
-    [newQueryTab, cycleTheme, snippets, fillSqlToEditor, zoomStep, refreshCurrent, toggleReadOnlyCurrent, checkUpdate, openCurrentInNewWindow, openFilter, openTab, activeKey, sqlConnId, openCreateDb, focusRegion, runWorkspaceAction, treeRoots, onOpenObject, redisTab],
+    [newQueryTab, cycleTheme, snippets, fillSqlToEditor, zoomStep, refreshCurrent, toggleReadOnlyCurrent, checkUpdate, openCurrentInNewWindow, openFilter, openTab, activeKey, sqlConnId, openCreateDb, focusRegion, runWorkspaceAction, treeRoots, onOpenObject, documentTab],
   );
 
   // ---- F1 原生菜单命令订阅 ----
@@ -5760,7 +5841,7 @@ if (table.kind === 'table') {
     const off = window.dbStudio.on('event:menuCommand', (payload) => {
       const cmd = (payload as { command?: string } | null)?.command;
       if (!cmd || document.querySelector('.modal-mask')) return;
-      if (redisTab && ['new-query', 'grid-add-row', 'filter', 'export', 'import', 'design-table', 'open-in-new-window', 'refresh-schema'].includes(cmd)) {
+      if (documentTab && ['new-query', 'grid-add-row', 'filter', 'export', 'import', 'design-table', 'open-in-new-window', 'refresh-schema'].includes(cmd)) {
         setToast('此操作需要 SQL 查询或数据表标签');
         return;
       }
@@ -5828,7 +5909,7 @@ if (table.kind === 'table') {
       }
     });
     return off;
-  }, [newQueryTab, requestCloseTab, ws, requestSaveActive, openFilter, onRefreshSchemas, cycleTheme, zoomStep, checkUpdate, openCurrentInNewWindow, onAddBlankRow, openTab, sources, readOnlyConns, redisTab]);
+  }, [newQueryTab, requestCloseTab, ws, requestSaveActive, openFilter, onRefreshSchemas, cycleTheme, zoomStep, checkUpdate, openCurrentInNewWindow, onAddBlankRow, openTab, sources, readOnlyConns, documentTab]);
 
   // ---- 状态栏：跟随激活 tab ----
   const statusSource = openTab ? sources.get(openTab.id) ?? null : null;
@@ -5886,7 +5967,7 @@ if (table.kind === 'table') {
    */
   const identity = (() => {
     const act = ws.active;
-    if (!act || act.kind === 'redis') return null;
+    if (!act || isDocumentTab(act)) return null;
     const connId = act.connId ?? sqlConnId ?? '';
     const conn = connections.find((c) => c.id === connId) ?? null;
     if (act.kind === 'table') {
@@ -6072,7 +6153,7 @@ if (table.kind === 'table') {
           <TreeView
             roots={treeRoots}
             expanded={expanded}
-            onExpandedChange={setExpanded}
+            onExpandedChange={onTreeExpansion}
             activeKey={activeKey}
             onOpenObject={onOpenObject}
             onSelectNode={(n) => {
@@ -6121,7 +6202,7 @@ if (table.kind === 'table') {
           activeId={ws.activeId}
           onSelect={ws.activate}
           onClose={requestCloseTab}
-          onNewQuery={redisTab ? undefined : newQueryTab}
+          onNewQuery={documentTab ? undefined : newQueryTab}
           readOnlyConns={readOnlyConns}
           onCloseBatch={requestCloseTabs}
           // 2) 在树中定位：选中该节点并展开它的祖先链（组/连接/库/类别）
@@ -6131,7 +6212,14 @@ if (table.kind === 'table') {
             // 定位到具体表时清单不动（否则"在树中定位一张表"会把中间清单也换掉）
             const hit = findTreeNode(treeRoots, key);
             if (hit && hit.kind !== 'object') setObScopeKey(key);
-            setExpanded((prev) => expandAncestors(prev, treeRoots, key));
+            const mongo = ws.tabs.find((tab) => tab.kind === 'mongo' && mongoTreeKey(tab.connId, tab.database, tab.collection) === key);
+            if (mongo?.kind === 'mongo') {
+              const databaseKey = mongoTreeKey(mongo.connId, mongo.database);
+              setExpanded((prev) => expandAncestors(prev, treeRoots, `conn:${mongo.connId}`).add(`conn:${mongo.connId}`).add(databaseKey));
+              if (!Object.hasOwn(mongoCatalogs[mongo.connId]?.collections ?? {}, mongo.database)) {
+                void loadMongoDatabase(mongo.connId, mongo.database);
+              }
+            } else setExpanded((prev) => expandAncestors(prev, treeRoots, key));
           }}
           onToast={setToast}
           // P1-7：拖拽排序 / 固定（顺序与固定标记都归 ws，App 不持有第二份）
@@ -6140,7 +6228,7 @@ if (table.kind === 'table') {
           // P2-18f：同名表标签用连接名区分
           connLabels={connNameById}
           // P1-16：浏览对象视图开关（中间面板与标签页二选一显示）
-          browseToggle={redisTab ? undefined : {
+          browseToggle={documentTab ? undefined : {
             active: browseMode,
             onToggle: () => setBrowseMode((v) => !v),
             // 没有连接时清单必然是空的，开关没有意义 —— 直接禁用并说明原因
@@ -6149,7 +6237,7 @@ if (table.kind === 'table') {
           }}
         />
 
-        {!redisTab && <div className="workspace-context">
+        {!documentTab && <div className="workspace-context">
           {openTab && !browseMode ? (
             <div className="view-navigation" role="group" aria-label="浏览记录">
               <button type="button" data-testid="data-back" title="后退（⌘[）" aria-label="后退"
@@ -6200,7 +6288,7 @@ if (table.kind === 'table') {
               onClick={() => runWorkspaceAction('maximize-workspace')}>{maximized ? '还原' : '最大化'}</button>
           </div>
         </div>}
-        {!redisTab && <div className="toolbar" ref={toolbarRef} data-tight={toolbarW < 980} data-density={density} data-more={moreOpen ? '1' : '0'}>
+        {!documentTab && <div className="toolbar" ref={toolbarRef} data-tight={toolbarW < 980} data-density={density} data-more={moreOpen ? '1' : '0'}>
           <button onClick={() => setPaletteOpen(true)} aria-label="命令面板" title="命令面板（⌘K）">
             <IconSearch size={11} />
             <span className="tb-action-label">命令面板</span> <kbd className="kbd">⌘K</kbd>
@@ -6410,16 +6498,26 @@ if (table.kind === 'table') {
         ))}
 
         {ws.tabs.map((t) => {
-          if (t.kind !== 'redis') return null;
+          if (!isDocumentTab(t)) return null;
           const config = connections.find((entry) => entry.id === t.connId);
           const active = !browseMode && ws.activeId === t.id;
           const state = connStates[t.connId]?.state;
+          if (t.kind === 'mongo') {
+            const mongoRole = connStates[t.connId]?.mongoRole;
+            return <MongoPane key={t.id} id={t.id} connId={t.connId} target={t.collection} active={active}
+              backend={backend} paneRef={active ? mongoPaneRef : undefined} readOnly={config?.readOnly ?? true}
+              connectionName={config?.name ?? '原连接已移除'} environment={config?.group || (config?.colorTag === 'red' ? '生产环境' : '未分组')}
+              targetValid={config?.type === 'mongodb' && connectionTargetIdentity(config) === t.target}
+              blocked={mongoRole === 'secondary' || mongoRole === 'unknown'} roleLabel={mongoRole ? MONGO_ROLE_LABEL[mongoRole] : ''}
+              available={state === 'connected' || state === 'busy'} ensureConnection={ensureConnection}
+              onDirty={ws.setDocumentDirty} onToast={setToast} memory={memory} />;
+          }
           return <RedisPane key={t.id} id={t.id} connId={t.connId} db={t.db} active={active} deferred={t.deferred}
             backend={backend} paneRef={active ? redisPaneRef : undefined} readOnly={config?.readOnly ?? true}
             connectionName={config?.name ?? '原连接已移除'} environment={config?.group || (config?.colorTag === 'red' ? '生产环境' : '未分组')}
             targetValid={config?.type === 'redis' && connectionTargetIdentity(config) === t.target}
             available={state === 'connected' || state === 'busy'} ensureConnection={ensureConnection}
-            onVisited={recordRedisDb} onDirty={ws.setRedisDirty} onToast={setToast} memory={memory}
+            onVisited={recordRedisDb} onDirty={ws.setDocumentDirty} onToast={setToast} memory={memory}
             onOpenDb={(db) => openRedis(t.connId, db)} />;
         })}
 
@@ -6543,7 +6641,7 @@ if (table.kind === 'table') {
         ) : null}
 
         {/* 0.10.0 P2-09：拖入文件的落点提示（仅 Files 拖拽时出现） */}
-        {dragActive && !redisTab ? (
+        {dragActive && !documentTab ? (
           <div className="drop-overlay" data-testid="drop-overlay" aria-hidden="true">
             <div className="drop-card">
               <strong>松开以打开</strong>
@@ -6600,9 +6698,9 @@ if (table.kind === 'table') {
             脏计数同理：断言不该去正则解析「脏单元格：N」这种文案（T19） */}
         <div
           className="statusbar"
-          data-conn-id={redisTab?.connId ?? openTab?.connId ?? ''}
-          data-conn-readonly={(redisTab ? readOnlyConns[redisTab.connId] : statusConnReadOnly) ? '1' : '0'}
-          data-dirty-count={redisTab?.dirtyCount ?? statusSource?.dirtyCount ?? 0}
+          data-conn-id={documentTab?.connId ?? openTab?.connId ?? ''}
+          data-conn-readonly={(documentTab ? readOnlyConns[documentTab.connId] : statusConnReadOnly) ? '1' : '0'}
+          data-dirty-count={documentTab?.dirtyCount ?? statusSource?.dirtyCount ?? 0}
           /**
            * T38：脏格的**坐标**（row:col,row:col）。
            *
@@ -6615,10 +6713,11 @@ if (table.kind === 'table') {
         >
           <span>标签：{ws.tabs.length}</span>
           <ResultMemoryUsage memory={memory} />
-          {redisTab ? <>
-            <span data-testid="status-redis-connection">Redis · {connStateLabel(connStates[redisTab.connId])}</span>
-            <span>{readOnlyConns[redisTab.connId] ? '只读连接' : '连接可写'}</span>
-            <button type="button" data-testid="redis-pending-changes" title="待提交修改" onClick={() => setChangesOpen(true)}>草稿 {redisTab.dirtyCount}</button>
+          {documentTab ? <>
+            <span data-testid={redisTab ? 'status-redis-connection' : 'status-mongo-connection'}>{redisTab ? 'Redis' : 'MongoDB'} · {connStateLabel(connStates[documentTab.connId])}</span>
+            <span>{readOnlyConns[documentTab.connId] ? '只读连接' : '连接可写'}</span>
+            <button type="button" data-testid={redisTab ? 'redis-pending-changes' : 'mongo-pending-changes'} title="待提交修改"
+              onClick={() => setChangesOpen(true)}>草稿 {documentTab.dirtyCount}</button>
             <button type="button" title="命令面板（⌘K）" onClick={() => setPaletteOpen(true)}>命令面板</button>
           </> : <>
           <span>脏单元格：{statusSource?.dirtyCount ?? 0}</span>
@@ -6663,7 +6762,7 @@ if (table.kind === 'table') {
         </div>
       </main>
 
-      {!redisTab && !hideDetail && !floatDetail ? (
+      {!documentTab && !hideDetail && !floatDetail ? (
         <PanelResizer
           title="拖动调整详情面板宽度"
           onDrag={(dx) => setLayout((l) => clampLayoutJoint({ ...l, detailW: clampW(l.detailW - dx, DETAIL_W.min, DETAIL_W.max) }, winW))}
@@ -6671,7 +6770,7 @@ if (table.kind === 'table') {
         />
       ) : null}
 
-      {!redisTab && <DetailPanel
+      {!documentTab && <DetailPanel
         table={detailTable}
         database={detailDatabase}
         connId={detailConnId}
@@ -6744,7 +6843,7 @@ if (table.kind === 'table') {
 
       {shortcutsOpen ? (
         <Suspense fallback={null}>
-          <ShortcutPanel focusScope={redisTab ? 'redis' : focusedWorkspace === 'detail' ? null : focusedWorkspace} onClose={() => setShortcutsOpen(false)} />
+          <ShortcutPanel focusScope={documentTab?.kind ?? (focusedWorkspace === 'detail' ? null : focusedWorkspace)} onClose={() => setShortcutsOpen(false)} />
         </Suspense>
       ) : null}
 
@@ -7214,10 +7313,10 @@ if (table.kind === 'table') {
       {changesOpen && (
         <PendingChangesModal
           changes={pendingChanges()}
-          redisDrafts={ws.tabs.flatMap((tab) => tab.kind === 'redis' && tab.dirtyCount ? [{ id: tab.id,
+          documentDrafts={ws.tabs.flatMap((tab) => isDocumentTab(tab) && tab.dirtyCount ? [{ id: tab.id,
             label: `${connNameById[tab.connId] ?? '原连接已移除'} / ${tab.title}`,
           }] : [])}
-          onOpenRedis={(id) => { setChangesOpen(false); setBrowseMode(false); ws.activate(id); }}
+          onOpenDocument={(id) => { setChangesOpen(false); setBrowseMode(false); ws.activate(id); }}
           onClose={() => setChangesOpen(false)}
           onReveal={revealChange}
           onRevert={(target) => {

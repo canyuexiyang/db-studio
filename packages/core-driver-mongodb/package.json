@@ -1,0 +1,18 @@
+{
+  "name": "@dbstudio/core-driver-mongodb",
+  "version": "0.1.0",
+  "private": true,
+  "description": "MongoDB 文档浏览、受限查询和条件修改",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./protocol": "./src/protocol.ts"
+  },
+  "dependencies": {
+    "@dbstudio/core-connection": "*",
+    "@dbstudio/core-ipc-codec": "*",
+    "mongodb": "7.10.0"
+  },
+  "type": "module"
+}

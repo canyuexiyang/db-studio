@@ -3,6 +3,7 @@ export interface DriverHandshake {
   elapsedMs: number;
   currentDatabase?: string;
   redisDb?: number;
+  mongoRole?: 'standalone' | 'primary' | 'secondary' | 'unknown';
 }
 
 export interface SessionDriver {

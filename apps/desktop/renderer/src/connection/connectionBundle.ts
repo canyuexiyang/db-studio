@@ -19,7 +19,7 @@
  */
 
 import {
-  PG_SSL_MODES, REDIS_AUTH_MODES, SUPPORTED_TYPES, emptySsh, emptySsl, isRedisDb, type ConnectionConfig,
+  MONGO_AUTH_MODES, PG_SSL_MODES, REDIS_AUTH_MODES, SUPPORTED_TYPES, emptySsh, emptySsl, isMongoDatabaseName, isRedisDb, type ConnectionConfig,
   type SshConfig, type SslConfig,
 } from '@dbstudio/core-connection';
 
@@ -93,16 +93,17 @@ function exportConnection(c: ExportedConnection): ExportedConnection {
     port: c.port,
     user: c.user,
     // 无论本地是不是手动输密码模式，导出后都必须重输：没有密文可带
-    promptEveryTime: !(c.type === 'redis' && c.redisAuth === 'none'),
+    promptEveryTime: !(c.type === 'redis' && c.redisAuth === 'none' || c.type === 'mongodb' && c.mongoAuth === 'none'),
     defaultDatabase: c.defaultDatabase,
     group: c.group,
     colorTag: c.colorTag,
     note: c.note,
     readOnly: c.readOnly,
     ssh: exportSsh(c.ssh),
-    ssl: exportSsl(c.ssl ?? (c.type === 'redis' ? { ...emptySsl(), enabled: true } : undefined)),
+    ssl: exportSsl(c.ssl ?? (c.type === 'redis' || c.type === 'mongodb' ? { ...emptySsl(), enabled: true } : undefined)),
     ...(c.type === 'postgresql' ? { postgres: exportPostgres(c.postgres) } : {}),
     ...(c.type === 'redis' ? { redisAuth: c.redisAuth, redisDb: c.redisDb ?? 0 } : {}),
+    ...(c.type === 'mongodb' ? { mongoAuth: c.mongoAuth, mongoAuthSource: c.mongoAuthSource } : {}),
     idleTimeoutMs: c.idleTimeoutMs,
   };
 }
@@ -182,6 +183,15 @@ export function parseConnectionBundle(text: string): ParseBundleResult {
         (postgres.sslMode !== undefined && !PG_SSL_MODES.includes(postgres.sslMode))) {
         bad.push(`第 ${i + 1} 条的 PostgreSQL 选项不合法`);
       }
+    } else if (c.type === 'mongodb') {
+      const { mongoAuth, mongoAuthSource, user, ssh, ssl, defaultDatabase } = c as unknown as ConnectionConfig;
+      if ((mongoAuth === undefined || !MONGO_AUTH_MODES.includes(mongoAuth)) || Boolean(ssh?.enabled) ||
+          (ssl !== undefined && (!ssl || typeof ssl.enabled !== 'boolean' || (ssl.enabled && ssl.rejectUnauthorized !== true))) ||
+          (mongoAuth === 'none' ? user !== '' || mongoAuthSource !== undefined : !user.trim()) ||
+          (mongoAuthSource !== undefined && !isMongoDatabaseName(mongoAuthSource)) ||
+          (defaultDatabase != null && !isMongoDatabaseName(defaultDatabase))) {
+        bad.push(`第 ${i + 1} 条的 MongoDB 选项不合法`);
+      }
     } else if (c.type === 'redis') {
       const { redisAuth, redisDb, user, ssh, ssl, defaultDatabase } = c as unknown as ConnectionConfig;
       if (redisAuth === undefined || !REDIS_AUTH_MODES.includes(redisAuth) ||
@@ -248,7 +258,7 @@ export function planConnectionImport(
       id: '',
       name,
       type: src.type ?? 'mysql',
-      readOnly: src.type === 'postgresql' || src.type === 'redis' || src.readOnly,
+      readOnly: src.type === 'postgresql' || src.type === 'redis' || src.type === 'mongodb' || src.readOnly,
       // 密文不可能随文件过来：一律要求重输
       passwordEnc: null,
     });

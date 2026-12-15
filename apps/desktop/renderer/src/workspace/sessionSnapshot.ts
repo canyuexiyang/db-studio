@@ -14,6 +14,7 @@
  * 会话恢复是"锦上添花"，宁可少恢复也不让启动被脏数据搞崩。
  */
 
+import type { MongoCollectionRef } from '@dbstudio/core-driver-mongodb/protocol';
 import type { QueryDraft, WorkspaceTab } from './useWorkspaceTabs';
 import type { PgWorkspaceTarget } from './postgresWorkspace';
 
@@ -52,7 +53,15 @@ export interface RestoredRedisTab {
   target: string;
 }
 
-export type RestoredTab = RestoredQueryTab | RestoredTableTab | RestoredRedisTab;
+export interface RestoredMongoTab {
+  kind: 'mongo';
+  version: 1;
+  connId: string;
+  collection: MongoCollectionRef;
+  target: string;
+}
+
+export type RestoredTab = RestoredQueryTab | RestoredTableTab | RestoredRedisTab | RestoredMongoTab;
 
 export interface SessionSnapshot {
   version: 1;
@@ -107,6 +116,8 @@ export function serializeSession(
       out.push(tab);
     } else if (t.kind === 'redis') {
       out.push({ kind: 'redis', version: 1, connId: t.connId, db: t.db, target: t.target });
+    } else if (t.kind === 'mongo') {
+      out.push({ kind: 'mongo', version: 1, connId: t.connId, collection: t.collection, target: t.target });
     } else {
       // table tab：只记"去哪重开"，payload/table 一概不存（恢复时重拉）
       out.push({ kind: 'table', connId: t.connId, database: t.database, tableName: t.tableName, ...(t.pg ? { pg: t.pg } : {}) });
@@ -124,6 +135,14 @@ function parseTab(raw: unknown): RestoredTab | null | 'skip' {
     if (r.version !== 1 || typeof r.connId !== 'string' || !r.connId || typeof r.target !== 'string' || !r.target ||
       typeof r.db !== 'number' || !Number.isSafeInteger(r.db) || r.db < 0) return 'skip';
     return { kind: 'redis', version: 1, connId: r.connId, db: r.db, target: r.target };
+  }
+  if (r.kind === 'mongo') {
+    const ref = r.collection as Partial<MongoCollectionRef> | undefined;
+    if (r.version !== 1 || typeof r.connId !== 'string' || !r.connId || typeof r.target !== 'string' || !r.target ||
+      typeof ref?.database !== 'string' || !ref.database || typeof ref.collection !== 'string' || !ref.collection ||
+      (ref.kind !== 'collection' && ref.kind !== 'view' && ref.kind !== 'other')) return 'skip';
+    return { kind: 'mongo', version: 1, connId: r.connId, target: r.target,
+      collection: { database: ref.database, collection: ref.collection, kind: ref.kind } };
   }
   const invalid = r.pg === undefined ? null : 'skip';
   let pg: PgWorkspaceTarget | undefined;

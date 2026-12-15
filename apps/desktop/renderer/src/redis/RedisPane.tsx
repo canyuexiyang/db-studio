@@ -95,7 +95,7 @@ function RedisKeyList({ id, keys, selected, onSelect, busy }: {
           </div>;
         })}
       </div>
-      {!rows.length && <p className="redis-muted">当前没有已加载的键</p>}
+      {!rows.length && <p className="native-data-muted">当前没有已加载的键</p>}
     </div>
   </section>;
 }
@@ -163,10 +163,10 @@ export function RedisPane({ paneRef, onOpenDb, connectionName, environment, ...p
     runCommand: () => { if (commandsOpen) browser.runCommand(); }, focusSearch: () => searchRef.current?.focus() }));
 
   return <div className={`ws-tab-pane${active ? '' : ' hidden'}`} data-tab-id={id}>
-    <section className="redis-pane" data-testid="pane-redis" data-workspace-focus="grid" tabIndex={-1} aria-label={`Redis DB ${db}`}>
-      <div className="redis-title">
+    <section className="native-data-pane redis-pane" data-testid="pane-redis" data-workspace-focus="grid" tabIndex={-1} aria-label={`Redis DB ${db}`}>
+      <div className="native-data-title">
         <strong>键浏览器</strong>
-        <span className="redis-identity" title={`${connectionName} · ${environment}`}>{connectionName} · {environment} · DB {db}{readOnly ? ' · 只读' : ''}</span>
+        <span className="native-data-identity" title={`${connectionName} · ${environment}`}>{connectionName} · {environment} · DB {db}{readOnly ? ' · 只读' : ''}</span>
         <form className="redis-db" onSubmit={(event) => { event.preventDefault(); if (validDb) onOpenDb(numericDb); }}>
           <label htmlFor={`redis-db-${id}`}>DB</label><input id={`redis-db-${id}`} data-testid="input-redis-db" inputMode="numeric" value={dbInput}
             aria-invalid={dbInput !== '' && !validDb} onChange={(event) => setDbInput(event.target.value)} />
@@ -187,17 +187,17 @@ export function RedisPane({ paneRef, onOpenDb, connectionName, environment, ...p
         <button type="button" data-testid="btn-redis-next" onClick={() => browser.scan(false)} disabled={!browser.page.cursor || unavailable}>继续扫描</button>
         {browser.canStop && <button type="button" data-testid="btn-redis-cancel" onClick={browser.cancel} disabled={browser.stopping}>{browser.stopping ? '正在停止…' : '停止读取'}</button>}
       </form>
-      <div className="redis-summary" aria-live="polite">
+      <div className="native-data-summary" aria-live="polite">
         <span data-testid="status-redis-scan">已加载 {browser.page.keys.length} 个键 · 仅排序已加载的键 · 扫描期间键可能变化</span>
         {browser.busy ? <span>正在处理…</span> : browser.page.note && <span>{browser.page.note}</span>}
       </div>
-      {!targetValid && <p className="redis-message" role="alert">连接目标已变更。请从连接树打开新标签。</p>}
-      {browser.fault && <p className="redis-message" role="alert" data-testid="status-redis-error">{browser.fault}</p>}
-      {browser.notice && <p className="redis-message" role="status" data-testid="status-redis-result">{browser.notice}</p>}
+      {!targetValid && <p className="native-data-message" role="alert">连接目标已变更。请从连接树打开新标签。</p>}
+      {browser.fault && <p className="native-data-message" role="alert" data-testid="status-redis-error">{browser.fault}</p>}
+      {browser.notice && <p className="native-data-message" role="status" data-testid="status-redis-result">{browser.notice}</p>}
       <div className="redis-browser">
         <RedisKeyList id={id} keys={browser.page.keys} selected={browser.selected} busy={unavailable} onSelect={browser.select} />
-        <section className="redis-detail" aria-label="键详情">
-          {!browser.selected && <p className="redis-muted">选择一个键查看详情</p>}
+        <section className="native-data-detail" aria-label="键详情">
+          {!browser.selected && <p className="native-data-muted">选择一个键查看详情</p>}
           {browser.selected && <header>
             <strong><RedisBytes value={browser.selected.key} complete /></strong>
             <span data-testid="status-redis-type">{browser.detail?.type ?? browser.selected.type}</span>
@@ -205,12 +205,12 @@ export function RedisPane({ paneRef, onOpenDb, connectionName, environment, ...p
             {browser.detail?.length !== null && browser.detail?.length !== undefined && <span>{browser.detail.length} {browser.detail.type === 'string' ? '字节' : '项'}</span>}
             <button type="button" data-testid="btn-redis-readback" onClick={browser.reread} disabled={unavailable}>回读当前值</button>
           </header>}
-          {unknown && <p className="redis-muted">当前类型无值编辑器</p>}
-          {missing && <p className="redis-muted">键已不存在</p>}
-          {browser.detail?.truncated && <p className="redis-muted">达到读取预算，本页只展示局部值</p>}
-          {browser.detail?.type === 'string' && !browser.fullString && <p className="redis-muted">可查看当前分片。完整值 ≤ 1 MiB 且读完后才可编辑。</p>}
-          {browser.detail?.type === 'zset' && <p className="redis-muted">分值顺序由 Redis 返回</p>}
-          {browser.needsReadback && <p className="redis-muted">已保留草稿。回读当前值后才能重新预演。</p>}
+          {unknown && <p className="native-data-muted">当前类型无值编辑器</p>}
+          {missing && <p className="native-data-muted">键已不存在</p>}
+          {browser.detail?.truncated && <p className="native-data-muted">达到读取预算，本页只展示局部值</p>}
+          {browser.detail?.type === 'string' && !browser.fullString && <p className="native-data-muted">可查看当前分片。完整值 ≤ 1 MiB 且读完后才可编辑。</p>}
+          {browser.detail?.type === 'zset' && <p className="native-data-muted">分值顺序由 Redis 返回</p>}
+          {browser.needsReadback && <p className="native-data-muted">已保留草稿。回读当前值后才能重新预演。</p>}
           {!!browser.detail?.entries.length && <div className="redis-values">{browser.detail.entries.map((entry) => {
             const form = !readOnly && redisEntryForm(entry, browser.fullString);
             return <div className="redis-value-row" key={redisEntryId(entry)}>
@@ -218,7 +218,7 @@ export function RedisPane({ paneRef, onOpenDb, connectionName, environment, ...p
               {form && <button type="button" data-testid="btn-redis-edit" onClick={() => edit(form)} disabled={unavailable || browser.needsReadback}>{form.label}</button>}
             </div>;
           })}</div>}
-          {(browser.detail?.cursor || !readOnly && detailForms.length > 0) && <div className="redis-actions">
+          {(browser.detail?.cursor || !readOnly && detailForms.length > 0) && <div className="native-data-actions">
             {browser.detail?.cursor && <button type="button" data-testid="btn-redis-next-value" disabled={unavailable} onClick={browser.nextDetail}>下一批值</button>}
             {!readOnly && detailForms.map((form) => <button type="button" key={form.label} disabled={unavailable || browser.needsReadback}
               onClick={() => edit(form)}>{form.label}</button>)}
@@ -238,7 +238,7 @@ export function RedisPane({ paneRef, onOpenDb, connectionName, environment, ...p
           <button type="submit" data-testid="btn-redis-command" disabled={unavailable || !browser.command.trim()}>执行</button>
           {browser.reply?.result.cursor && browser.reply.result.cursor !== '0' && <button type="button" disabled={unavailable} onClick={() => browser.runCommand(true)}>继续取命令结果</button>}
         </form>
-        <p className="redis-muted">单条受限命令。含空格的参数用双引号，字节参数用 hex:。</p>
+        <p className="native-data-muted">单条受限命令。含空格的参数用双引号，字节参数用 hex:。</p>
         {browser.reply && <div className="redis-reply" data-testid="status-redis-command">
           <RedisReply value={browser.reply.result.value} />{browser.reply.result.truncated && <p>已截断</p>}
         </div>}

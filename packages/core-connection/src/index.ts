@@ -20,7 +20,7 @@
 
 export type DbType = 'mysql' | 'postgresql' | 'redis' | 'mongodb';
 
-export const SUPPORTED_TYPES: ReadonlySet<DbType> = new Set<DbType>(['mysql', 'postgresql', 'redis']);
+export const SUPPORTED_TYPES: ReadonlySet<DbType> = new Set<DbType>(['mysql', 'postgresql', 'redis', 'mongodb']);
 
 /** 端口按类型带默认值（§6.1.1） */
 export const DEFAULT_PORTS: Record<DbType, number> = {
@@ -72,6 +72,17 @@ export const PG_SSL_MODES = ['verify-full', 'verify-ca', 'require', 'disable'] a
 export type PgSslMode = (typeof PG_SSL_MODES)[number];
 export const REDIS_AUTH_MODES = ['none', 'password', 'acl'] as const;
 export type RedisAuthMode = (typeof REDIS_AUTH_MODES)[number];
+export const MONGO_AUTH_MODES = ['none', 'password'] as const;
+export type MongoAuthMode = (typeof MONGO_AUTH_MODES)[number];
+
+export function isMongoDatabaseName(name: unknown): name is string {
+  return typeof name === 'string' && name.length > 0 && !/[\s/\\."$\u0000-\u001f\u007f]/u.test(name) &&
+    new TextEncoder().encode(name).length < 64;
+}
+
+export function mongoAuthDatabase(config: Pick<ConnectionConfig, 'mongoAuth' | 'mongoAuthSource' | 'defaultDatabase'>): string | null {
+  return config.mongoAuth === 'password' ? config.mongoAuthSource || config.defaultDatabase || 'admin' : null;
+}
 
 export function isRedisDb(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
@@ -93,7 +104,7 @@ export interface ConnectionConfig {
   passwordEnc: string | null;
   /** 每次手动输密码、不落盘（§6.1.1 降级模式） */
   promptEveryTime: boolean;
-  /** PostgreSQL 留空时连接与用户同名的库，MySQL 留空时列出全部库。 */
+  /** PostgreSQL 留空时连接与用户同名的库，MySQL、MongoDB 留空时列出可见库。 */
   defaultDatabase: string | null;
   /** 支持"开发/测试/生产"，可嵌套，如 "生产/订单" */
   group: string | null;
@@ -106,6 +117,8 @@ export interface ConnectionConfig {
   postgres?: PgConnectionOptions;
   redisDb?: number;
   redisAuth?: RedisAuthMode;
+  mongoAuth?: MongoAuthMode;
+  mongoAuthSource?: string;
   /**
    * 空闲多久自动断开（ms）。0 = 永不自动断开。
    *
@@ -168,7 +181,7 @@ export function defaultConnectionConfig(
     note: null,
     readOnly: type !== 'mysql',
     ssh: emptySsh(),
-    ssl: { ...emptySsl(), enabled: type === 'redis' || (postgres != null && postgres.sslMode !== 'disable') },
+    ssl: { ...emptySsl(), enabled: type === 'redis' || type === 'mongodb' || (postgres != null && postgres.sslMode !== 'disable') },
     ...(type === 'redis' ? { redisDb: 0 } : {}),
     idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS,
     ...over,
@@ -213,12 +226,16 @@ export function validateConnectionConfig(
     err('port', '端口必须是 1~65535 的整数');
   }
 
-  if ((cfg.type !== 'redis' || cfg.redisAuth === 'acl') && !cfg.user.trim()) {
+  const requiresUsername = cfg.type === 'redis' ? cfg.redisAuth === 'acl'
+    : cfg.type === 'mongodb' ? cfg.mongoAuth === 'password' : true;
+  if (requiresUsername && !cfg.user.trim()) {
     err('user', '用户名不能为空');
   }
 
   // 密码：要么有密文，要么明确走"每次手输"。两者都没有 → 无法连接
-  if (!(cfg.type === 'redis' && cfg.redisAuth === 'none') && !cfg.passwordEnc && !cfg.promptEveryTime) {
+  const requiresPassword = cfg.type === 'redis' ? cfg.redisAuth !== 'none'
+    : cfg.type === 'mongodb' ? cfg.mongoAuth === 'password' : true;
+  if (requiresPassword && !cfg.passwordEnc && !cfg.promptEveryTime) {
     err('password', '未保存密码且未勾选「每次手动输入」，无法确定认证方式');
   }
   // 红线：配置里出现疑似明文密码字段（防误把明文塞进 password 字段）
@@ -243,8 +260,27 @@ export function validateConnectionConfig(
     if (Boolean(cfg.ssl.certPath) !== Boolean(cfg.ssl.keyPath)) err('ssl.certPath', '客户端证书和私钥须一起提供');
   }
 
+  if (cfg.type === 'mongodb') {
+    if (!validMongoHost(cfg.host)) err('host', 'MongoDB 仅支持单主机地址');
+    if (cfg.mongoAuth === undefined || !MONGO_AUTH_MODES.includes(cfg.mongoAuth)) err('mongoAuth', '请选择 MongoDB 认证方式');
+    if (cfg.user.includes('\0')) err('user', '用户名不能包含 NUL');
+    if (cfg.mongoAuth === 'none' && (cfg.user || cfg.passwordEnc || cfg.promptEveryTime || cfg.mongoAuthSource)) {
+      err('mongoAuth', '无认证 MongoDB 连接不能配置用户名、密码或认证库');
+    }
+    if (cfg.mongoAuthSource !== undefined && cfg.mongoAuthSource !== '' && !isMongoDatabaseName(cfg.mongoAuthSource)) {
+      err('mongoAuthSource', 'MongoDB 认证库名无效');
+    }
+    if (cfg.defaultDatabase !== null && cfg.defaultDatabase !== '' && !isMongoDatabaseName(cfg.defaultDatabase)) {
+      err('defaultDatabase', 'MongoDB 浏览库名无效');
+    }
+    if (cfg.ssh.enabled) err('ssh.enabled', 'MongoDB 首版仅支持直连');
+    if (cfg.ssl.enabled && cfg.ssl.rejectUnauthorized !== true) err('ssl.rejectUnauthorized', 'MongoDB TLS 必须校验证书和主机名');
+    if (!cfg.ssl.enabled) warn('ssl.enabled', '未启用 TLS，MongoDB 连接使用明文');
+    if (Boolean(cfg.ssl.certPath) !== Boolean(cfg.ssl.keyPath)) err('ssl.certPath', '客户端证书和私钥须一起提供');
+  }
+
   // ---- SSH（§6.1.2）----
-  if (cfg.type !== 'redis' && cfg.ssh.enabled) {
+  if (cfg.type !== 'redis' && cfg.type !== 'mongodb' && cfg.ssh.enabled) {
     if (!cfg.ssh.host.trim()) err('ssh.host', 'SSH 主机不能为空');
     if (!Number.isInteger(cfg.ssh.port) || cfg.ssh.port < 1 || cfg.ssh.port > 65535) {
       err('ssh.port', 'SSH 端口必须是 1~65535 的整数');
@@ -749,11 +785,13 @@ export function parseMysqlUrl(raw: string): ParsedMysqlUrl | null {
 export type ParsedConnectionUrl =
   | (ParsedMysqlUrl & { type: 'mysql' })
   | (ParsedMysqlUrl & { type: 'postgresql'; postgres: { sslMode: PgSslMode } })
-  | (ParsedMysqlUrl & { type: 'redis'; database: null; redisDb: number; redisAuth: RedisAuthMode; sslEnabled: boolean });
+  | (ParsedMysqlUrl & { type: 'redis'; database: null; redisDb: number; redisAuth: RedisAuthMode; sslEnabled: boolean })
+  | (ParsedMysqlUrl & { type: 'mongodb'; mongoAuth: MongoAuthMode; mongoAuthSource?: string; sslEnabled: boolean });
 
 export function parseConnectionUrl(raw: string): ParsedConnectionUrl | null {
   const text = raw.trim();
   if (/^rediss?:\/\//i.test(text)) return parseRedisUrl(text);
+  if (/^mongodb:\/\//i.test(text)) return parseMongoUrl(text);
   if (!/^postgres(?:ql)?:\/\//i.test(text)) {
     const mysql = parseMysqlUrl(text);
     return mysql && { ...mysql, type: 'mysql' };
@@ -779,6 +817,52 @@ export function parseConnectionUrl(raw: string): ParsedConnectionUrl | null {
       sslMode = value as PgSslMode;
     }
     return { type: 'postgresql', host, port, user, password, database, postgres: { sslMode } };
+  } catch {
+    return null;
+  }
+}
+
+function validMongoHost(host: string): boolean {
+  if (!host || /[\u0000-\u0020\u007f,%/@?#\\]/u.test(host)) return false;
+  const authority = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  try {
+    return Boolean(new URL(`mongodb://${authority}`).hostname);
+  } catch {
+    return false;
+  }
+}
+
+function parseMongoUrl(text: string): Extract<ParsedConnectionUrl, { type: 'mongodb' }> | null {
+  try {
+    if (/[\u0000-\u0020\u007f#\\]/u.test(text)) return null;
+    const parts = /^mongodb:\/\/([^/?]+)(?:\/([^/?]*))?(?:\?(.+))?$/i.exec(text);
+    if (!parts) return null;
+    const [, authority, rawDatabase = '', options] = parts;
+    if (authority.endsWith(':') || authority.indexOf('@') !== authority.lastIndexOf('@')) return null;
+    const uri = new URL(text);
+    const host = decodeURIComponent(uri.hostname).replace(/^\[|\]$/g, '');
+    const port = uri.port === '' ? DEFAULT_PORTS.mongodb : Number(uri.port);
+    const user = decodeURIComponent(uri.username);
+    const password = decodeURIComponent(uri.password) || null;
+    const database = decodeURIComponent(rawDatabase) || null;
+    const hasCredentials = authority.includes('@');
+    if (!validMongoHost(host) || !port || (database !== null && !isMongoDatabaseName(database)) ||
+        (hasCredentials && (!user.trim() || password === null)) || user.includes('\0') || password?.includes('\0')) return null;
+    let sslEnabled: boolean | undefined;
+    let authSource: string | undefined;
+    for (const entry of options?.split('&') ?? []) {
+      const index = entry.indexOf('=');
+      if (index < 1) return null;
+      const key = decodeURIComponent(entry.slice(0, index)).toLowerCase();
+      const value = decodeURIComponent(entry.slice(index + 1));
+      if ((key === 'tls' || key === 'ssl') && sslEnabled === undefined && (value === 'true' || value === 'false')) {
+        sslEnabled = value === 'true';
+      } else if (key === 'authsource' && authSource === undefined && hasCredentials && isMongoDatabaseName(value)) {
+        authSource = value;
+      } else return null;
+    }
+    return { type: 'mongodb', host, port, user, password, database, mongoAuth: hasCredentials ? 'password' : 'none',
+      mongoAuthSource: authSource, sslEnabled: sslEnabled ?? false };
   } catch {
     return null;
   }

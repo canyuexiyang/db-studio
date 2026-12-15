@@ -86,6 +86,23 @@ afterEach(() => {
 });
 
 describe('连接配置持久化', () => {
+  it('MongoDB 认证库和 TLS 绑定密码，保持浏览库独立并剔除原始连接地址', async () => {
+    const config = baseCfg({ type: 'mongodb', port: 27017, mongoAuth: 'password', defaultDatabase: 'shop', mongoAuthSource: 'accounts' });
+    const form = { ...config, uri: 'mongodb://root:fixture-mongo@localhost/shop?authSource=accounts' };
+    const saved = await store.save({ config: form, password: 'fixture-mongo' });
+    expect(rawFile()).not.toContain('fixture-mongo');
+    expect(rawFile()).not.toContain('mongodb://');
+    expect(await store.passwordFor(saved.id)).toBe('fixture-mongo');
+    const browse = await store.save({ config: { ...saved, defaultDatabase: 'catalogue' } });
+    expect(browse.passwordEnc).toBe(saved.passwordEnc);
+    const changed = await store.save({ config: { ...browse, mongoAuthSource: 'other' } });
+    expect(changed).toMatchObject({ passwordEnc: null, promptEveryTime: true });
+    await expect(store.save({ config: changed, sshPassword: 'ignored' })).rejects.toThrow('仅支持直连');
+    const none = await store.save({ config: { ...changed, user: '', mongoAuth: 'none', mongoAuthSource: undefined } });
+    expect(none).toMatchObject({ passwordEnc: null, promptEveryTime: false });
+    expect(await store.passwordFor(none.id)).toBeNull();
+  });
+
   it('Redis 改认证方式不会复用原密码，无认证的连接不接触钥匙串', async () => {
     const config = baseCfg({ type: 'redis', user: 'test-acl-user', redisAuth: 'acl', redisDb: 3 });
     const first = await store.save({ config, password: 'fixture-redis-acl' });

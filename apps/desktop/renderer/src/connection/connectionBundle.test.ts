@@ -263,3 +263,19 @@ describe('导入计划（P2-18j）', () => {
     expect(uniqueConnectionName('  X  ', ['x'])).toBe('X (2)');
   });
 });
+
+it('MongoDB 连接包只保留认证方式和认证库，剥离密码和 TLS 路径，导入默认只读', () => {
+  const mongo = cfg({ type: 'mongodb', mongoAuth: 'password', mongoAuthSource: 'admin',
+    defaultDatabase: 'orders', ssl: { enabled: true, rejectUnauthorized: true, caPath: '/ca.pem', certPath: '/cert.pem', keyPath: '/private.pem' } });
+  const bundle = buildConnectionBundle([mongo], 1000);
+  const text = serializeConnectionBundle(bundle);
+  expect(text).not.toContain(mongo.passwordEnc);
+  expect(text).not.toContain('/private.pem');
+  const parsed = parseConnectionBundle(text);
+  if (!parsed.ok) throw new Error(parsed.reason);
+  expect(planConnectionImport(parsed.bundle, []).toCreate[0]).toMatchObject({
+    type: 'mongodb', mongoAuth: 'password', mongoAuthSource: 'admin', defaultDatabase: 'orders',
+    passwordEnc: null, promptEveryTime: true, readOnly: true, ssl: { enabled: true, rejectUnauthorized: true, caPath: null },
+  });
+  expect(parseConnectionBundle(JSON.stringify({ ...bundle, connections: [{ ...bundle.connections[0], mongoAuth: 'none' }] })).ok).toBe(false);
+});

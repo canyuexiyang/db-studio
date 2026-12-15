@@ -17,6 +17,7 @@
 import type { ConnectionConfig } from '@dbstudio/core-connection';
 import { buildGroupTree, isProduction, type GroupNode } from '@dbstudio/core-connection';
 import type { DatabaseMeta, ObjectKind, PgDatabase, PgObject, PgSchema, TableMeta } from '@dbstudio/core-schema-cache';
+import type { MongoCollectionRef } from '@dbstudio/core-driver-mongodb/protocol';
 import { toPgTableMeta } from '@dbstudio/core-schema-cache/postgresql';
 
 export type TreeNodeKind = 'group' | 'connection' | 'database' | 'schema' | 'kind' | 'object';
@@ -60,6 +61,19 @@ export function redisTreeKey(connId: string, db: number): string {
   return `redis:${encodeURIComponent(connId)}:${db}`;
 }
 
+export interface MongoTreeCatalog {
+  databases: string[];
+  collections: Record<string, MongoCollectionRef[]>;
+}
+
+function mongoNodePrefix(connId: string): string {
+  return `mongo:${encodeURIComponent(connId)}:`;
+}
+
+export function mongoTreeKey(connId: string, database: string, target?: MongoCollectionRef): string {
+  return mongoNodePrefix(connId) + JSON.stringify(target ? [database, target.kind, target.collection] : [database]);
+}
+
 export interface TreeNode {
   /** 全局唯一 key。路径式，便于持久化与调试 */
   key: string;
@@ -84,6 +98,7 @@ export interface TreeNode {
     active?: boolean;
   };
   redis?: { connId: string; db: number };
+  mongo?: { connId: string; database: string; target?: MongoCollectionRef };
   /** 计数徽章，如表数量 */
   badge?: number;
   /** 生产环境标记（危险操作加第三层确认，§6.2.2） */
@@ -127,6 +142,7 @@ export interface BuildTreeInput {
   schemas?: Record<string, DatabaseMeta[]>;
   pgCatalogs?: Record<string, PgTreeCatalog>;
   redisDatabases?: Record<string, readonly number[]>;
+  mongoCatalogs?: Record<string, MongoTreeCatalog>;
   /**
    * 0.7.3（P2-29）：**空分组**路径清单（`生产` / `生产/订单`）。
    *
@@ -177,11 +193,13 @@ function connectionNode(cfg: ConnectionConfig, input: BuildTreeInput): TreeNode 
   const dbs = input.schemas?.[cfg.id];
   const pg = input.pgCatalogs?.[cfg.id];
   const redis = input.redisDatabases?.[cfg.id];
+  const mongo = input.mongoCatalogs?.[cfg.id];
   const children = cfg.type === 'postgresql'
     ? (pg?.databases ?? []).map((name) => pgDatabaseNode(cfg.id, name, pg))
     : cfg.type === 'redis' ? [...new Set(redis)].sort((a, b) => a - b).map((db): TreeNode => ({
       key: redisTreeKey(cfg.id, db), kind: 'database', label: `DB ${db}`, redis: { connId: cfg.id, db },
     }))
+    : cfg.type === 'mongodb' ? (mongo?.databases ?? []).map((name) => mongoDatabaseNode(cfg.id, name, mongo!))
     : (dbs ?? []).map((d) => databaseNode(cfg.id, d));
   return {
     key: `conn:${cfg.id}`,
@@ -189,9 +207,19 @@ function connectionNode(cfg: ConnectionConfig, input: BuildTreeInput): TreeNode 
     label: cfg.name,
     connection: cfg,
     children,
-    loaded: cfg.type === 'postgresql' ? pg != null : cfg.type === 'redis' ? redis != null : dbs != null,
+    loaded: cfg.type === 'postgresql' ? pg != null : cfg.type === 'redis' ? redis != null : cfg.type === 'mongodb' ? mongo != null : dbs != null,
     danger: isProduction(cfg),
   };
+}
+
+function mongoDatabaseNode(connId: string, database: string, catalog: MongoTreeCatalog): TreeNode {
+  const collections = Object.hasOwn(catalog.collections, database) ? catalog.collections[database] : undefined;
+  const children = collections?.map((target): TreeNode => ({
+    key: mongoTreeKey(connId, database, target), kind: 'object', label: target.collection,
+    database, mongo: { connId, database, target },
+  }));
+  return { key: mongoTreeKey(connId, database), kind: 'database', label: database, database,
+    mongo: { connId, database }, loaded: collections !== undefined, children };
 }
 
 function pgDatabaseNode(connId: string, database: string, catalog?: PgTreeCatalog): TreeNode {
@@ -342,7 +370,7 @@ export function flattenTree(
   const walk = (nodes: TreeNode[], depth: number, parentKey: string | null) => {
     for (const n of nodes) {
       const children = n.children ?? [];
-      const hasChildren = children.length > 0;
+      const hasChildren = children.length > 0 || (n.kind === 'database' && !!n.mongo && !n.loaded);
       const isExpanded = hasChildren && expanded.has(n.key);
       out.push({ node: n, depth, hasChildren, expanded: isExpanded, parentKey });
       if (isExpanded) walk(children, depth + 1, n.key);
@@ -398,7 +426,7 @@ export function saveExpansion(
   const byConnection: Record<string, string[]> = {};
   for (const id of connectionIds) {
     const prefix = `db:${id}:`;
-    const keys = [...expanded].filter((k) => k.startsWith(prefix) || k.startsWith(`kind:${id}:`) || k.startsWith(pgNodePrefix(id)));
+    const keys = [...expanded].filter((k) => k.startsWith(prefix) || k.startsWith(`kind:${id}:`) || k.startsWith(pgNodePrefix(id)) || k.startsWith(mongoNodePrefix(id)));
     if (keys.length > 0) byConnection[id] = keys;
   }
   return { ...memory, version: EXPANSION_MEMORY_VERSION, byConnection };

@@ -179,7 +179,8 @@ async function boot(): Promise<void> {
   //    ⚠️ V23 起走 windows.broadcast —— 只推 mainWindow 的话，
   //    第二个窗口的连接横幅永远不会更新（"另一个窗口已连接，这个还写着连接中"）。
   sessions.setOnStateChange((id, state, lastError) => {
-    windows.broadcast(EVENT_CONN_STATE, { id, state, lastError });
+    const mongoRole = sessions.mongoRole(id);
+    windows.broadcast(EVENT_CONN_STATE, { id, state, lastError, ...(mongoRole !== undefined ? { mongoRole } : {}) });
   });
 
   // ③ v0.6.0：schema 后台回源完成 → 推送新结构。

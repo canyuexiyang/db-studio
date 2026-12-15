@@ -51,6 +51,14 @@ PG 的 `exportStart` 只接受已完成结果的 CSV 快照。结果返回的 `s
 
 `redisPrepareMutation` 根据单键编辑意图生成命令和参数。`redisConfirmMutation` 复核一次性计划、在线权限和环境确认，驱动在 `WATCH` 后核对旧值及 TTL，由 `EXEC` 返回实际结果。`redisDiscardMutation` 主动作废预演。断开或确认结果未知时，界面可保留草稿供回读。 [会话注册表](src/main/session-registry.ts) · [最小修改事务](../../packages/core-driver-redis/src/mutation.ts)
 
+### MongoDB IPC
+
+`mongoListDatabases`、`mongoListCollections`、`mongoListIndexes` 返回按权限可见的目录。`mongoQuery` 接受受限 MQL，`mongoNextPage` 继续读取服务端游标，`mongoReadDocument` 读取本工作区文档详情。游标和文档句柄由主进程签发，绑定窗口、标签、连接、目标和物理会话。`mongoCancel` 检查发起窗口和当前操作 ID，`mongoCloseCursor` 与 `mongoReleaseWorkspace` 关闭相应资源。 [通道授权](src/main/mongo-ipc.ts) · [窗口与请求归属](src/main/mongo-workspace.ts)
+
+`mongoPrepareMutation` 接收单文档的已编辑叶子路径与带类型的新值，由主进程生成一次性预演。`mongoConfirmMutation` 按目标和计划 ID 提交，复核生产环境确认、在线可写权限及计划有效期。驱动复核节点和集合，执行一次禁止 upsert 的 `updateOne`，区分冲突、应用成功与结果未知。`mongoDiscardMutation` 作废预演。来源引用失效后，回读路径重新核对 BSON `_id` 与集合 UUID。 [会话注册表](src/main/session-registry.ts) · [驱动执行](../../packages/core-driver-mongodb/src/index.ts) · [首版边界与验收](../../docs/product/PLAN-0.19.0-迭代清单.md)
+
+安装 0.19.0 后可按迭代清单核对连接、分页浏览、只读限制和单文档修改。 [升级后核对](../../docs/product/PLAN-0.19.0-迭代清单.md#升级后核对)
+
 ## 窗口配置
 
 [创建窗口](src/main/window.ts)时使用原生标题栏按钮和系统圆角，内容区保持不透明。窗口参数的探针对照见[缺陷清理记录](../../docs/product/REQ-v1.3-缺陷清理.md)。
@@ -107,6 +115,7 @@ npm test              # 包含窗口、IPC、会话、传输和渲染层逻辑
 npm run verify        # 源码验收，包含真库与 Electron 测试
 npm run build         # 单独测脚本前生成最新 worker
 npm run e2e:script:data # 生产 worker 与独立 MySQL 连接回读
+npm run e2e:mongodb     # MongoDB 双拓扑 TLS 真库与 Electron 回读
 ```
 
 `window.test.ts` 用 `vi.mock` 拦掉 `electron`（无 GUI 环境无法构造 BrowserWindow），只测纯逻辑：Darwin 版本解析、玻璃支持判定、**四条降级路径不抛异常**、FPS 保护。

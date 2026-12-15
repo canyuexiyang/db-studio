@@ -441,8 +441,8 @@ export function TreeView({
        * ⚠️ 只有**对象节点**进选区：容器节点（连接/分组/库/类别）没有批量动作，
        * 让它们可多选只会让「已选 N 项」这个数字变得无法解释。
        */
-      if (n.kind === 'object' && !n.postgres) {
-        const visibleKeys = visible.flatMap(({ node }) => node.postgres ? [] : [node.key]);
+      if (n.kind === 'object' && !n.postgres && !n.mongo) {
+        const visibleKeys = visible.flatMap(({ node }) => node.postgres || node.mongo ? [] : [node.key]);
         const next = nextSelection(
           visibleKeys,
           selection,
@@ -483,7 +483,7 @@ export function TreeView({
   const onDoubleClick = useCallback(
     (f: { node: TreeNode; hasChildren: boolean }) => {
       const n = f.node;
-      if (n.kind === 'object' || n.redis || n.connection?.type === 'redis') {
+      if (n.kind === 'object' || n.redis || n.connection?.type === 'redis' || n.connection?.type === 'mongodb') {
         onOpenObject(n);
         return;
       }
@@ -702,7 +702,7 @@ export function TreeView({
               : n.label;
         // v0.6.0：kind 分组节点（表/视图/存储过程/函数/触发器/事件）此前漏了图标，
         // 导致分组行只有文字没有类别标识。KIND_ICONS 六项本就是齐的，纯接线漏了。
-        const KindIcon =
+        const KindIcon = n.mongo?.target ? KIND_ICONS[n.mongo.target.kind === 'view' ? 'view' : 'table'] :
           n.kind === 'object' && n.table
             ? KIND_ICONS[n.table.kind]
             : n.kind === 'kind' && n.objectKind
@@ -748,8 +748,11 @@ export function TreeView({
             }}
             className={`tree-row${activeKey === n.key ? ' active' : ''}${selection.has(n.key) ? ' selected' : ''}`}
             style={{ paddingLeft: 8 + f.depth * 15 }}
-            data-testid={n.kind === 'connection' ? `tree-conn-${n.connection?.name ?? ''}` : n.redis ? 'redis-db-node' : undefined}
+            data-testid={n.kind === 'connection' ? `tree-conn-${n.connection?.name ?? ''}` : n.redis ? 'redis-db-node' : n.mongo ? n.mongo.target ? 'mongo-collection-node' : 'mongo-database-node' : undefined}
             data-redis-db={n.redis?.db}
+            data-mongo-database={n.mongo?.database}
+            data-mongo-collection={n.mongo?.target?.collection}
+            data-mongo-kind={n.mongo?.target?.kind}
             /**
              * v0.6.0：稳定的定位钩子。
              *
@@ -874,7 +877,7 @@ onSelectNode?.(n);
               </span>
             ) : null}
 
-            {n.kind === 'database' && onNewTable && n.database && !n.postgres && !n.redis ? (
+            {n.kind === 'database' && onNewTable && n.database && !n.postgres && !n.redis && !n.mongo ? (
               <span className="tree-acts">
                 <button
                   className="tree-act"

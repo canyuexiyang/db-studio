@@ -77,8 +77,8 @@ describe('配置校验', () => {
     expect(issues.find((i) => i.field === 'name')?.level).toBe('error');
   });
 
-  it('尚未支持的类型 MongoDB 被拒', () => {
-    const issues = validateConnectionConfig(validCfg({ type: 'mongodb' }));
+  it('未知数据库类型被拒', () => {
+    const issues = validateConnectionConfig(validCfg({ type: 'unknown' as ConnectionConfig['type'] }));
     expect(hasBlockingError(issues)).toBe(true);
     expect(issues.some((i) => i.field === 'type')).toBe(true);
   });

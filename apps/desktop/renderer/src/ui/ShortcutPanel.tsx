@@ -44,11 +44,12 @@ const SCOPE_LABELS: Record<ActionScope, string> = {
   grid: '数据网格',
   sql: 'SQL 编辑器',
   redis: 'Redis 键浏览器',
+  mongo: 'MongoDB 文档浏览器',
   tree: '对象树',
   dialog: '对话框',
 };
 
-const SCOPE_ORDER: readonly ActionScope[] = ['global', 'table', 'grid', 'sql', 'redis', 'tree', 'dialog'];
+const SCOPE_ORDER: readonly ActionScope[] = ['global', 'table', 'grid', 'sql', 'redis', 'mongo', 'tree', 'dialog'];
 
 interface Row {
   keys: string;

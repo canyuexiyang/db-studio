@@ -27,7 +27,7 @@
  *  3. **一个键在任一瞬间只触发一个动作**：靠 scope 分层保证（见 assertNoConflicts）。
  */
 
-export type ActionScope = 'global' | 'table' | 'grid' | 'sql' | 'redis' | 'tree' | 'dialog';
+export type ActionScope = 'global' | 'table' | 'grid' | 'sql' | 'redis' | 'mongo' | 'tree' | 'dialog';
 
 /**
  * 动作的**目标对象**（T15 §8.1 四维度之一）。
@@ -88,6 +88,7 @@ export interface ActionEntry {
     | 'sql-toolbar'
     | 'sql-context'
     | 'redis-toolbar'
+    | 'mongo-toolbar'
   )[];
   scope: ActionScope;
   /** 目标对象（四维度之一）：这个动作动的是谁 */
@@ -129,7 +130,7 @@ const RAW: Raw[] = [
   { id: 'open-palette', target: 'app', label: '命令面板…', accelerator: 'CmdOrCtrl+K', aliases: ['Shift+CmdOrCtrl+P'], surfaces: ['menu', 'toolbar', 'palette'], scope: 'global', availableWhen: '始终可用', localDraftOnly: true, requiresSqlConfirm: false, note: '0.11.0 UX-02：补 ⌘⇧P 别名（VS Code / JetBrains 肌肉记忆）。别名不进原生菜单（Electron 菜单项只认一个 accelerator），只在页面 keydown 生效，与 ⌘K 并存无冲突' },
 
   // ===== 视图 / 数据 =====
-  { id: 'save', target: 'table', label: '保存修改…', accelerator: 'CmdOrCtrl+S', surfaces: ['menu', 'palette', 'toolbar'], scope: 'global', availableWhen: '表和 Redis 标签预演待提交改动，查询标签保存 SQL 文件', localDraftOnly: false, requiresSqlConfirm: true, note: '未绑定文件时另存为。保存片段仍有独立入口' },
+  { id: 'save', target: 'table', label: '保存修改…', accelerator: 'CmdOrCtrl+S', surfaces: ['menu', 'palette', 'toolbar'], scope: 'global', availableWhen: '表、Redis 和 MongoDB 标签预演待提交改动，查询标签保存 SQL 文件', localDraftOnly: false, requiresSqlConfirm: true, note: '未绑定文件时另存为。保存片段仍有独立入口' },
   { id: 'filter', target: 'table', label: '筛选…', accelerator: 'Shift+CmdOrCtrl+F', aliases: ['Shift+CmdOrCtrl+L'], surfaces: ['menu', 'palette', 'toolbar', 'column-context'], scope: 'global', availableWhen: '表标签', localDraftOnly: false, requiresSqlConfirm: false },
   { id: 'export', target: 'table', label: '导出数据…', accelerator: 'Shift+CmdOrCtrl+E', surfaces: ['menu', 'palette', 'toolbar', 'tree-context', 'sql-toolbar'], scope: 'global', availableWhen: '表标签 / 查询结果', localDraftOnly: false, requiresSqlConfirm: false, note: '裁定：⇧⌘E 唯归导出。SQL 的 EXPLAIN 与网格的表达式模式必须让位' },
   { id: 'import', target: 'table', label: '导入数据…', accelerator: 'Shift+CmdOrCtrl+I', surfaces: ['menu', 'palette', 'toolbar', 'tree-context'], scope: 'global', availableWhen: '表标签；只读连接禁用', localDraftOnly: false, requiresSqlConfirm: true },
@@ -230,6 +231,10 @@ const RAW: Raw[] = [
   { id: 'redis-search', target: 'tab', label: '查找 Redis 键', accelerator: 'CmdOrCtrl+F', surfaces: ['redis-toolbar', 'palette'], scope: 'redis', availableWhen: 'Redis 标签', localDraftOnly: true, requiresSqlConfirm: false },
   { id: 'redis-command', target: 'tab', label: '执行 Redis 只读命令', accelerator: 'CmdOrCtrl+Enter', aliases: ['CmdOrCtrl+R'], surfaces: ['redis-toolbar'], scope: 'redis', availableWhen: '焦点在 Redis 只读命令区域', localDraftOnly: false, requiresSqlConfirm: false },
   { id: 'redis-stop', target: 'tab', label: '停止 Redis 读取', accelerator: 'CmdOrCtrl+.', surfaces: ['redis-toolbar'], scope: 'redis', availableWhen: 'Redis 读取正在处理', localDraftOnly: false, requiresSqlConfirm: false },
+  { id: 'mongo-open-browser', target: 'tab', label: '打开文档浏览器', accelerator: null, surfaces: ['tree-context', 'palette'], scope: 'mongo', availableWhen: '选中 MongoDB 集合或视图', localDraftOnly: false, requiresSqlConfirm: false },
+  { id: 'mongo-filter', target: 'tab', label: '编辑 MongoDB 筛选', accelerator: 'CmdOrCtrl+F', surfaces: ['mongo-toolbar', 'palette'], scope: 'mongo', availableWhen: 'MongoDB 文档标签', localDraftOnly: true, requiresSqlConfirm: false },
+  { id: 'mongo-query', target: 'tab', label: '执行 MongoDB 查询', accelerator: 'CmdOrCtrl+Enter', aliases: ['CmdOrCtrl+R'], surfaces: ['mongo-toolbar'], scope: 'mongo', availableWhen: 'MongoDB 文档标签', localDraftOnly: false, requiresSqlConfirm: false },
+  { id: 'mongo-stop', target: 'tab', label: '停止 MongoDB 读取', accelerator: 'CmdOrCtrl+.', surfaces: ['mongo-toolbar'], scope: 'mongo', availableWhen: 'MongoDB 正在读取', localDraftOnly: false, requiresSqlConfirm: false },
 
   // ===== 网格（scope: grid）=====
   { id: 'grid-set-null', target: 'cell', label: '设为 NULL', accelerator: 'Alt+0', surfaces: ['cell-context', 'grid-context'], scope: 'grid', availableWhen: '单元格可写且非只读连接', localDraftOnly: true, requiresSqlConfirm: false, note: '🔴 裁定：原 ⌘0 与「重置字体」同键且被菜单层吃掉 ⇒ 改为 ⌥0' },

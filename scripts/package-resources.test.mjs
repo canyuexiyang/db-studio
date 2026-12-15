@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import { strict as assert } from 'node:assert';
-import { auditPgPackages, auditRedisPackages, auditResources, packageFiles } from './package-resources.mjs';
+import { auditMongoPackages, auditPgPackages, auditRedisPackages, auditResources, packageFiles } from './package-resources.mjs';
 
 test('当前清单覆盖主程序、编辑器、预加载、主题与 worker，缺资源和过期构建必须失败', () => {
   const files = packageFiles();
@@ -36,4 +36,17 @@ test('Redis 的作用域包和传递依赖都必须出现在应用资源中', ()
   auditRedisPackages(lock, files);
   assert.throws(() => auditRedisPackages(lock, files.slice(0, 1)), /缺失.*cluster-key-slot/);
   assert.throws(() => auditRedisPackages(lock, files.slice(1)), /缺失.*@redis\/client/);
+});
+
+test('MongoDB 的 BSON 和连接 URI 解析传递依赖都必须出现在应用资源中', () => {
+  const lock = {
+    'node_modules/mongodb': { dependencies: { bson: '^7', 'mongodb-connection-string-url': '^7' } },
+    'node_modules/bson': {},
+    'node_modules/mongodb-connection-string-url': { dependencies: { 'whatwg-url': '^14' } },
+    'node_modules/whatwg-url': {},
+  };
+  const files = Object.keys(lock).map(path => '/' + path + '/package.json');
+  auditMongoPackages(lock, files);
+  assert.throws(() => auditMongoPackages(lock, files.filter(file => !file.includes('whatwg-url'))), /缺失.*whatwg-url/);
+  assert.throws(() => auditMongoPackages(lock, files.filter(file => !file.includes('/bson/'))), /缺失.*bson/);
 });

@@ -34,7 +34,7 @@ export function EmptyState({ onNewConnection, onPasteUrl }: EmptyStateProps) {
       return;
     }
     if (parseConnectionUrl(text) === null) {
-      setError('无法识别连接 URL。请检查 MySQL、PostgreSQL 或 Redis 地址和连接参数');
+      setError('无法识别连接 URL。请检查 MySQL、PostgreSQL、Redis 或单主机 MongoDB 地址和连接参数');
       return;
     }
     setError(null);

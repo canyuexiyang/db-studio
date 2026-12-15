@@ -29,6 +29,9 @@ import { createPgDriver } from './pg-driver-factory.js';
 import { createRedisDriver } from './redis-driver-factory.js';
 import { describeRedisError, RedisWorkspaceError } from './redis-errors.js';
 import { RedisWorkspace, type RedisContext, type RedisSessionDriver } from './redis-workspace.js';
+import { createMongoDriver } from './mongo-driver-factory.js';
+import { describeMongoError, MongoWorkspaceError } from './mongo-errors.js';
+import { MongoWorkspace, type MongoContext, type MongoSessionDriver } from './mongo-workspace.js';
 import type { PgCatalogCache } from './pg-catalog-cache.js';
 import { logger } from './logger.js';
 import { executePgPlan, preparePgPlan, type PgMutationPlan } from './pg-mutation-plan.js';
@@ -243,7 +246,7 @@ export type DriverFactory = (
   ctx?: DriverContext,
 ) => Promise<ActiveDriver> | ActiveDriver;
 
-type ActiveDriver = DriverLike | PgDriver | RedisSessionDriver;
+type ActiveDriver = DriverLike | PgDriver | RedisSessionDriver | MongoSessionDriver;
 
 
 /**
@@ -281,6 +284,7 @@ export async function readSslMaterial(ssl: SslConfig | null | undefined): Promis
 export const realDriverFactory: DriverFactory = async (cfg, password, ctx) => {
   if (cfg.type === 'postgresql') return createPgDriver(cfg, password, ctx);
   if (cfg.type === 'redis') return createRedisDriver(cfg, password);
+  if (cfg.type === 'mongodb') return createMongoDriver(cfg, password);
   if (cfg.type !== 'mysql') throw new SessionError('NOT_IMPLEMENTED', '该数据库类型尚未开放连接');
   const ssl = await readSslMaterial(cfg.ssl);
   return new MySqlDriver(
@@ -372,6 +376,7 @@ interface Session {
   gen: number;
   pgPolicyEpoch: number;
   redisPolicyEpoch: number;
+  mongoPolicyEpoch: number;
 }
 
 /**
@@ -392,6 +397,9 @@ export class SessionRegistry {
   private readonly redisHeartbeats = new Map<string, Promise<void>>();
   private readonly redisDisconnects = new Map<string, Promise<void>>();
   readonly redis = new RedisWorkspace((connId, action, wasCancelled) => this.withRedisSession(connId, action, wasCancelled));
+  private readonly mongoHeartbeats = new Map<string, Promise<void>>();
+  private readonly mongoDisconnects = new Map<string, Promise<void>>();
+  readonly mongo = new MongoWorkspace((connId, action, cancelled) => this.withMongoSession(connId, action, cancelled));
   private readonly changingTargets = new Set<string>();
   private readonly running = new Map<string, RunningQuery>();
   /** D1 状态推送回调。null = 无人订阅 */
@@ -553,6 +561,10 @@ export class SessionRegistry {
       await this.releaseRedisConnection(s, s.driver);
       return;
     }
+    if (s.driver?.engine === 'mongodb') {
+      await this.releaseMongoConnection(s, s.driver);
+      return;
+    }
     this.pgInvalidateConnection(connId);
     this.pgCatalogs.delete(connId);
     try {
@@ -589,17 +601,17 @@ export class SessionRegistry {
       return;
     }
     s.reconnectBusy = true;
-    const redis = s.cfg.type === 'redis';
+    const direct = s.cfg.type === 'redis' || s.cfg.type === 'mongodb';
     let generation = s.gen;
     try {
       const password = this.passwordProvider ? await this.passwordProvider(connId) : null;
-      // 等待凭据时休眠或手动断开都能作废这轮 Redis 重连。
-      if (redis && (s.gen !== generation || s.runtime.state !== 'connecting')) return;
+      // 等待凭据期间，休眠或手动断开能作废这轮重连。
+      if (direct && (s.gen !== generation || s.runtime.state !== 'connecting')) return;
       const handshake = this.connect(s.cfg, password);
       generation = s.gen;
       await handshake;
     } catch (e) {
-      if (redis && s.gen !== generation) return;
+      if (direct && s.gen !== generation) return;
       const st = this.sessions.get(connId);
       const msg = e instanceof Error ? e.message : String(e);
       if (!st) return;
@@ -709,7 +721,7 @@ export class SessionRegistry {
     for (const [connId, s] of [...this.sessions]) {
       const driver = s.driver;
       if (!driver) continue;
-      if ((driver.engine === 'postgresql' || driver.engine === 'redis') && this.isChangingTarget(connId)) continue;
+      if (driver.engine !== undefined && driver.engine !== 'mysql' && this.isChangingTarget(connId)) continue;
       const failures = this.keepAliveFailures.get(connId) ?? 0;
       const due = shouldKeepAlive({
         state: s.runtime.state,
@@ -728,6 +740,17 @@ export class SessionRegistry {
           await heartbeat;
         } finally {
           this.redisHeartbeats.delete(connId);
+        }
+        continue;
+      }
+      if (driver.engine === 'mongodb') {
+        if (this.mongoHeartbeats.has(connId) || this.mongoDisconnects.has(connId)) continue;
+        const heartbeat = this.keepAliveMongo(s, driver, failures);
+        this.mongoHeartbeats.set(connId, heartbeat);
+        try {
+          await heartbeat;
+        } finally {
+          this.mongoHeartbeats.delete(connId);
         }
         continue;
       }
@@ -768,6 +791,21 @@ export class SessionRegistry {
     }
   }
 
+  private async keepAliveMongo(session: Session, driver: MongoSessionDriver, failures: number): Promise<void> {
+    const connId = session.cfg.id;
+    try {
+      await driver.ping();
+      this.keepAliveFailures.delete(connId);
+    } catch (error) {
+      if (this.mongoDisconnects.has(connId) || session.driver !== driver) return;
+      if (driver.connected && !keepAliveDead(failures + 1)) {
+        this.keepAliveFailures.set(connId, failures + 1);
+        return;
+      }
+      await this.releaseMongoConnection(session, driver, describeMongoError(error).message);
+    }
+  }
+
   /**
    * 造一个"用完即弃"的驱动，用于测试连接。
    * 不进注册表 —— 测试连接不该占用会话槽位，也不该写 schema 缓存。
@@ -795,6 +833,7 @@ export class SessionRegistry {
    */
   private async openTunnel(cfg: ConnectionConfig, input?: ConnectionCredentials): Promise<DriverContext> {
     if (cfg.type === 'redis' && cfg.ssh.enabled) throw new RedisWorkspaceError('NOT_IMPLEMENTED', 'Redis 首版仅支持直连');
+    if (cfg.type === 'mongodb' && cfg.ssh.enabled) throw new MongoWorkspaceError('NOT_IMPLEMENTED', 'MongoDB 首版仅支持直连');
     if (!this.tunnels || !cfg.ssh?.enabled) {
       return { tunnel: null, streamFactory: null };
     }
@@ -823,9 +862,15 @@ export class SessionRegistry {
     return this.sessions.get(connId)?.runtime.lastError ?? null;
   }
 
+  mongoRole(connId: string) {
+    const session = this.sessions.get(connId);
+    return session?.driver?.engine === 'mongodb' ? session.driver.role : session?.cfg.type === 'mongodb' ? null : undefined;
+  }
+
   /** 建立连接。密码由调用方（ConnectionStore）解密后传入，不在这里碰密钥环 */
   async connect(cfg: ConnectionConfig, password: string | null, input?: ConnectionCredentials): Promise<DriverHandshake> {
     if (this.redisDisconnects.has(cfg.id)) throw new RedisWorkspaceError('BUSY', 'Redis 正在释放连接，请稍后再试');
+    if (this.mongoDisconnects.has(cfg.id)) throw new MongoWorkspaceError('BUSY', 'MongoDB 正在释放连接，请稍后再试');
     if (this.isChangingTarget(cfg.id)) throw new SessionError('BUSY', '正在更换连接目标，请稍后再试');
     const pending = this.handshakes.get(cfg.id);
     if (pending) return pending;
@@ -841,6 +886,14 @@ export class SessionRegistry {
       }
       if (existing.runtime.state === 'busy') throw new RedisWorkspaceError('BUSY', 'Redis 正在结束当前操作');
       await this.releaseRedisConnection(existing, existing.driver);
+      return this.connect(cfg, password, input);
+    }
+    if (existing?.runtime.isLive() && existing.driver?.engine === 'mongodb') {
+      if (existing.driver.connected) {
+        return { serverVersion: existing.driver.serverVersion ?? '', elapsedMs: 0, mongoRole: existing.driver.role ?? 'unknown' };
+      }
+      if (existing.runtime.state === 'busy') throw new MongoWorkspaceError('BUSY', 'MongoDB 正在结束当前操作');
+      await this.releaseMongoConnection(existing, existing.driver);
       return this.connect(cfg, password, input);
     }
     if (!existing?.runtime.isLive()) {
@@ -880,6 +933,7 @@ export class SessionRegistry {
         gen: 0,
         pgPolicyEpoch: 0,
         redisPolicyEpoch: 0,
+        mongoPolicyEpoch: 0,
       };
       this.sessions.set(cfg.id, s);
     }
@@ -916,9 +970,11 @@ export class SessionRegistry {
         const msg = String(e instanceof Error ? e.message : e);
         await this.closeTunnel(s.tunnel);
         s.tunnel = null;
-        s.runtime.onConnectFailed(msg);
-        this.emitState(cfg.id);
-        throw e instanceof RedisWorkspaceError ? e : new SessionError('SSH_FAILED', msg);
+        if (s.gen === genAtStart) {
+          s.runtime.onConnectFailed(msg);
+          this.emitState(cfg.id);
+        }
+        throw e instanceof RedisWorkspaceError || e instanceof MongoWorkspaceError ? e : new SessionError('SSH_FAILED', msg);
       }
       if (s.gen !== genAtStart) {
         await this.closeTunnel(ctx.tunnel);
@@ -932,19 +988,21 @@ export class SessionRegistry {
       try {
         driver = await this.makeDriver(cfg, password, ctx);
       } catch (e) {
-        const redisError = cfg.type === 'redis' ? describeRedisError(e) : null;
-        const msg = redisError?.message ?? (e instanceof Error ? e.message : String(e));
+        const engineError = cfg.type === 'redis' ? describeRedisError(e) : cfg.type === 'mongodb' ? describeMongoError(e) : null;
+        const msg = engineError?.message ?? (e instanceof Error ? e.message : String(e));
         await this.closeTunnel(s.tunnel);
         s.tunnel = null;
-        s.runtime.onConnectFailed(msg);
-        this.emitState(cfg.id);
-        throw redisError ?? (e instanceof SessionError ? e : new SessionError('CONNECT_FAILED', msg));
+        if (s.gen === genAtStart) {
+          s.runtime.onConnectFailed(msg);
+          this.emitState(cfg.id);
+        }
+        throw engineError ?? (e instanceof SessionError ? e : new SessionError('CONNECT_FAILED', msg));
       }
       try {
-        if (driver.engine === 'redis') {
+        if (driver.engine === 'redis' || driver.engine === 'mongodb') {
           if (s.gen !== genAtStart) {
             await driver.close();
-            throw new SessionError('CONNECT_ABORTED', 'Redis 建连已被取消');
+            throw new SessionError('CONNECT_ABORTED', '建连已被取消');
           }
           // 暴露正在握手的驱动给 disconnect，使其能关闭真正的待连接 socket。
           s.driver = driver;
@@ -965,6 +1023,12 @@ export class SessionRegistry {
         // 首连、手动重连和自动重连都从新驱动的默认库开始。
         s.currentDb = info.currentDatabase ?? (cfg.defaultDatabase || null);
         s.runtime.onConnected();
+        if (driver.engine === 'mongodb') {
+          // SDAM 在空闲期间也能发现降级或恢复，无需等待应用保活。
+          driver.setOnRoleChange(() => {
+            if (s.gen === genAtStart && s.driver === driver && s.runtime.isLive()) this.emitState(cfg.id);
+          });
+        }
         // 0.7.1：有活连接了才启动保活扫描器（懒启动，幂等）
         this.armKeepAlive();
         this.emitState(cfg.id);
@@ -972,8 +1036,9 @@ export class SessionRegistry {
       } catch (e) {
         // 归属已变的失败不再推进状态机（状态归新的持有者管）
         if (e instanceof SessionError && e.code === 'CONNECT_ABORTED') throw e;
-        if (driver.engine === 'redis' && s.driver === driver) s.driver = null;
-        const engineError = cfg.type === 'postgresql' ? describePgError(e) : cfg.type === 'redis' ? describeRedisError(e) : null;
+        if ((driver.engine === 'redis' || driver.engine === 'mongodb') && s.driver === driver) s.driver = null;
+        const engineError = cfg.type === 'postgresql' ? describePgError(e) : cfg.type === 'redis' ? describeRedisError(e)
+          : cfg.type === 'mongodb' ? describeMongoError(e) : null;
         const msg = engineError?.message ?? (e instanceof DriverError ? e.message : String(e instanceof Error ? e.message : e));
         if (s.gen === genAtStart) {
           s.runtime.onConnectFailed(msg);
@@ -996,13 +1061,20 @@ export class SessionRegistry {
   }
 
   async disconnect(connId: string): Promise<void> {
-    const releasing = this.redisDisconnects.get(connId);
+    const releasing = this.redisDisconnects.get(connId) ?? this.mongoDisconnects.get(connId);
     if (releasing) await releasing;
     const s = this.sessions.get(connId);
     if (!s) return;
     if (s.driver?.engine === 'redis') {
       s.gen++;
       await this.releaseRedisConnection(s, s.driver, null, true);
+      const handshake = this.handshakes.get(connId);
+      if (handshake) await Promise.allSettled([handshake]);
+      return;
+    }
+    if (s.driver?.engine === 'mongodb') {
+      s.gen++;
+      await this.releaseMongoConnection(s, s.driver, null, true);
       const handshake = this.handshakes.get(connId);
       if (handshake) await Promise.allSettled([handshake]);
       return;
@@ -1035,7 +1107,7 @@ export class SessionRegistry {
     // 手动断开也要推送（closed→idle 同步两跳，推最终态；lastError 保持原样，
     // 渲染层按 state 判定，idle 不在横幅的事故态集合里）
     if (s.runtime.state !== before) this.emitState(connId);
-    if (s.cfg.type === 'redis') {
+    if (s.cfg.type === 'redis' || s.cfg.type === 'mongodb') {
       const handshake = this.handshakes.get(connId);
       if (handshake) await Promise.allSettled([handshake]);
     }
@@ -1052,7 +1124,7 @@ export class SessionRegistry {
 
   async changeTarget<T>(connId: string, save: () => Promise<T>): Promise<T> {
     const s = this.sessions.get(connId);
-    if (this.isChangingTarget(connId) || this.handshakes.has(connId) || this.redisDisconnects.has(connId) || s?.reconnectBusy ||
+    if (this.isChangingTarget(connId) || this.handshakes.has(connId) || this.redisDisconnects.has(connId) || this.mongoDisconnects.has(connId) || s?.reconnectBusy ||
         s?.runtime.state === 'connecting' || s?.runtime.state === 'busy') {
       throw new SessionError('BUSY', '连接正在使用，请等当前操作结束后再更换目标');
     }
@@ -1088,6 +1160,7 @@ export class SessionRegistry {
     if (!s) throw new SessionError('NOT_CONNECTED', '连接未建立');
     if (s.cfg.type === 'postgresql') throw new SessionError('NOT_IMPLEMENTED', '请使用 PostgreSQL 目录入口');
     if (s.cfg.type === 'redis') throw new RedisWorkspaceError('NOT_IMPLEMENTED', '请使用 Redis 键浏览器');
+    if (s.cfg.type === 'mongodb') throw new MongoWorkspaceError('NOT_IMPLEMENTED', '请使用 MongoDB 文档浏览器');
 
     if (s.schema) {
       if (s.schemaFromCache) this.refreshInBackground(connId);
@@ -1176,6 +1249,7 @@ export class SessionRegistry {
     }
     if (driver.engine === 'postgresql') throw new SessionError('NOT_IMPLEMENTED', '请使用 PostgreSQL 目录入口');
     if (driver.engine === 'redis') throw new RedisWorkspaceError('NOT_IMPLEMENTED', '请使用 Redis 键浏览器');
+    if (driver.engine === 'mongodb') throw new MongoWorkspaceError('NOT_IMPLEMENTED', '请使用 MongoDB 文档浏览器');
     if (!this.beginQueryTracked(s)) throw new SessionError('BUSY', '连接正在处理其它请求，无法读取元数据');
     try {
       /**
@@ -1412,7 +1486,7 @@ export class SessionRegistry {
   }
 
   private requireMysqlDriver(driver: ActiveDriver): DriverLike {
-    if (driver.engine === 'postgresql' || driver.engine === 'redis') throw new SessionError('NOT_IMPLEMENTED', '此功能仅支持 MySQL');
+    if (driver.engine !== undefined && driver.engine !== 'mysql') throw new SessionError('NOT_IMPLEMENTED', '此功能仅支持 MySQL');
     return driver;
   }
 
@@ -1495,6 +1569,90 @@ export class SessionRegistry {
       await release;
     } finally {
       this.redisDisconnects.delete(connId);
+    }
+  }
+
+  mongoPolicyChanged(connId: string, saved: ConnectionConfig): void {
+    const session = this.sessions.get(connId);
+    if (!session || session.cfg.type !== 'mongodb') return;
+    const { readOnly, group, colorTag } = saved;
+    session.cfg = { ...session.cfg, readOnly, group, colorTag };
+    session.mongoPolicyEpoch++;
+    this.mongo.invalidatePolicy(connId);
+  }
+
+  private async withMongoSession<T>(connId: string, action: (context: MongoContext) => Promise<T>, cancelled: () => boolean): Promise<T> {
+    await this.mongoHeartbeats.get(connId);
+    if (this.mongoDisconnects.has(connId)) throw new MongoWorkspaceError('NOT_CONNECTED', 'MongoDB 连接正在释放');
+    const session = this.sessions.get(connId);
+    const driver = session?.driver;
+    if (!session || !driver) throw new MongoWorkspaceError('NOT_CONNECTED', 'MongoDB 连接未建立');
+    if (session.cfg.type !== 'mongodb' || driver.engine !== 'mongodb') {
+      throw new MongoWorkspaceError('NOT_IMPLEMENTED', '该操作只适用于 MongoDB');
+    }
+    if (!driver.connected) {
+      if (session.runtime.isLive()) await this.releaseMongoConnection(session, driver, 'MongoDB 连接已断开');
+      throw new MongoWorkspaceError('NOT_CONNECTED', 'MongoDB 连接未建立');
+    }
+    if (!this.beginQueryTracked(session)) throw new MongoWorkspaceError('BUSY', 'MongoDB 连接正在使用');
+    const generation = session.gen;
+    const checkWritable = (policyEpoch?: number) => {
+      if (this.readOnlyProvider?.(connId) ?? session.cfg.readOnly) {
+        throw new MongoWorkspaceError('READ_ONLY', '只读连接不允许 MongoDB 写入');
+      }
+      if (generation !== session.gen || session.driver !== driver ||
+          (policyEpoch !== undefined && policyEpoch !== session.mongoPolicyEpoch)) {
+        throw new MongoWorkspaceError('SOURCE_CHANGED', 'MongoDB 连接或权限已变化，请重新预演');
+      }
+    };
+    let lostMessage: string | null = null;
+    try {
+      const result = await action({ driver, config: session.cfg, policyEpoch: session.mongoPolicyEpoch, checkWritable });
+      if (!driver.connected) lostMessage = 'MongoDB 连接已断开';
+      return result;
+    } catch (error) {
+      const problem = describeMongoError(error);
+      if (!driver.connected || (error && typeof error === 'object' && 'reusable' in error && error.reusable === false)) {
+        lostMessage = problem.message;
+      }
+      throw problem;
+    } finally {
+      if (generation === session.gen && session.driver === driver) {
+        if (lostMessage !== null) await this.releaseMongoConnection(session, driver, cancelled() ? null : lostMessage);
+        else this.endQueryTracked(session);
+      }
+    }
+  }
+
+  private async releaseMongoConnection(session: Session, driver: MongoSessionDriver, errorMessage: string | null = null, explicit = false): Promise<void> {
+    const connId = session.cfg.id;
+    session.driver = null;
+    driver.setOnRoleChange(null);
+    const release = (async () => {
+      if (explicit) {
+        const heartbeat = this.mongoHeartbeats.get(connId);
+        if (heartbeat) driver.abortQuery();
+        await this.mongo.cancelConnection(connId);
+        await heartbeat;
+      }
+      await this.mongo.invalidateConnection(connId);
+      try {
+        await driver.close();
+      } catch (error) {
+        logger.warn('MongoDB 连接释放失败', describeMongoError(error));
+      }
+      this.keepAliveFailures.delete(connId);
+      this.disarmKeepAliveIfIdle();
+      const before = session.runtime.state;
+      if (errorMessage !== null) session.runtime.onNetworkBreak(errorMessage);
+      else if (explicit || session.runtime.isLive()) session.runtime.disconnect();
+      if (session.runtime.state !== before) this.emitState(connId);
+    })();
+    this.mongoDisconnects.set(connId, release);
+    try {
+      await release;
+    } finally {
+      this.mongoDisconnects.delete(connId);
     }
   }
 
@@ -1771,6 +1929,7 @@ export class SessionRegistry {
     if (!s || !driver) throw new SessionError('NOT_CONNECTED', '连接未建立');
     if (driver.engine === 'postgresql') throw new SessionError('NOT_IMPLEMENTED', '请使用 PostgreSQL 查询入口');
     if (driver.engine === 'redis') throw new RedisWorkspaceError('NOT_IMPLEMENTED', 'Redis 连接不执行 SQL');
+    if (driver.engine === 'mongodb') throw new MongoWorkspaceError('NOT_IMPLEMENTED', 'MongoDB 连接不执行 SQL');
 
     const statementKind = statementKindOf(sql, 'mysql');
     const readOnly = this.readOnlyProvider?.(connId) ?? s.cfg.readOnly;
@@ -2163,7 +2322,9 @@ export class SessionRegistry {
     for (const [id, session] of [...this.sessions]) {
       const redisPending = session.cfg.type === 'redis' && (session.runtime.state === 'connecting' ||
         session.runtime.pendingReconnect !== null || this.redisDisconnects.has(id));
-      if (!session.runtime.isLive() && !redisPending) continue;
+      const mongoPending = session.cfg.type === 'mongodb' && (session.runtime.state === 'connecting' ||
+        session.runtime.pendingReconnect !== null || this.mongoDisconnects.has(id));
+      if (!session.runtime.isLive() && !redisPending && !mongoPending) continue;
       try {
         await this.disconnect(id);
         released.push(id);

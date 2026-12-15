@@ -1,6 +1,6 @@
 # DB Studio 多引擎接入方案
 
-> **阶段 2 · Redis 纳入 0.18.0**　2026-12-15。阶段 1 开工基线为 `0.16.0`（`3ebc1be`），PostgreSQL 功能提交为 `176dee8`。
+> **阶段 3 · MongoDB 0.19.0**　2026-12-15。阶段 1 开工基线为 `0.16.0`（`3ebc1be`），PostgreSQL 功能提交为 `176dee8`。
 
 **按 PostgreSQL → Redis → MongoDB 串行交付。** 每版都让用户能连接、找到对象、查看数据、预演一次最小修改，并从服务端重新读回。只有通过该引擎真库和 MySQL 回归的版本才点亮入口。
 
@@ -22,6 +22,10 @@
 
 0.18.0 接入 Redis 单实例直连、按 DB 浏览、按类型限量读取、受限只读命令和单键修改预演。开发阶段源码 `verify` 28/28，Redis 7.4.12 定向真库和最终隔离 arm64 候选包均通过。发布流程按本轮安排跳过测试与验证。 [0.18.0 迭代清单](PLAN-0.18.0-迭代清单.md) · [Redis 7.4 fixture 指南](../../spike/redis-fixture/README.md)
 
+### 阶段 3 实施状态
+
+0.19.0 接入 MongoDB 单机与指定副本集主节点直连，提供集合与视图浏览、受限查询、BSON 文档树和单文档字段修改预演。客户端驱动锁定 `mongodb@7.10.0`，生产主进程按需加载。开发阶段源码 `verify` 29/29，独立与候选包 MongoDB 双拓扑真库均为 11/11。正式发版流程按本轮安排跳过测试与验证。 [0.19.0 操作、限制与验收](PLAN-0.19.0-迭代清单.md) · [0.19.0 发布记录](../RELEASES.md#v0190-mongodb-文档浏览器与单文档修改) · [MongoDB fixture 指南](../../spike/mongodb-fixture/README.md)
+
 ## 1. 六项产品决策
 
 | 原问题 | 本轮裁决 | 对用户的影响 |
@@ -31,9 +35,9 @@
 | 是否增加驱动 | 接受，按版本引入 | PG 选 `pg` 与 `pg-cursor`，Redis 选 `@redis/client`，MongoDB 选 `mongodb`。见第 8 节的体积与比较 |
 | 是否默认只读 | 三个新引擎均开启 | 新建、粘贴 URI、新导入和复制的新连接均从只读开始。修改现有配置尊重已明确保存的选择。MySQL 不变 |
 | 如何做导入导出 | PG 首版只导出已加载结果为 CSV | 三者均不做首版导入、整库导出或脚本执行。Redis、MongoDB 首版只支持复制选中内容 |
-| 如何发版 | 每个引擎一个 minor | PostgreSQL 纳入 `0.17.0`，Redis 纳入 `0.18.0`。MongoDB 版本号待定 |
+| 如何发版 | 每个引擎一个 minor | PostgreSQL 纳入 `0.17.0`，Redis 纳入 `0.18.0`，MongoDB 纳入 `0.19.0` |
 
-**当前授权边界**　以上六项及阶段 1、阶段 2 的实施范围已确认。真库写入、建删临时库、发布和覆盖安装按各自授权执行。
+**当前授权边界**　以上六项及三个阶段的实施范围已确认。真库写入、建删临时库、发布和覆盖安装按各自授权执行。
 
 ### 1.1 首版怎样算能用
 
@@ -249,7 +253,7 @@ PG 按连接、目标和库单独保存带 `engine/version/capturedAt` 的目录
 | MySQL | 原 R10 与列式逻辑不变。NULL、空串、空二进制、超安全整数和微秒实测必须继续通过 |
 | PG | `int2/int4` 用 `F64`，布尔用 `BOOL`，`bytea` 用 `BIN`。`int8/numeric`、时间、数组、JSON、UUID、枚举等保留服务端文本并附 OID。NULL 独立标记 |
 | Redis | key、value、field、member 都保留 `BIN`，文本仅是可逆显示。序列 ID、游标和可能超精度的整数按原文存。空字节与不存在分开 |
-| MongoDB | 列表投影用列式显示值、逐格 BSON 类型标记和缺失位图。原始 `_id` 与需无损传递的值走 `BIN`。嵌套详情按需取，类型转换在主进程完成 |
+| MongoDB | 主进程持有源文档的带类型 BSON `_id` 及集合身份。列表返回列式显示值、逐格 BSON 类型码、缺失位图及文档句柄。详情经句柄按需读取，返回 Canonical Extended JSON |
 
 [单结果预算](../../apps/desktop/src/main/result-budget.ts)继续限制 20 万行、64 MiB 估算值，新增流式路径在保留每行前累计字节，首行超限也不强留。[窗口预算](../../apps/desktop/renderer/src/workspace/resultMemory.ts)仍为 256 MiB，新增载荷和类型标记一起计量，按对象身份去重。保护当前、固定、加载中、编辑中结果和快照，优先释放最久未用的后台数据。已释放结果不自动重跑。
 
@@ -380,17 +384,17 @@ EXEC
 
 ### 6.3 阶段 3 MongoDB 文档浏览器
 
-**接入范围**　支持单机和副本集单节点[直连](https://www.mongodb.com/docs/manual/reference/connection-string-options/)，首版业务请求仅发往单机或副本集主节点。若直连目标为从节点或发生降级，显示目标角色并暂停操作，禁止自动转发到其他节点。显式限制连接池，关闭驱动自动重试读写。按权限列出数据库、集合、视图和索引，视图与无法确认目标身份的集合只读。
+**接入范围**　支持单机和副本集单节点[直连](https://www.mongodb.com/docs/manual/reference/connection-string-options/)，首版业务请求仅发往单机或副本集主节点。若直连目标为从节点或发生降级，显示目标角色并暂停操作，禁止自动转发到其他节点。显式限制连接池，关闭驱动自动重试读写。按权限列出数据库、集合、视图和索引。视图、使用投影或聚合的结果、无法确认集合或文档身份的结果均只读。
 
 **动态结构**　首批最多抽取已加载的 100 份文档，汇总字段路径、出现次数和 BSON 类型，标明「推断，来自已加载的 N 份文档」。空集合可正常打开。新增字段按需展开，不因样本缺少某字段就禁止查询。推断不生成 DDL、约束或写入类型。
 
-**列表与详情**　默认展示 `_id` 和少量用户选定路径。混合类型逐格显示，数组和对象以摘要展开。选中文档后按原始 `_id` 读取详情，打开树编辑前核对当前值。详情展示只读的 [Canonical Extended JSON](https://www.mongodb.com/docs/manual/reference/mongodb-extended-json/)，字段修改在带类型的控件中完成。
+**列表与详情**　默认展示 `_id` 和少量用户选定路径。混合类型逐格显示，数组和对象以摘要展开。选中可定位的源文档后按原始 `_id` 读取详情，打开树编辑前核对当前值。详情按 4 MiB 原始 BSON 限量并展示只读的 [Canonical Extended JSON](https://www.mongodb.com/docs/manual/reference/mongodb-extended-json/)，字段修改在带类型的控件中完成。
 
 [BSON](https://www.mongodb.com/docs/drivers/node/current/data-formats/bson/) 由驱动保留原始类型。ObjectId 与同形字符串分开，Long 与 Decimal128 用精确文本或原始字节，Binary 保留 subtype 和空字节，ISODate 对应 BSON Date 的时间点与毫秒精度。缺失、null、空串、空对象、空数组和空二进制分别表示。超安全范围数值禁止先经过普通 JSON 数字或 JS Number。
 
 **查询与分页**　提供条件、投影、排序和聚合管道输入。条件构造器按路径和显式类型生成 MQL，文本输入只接受合法数据结构与受支持的 Extended JSON，不解释 shell 调用。普通浏览按 `_id` 排序，用户排序末尾补 `_id` 消除同值歧义。聚合以用户管道为准，不向改变形状的阶段后擅加排序。
 
-主进程持有[游标](https://www.mongodb.com/docs/drivers/node/current/crud/query/cursor/)，每次取一页，建议每页 100 份，逐份计量。上一页仅回看缓存。深页不靠不断增加 [`skip`](https://www.mongodb.com/docs/manual/reference/method/cursor.skip/) 实现。换条件、切目标、关标签、空闲回收时关游标。失效后提示重新查询，不冒充连续快照。采用 `maxTimeMS` 和有限批次，不调用全量 `toArray()`。
+主进程持有[游标](https://www.mongodb.com/docs/drivers/node/current/crud/query/cursor/)，逐份计量，每页最多 100 份文档或 24 MiB 原始 BSON。超过单页预算的下一份文档留给下一页。上一页仅回看缓存。深页不靠不断增加 [`skip`](https://www.mongodb.com/docs/manual/reference/method/cursor.skip/) 实现。换条件、切目标、关标签、空闲回收时关游标。失效后提示重新查询，不冒充连续快照。采用 `maxTimeMS` 和有限批次，不调用全量 `toArray()`。
 
 **主进程守卫**　按操作、请求字段和嵌套节点逐层校验，不暴露任意 `runCommand`。查询只开放 `find` 与受限 `aggregate`。过滤允许带类型的相等、比较、有限列表、存在性和逻辑组合。投影只开放字段选择，排序方向只接受 `1/-1`。聚合首版仅开放 `$match`、字段选择型 `$project`、`$sort`、有界 `$limit` 及简单 `$group` 计数和数值汇总。
 
@@ -398,7 +402,7 @@ EXEC
 
 ### 6.4 MongoDB 预演与失败语义
 
-一次只提交一份源文档，要求原始带类型 `_id`。对已有标量叶子使用 [`updateOne`](https://www.mongodb.com/docs/manual/reference/method/db.collection.updateone/) 与 [`$set`](https://www.mongodb.com/docs/manual/reference/operator/update/set/)，同文档多处改动合成一次操作。以下示例在 `shop.orders` 中只改 `delivery.city`，展示可逐项核对的扩展 JSON，实际通过驱动传入 BSON。
+一次只提交一份源文档，要求原始带类型 `_id`。同文档最多 32 处已有标量叶子的修改合成一次 [`updateOne`](https://www.mongodb.com/docs/manual/reference/method/db.collection.updateone/) 与 [`$set`](https://www.mongodb.com/docs/manual/reference/operator/update/set/)。以下示例在 `shop.orders` 中只改 `delivery.city`，展示预演内容，实际由驱动传入 BSON。
 
 ```json
 {
@@ -423,6 +427,8 @@ EXEC
 数组仅支持已有下标的标量或对象叶子，例如 `items.2.qty`。在过滤条件内校验原数组顺序、相关元素类型和值，无法有界地核对时禁用。禁止重排、追加、整体替换数组或父文档，拒绝 `_id`、路径冲突、字段名本身带点或以 `$` 起始等无法无歧义定位的修改。聚合结果不可直接编辑。
 
 `acknowledged=true` 后分开显示匹配数与修改数。匹配 0 则冲突，匹配 1 且修改 0 则显示「值未变化」。只回读原文档，不用列表推断结果。[副本集和分片集群均有事务能力](https://www.mongodb.com/docs/manual/core/transactions/)，单机不支持多文档事务。首版统一采用单文档原子更新，不依赖部署拓扑提供批量回滚。
+
+**草稿恢复**　旧来源失效后，仅在能精确回查原 BSON `_id` 并确认集合 UUID 一致时采用回读。嵌入文档型 `_id` 等不支持自动回查的类型保留草稿。集合身份无法核实、同名集合重建，或相关数组内容或顺序变化时，保留草稿并阻止重新预演。 [回读操作与限制](PLAN-0.19.0-迭代清单.md#操作流程)
 
 **停止**　对在途读取使用驱动支持的 `AbortSignal`，结束时显式 `cursor.close()`，核实后续取数停止。驱动文档注明该能力可能关闭连接，必须测试取消后连接可用性。正在提交的写入丢失确认时返回「结果未知」，不能按读取取消处理。
 
@@ -460,7 +466,7 @@ EXEC
 
 阶段 0 于 2026-12-14 读取 npm 官方发布元数据及归档，以下是纳入依赖锁前的候选样本。当时只核对选型、兼容性、许可证与样本体积。
 
-阶段 1 锁定 `pg@8.23.1` 与 `pg-cursor@2.22.1`，Redis 阶段 2 锁定 `@redis/client@6.4.0`。实际传递版本以锁文件为准。MongoDB 依赖仍处于候选阶段。 [根依赖声明](../../package.json) · [Redis 驱动工作区](../../packages/core-driver-redis/package.json) · [依赖锁](../../package-lock.json)
+阶段 1 锁定 `pg@8.23.1` 与 `pg-cursor@2.22.1`，阶段 2 锁定 `@redis/client@6.4.0`，阶段 3 锁定 `mongodb@7.10.0`。实际传递版本以锁文件为准。 [根依赖声明](../../package.json) · [MongoDB 驱动工作区](../../packages/core-driver-mongodb/package.json) · [依赖锁](../../package-lock.json)
 
 | 驱动样本与直接包许可 | npm 压缩包 / 解包字节 | 决策 |
 |---|---|---|
@@ -484,7 +490,7 @@ EXEC
 <details>
 <summary>复核体积所用的传递依赖样本</summary>
 
-这些版本用于复算阶段 0 的样本体积。逐项核对了 npm 依赖范围、必需的 peer 依赖与 Node 24.0.0 版本范围。阶段 1 的生产传递闭包以当前依赖锁为准。
+这些版本用于复算阶段 0 的样本体积。逐项核对了 npm 依赖范围、必需的 peer 依赖与 Node 24.0.0 版本范围。生产传递闭包以当前依赖锁为准。
 
 ```text
 pg
@@ -516,7 +522,7 @@ mongodb
 | 其余动态功能合计 gzip | 68,710 / 69,632 | **922 字节**，上限 68 KiB |
 | SQL 守卫 gzip | 437,531 / 614,400 | 176,869 字节，上限 600 KiB |
 
-**首要风险在功能组。** 现有 16 个功能块中，`SqlEditorPanel` 和 `ConnectionEditor` 分别占 16,120 和 4,597 字节。新建普通延迟块仍计入合计。禁止借移动到首屏、伪造特征串、改分组、改阈值或移除 MySQL 功能过关。
+**首要风险在功能组。** 阶段 0 样本的 16 个功能块中，`SqlEditorPanel` 和 `ConnectionEditor` 分别占 16,120 和 4,597 字节。新建普通延迟块仍计入合计。合并有共享依赖的延迟模块可以降低重复计入的压缩开销，门禁继续按原有类别和阈值检查实际产物。 [阶段 3 构建体积对照](PLAN-0.19.0-迭代清单.md#构建体积对照)
 
 阶段 1 先用生产构建实测连接表单与 SQL 面板。公共字段只渲染一份，规则、类型转换和预演生成放主进程。分别测接入前、共享调整后、接入后的每组字节。若仍超限，保留失败结果并暂停开放入口。
 
@@ -526,7 +532,7 @@ mongodb
 
 ### 8.3 懒加载和资源验收
 
-所有候选驱动均可延迟加载。仅在对应驱动 `connect()` 内 `await import()`，PG 的游标模块随 PG 连接加载。禁止从渲染层、预加载、公共类型、启动注册或其他引擎提前加载。主进程 Vite 扩展 `external`，在隔离应用检查启动、只连 MySQL、首次连目标库三种状态下实际加载的模块。
+三个新增引擎均在对应连接路径按需加载驱动。PG 的游标模块随 PG 连接加载，MongoDB 由主进程工厂加载工作区驱动，再在 `connect()` 中加载 `mongodb`。禁止从渲染层、预加载、公共类型、启动注册或其他引擎提前加载驱动。主进程 Vite 声明外部依赖，在隔离应用检查启动、只连 MySQL、首次连目标库时加载的模块。
 
 新增包及子入口核对 [根 tsconfig](../../tsconfig.json)、[渲染层 tsconfig](../../apps/desktop/renderer/tsconfig.json)、[Vitest](../../vitest.config.ts)、[渲染层 Vite](../../apps/desktop/renderer/vite.config.ts) 与[主进程 Vite](../../apps/desktop/vite.main.config.ts) 五处。按目标端注册，子入口在前，渲染层精确匹配。驱动实现不得向渲染层导出运行时入口。别名变更后执行 `npm test` 与实际构建。
 
@@ -540,7 +546,7 @@ mongodb
 
 ### 9.1 版本与执行基线
 
-附件提到的 21 项对应旧基线。`0.16.0` 的源码链有 26 项，含 `e2e:transfer:ui`。阶段 1 在原链末尾追加 `e2e:pg`，现有 27 项。原有检查、阈值、跳过识别和非零退出码继续沿用。 [现行验证链](../../scripts/verify.mjs) · [0.16.0 迭代清单](PLAN-0.16.0-迭代清单.md) · [发布记录](../RELEASES.md)
+`0.16.0` 的源码链有 26 项，含 `e2e:transfer:ui`。三个阶段依次追加 `e2e:pg`、`e2e:redis` 和 `e2e:mongodb`。`0.19.0` 开发版本的源码链现有 29 项，沿用阈值、跳过识别和非零退出码。 [现行验证链](../../scripts/verify.mjs) · [0.16.0 迭代清单](PLAN-0.16.0-迭代清单.md) · [发布记录](../RELEASES.md)
 
 | 历史记录 | `0.16.0` 结果 | 本次要求 |
 |---|---|---|
@@ -563,15 +569,15 @@ mongodb
 
 ### 9.2 Docker fixture 与写入授权
 
-下表列出各阶段的测试目标。PostgreSQL 和 Redis fixture 使用固定镜像摘要、独立回环端口、临时存储及 TLS。 [PostgreSQL 16 fixture 指南](../../spike/postgresql-fixture/README.md) · [Redis 7.4 fixture 指南](../../spike/redis-fixture/README.md)
+下表列出各阶段的测试目标。PostgreSQL、Redis 与 MongoDB fixture 使用固定镜像摘要、独立回环端口、临时存储及 TLS。 [PostgreSQL 16 fixture 指南](../../spike/postgresql-fixture/README.md) · [Redis 7.4 fixture 指南](../../spike/redis-fixture/README.md) · [MongoDB 8.0 fixture 指南](../../spike/mongodb-fixture/README.md)
 
 | 测试目标 | 客户端访问地址 → 容器端口 | 隔离范围 |
 |---|---|---|
 | 既有 `dbstudio-mysql`，MySQL 8.0 | `127.0.0.1:13306 → 3306` | `bench` 性能读取，现有脚本的实际临时库逐项核对，含固定端口的 `e2e:keys` |
 | PostgreSQL 16 fixture | `127.0.0.1:15432 → 5432` | 管理入口 `postgres`。固定本轮后缀，临时库 `dbs_pg_<后缀>`、`dbs_pg_<后缀>_b` 与角色 `dbs_pg_<后缀>_role` |
 | Redis 7.4.12 fixture | 明文 `127.0.0.1:16379 → 6379`，TLS `127.0.0.1:16380 → 6380` | 独占实例的 DB 14、15，分别使用 `dbs:<随机串>:` 命名空间 |
-| 拟建 `dbstudio-mongo`，MongoDB 8.0 单机 | `127.0.0.1:37017 → 27017` | `dbs_mongo_<随机串>`，认证库与业务库分别核对 |
-| 拟建 `dbstudio-mongo-rs`，MongoDB 8.0 单节点副本集 | `127.0.0.1:37018 → 27017` | 独立测试实例，仅验证直连与单文档语义，不扩展为集群管理 |
+| MongoDB 8.0.40 TLS 单机 | `127.0.0.1:37017 → 27017` | 临时库 `dbs_mongo_<后缀>`、`dbs_mongo_<后缀>_b` 与受限账号 `dbs_mongo_<后缀>_role` |
+| MongoDB 8.0.40 TLS 单节点副本集 | `127.0.0.1:37018 → 27017` | 独立实例，使用同一命名规则验证直连和单文档语义 |
 
 **既有环境提示**　表中的 `127.0.0.1` 是脚本使用的地址。MySQL 测试配置的端口映射未限定宿主地址，其他网卡也可能接受连接。阶段 0 只审阅配置。阶段 1 的真库操作按本轮授权核对实际监听范围、容器和目标。 [MySQL 测试配置](../../spike/s5-fixture-ipc/docker-compose.yml) · [Docker 端口发布规则](https://docs.docker.com/engine/network/port-publishing/)
 
@@ -602,13 +608,13 @@ mongodb
 
 ### 9.4 各阶段如何纳入 verify
 
-阶段 1 的 `e2e:pg` 与阶段 2 的 `e2e:redis` 均接入累计验证链，覆盖真实驱动、主进程、Electron 操作和独立回读。
+`e2e:pg`、`e2e:redis` 和 `e2e:mongodb` 已接入现行验证链，覆盖真实驱动、主进程、Electron 操作和独立回读。
 
 | 阶段 | 脚本与 npm 命令 | 验收范围 |
 |---|---|---|
 | 1 | 已接入 `scripts/e2e-pg.mjs`，`npm run e2e:pg` | 原 26 项及 PostgreSQL 1 项 |
-| 2 | `scripts/e2e-redis.mjs`，`npm run e2e:redis` | 保留 PG，累计至少 28 项 |
-| 3 | `scripts/e2e-mongodb.mjs`，`npm run e2e:mongodb` | 保留前两项，累计至少 29 项 |
+| 2 | `scripts/e2e-redis.mjs`，`npm run e2e:redis` | 保留 PG，累计 28 项 |
+| 3 | `scripts/e2e-mongodb.mjs`，`npm run e2e:mongodb` | 保留前两项，累计 29 项 |
 
 每阶段收尾运行 `npm run verify`，保留[跳过识别](../../scripts/verify-status.mjs)、错误即停、待运行统计及退出码。缺少 fixture、无授权或环境不足必须报告阻塞或跳过，禁止用演示后端回填。只有退出码 0、失败 0、跳过 0、待运行 0 才通过源码链。候选包和人工项分列，不用管道截断日志掩盖失败。
 
@@ -629,7 +635,7 @@ mongodb
 | C · 原生工作区与写入 | 最小预演、确认、冲突、结果未知、独立回读、UI 双主题和焦点。PG 增加快照导出 |
 | D · 合入验收 | 在候选构建点亮本引擎，跑完累计验证链、隔离包与对照采样。失败则不交付该入口，未授权不提交、推送、发布或安装 |
 
-**当前检查点**　0.17.0 发布产物隔离补验已完成。阶段 2 的开发验收和最终隔离候选包结果已归入 0.18.0 迭代清单。MongoDB 仍处于阶段 3 规划。 [Redis 验收结果和人工未验项](PLAN-0.18.0-迭代清单.md#开发与候选包验收证据) · [发布记录](../RELEASES.md)
+**当前检查点**　0.17.0 发布产物隔离补验已完成。0.18.0 的开发和隔离候选包结果归入 Redis 迭代清单。0.19.0 的源码全量、隔离候选包和同机性能对照均已记录。 [Redis 验收记录](PLAN-0.18.0-迭代清单.md#开发与候选包验收证据) · [MongoDB 源码与候选包记录](PLAN-0.19.0-迭代清单.md#开发与候选包验收证据) · [0.19.0 性能对照](PLAN-0.19.0-迭代清单.md#性能对照) · [发布记录](../RELEASES.md)
 
 ### 9.6 阶段 1 验收记录
 

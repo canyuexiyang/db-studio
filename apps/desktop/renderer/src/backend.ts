@@ -81,6 +81,8 @@ import { connectionTargetChanged, databaseAuthTargetChanged, sshAuthTargetChange
 import { databaseSelectedByUse } from '../../src/shared/sql-database';
 import { DEMO_PG_VERSION, postgresDemo } from './demoPostgres';
 import { redisDemo, DEMO_REDIS_VERSION } from './redis/demoRedis';
+import { mongoDemo, DEMO_MONGO_VERSION } from './mongo/demoMongo';
+import type { MongoRole } from '@dbstudio/core-driver-mongodb/protocol';
 import {
   DEMO_DATABASES,
   DEMO_TABLE_META,
@@ -151,7 +153,11 @@ export type RedisBackend = { [Name in RedisApiName]: (
   ...args: Parameters<DbStudioApi[Name]>
 ) => Promise<UnwrappedIpc<ReturnType<DbStudioApi[Name]>>> };
 
-export interface Backend extends RedisBackend {
+export type MongoBackend = { [Name in Extract<keyof DbStudioApi, `mongo${string}`>]: (
+  ...args: Parameters<DbStudioApi[Name]>
+) => Promise<UnwrappedIpc<ReturnType<DbStudioApi[Name]>>> };
+
+export interface Backend extends RedisBackend, MongoBackend {
   readonly kind: 'ipc' | 'demo';
 
   connList(): Promise<ConnListResult>;
@@ -257,7 +263,7 @@ export interface Backend extends RedisBackend {
   /** 弹保存框写 UTF-8 JSON（取消返回 null） */
   connBundleSave(suggestedName: string, text: string): Promise<string | null>;
   /** 订阅连接状态变化（D1 断线横幅）。返回退订函数 */
-  onConnState(cb: (p: { id: string; state: string; lastError?: string | null }) => void): () => void;
+  onConnState(cb: (p: { id: string; state: string; lastError?: string | null; mongoRole?: MongoRole | null }) => void): () => void;
   /**
    * v0.6.0：订阅结构回源结果。结构未变时只推送采集时间。
    * 没有它，磁盘快照会把新表永久挡在树外（刷新失效的第三处根因）。
@@ -315,6 +321,18 @@ export const ipcBackend: Backend = {
   redisConfirmMutation: (req) => unwrap(api().redisConfirmMutation(req)),
   redisDiscardMutation: (req) => unwrap(api().redisDiscardMutation(req)),
   redisCancel: (req) => unwrap(api().redisCancel(req)),
+  mongoListDatabases: (req) => unwrap(api().mongoListDatabases(req)),
+  mongoListCollections: (req) => unwrap(api().mongoListCollections(req)),
+  mongoListIndexes: (req) => unwrap(api().mongoListIndexes(req)),
+  mongoQuery: (req) => unwrap(api().mongoQuery(req)),
+  mongoNextPage: (req) => unwrap(api().mongoNextPage(req)),
+  mongoCloseCursor: (req) => unwrap(api().mongoCloseCursor(req)),
+  mongoReadDocument: (req) => unwrap(api().mongoReadDocument(req)),
+  mongoPrepareMutation: (req) => unwrap(api().mongoPrepareMutation(req)),
+  mongoConfirmMutation: (req) => unwrap(api().mongoConfirmMutation(req)),
+  mongoDiscardMutation: (req) => unwrap(api().mongoDiscardMutation(req)),
+  mongoCancel: (req) => unwrap(api().mongoCancel(req)),
+  mongoReleaseWorkspace: (req) => unwrap(api().mongoReleaseWorkspace(req)),
 
   schemaGet: (connId) => unwrap(api().schemaGet(connId)),
   schemaRefresh: (connId) => unwrap(api().schemaRefresh(connId)),
@@ -567,6 +585,7 @@ const demoRedis = redisDemo((id) => DEMO_CONNECTIONS.find((connection) => connec
 const demoBackend: Backend = {
   kind: 'demo',
   ...demoRedis.backend,
+  ...mongoDemo((id) => DEMO_CONNECTIONS.some((connection) => connection.id === id && connection.type === 'mongodb') && !demoDisconnected.has(id)),
 
   /**
    * 🔴 每次都要返回**新对象/新数组**（与真 IPC 一致）。
@@ -588,6 +607,10 @@ const demoBackend: Backend = {
 
   connConnect: async (id) => {
     const type = DEMO_CONNECTIONS.find((c) => c.id === id)?.type;
+    if (type === 'mongodb') {
+      demoDisconnected.delete(id);
+      return { state: 'connected', serverVersion: DEMO_MONGO_VERSION, elapsedMs: 1, mongoRole: 'standalone' };
+    }
     if (type === 'redis') {
       const result = demoRedis.connect(id);
       demoDisconnected.delete(id);
@@ -604,6 +627,7 @@ const demoBackend: Backend = {
   connDisconnect: async (id) => { demoPg.disconnect(id); demoRedis.clearPlans(id); demoDisconnected.add(id); },
   connTest: async ({ config }) => config.type === 'postgresql'
     ? { ok: true, serverVersion: DEMO_PG_VERSION, elapsedMs: 1, message: null }
+    : config.type === 'mongodb' ? { ok: true, serverVersion: DEMO_MONGO_VERSION, elapsedMs: 1, message: null }
     : config.type === 'redis' ? { ok: true, serverVersion: DEMO_REDIS_VERSION, elapsedMs: 1, message: null }
       : { ok: true, serverVersion: '8.4.0-demo', elapsedMs: 3, message: null },
   /**
@@ -628,8 +652,9 @@ const demoBackend: Backend = {
     const dbChanged = secretBase && databaseAuthTargetChanged(secretBase, cfg);
     const sshBase = secretBase && !sshAuthTargetChanged(secretBase, cfg) ? secretBase.ssh : undefined;
     cfg.promptEveryTime = input.promptEveryTime || !!(dbChanged && !input.password);
-    if (cfg.type === 'redis' && cfg.redisAuth === 'none') cfg.promptEveryTime = false;
-    cfg.passwordEnc = cfg.type === 'redis' && cfg.redisAuth === 'none' ? null : cfg.promptEveryTime ? null : input.password === undefined ? secretBase?.passwordEnc ?? null : input.password ? '' : null;
+    const noAuth = cfg.type === 'redis' && cfg.redisAuth === 'none' || cfg.type === 'mongodb' && cfg.mongoAuth === 'none';
+    if (noAuth) cfg.promptEveryTime = false;
+    cfg.passwordEnc = noAuth ? null : cfg.promptEveryTime ? null : input.password === undefined ? secretBase?.passwordEnc ?? null : input.password ? '' : null;
     cfg.ssh = { ...cfg.ssh,
       passwordEnc: input.sshPassword === undefined ? sshBase?.passwordEnc ?? null : input.sshPassword ? '' : null,
       passphraseEnc: input.passphrase === undefined ? sshBase?.passphraseEnc ?? null : input.passphrase ? '' : null,

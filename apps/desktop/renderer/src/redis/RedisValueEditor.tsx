@@ -99,7 +99,7 @@ export function RedisBytes({ value, complete = false }: { value: Uint8Array; com
   return <details className="redis-bytes" onToggle={(event) => setExpanded(event.currentTarget.open)}>
     <summary><code>{shortText}{truncated ? '…' : ''}</code>{truncated && <span>（{value.length} 字节）</span>}</summary>
     {expanded && <>
-      <div className="redis-actions" aria-label="字节视图">
+      <div className="native-data-actions" aria-label="字节视图">
         {current.encoding === 'text' && <button type="button" aria-pressed={hex} onClick={() => { setHex(!hex); setFeedback(''); }}>{hex ? '查看 UTF-8' : '查看十六进制'}</button>}
         <button type="button" onClick={() => copy(redisHex(value))}>复制十六进制</button>
         {current.encoding === 'text' && !hex && <button type="button" onClick={() => copy(current.text)}>复制文本</button>}
@@ -123,7 +123,7 @@ export function RedisValueEditor({ form, values, onChange, onCancel, onPreview, 
   disabled: boolean;
 }) {
   const patch = (index: number, field: FieldDraft) => onChange(values.map((value, slot) => slot === index ? field : value));
-  return <section aria-label={form.label} className="redis-edit">
+  return <section aria-label={form.label} className="native-data-edit">
     <strong>{form.label}</strong>
     {form.fields.map(({ label, numeric }, index) => {
       const value = values[index];
@@ -151,7 +151,7 @@ export function RedisValueEditor({ form, values, onChange, onCancel, onPreview, 
         </select>}
       </div>;
     })}
-    <div className="redis-actions">
+    <div className="native-data-actions">
       <button type="button" onClick={onCancel} disabled={disabled}>取消编辑</button>
       <button type="button" className="primary" data-testid="btn-redis-preview" onClick={onPreview} disabled={disabled}>预览命令</button>
     </div>

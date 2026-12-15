@@ -324,6 +324,31 @@ afterEach(() => {
 // ---------- 契约 ----------
 
 describe('IPC handler 契约', () => {
+  it('MongoDB 专用入口拒绝其他引擎、子框架与自由命令参数', async () => {
+    await connections.save({ config: cfg(), promptEveryTime: true });
+    const list = ipc.handlers.get('mongo:listDatabases');
+    expect(list).toBeDefined();
+    const mainFrame = {};
+    const sender = Object.assign(new EventEmitter(), { id: 1, mainFrame, isDestroyed: () => false });
+    expect(await list?.({ sender, senderFrame: {} }, { connId: 'c1' })).toMatchObject({
+      ok: false, error: { code: ERROR_CODES.VALIDATION },
+    });
+    expect(await list?.({ sender, senderFrame: mainFrame }, { connId: 'c1' })).toMatchObject({
+      ok: false, error: { code: ERROR_CODES.NOT_IMPLEMENTED },
+    });
+    const mongo = defaultConnectionConfig({ id: 'documents', name: 'MongoDB', type: 'mongodb', mongoAuth: 'none' });
+    await connections.save({ config: mongo });
+    expect(await list?.({ sender, senderFrame: mainFrame }, { connId: mongo.id, command: 'dropDatabase' })).toMatchObject({
+      ok: false, error: { code: ERROR_CODES.VALIDATION },
+    });
+    for (const channel of [IPC.QUERY_RUN, IPC.MUTATION_APPLY, IPC.EXPORT_START, IPC.IMPORT_START, IPC.SCRIPT_START]) {
+      expect(await ipc.call(channel, { connId: mongo.id, sql: 'SELECT 1' })).toMatchObject({
+        ok: false, error: { code: ERROR_CODES.NOT_IMPLEMENTED },
+      });
+    }
+    expect(driver.calls).toEqual([]);
+  });
+
   it('Redis 必须走专用通道和正确的引擎，拒绝 SQL 与单次传输入口', async () => {
     await connections.save({ config: cfg(), promptEveryTime: true });
     const redis = defaultConnectionConfig({ id: 'kv', name: 'Redis', type: 'redis', redisAuth: 'none' });

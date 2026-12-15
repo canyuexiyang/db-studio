@@ -18,7 +18,7 @@ export function workspaceFocusCommands() {
 export function focusWorkspaceTarget(target: WorkspaceTarget): boolean {
   const preferred = target === 'tree' ? '.tree'
     : target === 'sql' ? '[contenteditable="true"]'
-      : target === 'grid' ? '.grid-viewport, .redis-key-scroll' : '[role="tab"][aria-selected="true"], button';
+      : target === 'grid' ? '.grid-viewport, .redis-key-scroll, .mongo-document-scroll' : '[role="tab"][aria-selected="true"], button';
   for (const region of document.querySelectorAll<HTMLElement>(`[data-workspace-focus="${target}"]`)) {
     if (!region.getClientRects().length) continue;
     const candidate = Array.from(region.querySelectorAll<HTMLElement>(preferred)).find((item) => item.getClientRects().length);
@@ -70,9 +70,10 @@ export function cycleWorkspaceFocus(direction: 1 | -1): void {
   }
 }
 
-const redisBindings = new Map(ACTIONS.filter((action) => action.scope === 'redis').flatMap((action) =>
+const documentBindings = (scope: 'redis' | 'mongo') => new Map(ACTIONS.filter((action) => action.scope === scope).flatMap((action) =>
   [action.accelerator, ...(action.aliases ?? [])].flatMap((key) => key ? [[keySignature(key), action.id] as const] : [])));
 
-export function redisActionForKey(key: string): string | undefined {
-  return redisBindings.get(keySignature(`Cmd+${key}`));
-}
+const redisBindings = documentBindings('redis');
+const mongoBindings = documentBindings('mongo');
+export const redisActionForKey = (key: string) => redisBindings.get(keySignature(`Cmd+${key}`));
+export const mongoActionForKey = (key: string) => mongoBindings.get(keySignature(`Cmd+${key}`));

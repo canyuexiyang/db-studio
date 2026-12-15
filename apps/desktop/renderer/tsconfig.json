@@ -39,6 +39,8 @@
       "@dbstudio/core-driver-postgresql/metadata": ["packages/core-driver-postgresql/src/metadata.ts"],
       "@dbstudio/core-driver-postgresql": ["packages/core-driver-postgresql/src/index.ts"],
       "@dbstudio/core-driver-redis/protocol": ["packages/core-driver-redis/src/protocol.ts"],
+      "@dbstudio/core-driver-mongodb/protocol": ["packages/core-driver-mongodb/src/protocol.ts"],
+      "@dbstudio/core-driver-mongodb": ["packages/core-driver-mongodb/src/index.ts"],
       "@dbstudio/core-sql-guard": ["packages/core-sql-guard/src/index.ts"],
       "@dbstudio/core-sql-ident": ["packages/core-sql-ident/src/index.ts"],
       "@dbstudio/core-history": ["packages/core-history/src/index.ts"],

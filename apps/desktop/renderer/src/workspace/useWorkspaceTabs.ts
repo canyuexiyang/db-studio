@@ -17,6 +17,7 @@ import type { ColumnarPayload } from '@dbstudio/core-ipc-codec';
 import type { SortSpec } from '@dbstudio/core-grid-view';
 import type { FilterModel } from '@dbstudio/core-filter';
 import type { TableMeta } from '@dbstudio/core-schema-cache';
+import type { MongoCollectionRef } from '@dbstudio/core-driver-mongodb/protocol';
 import type { PgWorkspaceTarget } from './postgresWorkspace';
 // P1-7：排序 / 固定的纯逻辑（单测在 workspace/tabOrder.test.ts）
 import { applyPin, moveTabOrder } from './tabOrder';
@@ -93,7 +94,23 @@ export interface RedisTabState {
   dirtyCount: number;
 }
 
-export type WorkspaceTab = TableTabState | QueryTabState | RedisTabState;
+export interface MongoTabState {
+  id: string;
+  kind: 'mongo';
+  title: string;
+  pinned?: boolean;
+  connId: string;
+  database: string;
+  collection: MongoCollectionRef;
+  target: string;
+  dirtyCount: number;
+}
+
+export type WorkspaceTab = TableTabState | QueryTabState | RedisTabState | MongoTabState;
+
+export function isDocumentTab(tab: WorkspaceTab | null | undefined): tab is RedisTabState | MongoTabState {
+  return tab?.kind === 'redis' || tab?.kind === 'mongo';
+}
 
 export interface QueryDraft {
   sql: string;
@@ -125,7 +142,8 @@ export interface WorkspaceTabsApi {
   ): { id: string; needsLoad: boolean };
   newQuery(connId: string | null, database: string | null, initialSql?: string, initialDraftDirty?: boolean, pg?: PgWorkspaceTarget): string;
   openRedis(connId: string, db: number, target: string, deferred?: boolean): string;
-  setRedisDirty(id: string, dirtyCount: number): void;
+  openMongo(connId: string, collection: MongoCollectionRef, target: string, deferred?: boolean): string;
+  setDocumentDirty(id: string, dirtyCount: number): void;
   closeTab(id: string): void;
   activate(id: string): void;
   /** 切换到左/右邻 tab（⌘Shift+[ / ]） */
@@ -274,8 +292,18 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
     return id;
   }, [activate, setTabs]);
 
-  const setRedisDirty = useCallback((id: string, dirtyCount: number) => {
-    setTabs((tabs) => tabs.map((tab) => tab.kind === 'redis' && tab.id === id && tab.dirtyCount !== dirtyCount
+  const openMongo = useCallback((connId: string, collection: MongoCollectionRef, target: string, deferred = false): string => {
+    const current = tabsRef.current.find((tab) => tab.kind === 'mongo' && tab.connId === connId && tab.target === target &&
+      tab.database === collection.database && tab.collection.collection === collection.collection && tab.collection.kind === collection.kind);
+    const id = current?.id ?? nextTabId('mongo');
+    if (!current) setTabs((tabs) => [...tabs, { id, kind: 'mongo', title: collection.collection,
+      connId, database: collection.database, collection, target, dirtyCount: 0 }]);
+    if (!deferred) activate(id);
+    return id;
+  }, [activate, setTabs]);
+
+  const setDocumentDirty = useCallback((id: string, dirtyCount: number) => {
+    setTabs((tabs) => tabs.map((tab) => isDocumentTab(tab) && tab.id === id && tab.dirtyCount !== dirtyCount
       ? { ...tab, dirtyCount } : tab));
   }, [setTabs]);
 
@@ -361,7 +389,8 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
     openTable,
     newQuery,
     openRedis,
-    setRedisDirty,
+    openMongo,
+    setDocumentDirty,
     closeTab,
     activate,
     cycle,

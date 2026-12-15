@@ -5,8 +5,8 @@ import { formatPendingChangeValue, type PendingChanges, type PendingChangeTarget
 
 interface PendingChangesModalProps {
   changes: PendingChanges;
-  redisDrafts?: { id: string; label: string }[];
-  onOpenRedis?: (id: string) => void;
+  documentDrafts?: { id: string; label: string }[];
+  onOpenDocument?: (id: string) => void;
   onClose(): void;
   onReveal(target: PendingChangeTarget): void;
   onRevert(target: PendingChangeTarget): void;
@@ -26,7 +26,7 @@ function PendingValue({ label, value }: { label: string; value: ReturnType<typeo
   );
 }
 
-export function PendingChangesModal({ changes, redisDrafts = [], onOpenRedis, onClose, onReveal, onRevert, onPreview, canPreview }: PendingChangesModalProps) {
+export function PendingChangesModal({ changes, documentDrafts = [], onOpenDocument, onClose, onReveal, onRevert, onPreview, canPreview }: PendingChangesModalProps) {
   const titleId = useId();
   const descriptionId = useId();
   const panelRef = useRef<HTMLDivElement>(null);
@@ -92,17 +92,17 @@ export function PendingChangesModal({ changes, redisDrafts = [], onOpenRedis, on
           ) : null}
         </header>
         <div className="body pending-changes-body">
-          {changes.tableCount === 0 && !redisDrafts.length ? (
+          {changes.tableCount === 0 && !documentDrafts.length ? (
             <div className="pending-changes-empty" role="status" data-testid="pending-changes-empty">
               <IconTable size={40} />
               <strong>没有待提交的表格修改</strong>
               <span>编辑单元格或新增行后，草稿会显示在这里。</span>
             </div>
           ) : null}
-          {redisDrafts.length > 0 && <section className="pending-change-connection">
-            <h3><IconDatabase size={14} /> <span>Redis 草稿</span></h3>
-            {redisDrafts.map(({ id, label }) => <div className="pending-change-table-heading" key={id}>
-              <h5>{label}</h5><button type="button" onClick={() => onOpenRedis?.(id)}>查看草稿</button>
+          {documentDrafts.length > 0 && <section className="pending-change-connection">
+            <h3><IconDatabase size={14} /> <span>键与文档草稿</span></h3>
+            {documentDrafts.map(({ id, label }) => <div className="pending-change-table-heading" key={id}>
+              <h5>{label}</h5><button type="button" onClick={() => onOpenDocument?.(id)}>查看草稿</button>
             </div>)}
           </section>}
           {changes.connections.map((connection) => (
