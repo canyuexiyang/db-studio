@@ -28,6 +28,7 @@ const SCOPE_LABEL = {
   table: '表标签',
   grid: '网格',
   sql: 'SQL 编辑器',
+  redis: 'Redis 键浏览器',
   tree: '对象树',
   dialog: '弹窗',
 };
@@ -45,6 +46,7 @@ const SURFACE_LABEL = {
   'tab-context': '标签右键',
   'sql-toolbar': 'SQL 工具栏',
   'sql-context': 'SQL 右键',
+  'redis-toolbar': 'Redis 工具栏',
 };
 
 /** T15：目标对象的中文名 */
@@ -87,7 +89,7 @@ function render() {
     byScope.set(a.scope, list);
   }
 
-  for (const scope of ['global', 'table', 'grid', 'sql', 'tree', 'dialog']) {
+  for (const scope of ['global', 'table', 'grid', 'sql', 'redis', 'tree', 'dialog']) {
     const list = byScope.get(scope);
     if (!list || list.length === 0) continue;
     lines.push(`## ${SCOPE_LABEL[scope] ?? scope}（scope: \`${scope}\`）`);

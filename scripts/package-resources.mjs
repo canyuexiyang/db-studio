@@ -46,14 +46,21 @@ export function auditResources(expected, packaged) {
 }
 
 export function auditPgPackages(lockPackages, packaged) {
+  auditRuntimePackages('PostgreSQL', ['node_modules/pg', 'node_modules/pg-cursor'], lockPackages, packaged);
+}
+
+export function auditRedisPackages(lockPackages, packaged) {
+  auditRuntimePackages('Redis', ['node_modules/@redis/client'], lockPackages, packaged);
+}
+
+function auditRuntimePackages(engine, paths, lockPackages, packaged) {
   const archive = new Set(packaged.map(path => path.replace(/^\//, '')));
-  const paths = ['node_modules/pg', 'node_modules/pg-cursor'];
   const checked = new Set();
   for (const packagePath of paths) {
     if (checked.has(packagePath)) continue;
     checked.add(packagePath);
     if (!lockPackages[packagePath] || !archive.has(packagePath + '/package.json')) {
-      throw new Error('PostgreSQL 运行时依赖缺失 ' + packagePath);
+      throw new Error(engine + ' 运行时依赖缺失 ' + packagePath);
     }
     for (const dependency of Object.keys(lockPackages[packagePath].dependencies ?? {})) {
       // npm 的锁文件记录实际嵌套结构，保留 Node 从当前包逐层向上查找的次序。
@@ -90,6 +97,7 @@ export default function createConfig() {
       auditResources(files, packaged);
       const lock = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8'));
       auditPgPackages(lock.packages, packaged);
+      auditRedisPackages(lock.packages, packaged);
       console.log('已逐项核对 app.asar 中的应用文件');
     },
   };

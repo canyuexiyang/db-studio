@@ -80,6 +80,7 @@ import { requestTaskCredentials } from './credentialPrompt';
 import { connectionTargetChanged, databaseAuthTargetChanged, sshAuthTargetChanged } from '../../src/shared/connection-target';
 import { databaseSelectedByUse } from '../../src/shared/sql-database';
 import { DEMO_PG_VERSION, postgresDemo } from './demoPostgres';
+import { redisDemo, DEMO_REDIS_VERSION } from './redis/demoRedis';
 import {
   DEMO_DATABASES,
   DEMO_TABLE_META,
@@ -143,7 +144,14 @@ async function unwrap<T>(p: Promise<{ ok: true; data: T } | { ok: false; error: 
 }
 
 /** 后端接口 —— 真实现与 demo 实现都满足它 */
-export interface Backend {
+type RedisApiName = 'redisSelectDb' | 'redisScan' | 'redisRead' | 'redisRunCommand' | 'redisPrepareMutation' |
+  'redisConfirmMutation' | 'redisDiscardMutation' | 'redisCancel';
+type UnwrappedIpc<T> = T extends Promise<{ ok: true; data: infer Data } | { ok: false; error: object }> ? Data : never;
+export type RedisBackend = { [Name in RedisApiName]: (
+  ...args: Parameters<DbStudioApi[Name]>
+) => Promise<UnwrappedIpc<ReturnType<DbStudioApi[Name]>>> };
+
+export interface Backend extends RedisBackend {
   readonly kind: 'ipc' | 'demo';
 
   connList(): Promise<ConnListResult>;
@@ -299,6 +307,14 @@ export const ipcBackend: Backend = {
   pgPrepareMutation: (req) => unwrap(api().pgPrepareMutation(req)),
   pgConfirmMutation: (planId, queryId) => unwrap(api().pgConfirmMutation(planId, queryId)),
   pgDiscardMutation: (planId) => unwrap(api().pgDiscardMutation(planId)),
+  redisSelectDb: (req) => unwrap(api().redisSelectDb(req)),
+  redisScan: (req) => unwrap(api().redisScan(req)),
+  redisRead: (req) => unwrap(api().redisRead(req)),
+  redisRunCommand: (req) => unwrap(api().redisRunCommand(req)),
+  redisPrepareMutation: (req) => unwrap(api().redisPrepareMutation(req)),
+  redisConfirmMutation: (req) => unwrap(api().redisConfirmMutation(req)),
+  redisDiscardMutation: (req) => unwrap(api().redisDiscardMutation(req)),
+  redisCancel: (req) => unwrap(api().redisCancel(req)),
 
   schemaGet: (connId) => unwrap(api().schemaGet(connId)),
   schemaRefresh: (connId) => unwrap(api().schemaRefresh(connId)),
@@ -546,9 +562,11 @@ function demoApplyDdl(sql: string): void {
 }
 
 const demoPg = postgresDemo((id) => DEMO_CONNECTIONS.find((connection) => connection.id === id));
+const demoRedis = redisDemo((id) => DEMO_CONNECTIONS.find((connection) => connection.id === id));
 
 const demoBackend: Backend = {
   kind: 'demo',
+  ...demoRedis.backend,
 
   /**
    * 🔴 每次都要返回**新对象/新数组**（与真 IPC 一致）。
@@ -569,7 +587,13 @@ const demoBackend: Backend = {
   }),
 
   connConnect: async (id) => {
-    if (DEMO_CONNECTIONS.find((c) => c.id === id)?.type === 'postgresql') {
+    const type = DEMO_CONNECTIONS.find((c) => c.id === id)?.type;
+    if (type === 'redis') {
+      const result = demoRedis.connect(id);
+      demoDisconnected.delete(id);
+      return result;
+    }
+    if (type === 'postgresql') {
       const result = demoPg.connect(id);
       demoDisconnected.delete(id);
       return result;
@@ -577,10 +601,11 @@ const demoBackend: Backend = {
     if (demoDisconnected.delete(id)) demoCurrentDatabases.delete(id);
     return { state: 'connected' as const, serverVersion: '8.4.0-demo', elapsedMs: 3 };
   },
-  connDisconnect: async (id) => { demoPg.disconnect(id); demoDisconnected.add(id); },
+  connDisconnect: async (id) => { demoPg.disconnect(id); demoRedis.clearPlans(id); demoDisconnected.add(id); },
   connTest: async ({ config }) => config.type === 'postgresql'
     ? { ok: true, serverVersion: DEMO_PG_VERSION, elapsedMs: 1, message: null }
-    : { ok: true, serverVersion: '8.4.0-demo', elapsedMs: 3, message: null },
+    : config.type === 'redis' ? { ok: true, serverVersion: DEMO_REDIS_VERSION, elapsedMs: 1, message: null }
+      : { ok: true, serverVersion: '8.4.0-demo', elapsedMs: 3, message: null },
   /**
    * demo 下也要**真的改内存列表** —— 否则 UI 里保存完看不到新连接，
    * 而这类"保存后不刷新"的 bug 恰恰是最常见的。
@@ -603,7 +628,8 @@ const demoBackend: Backend = {
     const dbChanged = secretBase && databaseAuthTargetChanged(secretBase, cfg);
     const sshBase = secretBase && !sshAuthTargetChanged(secretBase, cfg) ? secretBase.ssh : undefined;
     cfg.promptEveryTime = input.promptEveryTime || !!(dbChanged && !input.password);
-    cfg.passwordEnc = cfg.promptEveryTime ? null : input.password === undefined ? secretBase?.passwordEnc ?? null : input.password ? '' : null;
+    if (cfg.type === 'redis' && cfg.redisAuth === 'none') cfg.promptEveryTime = false;
+    cfg.passwordEnc = cfg.type === 'redis' && cfg.redisAuth === 'none' ? null : cfg.promptEveryTime ? null : input.password === undefined ? secretBase?.passwordEnc ?? null : input.password ? '' : null;
     cfg.ssh = { ...cfg.ssh,
       passwordEnc: input.sshPassword === undefined ? sshBase?.passwordEnc ?? null : input.sshPassword ? '' : null,
       passphraseEnc: input.passphrase === undefined ? sshBase?.passphraseEnc ?? null : input.passphrase ? '' : null,
@@ -613,9 +639,10 @@ const demoBackend: Backend = {
       demoSchemaTimes.delete(cfg.id);
       demoPg.disconnect(cfg.id);
       demoPg.forget(cfg.id);
+      demoRedis.forget(cfg.id);
     }
-    if (previous && previous.readOnly !== cfg.readOnly) demoPg.clearPlans(cfg.id);
-    if (!previous && cfg.type === 'postgresql') demoDisconnected.add(cfg.id);
+    if (previous && previous.readOnly !== cfg.readOnly) { demoPg.clearPlans(cfg.id); demoRedis.clearPlans(cfg.id); }
+    if (!previous && cfg.type !== 'mysql') demoDisconnected.add(cfg.id);
     if (idx >= 0) DEMO_CONNECTIONS[idx] = cfg;
     else DEMO_CONNECTIONS.push(cfg);
     return cfg;
@@ -641,6 +668,7 @@ const demoBackend: Backend = {
     demoCurrentDatabases.delete(id);
     demoPg.disconnect(id);
     demoPg.forget(id);
+    demoRedis.forget(id);
     return idx >= 0;
   },
 

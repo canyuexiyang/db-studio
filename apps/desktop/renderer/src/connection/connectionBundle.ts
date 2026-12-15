@@ -18,7 +18,10 @@
  * 而用户点「导入」时想的是"多几条"，不是"改我现在的"。
  */
 
-import { PG_SSL_MODES, SUPPORTED_TYPES, emptySsh, emptySsl, type ConnectionConfig, type SshConfig, type SslConfig } from '@dbstudio/core-connection';
+import {
+  PG_SSL_MODES, REDIS_AUTH_MODES, SUPPORTED_TYPES, emptySsh, emptySsl, isRedisDb, type ConnectionConfig,
+  type SshConfig, type SslConfig,
+} from '@dbstudio/core-connection';
 
 /** 文件格式标识（导入时先认它，防止把别家的 JSON 当成本产品配置） */
 export const CONNECTION_BUNDLE_FORMAT = 'dbstudio.connections';
@@ -90,15 +93,16 @@ function exportConnection(c: ExportedConnection): ExportedConnection {
     port: c.port,
     user: c.user,
     // 无论本地是不是手动输密码模式，导出后都必须重输：没有密文可带
-    promptEveryTime: true,
+    promptEveryTime: !(c.type === 'redis' && c.redisAuth === 'none'),
     defaultDatabase: c.defaultDatabase,
     group: c.group,
     colorTag: c.colorTag,
     note: c.note,
     readOnly: c.readOnly,
     ssh: exportSsh(c.ssh),
-    ssl: exportSsl(c.ssl),
+    ssl: exportSsl(c.ssl ?? (c.type === 'redis' ? { ...emptySsl(), enabled: true } : undefined)),
     ...(c.type === 'postgresql' ? { postgres: exportPostgres(c.postgres) } : {}),
+    ...(c.type === 'redis' ? { redisAuth: c.redisAuth, redisDb: c.redisDb ?? 0 } : {}),
     idleTimeoutMs: c.idleTimeoutMs,
   };
 }
@@ -178,6 +182,15 @@ export function parseConnectionBundle(text: string): ParseBundleResult {
         (postgres.sslMode !== undefined && !PG_SSL_MODES.includes(postgres.sslMode))) {
         bad.push(`第 ${i + 1} 条的 PostgreSQL 选项不合法`);
       }
+    } else if (c.type === 'redis') {
+      const { redisAuth, redisDb, user, ssh, ssl, defaultDatabase } = c as unknown as ConnectionConfig;
+      if (redisAuth === undefined || !REDIS_AUTH_MODES.includes(redisAuth) ||
+          (redisDb !== undefined && !isRedisDb(redisDb)) || Boolean(ssh?.enabled) ||
+          (ssl !== undefined && (!ssl || typeof ssl.enabled !== 'boolean' || (ssl.enabled && ssl.rejectUnauthorized !== true))) ||
+          defaultDatabase != null ||
+          (redisAuth === 'acl' ? !user.trim() : user !== '')) {
+        bad.push(`第 ${i + 1} 条的 Redis 选项不合法`);
+      }
     }
   });
   if (bad.length > 0) {
@@ -235,10 +248,9 @@ export function planConnectionImport(
       id: '',
       name,
       type: src.type ?? 'mysql',
-      readOnly: src.type === 'postgresql' || src.readOnly,
+      readOnly: src.type === 'postgresql' || src.type === 'redis' || src.readOnly,
       // 密文不可能随文件过来：一律要求重输
       passwordEnc: null,
-      promptEveryTime: true,
     });
   }
   return { toCreate, renamed };

@@ -118,6 +118,7 @@ export default defineConfig({
       { find: /^@dbstudio\/core-schema-cache\/postgresql$/, replacement: resolve(root, 'packages/core-schema-cache/src/postgresql.ts') },
       { find: /^@dbstudio\/core-driver-postgresql\/metadata$/, replacement: resolve(root, 'packages/core-driver-postgresql/src/metadata.ts') },
       { find: /^@dbstudio\/core-driver-postgresql$/, replacement: resolve(root, 'packages/core-driver-postgresql/src/index.ts') },
+      { find: /^@dbstudio\/core-driver-redis\/protocol$/, replacement: resolve(root, 'packages/core-driver-redis/src/protocol.ts') },
       { find: '@dbstudio/core-grid-view', replacement: resolve(root, 'packages/core-grid-view/src/index.ts') },
       { find: '@dbstudio/core-clipboard', replacement: resolve(root, 'packages/core-clipboard/src/index.ts') },
       { find: '@dbstudio/core-filter', replacement: resolve(root, 'packages/core-filter/src/index.ts') },

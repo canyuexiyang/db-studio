@@ -19,6 +19,10 @@ import type { FilterModel } from '@dbstudio/core-filter';
 import type { HistoryEntry, HistoryListOptions, Snippet } from '@dbstudio/core-history';
 import type { ImportCell } from '@dbstudio/core-import';
 import type { PendingDelete, PendingEdit, PendingInsert, SqlStatement } from '@dbstudio/core-mutation';
+import type {
+  RedisArg, RedisCommandResult, RedisEdit, RedisKeyDetail, RedisMutationPreview, RedisMutationResult,
+  RedisScanOptions, RedisScanPage,
+} from '@dbstudio/core-driver-redis/protocol';
 
 /** 通道名常量 —— 避免字符串散落各处 */
 export const IPC = {
@@ -65,6 +69,15 @@ export const IPC = {
   PG_PREPARE_MUTATION: 'pg:prepareMutation',
   PG_CONFIRM_MUTATION: 'pg:confirmMutation',
   PG_DISCARD_MUTATION: 'pg:discardMutation',
+
+  REDIS_SELECT_DB: 'redis:selectDb',
+  REDIS_SCAN: 'redis:scan',
+  REDIS_READ: 'redis:read',
+  REDIS_RUN_COMMAND: 'redis:runCommand',
+  REDIS_PREPARE_MUTATION: 'redis:prepareMutation',
+  REDIS_CONFIRM_MUTATION: 'redis:confirmMutation',
+  REDIS_DISCARD_MUTATION: 'redis:discardMutation',
+  REDIS_CANCEL: 'redis:cancel',
 
   // 导出/导入
   EXPORT_START: 'export:start',
@@ -234,7 +247,33 @@ export interface ConnectResult {
   serverVersion: string | null;
   elapsedMs: number;
   currentDatabase?: string;
+  redisDb?: number;
 }
+
+export interface RedisOperationRequest {
+  connId: string;
+  db: number;
+  operationId?: string;
+}
+
+export type RedisScanRequest = RedisOperationRequest & RedisScanOptions & { cursor?: string | null };
+export type RedisScanResult = Omit<RedisScanPage, 'cursor'> & { cursor: string | null };
+export type RedisReadRequest = RedisOperationRequest & { key: Uint8Array; cursor?: string | null };
+export type RedisReadResult = Omit<RedisKeyDetail, 'nextOffset' | 'nextCursor'> & { cursor: string | null };
+export type RedisRunCommandRequest = RedisOperationRequest & { args: RedisArg[] };
+export type RedisPrepareMutationRequest = RedisOperationRequest & { key: Uint8Array; edit: RedisEdit };
+export interface RedisPrepareMutationResult {
+  planId: string;
+  preview: RedisMutationPreview;
+  environment: Pick<ConnectionConfig, 'group' | 'colorTag'> & { production: boolean };
+}
+export type RedisConfirmMutationRequest = RedisOperationRequest & {
+  planId: string;
+  acknowledgeKeyRemoval?: boolean;
+  acknowledgeProduction?: boolean;
+};
+export interface RedisDiscardMutationRequest { connId: string; planId: string }
+export interface RedisCancelRequest { connId: string; operationId: string }
 
 export interface ConnectionCredentials {
   password?: string | null;
@@ -968,6 +1007,14 @@ export interface DbStudioApi {
   pgPrepareMutation(req: PgPrepareMutationRequest): Promise<IpcResult<PgPrepareMutationResult>>;
   pgConfirmMutation(planId: string, queryId?: string): Promise<IpcResult<PgConfirmMutationResult>>;
   pgDiscardMutation(planId: string): Promise<IpcResult<boolean>>;
+  redisSelectDb(req: RedisOperationRequest): Promise<IpcResult<{ db: number }>>;
+  redisScan(req: RedisScanRequest): Promise<IpcResult<RedisScanResult>>;
+  redisRead(req: RedisReadRequest): Promise<IpcResult<RedisReadResult>>;
+  redisRunCommand(req: RedisRunCommandRequest): Promise<IpcResult<RedisCommandResult>>;
+  redisPrepareMutation(req: RedisPrepareMutationRequest): Promise<IpcResult<RedisPrepareMutationResult>>;
+  redisConfirmMutation(req: RedisConfirmMutationRequest): Promise<IpcResult<RedisMutationResult>>;
+  redisDiscardMutation(req: RedisDiscardMutationRequest): Promise<IpcResult<boolean>>;
+  redisCancel(req: RedisCancelRequest): Promise<IpcResult<boolean>>;
 
   // ---- 导出/导入 ----
   exportStart(req: ExportStartRequest): Promise<IpcResult<{ jobId: string }>>;

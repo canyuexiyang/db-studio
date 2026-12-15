@@ -61,7 +61,7 @@ export function TabDirtyCloseModal({ plan, onCancel, onConfirm, wholeWindow = fa
           {plan.dirty.length > 0 && <p className="tab-dirty-summary">
             {!wholeWindow ? `共 ${dirtyTotal} 处未保存改动。取消勾选可保留对应标签。`
               : !hasQueryDraft || window.dbStudioInitialTab ? `关闭窗口会丢弃这 ${dirtyTotal} 处未保存改动。`
-                : '关闭窗口会丢弃未提交的表格改动。SQL 草稿可随会话恢复，但不会写入文件，重要内容请先保存。'}
+                : '关闭窗口会丢弃未提交的数据改动。SQL 草稿可随会话恢复，但不会写入文件，重要内容请先保存。'}
           </p>}
           <ul className="tab-dirty-list">
             {plan.dirty.map((d) => (

@@ -86,6 +86,30 @@ afterEach(() => {
 });
 
 describe('连接配置持久化', () => {
+  it('Redis 改认证方式不会复用原密码，无认证的连接不接触钥匙串', async () => {
+    const config = baseCfg({ type: 'redis', user: 'test-acl-user', redisAuth: 'acl', redisDb: 3 });
+    const first = await store.save({ config, password: 'fixture-redis-acl' });
+    const dbOnly = await store.save({ config: { ...first, redisDb: 4 } });
+    expect(dbOnly.passwordEnc).toBe(first.passwordEnc);
+    const passwordOnly = await store.save({ config: { ...dbOnly, redisAuth: 'password', user: '' } });
+    expect(passwordOnly).toMatchObject({ passwordEnc: null, promptEveryTime: true, redisDb: 4 });
+    await expect(store.save({
+      config: { ...passwordOnly, redisAuth: 'none' }, password: 'fixture-redis-ignored', promptEveryTime: true,
+    })).rejects.toThrow('无认证 Redis 连接不能传入密码');
+    const none = await store.save({ config: { ...passwordOnly, redisAuth: 'none' }, promptEveryTime: true });
+    expect(none).toMatchObject({ passwordEnc: null, promptEveryTime: false, redisAuth: 'none' });
+    expect(await store.passwordFor(none.id)).toBeNull();
+    expect(JSON.parse(rawFile()).connections[0]).toMatchObject({ passwordEnc: null, promptEveryTime: false, redisDb: 4 });
+    expect(rawFile()).not.toContain('fixture-redis');
+  });
+
+  it('Redis TLS 信任目标改变后，旧密文不用于新目标', async () => {
+    const config = baseCfg({ type: 'redis', user: '', redisAuth: 'password' });
+    const first = await store.save({ config, password: 'fixture-redis-tls' });
+    const saved = await store.save({ config: { ...first, ssl: { ...first.ssl, enabled: false } } });
+    expect(saved).toMatchObject({ passwordEnc: null, promptEveryTime: true });
+  });
+
   it('数据库账号切换时丢弃旧数据库密码，保留同一跳板机凭据', async () => {
     const config = baseCfg();
     config.ssh = { ...config.ssh, enabled: true, host: 'jump', user: 'ssh-user', authType: 'password' };

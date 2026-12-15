@@ -17,7 +17,7 @@ import { IconPlug } from '../ui/icons';
 export interface EmptyStateProps {
   onNewConnection: () => void;
   /**
-   * 粘贴 MySQL 或 PostgreSQL URL 直接进新建表单。
+   * 粘贴受支持的连接 URL 直接进新建表单。
    * URL 非法在本组件内给原因，不把用户丢进一个空表单。
    */
   onPasteUrl?: (url: string) => void;
@@ -34,7 +34,7 @@ export function EmptyState({ onNewConnection, onPasteUrl }: EmptyStateProps) {
       return;
     }
     if (parseConnectionUrl(text) === null) {
-      setError('无法识别连接 URL。请检查 MySQL 或 PostgreSQL 地址、用户名和连接参数');
+      setError('无法识别连接 URL。请检查 MySQL、PostgreSQL 或 Redis 地址和连接参数');
       return;
     }
     setError(null);

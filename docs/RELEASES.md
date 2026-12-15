@@ -8,6 +8,7 @@
 
 | 版本 | 日期 | 主题 | 门禁 | 分发 |
 |---|---|---|---|---|
+| **0.18.0** | 2026-12-15 | Redis 键浏览器、受限只读命令与单键修改预演 | 开发阶段源码 28/28，隔离候选包四组通过。正式包未单独复验 | [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.18.0) |
 | **0.17.0** | 2026-12-14 | PostgreSQL 连接、查询与数据编辑 | 发版前源码 27/27，候选包 PostgreSQL 20/20，MySQL 手输密码 22/22 和 43/43。正式包未重测 | [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.17.0) |
 | **0.16.0** | 2026-12-14 | 表格查改、SQL 续跑、连接保护和传输回执 | 源码 26/26，隔离应用 22/22，传输 43/43 | [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.16.0) |
 | **0.15.0** | 2026-12-14 | 分段预览、窗口结果缓存、增量导入导出、后台任务与包资源核对 | 源码 25/25，安装包 22/22 | [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.15.0) |
@@ -34,6 +35,26 @@
 
 > 0.1.0~0.3.0 只在本地打了 dmg、未发 GitHub Release，也没有留下门禁数字；
 > 主题按同期 `devlog/` 与 dmg 产物时间对应，未做追溯补录。
+
+---
+
+## v0.18.0 Redis 键浏览器与单键修改
+
+新建连接时选择 Redis，填写主机、端口和逻辑 DB，或粘贴 `redis://`、`rediss://` 单主机地址。支持无认证、仅密码和 ACL 用户名加密码。新连接默认只读，TLS 默认验证证书链和目标主机名。
+
+从连接树打开键浏览器后，可按 DB、前缀、通配模式或类型查找键，查看剩余过期时间（TTL），并分批读取 String、Hash、List、Set、ZSet 和 Stream。排序和本地筛选覆盖当前已加载的键。只读命令面板支持 `PING`、`TYPE`、`PTTL` 等受限命令。
+
+可写连接每次只修改一个键的一项内容。按 `⌘S` 核对目标 DB、键、命令、参数和新旧值，再确认提交。变更 TTL 需单独预演，生产写入和移除最后一个 Set 成员需额外确认。遇到冲突或结果未知时，先回读当前值再决定是否重试。
+
+首版限 Redis 单实例直连。Cluster、Sentinel、SSH、导入导出、脚本、订阅和管理命令暂未支持。单页值详情保留预算为 4 MiB，完整 String 编辑上限为 1 MiB。
+
+开发阶段 `npm run verify` 通过 28/28 项。隔离 arm64 候选包通过原生保存密码 22/22、传输界面 43/43、PostgreSQL 真库 20/20 和 Redis 7.4.12 真库 7/7。正式发版包本轮未单独重跑测试或验收。
+
+安装包适用于 Apple Silicon 和 macOS 26 或以上，使用 ad-hoc 签名，未经 Apple 公证。升级前请保存查询、处理未提交的改动并结束后台任务。下载后按 SHA-256 校验清单核对 DMG，再退出旧版并替换应用。
+
+[下载 DMG](https://github.com/canyuexiyang/db-studio/releases/download/v0.18.0/DB-Studio-0.18.0-arm64.dmg) · [SHA-256 校验清单](https://github.com/canyuexiyang/db-studio/releases/download/v0.18.0/SHA256SUMS-0.18.0.txt) · [更新清单](https://github.com/canyuexiyang/db-studio/releases/download/v0.18.0/latest-mac.yml) · [分块映射](https://github.com/canyuexiyang/db-studio/releases/download/v0.18.0/DB-Studio-0.18.0-arm64.dmg.blockmap)
+
+[迭代清单与使用边界](https://github.com/canyuexiyang/db-studio/blob/v0.18.0/docs/product/PLAN-0.18.0-%E8%BF%AD%E4%BB%A3%E6%B8%85%E5%8D%95.md)
 
 ---
 

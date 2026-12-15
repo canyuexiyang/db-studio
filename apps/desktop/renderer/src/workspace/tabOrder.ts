@@ -10,7 +10,7 @@ export interface TabLike {
   /** P1-7：固定标签（不被「关闭其他 / 关闭右侧」波及，且始终排在左侧） */
   pinned?: boolean;
   title?: string;
-  kind?: 'table' | 'query';
+  kind?: 'table' | 'query' | 'redis';
   connId?: string | null;
   database?: string | null;
   tableName?: string;

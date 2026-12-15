@@ -56,6 +56,8 @@ import type { WindowManager } from './window-manager.js';
 import { PgDriverError } from '@dbstudio/core-driver-postgresql/metadata';
 import { describePgError } from './pg-workspace.js';
 import { registerPgIpcHandlers } from './pg-ipc.js';
+import { registerRedisIpcHandlers } from './redis-ipc.js';
+import { describeRedisError, RedisWorkspaceError } from './redis-errors.js';
 import { getGlassState, setGlassEnabled, darwinMajor } from './window.js';
 import { buildColumnIndex } from '@dbstudio/core-schema-cache';
 import { checkReadOnly } from '@dbstudio/core-sql-guard';
@@ -113,7 +115,8 @@ function wrap<T>(fn: () => Promise<T> | T): Promise<IpcResult<T>> {
     try {
       return { ok: true, data: await fn() };
     } catch (e: any) {
-      const code = e instanceof PgDriverError || (typeof e?.code === 'string' && e.code in ERROR_CODES) ? e.code : ERROR_CODES.INTERNAL;
+      const code = e instanceof PgDriverError || e instanceof RedisWorkspaceError ||
+        (typeof e?.code === 'string' && e.code in ERROR_CODES) ? e.code : ERROR_CODES.INTERNAL;
       const message = String(e?.message ?? e);
       // 🔴 0.8.0（P1-8）：生产环境也留痕。渲染层只能拿到收敛后的 IpcResult，
       //    没有栈就没法排查 —— 旧实现只在 DB_STUDIO_E2E==='1' 时 console，
@@ -128,6 +131,7 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
   const { ipcMain, connections, sessions, history, secrets, transfers, getWindow } = deps;
   sessions.setReadOnlyProvider((id) => connections.get(id)?.readOnly ?? true);
   const pgSnapshots = registerPgIpcHandlers(deps, wrap);
+  registerRedisIpcHandlers(deps, wrap);
   function ensureMysql(connId: string): void {
     const cfg = connections.get(connId);
     if (cfg && cfg.type !== 'mysql') throw codedError(ERROR_CODES.NOT_IMPLEMENTED, '该操作只适用于 MySQL 连接');
@@ -221,6 +225,8 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
         const saved = await connections.save(input);
         if (previous?.type === 'postgresql' && (previous.readOnly !== saved.readOnly ||
             previous.group !== saved.group || previous.colorTag !== saved.colorTag)) sessions.pgInvalidateConnection(id, saved);
+        if (previous?.type === 'redis' && (previous.readOnly !== saved.readOnly ||
+            previous.group !== saved.group || previous.colorTag !== saved.colorTag)) sessions.redisPolicyChanged(id, saved);
         return stripSecrets(saved);
       }
       if (deps.windows.count() > 1) {
@@ -245,6 +251,9 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
       const cfg = connections.get(input.id);
       if (!cfg) {
         throw Object.assign(new Error('连接不存在'), { code: ERROR_CODES.NOT_FOUND });
+      }
+      if (cfg.type === 'redis' && cfg.redisAuth === 'none' && input.password != null) {
+        throw new RedisWorkspaceError('VALIDATION', '无认证 Redis 连接不能传入密码');
       }
       // 明文密码优先用本次传入的（promptEveryTime 场景），否则取加密存储里的
       const password = input.password ?? (await connections.passwordFor(input.id));
@@ -282,8 +291,13 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
       const storedSsh = stored && !sshAuthTargetChanged(stored, cfg) ? stored.ssh : undefined;
       let driver: Awaited<ReturnType<SessionRegistry['makeTestDriver']>> | undefined;
       try {
-        if (dbTargetChanged && input.password === undefined) throw new Error('数据库认证目标已变更，请输入新密码后测试');
-        const password = input.password === undefined && stored ? await connections.passwordFor(cfg.id) : input.password ?? null;
+        const noRedisAuth = cfg.type === 'redis' && cfg.redisAuth === 'none';
+        if (!noRedisAuth && dbTargetChanged && input.password === undefined) {
+          const message = '数据库认证目标已变更，请输入新密码后测试';
+          if (cfg.type === 'redis') throw new RedisWorkspaceError('VALIDATION', message);
+          throw new Error(message);
+        }
+        const password = input.password === undefined && stored && !noRedisAuth ? await connections.passwordFor(cfg.id) : input.password ?? null;
         const ssh = await connections.sshCredentialsFor({
           ...cfg,
           ssh: { ...cfg.ssh, passwordEnc: storedSsh?.passwordEnc ?? null, passphraseEnc: storedSsh?.passphraseEnc ?? null },
@@ -296,6 +310,10 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
         // 测试失败是预期内的正常结果 —— 不算 handler 异常，把原因带回给 UI
         if (cfg.type === 'postgresql') {
           const problem = describePgError(e);
+          return { ok: false, serverVersion: null, elapsedMs: 0, message: problem.message, code: problem.code };
+        }
+        if (cfg.type === 'redis') {
+          const problem = describeRedisError(e);
           return { ok: false, serverVersion: null, elapsedMs: 0, message: problem.message, code: problem.code };
         }
         return { ok: false, serverVersion: null, elapsedMs: 0, message: String(e?.message ?? e) };

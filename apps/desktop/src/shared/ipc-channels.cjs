@@ -48,6 +48,15 @@ const IPC = {
   PG_CONFIRM_MUTATION: 'pg:confirmMutation',
   PG_DISCARD_MUTATION: 'pg:discardMutation',
 
+  REDIS_SELECT_DB: 'redis:selectDb',
+  REDIS_SCAN: 'redis:scan',
+  REDIS_READ: 'redis:read',
+  REDIS_RUN_COMMAND: 'redis:runCommand',
+  REDIS_PREPARE_MUTATION: 'redis:prepareMutation',
+  REDIS_CONFIRM_MUTATION: 'redis:confirmMutation',
+  REDIS_DISCARD_MUTATION: 'redis:discardMutation',
+  REDIS_CANCEL: 'redis:cancel',
+
   EXPORT_START: 'export:start',
   EXPORT_SNAPSHOT_WRITE: 'export:snapshotWrite',
   EXPORT_CANCEL: 'export:cancel',

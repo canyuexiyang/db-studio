@@ -39,7 +39,7 @@ export interface WorkspaceTabsBarProps {
   activeId: string | null;
   onSelect: (id: string) => void;
   onClose: (id: string) => void;
-  onNewQuery: () => void;
+  onNewQuery?: () => void;
   /** 连接只读标记（connId → readOnly） */
   readOnlyConns: Record<string, boolean>;
   /** 宿主统一检查关闭请求。 */
@@ -239,13 +239,13 @@ export const WorkspaceTabsBar = memo(function WorkspaceTabsBar({
                     <IconPin size={10} />
                   </span>
                 ) : null}
-                <span className="ws-tab-icon">{t.kind === 'table' ? <IconTable size={11} /> : <IconTerminal size={11} />}</span>
+                <span className="ws-tab-icon">{t.kind === 'table' ? <IconTable size={11} /> : t.kind === 'redis' ? <IconDatabase size={11} /> : <IconTerminal size={11} />}</span>
                 <span className="ws-tab-label">
                   {t.kind === 'table' && t.temporary && <span className="tab-preview-label" title="双击标签或开始编辑即可固定">预览</span>}
                   {label}
                   {readOnly ? <span className="ws-tab-readonly" title="只读连接"><IconLock size={10} /></span> : null}
-                  {(t.kind === 'table' ? t.dirtyCount > 0 : t.fileDirty) ? (
-                    <span className="ws-tab-dirty" title={t.kind === 'table' ? `${t.dirtyCount} 个未保存改动` : 'SQL 文件未保存'}>
+                  {(t.kind === 'query' ? t.fileDirty : t.dirtyCount > 0) ? (
+                    <span className="ws-tab-dirty" title={t.kind === 'query' ? 'SQL 文件未保存' : `${t.dirtyCount} 个未保存改动`}>
                       {' •'}
                     </span>
                   ) : null}
@@ -266,9 +266,9 @@ export const WorkspaceTabsBar = memo(function WorkspaceTabsBar({
             );
           })}
         </div>
-        <button className="ws-tab-new" title="新建查询标签（⌘T）" onClick={onNewQuery} data-testid="ws-new-query">
+        {onNewQuery && <button className="ws-tab-new" title="新建查询标签（⌘T）" onClick={onNewQuery} data-testid="ws-new-query">
           <IconPlus size={12} />
-        </button>
+        </button>}
         {/* P1-16：浏览对象视图开关（与「＋」同一视觉带，都是"打开点东西"） */}
         {browseToggle ? (
           <button

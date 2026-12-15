@@ -1,6 +1,6 @@
 {
   "name": "db-studio",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "private": true,
   "description": "DB Studio - 反应最快的 macOS 数据库查看器",
   "repository": {
@@ -67,6 +67,7 @@
     "e2e:keys": "tsx scripts/e2e-keys.mjs",
     "e2e:keys:build": "npm run build && tsx scripts/e2e-keys.mjs",
     "e2e:pg": "tsx scripts/e2e-pg.mjs",
+    "e2e:redis": "tsx scripts/e2e-redis.mjs",
     "shots": "tsx scripts/reshoot-shots.mjs"
   },
   "devDependencies": {
@@ -100,6 +101,7 @@
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.43.13",
     "@lezer/highlight": "^1.2.3",
+    "@redis/client": "6.4.0",
     "electron-updater": "^6.8.9",
     "exceljs": "^4.4.0",
     "pg": "8.23.1",

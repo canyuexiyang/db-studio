@@ -2,21 +2,22 @@
 
 [常用操作](../README.md#常用操作) · [快捷键和动作目录](product/ACTION-CATALOG-自动生成.md) · [各版下载与验收](RELEASES.md#版本总览) · [桌面端](../apps/desktop/README.md) · [核心模块](../packages/README.md)
 
-## 使用 0.17.0
+## 使用 0.18.0
 
-[下载与升级](../README.md#下载与升级) · [升级后核对](product/PLAN-0.17.0-迭代清单.md#升级后核对) · [三个常用流程](product/PLAN-0.17.0-迭代清单.md#从三个流程上手) · [PostgreSQL 上手](../README.md#postgresql-上手)
+[下载与升级](../README.md#下载与升级) · [升级后核对](product/PLAN-0.18.0-迭代清单.md#升级后核对) · [Redis 上手](../README.md#redis-上手) · [PostgreSQL 上手](../README.md#postgresql-上手)
 
-PostgreSQL 首版默认只读、开启 TLS，查询的基础表须指定 schema，文件导出仅支持已加载结果的 CSV。此前 0.16.0 的使用案例和性能数据仍可查。 [0.16.0 界面案例](product/PLAN-0.16.0-迭代清单.md#界面案例) · [0.16.0 性能采样](product/PLAN-0.16.0-迭代清单.md#性能采样) · [键盘矩阵](engineering/T13-键盘矩阵验收清单.md)
+Redis 首版支持单实例直连，新连接默认只读并开启 TLS。键浏览器按逻辑 DB 扫描键，支持值详情、受限只读命令和单键写入预演。 [Redis 首版范围](product/PLAN-0.18.0-迭代清单.md#首版范围) · [键盘矩阵](engineering/T13-键盘矩阵验收清单.md)
 
 ## 近期迭代
 
 按版本倒序列出功能、操作边界和对应源码验收。各版安装包的校验、下载和未验收项统一见[发布记录](RELEASES.md)。
 
-0.17.0 发布流程按本次安排跳过测试与验证。此前 PostgreSQL 阶段 1 的测试结果保留在方案中，候选包 MySQL 保存密码的两项检查仍待钥匙串授权，隔离手输模式已有通过记录。 [阶段 1 验收记录](product/PLAN-多引擎接入.md#96-阶段-1-验收记录) · [PostgreSQL 16 fixture 指南](../spike/postgresql-fixture/README.md)
+0.18.0 沿用开发阶段的源码与最终隔离候选包验收，发布流程按本轮安排跳过测试与验证。0.17.0 发布产物此前已用隔离配置补验。 [0.18.0 验收证据](product/PLAN-0.18.0-迭代清单.md#开发与候选包验收证据) · [阶段 1 验收记录](product/PLAN-多引擎接入.md#96-阶段-1-验收记录)
 
 | 迭代 | 重点 | 源码验收 |
 |---|---|---|
-| [0.17.0 PostgreSQL 首版](product/PLAN-0.17.0-迭代清单.md) | PostgreSQL 连接、按 schema 浏览、查询、修改预演和 CSV 结果导出 | 开发阶段 27/27，本次发布跳过验证 |
+| [0.18.0 Redis 首版](product/PLAN-0.18.0-迭代清单.md) | 单实例直连、按 DB 浏览键、TTL、受限命令和最小写入 | 28/28，候选包另行通过 |
+| [0.17.0 PostgreSQL 首版](product/PLAN-0.17.0-迭代清单.md) | PostgreSQL 连接、按 schema 浏览、查询、修改预演和 CSV 结果导出 | 开发阶段 27/27，发布产物另有隔离补验 |
 | [0.16.0 查改与执行反馈](product/PLAN-0.16.0-迭代清单.md) | 连接隔离、表格查改、批次执行、传输回执、键盘与验证 | 26/26，另列内存与人工项 |
 | [0.15.0 大数据体验](product/PLAN-0.15.0-迭代清单.md) | 流式查询、分段预览、按列导出、增量导入、窗口预算、传输任务、包资源核对 | 25/25 |
 | [0.14.0 数据探索](product/PLAN-0.14.0-迭代清单.md) | 反向外键、浏览历史、列方案、查询结果溯源与比对等 10 项 | 24/24 |

@@ -16,7 +16,7 @@
 | 新建查询标签<br><sub>`new-query`</sub> | `⌘T` | 标签 | 原生菜单、命令面板、顶部工具栏、树右键 | 始终可用 | 是 | 否 |
 | 关闭标签<br><sub>`close-tab`</sub> | `⌘W` | 标签 | 原生菜单、标签右键 | 有激活标签；有未保存改动时先确认 | 否 | 否 |
 | 命令面板…<br><sub>`open-palette`</sub> | `⌘K` | 应用本身 | 原生菜单、顶部工具栏、命令面板 | 始终可用 | 是 | 否 |
-| 保存修改…<br><sub>`save`</sub> | `⌘S` | 表 | 原生菜单、命令面板、顶部工具栏 | 表标签预演待提交改动，查询标签保存 SQL 文件 | 否 | 是 |
+| 保存修改…<br><sub>`save`</sub> | `⌘S` | 表 | 原生菜单、命令面板、顶部工具栏 | 表和 Redis 标签预演待提交改动，查询标签保存 SQL 文件 | 否 | 是 |
 | 筛选…<br><sub>`filter`</sub> | `⇧⌘F` | 表 | 原生菜单、命令面板、顶部工具栏、列头右键 | 表标签 | 否 | 否 |
 | 导出数据…<br><sub>`export`</sub> | `⇧⌘E` | 表 | 原生菜单、命令面板、顶部工具栏、树右键、SQL 工具栏 | 表标签 / 查询结果 | 否 | 否 |
 | 导入数据…<br><sub>`import`</sub> | `⇧⌘I` | 表 | 原生菜单、命令面板、顶部工具栏、树右键 | 表标签；只读连接禁用 | 否 | 是 |
@@ -79,6 +79,15 @@
 | 格式化 SQL<br><sub>`sql-format`</sub> | `⌘I` | SQL 编辑器 | SQL 右键、SQL 工具栏 | SQL 标签且非空 | 是 | 否 |
 | 注释 / 取消注释<br><sub>`sql-comment`</sub> | `⌘/` | SQL 编辑器 | SQL 右键 | SQL 标签且有选区或光标 | 是 | 否 |
 | 保存为片段…<br><sub>`sql-save-snippet`</sub> | — | SQL 编辑器 | SQL 工具栏、SQL 右键 | SQL 标签且非空 | 是 | 否 |
+
+## Redis 键浏览器（scope: `redis`）
+
+| 动作 | 键位 | 目标对象 | 入口 | 可用条件 | 只改草稿 | 需确认 SQL |
+| --- | --- | --- | --- | --- | :---: | :---: |
+| 打开键浏览器<br><sub>`redis-open-browser`</sub> | — | 连接 | 树右键、命令面板 | 选中 Redis 连接或逻辑 DB | 否 | 否 |
+| 查找 Redis 键<br><sub>`redis-search`</sub> | `⌘F` | 标签 | Redis 工具栏、命令面板 | Redis 标签 | 是 | 否 |
+| 执行 Redis 只读命令<br><sub>`redis-command`</sub> | `⌘⏎` | 标签 | Redis 工具栏 | 焦点在 Redis 只读命令区域 | 否 | 否 |
+| 停止 Redis 读取<br><sub>`redis-stop`</sub> | `⌘.` | 标签 | Redis 工具栏 | Redis 读取正在处理 | 否 | 否 |
 
 ## 对象树（scope: `tree`）
 
@@ -169,4 +178,4 @@
 
 ---
 
-共 62 条动作。
+共 66 条动作。

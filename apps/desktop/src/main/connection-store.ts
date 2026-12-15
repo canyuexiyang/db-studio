@@ -29,6 +29,7 @@ import {
 import type { ConnectionCredentials } from '../shared/ipc-channels.js';
 import { databaseAuthTargetChanged, sshAuthTargetChanged } from '../shared/connection-target.js';
 import { readPgTlsOptions } from './pg-driver-factory.js';
+import { readRedisTlsOptions } from './redis-driver-factory.js';
 
 export const CONNECTIONS_FILE = 'connections.json';
 export const CONNECTIONS_VERSION = 1;
@@ -219,12 +220,14 @@ export class ConnectionStore {
     const copyFrom = existing ? undefined : this.resolveCopySource(input.copySecretsFrom);
     const secretBase = existing ?? copyFrom;
     const base = normalizeConfig(input.config as ConnectionConfig);
+    const noRedisAuth = base.type === 'redis' && base.redisAuth === 'none';
+    if (noRedisAuth && input.password != null) throw new Error('无认证 Redis 连接不能传入密码');
     const dbTargetChanged = !!secretBase && databaseAuthTargetChanged(secretBase, base);
     const sshTargetChanged = !!secretBase && sshAuthTargetChanged(secretBase, base);
     const previousDb = dbTargetChanged ? undefined : secretBase;
     const previousSsh = sshTargetChanged ? undefined : secretBase?.ssh;
-    const dbPrompt = (dbTargetChanged && !input.password) ||
-      (input.promptEveryTime ?? (input.password === undefined && previousDb?.promptEveryTime === true));
+    const dbPrompt = !noRedisAuth && ((dbTargetChanged && !input.password) ||
+      (input.promptEveryTime ?? (input.password === undefined && previousDb?.promptEveryTime === true)));
     const [dbSecrets, sshSecrets] = await Promise.all([
       this.seal({ password: dbPrompt ? null : input.password }),
       this.seal({ password: input.sshPassword, passphrase: input.passphrase }),
@@ -237,7 +240,8 @@ export class ConnectionStore {
       Boolean(secretBase?.ssh.passphraseEnc || secretBase?.ssh.promptEveryTime);
     const cfg: ConnectionConfig = {
       ...base,
-      passwordEnc: promptEveryTime ? null : input.password === undefined ? previousDb?.passwordEnc ?? null : dbSecrets.passwordEnc,
+      ...(copyFrom && base.type === 'redis' ? { readOnly: true } : {}),
+      passwordEnc: noRedisAuth || promptEveryTime ? null : input.password === undefined ? previousDb?.passwordEnc ?? null : dbSecrets.passwordEnc,
       promptEveryTime,
       ssh: {
         ...base.ssh,
@@ -261,6 +265,7 @@ export class ConnectionStore {
     }
 
     if (cfg.type === 'postgresql') await readPgTlsOptions(cfg);
+    if (cfg.type === 'redis') await readRedisTlsOptions(cfg);
 
     const next = [...this.list];
     const idx = next.findIndex((c) => c.id === cfg.id);
@@ -298,7 +303,7 @@ export class ConnectionStore {
   /** 取明文密码用于建连。promptEveryTime 的连接返回 null（由 UI 弹窗索取） */
   async passwordFor(id: string): Promise<string | null> {
     const cfg = this.get(id);
-    if (!cfg) return null;
+    if (!cfg || (cfg.type === 'redis' && cfg.redisAuth === 'none')) return null;
     const { password } = await openSecrets(this.secrets, {
       passwordEnc: cfg.passwordEnc,
       passphraseEnc: null,
@@ -386,7 +391,9 @@ export function normalizeConfig(c: Partial<ConnectionConfig>): ConnectionConfig 
     name: c.name ?? base.name,
     type,
     postgres: type === 'postgresql' ? { ...base.postgres, ...c.postgres } : undefined,
-    ...(type === 'postgresql' ? { readOnly: c.readOnly !== false } : {}),
+    redisAuth: type === 'redis' ? c.redisAuth : undefined,
+    redisDb: type !== 'redis' ? undefined : c.redisDb === undefined ? base.redisDb : c.redisDb,
+    ...(type === 'postgresql' || type === 'redis' ? { readOnly: c.readOnly !== false } : {}),
     ssh: { ...base.ssh, ...(c.ssh ?? {}) },
     ssl: { ...base.ssl, ...(c.ssl ?? {}) },
   } as ConnectionConfig;

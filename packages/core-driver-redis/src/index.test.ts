@@ -1,0 +1,293 @@
+import { EventEmitter } from 'node:events';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { RedisDriver, type RedisDriverOptions } from './index';
+import { REDIS_EDIT_BYTES, REDIS_PAGE_BYTES, REDIS_STRING_CHUNK_BYTES } from './protocol';
+
+const { createClient } = vi.hoisted(() => ({ createClient: vi.fn() }));
+vi.mock('@redis/client', () => ({ createClient, RESP_TYPES: { BLOB_STRING: 36, NUMBER: 58 } }));
+
+type Handler = (args: ReadonlyArray<string | Buffer>) => unknown;
+const bytes = (value: string) => Buffer.from(value);
+
+class RedisPeer extends EventEmitter {
+  isReady = false;
+  isOpen = false;
+  readonly calls: (string | Buffer)[][] = [];
+
+  constructor(private readonly respond: Handler) { super(); }
+
+  async connect() {
+    this.isOpen = true;
+    this.isReady = true;
+  }
+
+  destroy() {
+    this.isOpen = false;
+    this.isReady = false;
+    this.emit('destroy');
+  }
+
+  async sendCommand(args: ReadonlyArray<string | Buffer>) {
+    this.calls.push([...args]);
+    if (args[0] === 'INFO') return bytes('# Server\r\nredis_version:7.4.12\r\nredis_mode:standalone\r\n');
+    if (args[0] === 'SELECT') {
+      if (args[1] === '20') throw new Error('ERR DB index is out of range');
+      return 'OK';
+    }
+    return this.respond(args);
+  }
+}
+
+const options: RedisDriverOptions = {
+  host: 'redis.example.invalid', port: 6379, user: '', password: null, redisDb: 14, redisAuth: 'none', ssl: false,
+};
+
+async function session(respond: Handler) {
+  const peer = new RedisPeer(respond);
+  createClient.mockReturnValueOnce(peer);
+  const driver = new RedisDriver(options);
+  await expect(driver.connect()).resolves.toMatchObject({ serverVersion: '7.4.12', redisDb: 14 });
+  return { driver, peer };
+}
+
+function unexpected(args: ReadonlyArray<string | Buffer>): never {
+  throw new Error(`Unexpected command ${String(args[0])}`);
+}
+
+beforeEach(() => createClient.mockReset());
+
+describe('Redis 浏览与只读命令', () => {
+  it('保留非零空页、重复键及超 COUNT 的键，随后原样发送 64 位游标', async () => {
+    const cursor = '18446744073709551615';
+    const key = Buffer.from([0xff, 0, 0x3a]);
+    const keys = Array.from({ length: 125 }, (_, i) => bytes(`prefix:${i}`));
+    const { driver, peer } = await session(args => {
+      if (args[0] === 'SCAN') return args[1] === '0' ? [bytes(cursor), []] : [bytes('0'), [key, key, ...keys]];
+      if (args[0] === 'TYPE') return 'string';
+      if (args[0] === 'PTTL') return '9007199254740993';
+      return unexpected(args);
+    });
+
+    await expect(driver.scan(14, { pattern: bytes('prefix?') })).resolves.toEqual({ cursor, keys: [], truncated: false });
+    const page = await driver.scan(14, { cursor, pattern: bytes('prefix?') });
+    expect(page.keys).toHaveLength(keys.length + 1);
+    expect(page.keys[0]).toEqual({ key: new Uint8Array(key), type: 'string', ttlMs: '9007199254740993' });
+    expect(page.truncated).toBe(false);
+    expect(peer.calls.filter(args => args[0] === 'SCAN')).toEqual([
+      ['SCAN', '0', 'MATCH', bytes('prefix\\?*'), 'COUNT', '100'],
+      ['SCAN', cursor, 'MATCH', bytes('prefix\\?*'), 'COUNT', '100'],
+    ]);
+    expect(peer.calls.filter(args => args[0] === 'TYPE')).toHaveLength(126);
+  });
+
+  it('紧凑 Hash 单次返回超过 COUNT 时保留完整字段和空值，预算溢出才截断', async () => {
+    const large = Buffer.alloc(REDIS_PAGE_BYTES);
+    const fields = Array.from({ length: 150 }, (_, i) => [bytes(String(i)), bytes('')]).flat();
+    const { driver } = await session(([command, key]) => {
+      switch (command) {
+        case 'TYPE': return 'hash';
+        case 'PTTL': return '-1';
+        case 'HLEN': return '150';
+        case 'HSCAN': return [bytes('0'), String(key) === 'large' ? [bytes('large'), large] : fields];
+        default: return unexpected([command]);
+      }
+    });
+    const detail = await driver.read(14, bytes('normal'));
+    expect(detail.entries).toHaveLength(150);
+    expect(detail.entries[149]).toEqual({ type: 'hash', field: new Uint8Array(bytes('149')), value: new Uint8Array() });
+    expect(detail.truncated).toBe(false);
+    await expect(driver.read(14, bytes('large'))).resolves.toMatchObject({ entries: [], truncated: true });
+  });
+
+  it('命令游标保持二维回复，非法命令在发送 SELECT 之前被拒绝', async () => {
+    const cursor = '18446744073709551615';
+    const key = bytes('visible');
+    const { driver, peer } = await session(args => args[0] === 'SCAN' ? [bytes(cursor), [key]] : unexpected(args));
+    await expect(driver.command(15, ['SCAN', '0'])).resolves.toEqual({
+      value: [cursor, [new Uint8Array(key)]], cursor, truncated: false,
+    });
+    const calls = peer.calls.length;
+    await expect(driver.command(14, ['SET', key, 'secret'])).rejects.toMatchObject({ code: 'REDIS_INVALID_COMMAND' });
+    expect(peer.calls).toHaveLength(calls);
+  });
+
+  it('串行切换逻辑 DB，拒绝服务端不可用编号且不回落', async () => {
+    const { driver, peer } = await session(args => args[0] === 'PING' ? 'PONG' : unexpected(args));
+    await Promise.all([driver.command(15, ['PING']), driver.command(14, ['PING'])]);
+    await expect(driver.command(20, ['PING'])).rejects.toMatchObject({ code: 'REDIS_INVALID_DB' });
+    await driver.command(14, ['PING']);
+    expect(peer.calls.slice(2)).toEqual([
+      ['SELECT', '15'], ['PING'], ['SELECT', '14'], ['PING'], ['SELECT', '20'], ['PING'],
+    ]);
+  });
+
+  it('取消时销毁等待回复的连接，不续发读取，重连后重新选库', async () => {
+    let scanning!: () => void;
+    const entered = new Promise<void>(resolve => { scanning = resolve; });
+    const { driver, peer } = await session(args => {
+      if (args[0] !== 'SCAN') return unexpected(args);
+      scanning();
+      return new Promise((_, reject) => {
+        peer.once('destroy', () => reject(new Error('ECONNRESET')));
+      });
+    });
+    const oldScan = driver.scan(15, {});
+    const rejection = expect(oldScan).rejects.toMatchObject({ code: 'REDIS_CANCELLED', reusable: false });
+    await entered;
+    const queued = driver.command(14, ['PING']);
+    const queuedRejection = expect(queued).rejects.toMatchObject({ code: 'REDIS_DISCONNECTED' });
+    await expect(driver.cancel()).resolves.toBe(true);
+    await rejection;
+    await queuedRejection;
+    expect(peer.calls.map(args => args[0])).toEqual(['INFO', 'SELECT', 'SELECT', 'SCAN']);
+    expect(driver.connected).toBe(false);
+
+    const fresh = new RedisPeer(([command]) => command === 'PING' ? 'PONG' : unexpected([command]));
+    createClient.mockReturnValueOnce(fresh);
+    await driver.connect();
+    await driver.command(15, ['PING']);
+    expect(fresh.calls.slice(1)).toEqual([['SELECT', '14'], ['SELECT', '15'], ['PING']]);
+  });
+});
+
+describe('Redis 写入预演与提交', () => {
+  it('完整预演分片 String，内部命令独立于可见预演，并回读 SET XX KEEPTTL', async () => {
+    const original = Buffer.alloc(REDIS_STRING_CHUNK_BYTES + 1, 7);
+    const target = bytes('next');
+    let current = original;
+    const { driver, peer } = await session(([command, key, from, to]) => {
+      switch (command) {
+        case 'TYPE': return 'string';
+        case 'PEXPIRETIME': return '9007199254740993';
+        case 'STRLEN': return String(current.length);
+        case 'GETRANGE': return current.subarray(Number(from), Number(to) + 1);
+        case 'WATCH':
+        case 'MULTI': return 'OK';
+        case 'SET': return 'QUEUED';
+        case 'EXEC': current = target; return ['OK'];
+        default: return unexpected([command, key]);
+      }
+    });
+    const key = bytes('binary');
+    const plan = await driver.prepareMutation(14, key, { kind: 'set-string', value: target });
+    expect(plan.preview.before).toEqual(new Uint8Array(original));
+    expect(plan.preview.expiresAtMs).toBe('9007199254740993');
+    plan.preview.args[1] = bytes('render-side change');
+    await expect(driver.commitMutation(plan)).resolves.toEqual({ status: 'applied', reply: 'OK' });
+    expect(peer.calls.find(args => args[0] === 'SET')).toEqual(['SET', key, target, 'XX', 'KEEPTTL']);
+    expect(peer.calls.filter(args => args[0] === 'GETRANGE').map(args => args.slice(2))).toEqual([
+      ['0', '65535'], ['65536', '65536'], ['0', '65535'], ['65536', '65536'], ['0', '3'],
+    ]);
+    await expect(driver.commitMutation(plan)).rejects.toMatchObject({ code: 'REDIS_STALE_PLAN' });
+  });
+
+  it('String 超过完整编辑预算时停止读取', async () => {
+    const { driver, peer } = await session(([command]) => {
+      if (command === 'TYPE') return 'string';
+      if (command === 'PEXPIRETIME') return '-1';
+      if (command === 'STRLEN') return String(REDIS_EDIT_BYTES + 1);
+      return unexpected([command]);
+    });
+    await expect(driver.prepareMutation(14, bytes('large'), { kind: 'set-string', value: bytes('new') }))
+      .rejects.toMatchObject({ code: 'REDIS_EDIT_LIMIT' });
+    expect(peer.calls.map(args => args[0])).not.toContain('GETRANGE');
+  });
+
+  it('Hash 字段 TTL 变化导致冲突；绝对过期时刻相差 1 毫秒也不发送 MULTI', async () => {
+    let expires = '9007199254740993';
+    let fieldTtl: string | null = '-1';
+    const { driver, peer } = await session(([command]) => {
+      switch (command) {
+        case 'TYPE': return 'hash';
+        case 'PEXPIRETIME': return expires;
+        case 'HPTTL': return fieldTtl === null ? null : [fieldTtl];
+        case 'HSTRLEN': return '3';
+        case 'HGET': return bytes('old');
+        case 'WATCH':
+        case 'UNWATCH': return 'OK';
+        default: return unexpected([command]);
+      }
+    });
+    const key = bytes('hash');
+    const edit = { kind: 'set-hash-field', field: bytes('field'), value: bytes('new') } as const;
+    const plan = await driver.prepareMutation(14, key, edit);
+    expires = '9007199254740992';
+    await expect(driver.commitMutation(plan)).resolves.toMatchObject({ status: 'conflict' });
+    const second = await driver.prepareMutation(14, key, edit);
+    fieldTtl = '100';
+    await expect(driver.commitMutation(second)).resolves.toMatchObject({ status: 'conflict' });
+    expect(peer.calls.map(args => args[0])).not.toContain('MULTI');
+    expect(peer.calls.filter(args => args[0] === 'UNWATCH')).toHaveLength(2);
+    await expect(driver.prepareMutation(14, key, edit)).rejects.toMatchObject({ code: 'REDIS_HASH_TTL' });
+    fieldTtl = '-1';
+    const expired = await driver.prepareMutation(14, key, edit);
+    fieldTtl = null;
+    await expect(driver.commitMutation(expired)).resolves.toMatchObject({ status: 'conflict' });
+  });
+
+  it('HSET 对已有字段返回 0 时识别提交且真实回读；EXEC 回执丢失时禁止重发', async () => {
+    let current = bytes('old');
+    let lost = false;
+    const { driver, peer } = await session(([command]) => {
+      switch (command) {
+        case 'TYPE': return 'hash';
+        case 'PEXPIRETIME': return '-1';
+        case 'HPTTL': return ['-1'];
+        case 'HSTRLEN': return '3';
+        case 'HGET': return current;
+        case 'WATCH':
+        case 'MULTI': return 'OK';
+        case 'HSET': return 'QUEUED';
+        case 'EXEC':
+          if (lost) {
+            peer.destroy();
+            throw new Error('socket closed before reply');
+          }
+          current = bytes('new');
+          return ['0'];
+        default: return unexpected([command]);
+      }
+    });
+    const key = bytes('hash');
+    const edit = { kind: 'set-hash-field', field: bytes('field'), value: bytes('new') } as const;
+    const plan = await driver.prepareMutation(14, key, edit);
+    await expect(driver.commitMutation(plan)).resolves.toEqual({ status: 'applied', reply: 0 });
+    expect(peer.calls.at(-1)).toEqual(['HGET', key, edit.field]);
+    lost = true;
+    const second = await driver.prepareMutation(14, key, edit);
+    await expect(driver.commitMutation(second)).resolves.toMatchObject({ status: 'unknown' });
+    expect(peer.calls.filter(args => args[0] === 'EXEC')).toHaveLength(2);
+    expect(driver.connected).toBe(false);
+  });
+
+  it('在 MULTI 后重新检查写权限并 DISCARD，同一驱动重连后拒绝旧预演', async () => {
+    const responder: Handler = ([command]) => {
+      switch (command) {
+        case 'TYPE': return 'set';
+        case 'PEXPIRETIME': return '-1';
+        case 'SISMEMBER':
+        case 'SCARD': return '1';
+        case 'WATCH':
+        case 'MULTI':
+        case 'DISCARD': return 'OK';
+        default: return unexpected([command]);
+      }
+    };
+    const { driver, peer } = await session(responder);
+    const edit = { kind: 'remove-set-member', member: bytes('last') } as const;
+    const key = bytes('set');
+    const plan = await driver.prepareMutation(14, key, edit);
+    expect(plan.preview.removesKey).toBe(true);
+    const permission = vi.fn()
+      .mockImplementationOnce(() => undefined)
+      .mockImplementation(() => { throw new Error('readonly'); });
+    await expect(driver.commitMutation(plan, permission)).rejects.toThrow('readonly');
+    expect(peer.calls.at(-1)).toEqual(['DISCARD']);
+    expect(peer.calls.some(args => args[0] === 'SREM' || args[0] === 'EXEC')).toBe(false);
+    const stale = await driver.prepareMutation(14, key, edit);
+    await driver.close();
+    createClient.mockReturnValueOnce(new RedisPeer(responder));
+    await driver.connect();
+    await expect(driver.commitMutation(stale)).rejects.toMatchObject({ code: 'REDIS_STALE_PLAN' });
+  });
+});

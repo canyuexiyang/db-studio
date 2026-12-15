@@ -45,6 +45,12 @@ MySQL 的 `schemaGet` 成功时返回 `{ databases, capturedAt }`。树结构与
 
 PG 的 `exportStart` 只接受已完成结果的 CSV 快照。结果返回的 `snapshotQueryId` 绑定发起窗口、连接目标与已加载范围，源表页还绑定实际 schema 与表。主进程核对列下标和行数，`exportSnapshotWrite` 按批次偏移写入，收到 worker 应答再提交下一批。快照路径只使用已加载结果。 [快照校验](src/main/pg-snapshot.ts) · [传输管理](src/main/transfer-manager.ts)
 
+### Redis IPC
+
+`redisScan`、`redisRead` 和 `redisRunCommand` 在同一会话排他区内按请求 DB 执行，键和值保留原始字节。主进程签发的游标绑定窗口、连接、DB 和查询目标，单次使用。`redisCancel` 仅接受发起窗口当前操作的句柄，在途读取通过释放该连接停止。 [通道授权](src/main/redis-ipc.ts) · [窗口与请求归属](src/main/redis-workspace.ts)
+
+`redisPrepareMutation` 根据单键编辑意图生成命令和参数。`redisConfirmMutation` 复核一次性计划、在线权限和环境确认，驱动在 `WATCH` 后核对旧值及 TTL，由 `EXEC` 返回实际结果。`redisDiscardMutation` 主动作废预演。断开或确认结果未知时，界面可保留草稿供回读。 [会话注册表](src/main/session-registry.ts) · [最小修改事务](../../packages/core-driver-redis/src/mutation.ts)
+
 ## 窗口配置
 
 [创建窗口](src/main/window.ts)时使用原生标题栏按钮和系统圆角，内容区保持不透明。窗口参数的探针对照见[缺陷清理记录](../../docs/product/REQ-v1.3-缺陷清理.md)。

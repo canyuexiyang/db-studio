@@ -36,3 +36,11 @@ describe('工作区发起异步请求前的标签身份', () => {
     expect(ws.getTable(latest)?.tableName).toBe('users');
   });
 });
+
+it('同一连接和 DB 复用 Redis 标签，另一 DB 独立，旧连接目标不被复用', () => {
+  const ws = createWorkspace();
+  const previous = ws.openRedis('cache', 3, 'original');
+  expect(ws.openRedis('cache', 3, 'original')).toBe(previous);
+  expect(ws.openRedis('cache', 0, 'original')).not.toBe(previous);
+  expect(ws.openRedis('cache', 3, 'replaced')).not.toBe(previous);
+});

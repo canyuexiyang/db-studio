@@ -56,6 +56,10 @@ function pgNodePrefix(connId: string): string {
   return `pg:${encodeURIComponent(connId)}:`;
 }
 
+export function redisTreeKey(connId: string, db: number): string {
+  return `redis:${encodeURIComponent(connId)}:${db}`;
+}
+
 export interface TreeNode {
   /** 全局唯一 key。路径式，便于持久化与调试 */
   key: string;
@@ -79,6 +83,7 @@ export interface TreeNode {
     version?: string;
     active?: boolean;
   };
+  redis?: { connId: string; db: number };
   /** 计数徽章，如表数量 */
   badge?: number;
   /** 生产环境标记（危险操作加第三层确认，§6.2.2） */
@@ -121,6 +126,7 @@ export interface BuildTreeInput {
   /** 连接 id → 已拉取的库元数据。没有则为"未连接/未加载" */
   schemas?: Record<string, DatabaseMeta[]>;
   pgCatalogs?: Record<string, PgTreeCatalog>;
+  redisDatabases?: Record<string, readonly number[]>;
   /**
    * 0.7.3（P2-29）：**空分组**路径清单（`生产` / `生产/订单`）。
    *
@@ -136,15 +142,14 @@ export interface BuildTreeInput {
 
 export function buildTree(input: BuildTreeInput): TreeNode[] {
   const groups = buildGroupTree(input.connections ?? [], input.extraGroups ?? []);
-  const schemas = input.schemas ?? {};
-  return groups.map((g) => groupNode(g, schemas, input.pgCatalogs));
+  return groups.map((g) => groupNode(g, input));
 }
 
-function groupNode(g: GroupNode, schemas: Record<string, DatabaseMeta[]>, pgCatalogs?: Record<string, PgTreeCatalog>): TreeNode {
+function groupNode(g: GroupNode, input: BuildTreeInput): TreeNode {
   const children: TreeNode[] = [];
 
-  for (const child of g.children) children.push(groupNode(child, schemas, pgCatalogs));
-  for (const cfg of g.connections) children.push(connectionNode(cfg, schemas[cfg.id], pgCatalogs?.[cfg.id]));
+  for (const child of g.children) children.push(groupNode(child, input));
+  for (const cfg of g.connections) children.push(connectionNode(cfg, input));
 
   const total = countConnections(g);
   return {
@@ -168,9 +173,15 @@ function countConnections(g: GroupNode): number {
   return g.connections.length + g.children.reduce((n, c) => n + countConnections(c), 0);
 }
 
-function connectionNode(cfg: ConnectionConfig, dbs?: DatabaseMeta[], pg?: PgTreeCatalog): TreeNode {
+function connectionNode(cfg: ConnectionConfig, input: BuildTreeInput): TreeNode {
+  const dbs = input.schemas?.[cfg.id];
+  const pg = input.pgCatalogs?.[cfg.id];
+  const redis = input.redisDatabases?.[cfg.id];
   const children = cfg.type === 'postgresql'
     ? (pg?.databases ?? []).map((name) => pgDatabaseNode(cfg.id, name, pg))
+    : cfg.type === 'redis' ? [...new Set(redis)].sort((a, b) => a - b).map((db): TreeNode => ({
+      key: redisTreeKey(cfg.id, db), kind: 'database', label: `DB ${db}`, redis: { connId: cfg.id, db },
+    }))
     : (dbs ?? []).map((d) => databaseNode(cfg.id, d));
   return {
     key: `conn:${cfg.id}`,
@@ -178,7 +189,7 @@ function connectionNode(cfg: ConnectionConfig, dbs?: DatabaseMeta[], pg?: PgTree
     label: cfg.name,
     connection: cfg,
     children,
-    loaded: cfg.type === 'postgresql' ? pg != null : dbs != null,
+    loaded: cfg.type === 'postgresql' ? pg != null : cfg.type === 'redis' ? redis != null : dbs != null,
     danger: isProduction(cfg),
   };
 }

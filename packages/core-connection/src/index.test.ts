@@ -77,8 +77,8 @@ describe('配置校验', () => {
     expect(issues.find((i) => i.field === 'name')?.level).toBe('error');
   });
 
-  it.each(['redis', 'mongodb'] as const)('尚未支持的类型 %s 被拒', (type) => {
-    const issues = validateConnectionConfig(validCfg({ type }));
+  it('尚未支持的类型 MongoDB 被拒', () => {
+    const issues = validateConnectionConfig(validCfg({ type: 'mongodb' }));
     expect(hasBlockingError(issues)).toBe(true);
     expect(issues.some((i) => i.field === 'type')).toBe(true);
   });
@@ -88,6 +88,31 @@ describe('配置校验', () => {
     expect(pg).toMatchObject({ port: 5432, readOnly: true, ssl: { enabled: true }, postgres: { sslMode: 'verify-full' } });
     expect(hasBlockingError(validateConnectionConfig({ ...pg, readOnly: false }))).toBe(false);
     expect(defaultConnectionConfig().readOnly).toBe(false);
+  });
+
+  it('Redis 新建默认 TLS 校验、只读和 DB 0，要求选择认证方式', () => {
+    const redis = defaultConnectionConfig({ name: 'Redis', type: 'redis' });
+    expect(redis).toMatchObject({ port: 6379, readOnly: true, redisDb: 0, ssl: { enabled: true, rejectUnauthorized: true } });
+    expect(validateConnectionConfig(redis)).toContainEqual(expect.objectContaining({ field: 'redisAuth', level: 'error' }));
+    expect(hasBlockingError(validateConnectionConfig({ ...redis, redisAuth: 'none' }))).toBe(false);
+    expect(hasBlockingError(validateConnectionConfig({ ...redis, redisAuth: 'acl', passwordEnc: 'YWJj' }))).toBe(true);
+    expect(hasBlockingError(validateConnectionConfig({ ...redis, redisAuth: 'acl', user: 'editor', passwordEnc: 'YWJj' }))).toBe(false);
+    expect(hasBlockingError(validateConnectionConfig({ ...redis, redisAuth: 'password', promptEveryTime: true }))).toBe(false);
+    expect(hasBlockingError(validateConnectionConfig({ ...redis, redisAuth: 'password' }))).toBe(true);
+  });
+
+  it('Redis 拒绝关系库、SSH、无身份校验的 TLS 和超出安全整数范围的 DB', () => {
+    const redis = defaultConnectionConfig({ name: 'Redis', type: 'redis', redisAuth: 'none' });
+    const issues = validateConnectionConfig({
+      ...redis,
+      redisDb: Number.MAX_SAFE_INTEGER + 1,
+      defaultDatabase: 'wrong-target',
+      ssl: { ...redis.ssl, rejectUnauthorized: false },
+      ssh: { ...redis.ssh, enabled: true },
+    });
+    expect(issues.filter(issue => issue.level === 'error').map(issue => issue.field)).toEqual(expect.arrayContaining([
+      'redisDb', 'defaultDatabase', 'ssl.rejectUnauthorized', 'ssh.enabled',
+    ]));
   });
 
   it('端口越界被拒', () => {

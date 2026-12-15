@@ -98,6 +98,14 @@ contextBridge.exposeInMainWorld('dbStudio', {
   pgPrepareMutation: (req) => invoke(IPC.PG_PREPARE_MUTATION, req),
   pgConfirmMutation: (planId, queryId) => invoke(IPC.PG_CONFIRM_MUTATION, { planId, queryId }),
   pgDiscardMutation: (planId) => invoke(IPC.PG_DISCARD_MUTATION, planId),
+  redisSelectDb: (req) => invoke(IPC.REDIS_SELECT_DB, req),
+  redisScan: (req) => invoke(IPC.REDIS_SCAN, req),
+  redisRead: (req) => invoke(IPC.REDIS_READ, req),
+  redisRunCommand: (req) => invoke(IPC.REDIS_RUN_COMMAND, req),
+  redisPrepareMutation: (req) => invoke(IPC.REDIS_PREPARE_MUTATION, req),
+  redisConfirmMutation: (req) => invoke(IPC.REDIS_CONFIRM_MUTATION, req),
+  redisDiscardMutation: (req) => invoke(IPC.REDIS_DISCARD_MUTATION, req),
+  redisCancel: (req) => invoke(IPC.REDIS_CANCEL, req),
 
   // ---- 导出/导入（D3 + §6.6） ----
   exportStart: (req) => invoke(IPC.EXPORT_START, req),

@@ -513,3 +513,17 @@ describe('多选：selectAllTables', () => {
     expect(selectAllTables([]).size).toBe(0);
   });
 });
+
+describe('Redis 连接树', () => {
+  it('仅按已访问 DB 编号建节点，与关系型快照隔离', () => {
+    const roots = buildTree({
+      connections: [defaultConnectionConfig({ id: 'cache:prod', name: '缓存', type: 'redis' })],
+      redisDatabases: { 'cache:prod': [3, 0, 3] },
+    });
+    const nodes = roots[0].children?.[0].children;
+    expect(nodes?.map(({ key, kind, label, redis, database, children }) => ({ key, kind, label, redis, database, children }))).toEqual([
+      { key: 'redis:cache%3Aprod:0', kind: 'database', label: 'DB 0', redis: { connId: 'cache:prod', db: 0 } },
+      { key: 'redis:cache%3Aprod:3', kind: 'database', label: 'DB 3', redis: { connId: 'cache:prod', db: 3 } },
+    ]);
+  });
+});

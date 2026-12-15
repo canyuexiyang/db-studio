@@ -324,6 +324,28 @@ afterEach(() => {
 // ---------- 契约 ----------
 
 describe('IPC handler 契约', () => {
+  it('Redis 必须走专用通道和正确的引擎，拒绝 SQL 与单次传输入口', async () => {
+    await connections.save({ config: cfg(), promptEveryTime: true });
+    const redis = defaultConnectionConfig({ id: 'kv', name: 'Redis', type: 'redis', redisAuth: 'none' });
+    await connections.save({ config: redis });
+    expect(await ipc.call(IPC.QUERY_RUN, { connId: redis.id, sql: 'SELECT 1' })).toMatchObject({
+      ok: false, error: { code: ERROR_CODES.NOT_IMPLEMENTED },
+    });
+    expect(await ipc.call(IPC.EXPORT_START, { connId: redis.id })).toMatchObject({
+      ok: false, error: { code: ERROR_CODES.NOT_IMPLEMENTED },
+    });
+    const invoke = ipc.handlers.get('redis:selectDb');
+    expect(invoke).toBeDefined();
+    const sender = Object.assign(new EventEmitter(), { id: 1, isDestroyed: () => false });
+    expect(await invoke?.({ sender }, { connId: redis.id, db: 0 })).toMatchObject({
+      ok: false, error: { code: ERROR_CODES.NOT_CONNECTED },
+    });
+    expect(await invoke?.({ sender }, { connId: 'c1', db: 0 })).toMatchObject({
+      ok: false, error: { code: ERROR_CODES.NOT_IMPLEMENTED },
+    });
+    expect(driver.calls).toEqual([]);
+  });
+
   it('所有声明的通道都注册了 handler（漏注册会在渲染侧静默失败）', () => {
     for (const ch of Object.values(IPC)) {
       expect(ipc.handlers.has(ch), `通道 ${ch} 未注册 handler`).toBe(true);

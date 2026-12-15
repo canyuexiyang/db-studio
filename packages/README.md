@@ -10,6 +10,7 @@ npm test           # 工作区单元测试
 npm run typecheck  # 全项目 TS 严格模式，0 error
 npm run e2e        # 真库端到端（需 fixture 在 13306）
 npm run e2e:pg     # PostgreSQL 16 真库与 Electron 回读（fixture 在 15432）
+npm run e2e:redis  # Redis 7.4 真库与 Electron 回读（fixture 在 16379、16380）
 npm run e2e:perf   # 真库性能预算（1000 万行表）
 ```
 
@@ -18,6 +19,7 @@ npm run e2e:perf   # 真库性能预算（1000 万行表）
 | 任务 | 核心包与桌面端边界 |
 |---|---|
 | 发起和停止查询 | 会话注册表按引擎选择驱动，负责选库、只读检查、结果预算和连接释放。MySQL 逐行读取，PostgreSQL 按游标分批读取并通过独立管理连接取消。 [会话注册表](../apps/desktop/src/main/session-registry.ts) · [MySQL 驱动](core-driver-mysql/src/index.ts) · [PostgreSQL 驱动](core-driver-postgresql/src/index.ts) |
+| Redis 键浏览与修改 | 驱动串行选库，按页返回原始键和值，限制只读命令并复核单键写入的旧值和 TTL。桌面端负责窗口归属、在线权限和一次性预演。 [Redis 驱动](core-driver-redis/src/index.ts) · [Redis 工作区](../apps/desktop/src/main/redis-workspace.ts) |
 | 解码和比对 | 列式协议为 PostgreSQL 列保留 OID，并按结果列的位置标注可核实的物理来源。网格按可视区解码，结果快照支持按行序或唯一键比对。 [列式协议](core-ipc-codec/src/index.ts) · [结果快照](../apps/desktop/renderer/src/editor/ResultSnapshots.tsx) |
 | 从数据定位来源 | MySQL 沿用结构缓存。PostgreSQL 按库、schema 和表维护目录及可靠定位键。导航历史保存浏览位置。 [结构缓存](core-schema-cache/src/index.ts) · [PostgreSQL 元数据](core-schema-cache/src/postgresql.ts) · [数据导航](../apps/desktop/renderer/src/workspace/dataNavigation.ts) |
 | 表格查找与筛选 | [网格视图](core-grid-view/src/index.ts)提供导航和选区逻辑，[筛选](core-filter/src/index.ts)区分 SQL NULL、空串与文本。[网格分析](../apps/desktop/renderer/src/grid/gridAnalysis.ts)分片读取可见列和未提交的修改 |

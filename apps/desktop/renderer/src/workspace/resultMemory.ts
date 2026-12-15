@@ -8,10 +8,17 @@ export interface ResultAllocation {
   release: () => void;
 }
 
+interface RawResultAllocation {
+  payload: object;
+  bytes: number;
+  protected: boolean;
+  release: () => void;
+}
+
 // 按对象身份计量。保存快照时原结果可能还在，多个持有者只算一次，任一被保护就不能释放。
 export class ResultMemory {
-  private owners = new Map<string, ResultAllocation[]>();
-  private touched = new WeakMap<ColumnarPayload, number>();
+  private owners = new Map<string, RawResultAllocation[]>();
+  private touched = new WeakMap<object, number>();
   private clock = 0;
   private pending = false;
   private listeners = new Set<() => void>();
@@ -25,7 +32,9 @@ export class ResultMemory {
     return () => { this.listeners.delete(listener); };
   };
 
-  report(owner: string, entries: ResultAllocation[]) {
+  report(owner: string, allocations: (ResultAllocation | RawResultAllocation)[]) {
+    const entries = allocations.map((entry): RawResultAllocation => 'bytes' in entry ? entry :
+      { ...entry, bytes: columnarByteLength(entry.payload) });
     if (entries.length) this.owners.set(owner, entries);
     else this.owners.delete(owner);
     for (const entry of entries) {
@@ -39,7 +48,7 @@ export class ResultMemory {
 
   private reconcile() {
     this.pending = false;
-    const groups = new Map<ColumnarPayload, ResultAllocation[]>();
+    const groups = new Map<object, RawResultAllocation[]>();
     for (const entries of this.owners.values()) {
       for (const entry of entries) {
         const group = groups.get(entry.payload);
@@ -48,17 +57,18 @@ export class ResultMemory {
       }
     }
     let total = 0;
-    const candidates: ColumnarPayload[] = [];
+    const candidates: object[] = [];
     for (const [payload, group] of groups) {
-      total += columnarByteLength(payload);
+      total += group[0].bytes;
       if (!group.some(e => e.protected)) candidates.push(payload);
     }
     if (total > this.limit) {
       candidates.sort((a, b) => this.touched.get(a)! - this.touched.get(b)!);
       for (const payload of candidates) {
         if (total <= this.limit) break;
-        for (const entry of groups.get(payload)!) entry.release();
-        total -= columnarByteLength(payload);
+        const group = groups.get(payload)!;
+        for (const entry of group) entry.release();
+        total -= group[0].bytes;
       }
     }
     if (total === this.total) return;

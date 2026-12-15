@@ -81,7 +81,19 @@ export interface QueryTabState {
   focusMode?: QueryFocus;
 }
 
-export type WorkspaceTab = TableTabState | QueryTabState;
+export interface RedisTabState {
+  id: string;
+  kind: 'redis';
+  title: string;
+  pinned?: boolean;
+  connId: string;
+  db: number;
+  target: string;
+  deferred: boolean;
+  dirtyCount: number;
+}
+
+export type WorkspaceTab = TableTabState | QueryTabState | RedisTabState;
 
 export interface QueryDraft {
   sql: string;
@@ -89,9 +101,9 @@ export interface QueryDraft {
 }
 
 let tabSeq = 0;
-function nextTabId(kind: 'table' | 'query'): string {
+function nextTabId(kind: WorkspaceTab['kind']): string {
   tabSeq += 1;
-  return `${kind === 'table' ? 't' : 'q'}${tabSeq}`;
+  return `${kind[0]}${tabSeq}`;
 }
 
 export interface WorkspaceTabsApi {
@@ -112,6 +124,8 @@ export interface WorkspaceTabsApi {
     opts?: { activate?: boolean; temporary?: boolean; pg?: PgWorkspaceTarget; pgNodeKey?: string },
   ): { id: string; needsLoad: boolean };
   newQuery(connId: string | null, database: string | null, initialSql?: string, initialDraftDirty?: boolean, pg?: PgWorkspaceTarget): string;
+  openRedis(connId: string, db: number, target: string, deferred?: boolean): string;
+  setRedisDirty(id: string, dirtyCount: number): void;
   closeTab(id: string): void;
   activate(id: string): void;
   /** 切换到左/右邻 tab（⌘Shift+[ / ]） */
@@ -250,6 +264,21 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
     [activate, setTabs],
   );
 
+  const openRedis = useCallback((connId: string, db: number, target: string, deferred = false): string => {
+    const current = tabsRef.current.find((tab): tab is RedisTabState =>
+      tab.kind === 'redis' && tab.connId === connId && tab.db === db && tab.target === target);
+    const id = current?.id ?? nextTabId('redis');
+    if (!current) setTabs((tabs) => [...tabs, { id, kind: 'redis', title: `DB ${db}`, connId, db, target, deferred, dirtyCount: 0 }]);
+    else if (current.deferred && !deferred) setTabs((tabs) => tabs.map((tab) => tab === current ? { ...current, deferred: false } : tab));
+    if (!deferred) activate(id);
+    return id;
+  }, [activate, setTabs]);
+
+  const setRedisDirty = useCallback((id: string, dirtyCount: number) => {
+    setTabs((tabs) => tabs.map((tab) => tab.kind === 'redis' && tab.id === id && tab.dirtyCount !== dirtyCount
+      ? { ...tab, dirtyCount } : tab));
+  }, [setTabs]);
+
   const closeTab = useCallback((id: string) => {
     queryDrafts.current.delete(id);
     setTabs((ts) => {
@@ -331,6 +360,8 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
     getQueryDraft,
     openTable,
     newQuery,
+    openRedis,
+    setRedisDirty,
     closeTab,
     activate,
     cycle,

@@ -44,7 +44,15 @@ export interface RestoredTableTab {
   pg?: PgWorkspaceTarget;
 }
 
-export type RestoredTab = RestoredQueryTab | RestoredTableTab;
+export interface RestoredRedisTab {
+  kind: 'redis';
+  version: 1;
+  connId: string;
+  db: number;
+  target: string;
+}
+
+export type RestoredTab = RestoredQueryTab | RestoredTableTab | RestoredRedisTab;
 
 export interface SessionSnapshot {
   version: 1;
@@ -97,6 +105,8 @@ export function serializeSession(
         tab.sqlOmitted = true;
       }
       out.push(tab);
+    } else if (t.kind === 'redis') {
+      out.push({ kind: 'redis', version: 1, connId: t.connId, db: t.db, target: t.target });
     } else {
       // table tab：只记"去哪重开"，payload/table 一概不存（恢复时重拉）
       out.push({ kind: 'table', connId: t.connId, database: t.database, tableName: t.tableName, ...(t.pg ? { pg: t.pg } : {}) });
@@ -110,6 +120,11 @@ export function serializeSession(
 function parseTab(raw: unknown): RestoredTab | null | 'skip' {
   if (typeof raw !== 'object' || raw === null) return null;
   const r = raw as Record<string, unknown>;
+  if (r.kind === 'redis') {
+    if (r.version !== 1 || typeof r.connId !== 'string' || !r.connId || typeof r.target !== 'string' || !r.target ||
+      typeof r.db !== 'number' || !Number.isSafeInteger(r.db) || r.db < 0) return 'skip';
+    return { kind: 'redis', version: 1, connId: r.connId, db: r.db, target: r.target };
+  }
   const invalid = r.pg === undefined ? null : 'skip';
   let pg: PgWorkspaceTarget | undefined;
   if (r.pg !== undefined) {

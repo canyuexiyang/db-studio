@@ -1,0 +1,59 @@
+services:
+  redis:
+    image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738
+    container_name: dbstudio-redis-${DB_STUDIO_E2E_SUFFIX:?请设置本轮 Redis 测试后缀}
+    ports:
+      - "127.0.0.1:16379:6379"
+      - "127.0.0.1:16380:6380"
+    environment:
+      DB_STUDIO_E2E_SUFFIX: ${DB_STUDIO_E2E_SUFFIX:?请设置本轮 Redis 测试后缀}
+    secrets:
+      - redis_fixture_password
+    volumes:
+      - type: bind
+        source: ${DB_STUDIO_REDIS_CA:?请设置本轮 Redis 证书路径}
+        target: /run/redis-fixture-ca.pem
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${DB_STUDIO_REDIS_KEY:?请设置本轮 Redis 私钥路径}
+        target: /run/redis-fixture-key.pem
+        read_only: true
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /data:rw,nosuid,size=128m
+      - /run/dbstudio:rw,nosuid,size=4m
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        case "$$DB_STUDIO_E2E_SUFFIX" in
+          ''|*[!0-9a-f]*) exit 1 ;;
+        esac
+        test "$${#DB_STUDIO_E2E_SUFFIX}" -eq 10
+        password=$$(cat /run/secrets/redis_fixture_password)
+        test -n "$$password"
+        checksum=$$(printf '%s' "$$password" | sha256sum)
+        digest=$${checksum%% *}
+        unset password
+        umask 077
+        cp /run/redis-fixture-ca.pem /run/dbstudio/server.pem
+        cp /run/redis-fixture-key.pem /run/dbstudio/server.key
+        permissions='+auth +ping +info +select +client|setinfo +watch +unwatch +multi +discard +exec'
+        permissions="$$permissions +scan +type +exists +pttl +pexpiretime +get +strlen +getrange +set +pexpire +pexpireat +persist +del"
+        permissions="$$permissions +hlen +hscan +hstrlen +hget +hpttl +hexpire +hpexpire +hset +llen +lrange +lindex +lset +rpush"
+        permissions="$$permissions +scard +sscan +sismember +sadd +srem +zcard +zscan +zrange +zscore +zadd +xlen +xrange +xadd"
+        for user in default dbstudio; do
+          printf 'user %s reset on #%s ~dbs:%s:* -@all %s\n' "$$user" "$$digest" "$$DB_STUDIO_E2E_SUFFIX" "$$permissions"
+        done > /run/dbstudio/users.acl
+        chown -R redis:redis /run/dbstudio /data
+        exec docker-entrypoint.sh redis-server --bind 0.0.0.0 --port 6379 --tls-port 6380 \
+          --tls-cert-file /run/dbstudio/server.pem --tls-key-file /run/dbstudio/server.key \
+          --tls-ca-cert-file /run/dbstudio/server.pem --tls-auth-clients no \
+          --aclfile /run/dbstudio/users.acl --databases 16 --dir /data --save '' --appendonly no
+
+secrets:
+  redis_fixture_password:
+    environment: DB_STUDIO_REDIS_PASSWORD

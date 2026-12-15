@@ -251,7 +251,7 @@ export function TreeView({
     if (!onNewDatabase || query.trim()) return m;
     for (let i = 0; i < visible.length; i++) {
       const node = visible[i].node;
-      if (node.kind !== 'connection' || !node.connection || node.connection.type === 'postgresql') continue;
+      if (node.kind !== 'connection' || node.connection?.type !== 'mysql') continue;
       if (!expanded.has(node.key)) continue;
       const depth = visible[i].depth;
       // 只认**库层**的行（连接的直接子节点）；库展开后的表/类别不算，否则按钮会被
@@ -483,7 +483,7 @@ export function TreeView({
   const onDoubleClick = useCallback(
     (f: { node: TreeNode; hasChildren: boolean }) => {
       const n = f.node;
-      if (n.kind === 'object') {
+      if (n.kind === 'object' || n.redis || n.connection?.type === 'redis') {
         onOpenObject(n);
         return;
       }
@@ -551,7 +551,7 @@ export function TreeView({
           }
           if (e.key === 'Enter') {
             e.preventDefault();
-            if (cur.node.kind === 'object' || cur.node.kind === 'connection' || (cur.node.kind === 'database' && cur.node.postgres && !cur.node.postgres.active)) onDoubleClick(cur);
+            if (cur.node.kind === 'object' || cur.node.kind === 'connection' || cur.node.redis || (cur.node.kind === 'database' && cur.node.postgres && !cur.node.postgres.active)) onDoubleClick(cur);
             else if (cur.hasChildren) onToggle(cur.node.key);
             return;
           }
@@ -748,7 +748,8 @@ export function TreeView({
             }}
             className={`tree-row${activeKey === n.key ? ' active' : ''}${selection.has(n.key) ? ' selected' : ''}`}
             style={{ paddingLeft: 8 + f.depth * 15 }}
-            data-testid={n.kind === 'connection' ? `tree-conn-${n.connection?.name ?? ''}` : undefined}
+            data-testid={n.kind === 'connection' ? `tree-conn-${n.connection?.name ?? ''}` : n.redis ? 'redis-db-node' : undefined}
+            data-redis-db={n.redis?.db}
             /**
              * v0.6.0：稳定的定位钩子。
              *
@@ -873,7 +874,7 @@ onSelectNode?.(n);
               </span>
             ) : null}
 
-            {n.kind === 'database' && onNewTable && n.database && !n.postgres ? (
+            {n.kind === 'database' && onNewTable && n.database && !n.postgres && !n.redis ? (
               <span className="tree-acts">
                 <button
                   className="tree-act"

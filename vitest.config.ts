@@ -30,6 +30,8 @@ export default defineConfig({
       '@dbstudio/core-driver-mysql': resolve(__dirname, 'packages/core-driver-mysql/src/index.ts'),
       '@dbstudio/core-driver-postgresql/metadata': resolve(__dirname, 'packages/core-driver-postgresql/src/metadata.ts'),
       '@dbstudio/core-driver-postgresql': resolve(__dirname, 'packages/core-driver-postgresql/src/index.ts'),
+      '@dbstudio/core-driver-redis/protocol': resolve(__dirname, 'packages/core-driver-redis/src/protocol.ts'),
+      '@dbstudio/core-driver-redis': resolve(__dirname, 'packages/core-driver-redis/src/index.ts'),
       '@dbstudio/core-ipc-codec': resolve(__dirname, 'packages/core-ipc-codec/src/index.ts'),
       '@dbstudio/core-mutation': resolve(__dirname, 'packages/core-mutation/src/index.ts'),
       '@dbstudio/core-grid-view': resolve(__dirname, 'packages/core-grid-view/src/index.ts'),

@@ -42,6 +42,24 @@ function cfg(over: Partial<ConnectionConfig> = {}): ConnectionConfig {
 }
 
 describe('导出（P2-18j）', () => {
+  it('Redis 连接包保留 DB 和显式认证方式，导入从只读开始', () => {
+    const original = cfg({ type: 'redis', defaultDatabase: null, user: '', redisDb: 14, redisAuth: 'none' });
+    const bundle = buildConnectionBundle([original], 1000);
+    const text = serializeConnectionBundle(bundle);
+    expect(text).not.toContain(original.passwordEnc);
+    expect(parseConnectionBundle(text)).toMatchObject({ ok: true });
+    expect(planConnectionImport(bundle, []).toCreate[0]).toMatchObject({
+      type: 'redis', redisDb: 14, redisAuth: 'none', readOnly: true, passwordEnc: null, promptEveryTime: false,
+    });
+    const missingAuth = { ...bundle.connections[0], redisAuth: undefined };
+    expect(parseConnectionBundle(JSON.stringify({ ...bundle, connections: [missingAuth] }))).toMatchObject({ ok: false });
+    const missingSsl = { ...bundle.connections[0], ssl: undefined };
+    const result = parseConnectionBundle(JSON.stringify({ ...bundle, connections: [missingSsl] }));
+    expect(result).toMatchObject({ ok: true });
+    if (!result.ok) throw new Error(result.reason);
+    expect(planConnectionImport(result.bundle, []).toCreate[0].ssl).toMatchObject({ enabled: true, rejectUnauthorized: true });
+  });
+
   it('保留 PG schema 和模式，导入时从只读开始且丢弃嵌套凭据', () => {
     const pg = cfg({ type: 'postgresql', postgres: { schema: 'Case.Schema', sslMode: 'verify-ca' } });
     const bundle = buildConnectionBundle([pg], 1000);

@@ -8884,3 +8884,96 @@ button.es-card:hover {
 .sql-batch-log ol { margin: 0; padding: 0 var(--sp-3) var(--sp-2); list-style: none; }
 .sql-batch-log li { display: flex; align-items: center; gap: var(--sp-3); min-height: 28px; }
 .sql-batch-log li > button { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+/* Redis 的键列表与详情各自滚动，分页时保留两侧位置。
+ * 浏览区复用工作区的不透明底色，命令输出独立限高。
+ * 键行高度为 32 px，与 RedisKeyList 的虚拟定位同口径。
+ */
+.redis-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font-size: var(--fs-base);
+}
+.redis-title, .redis-db, .redis-filters, .redis-actions, .redis-summary, .redis-check, .redis-local-filter {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+}
+.redis-title, .redis-filters, .redis-summary { min-width: 0; padding: var(--sp-3) var(--sp-5); }
+.redis-title { height: var(--toolbar-h); flex: 0 0 auto; border-bottom: 1px solid var(--border); }
+.redis-title strong { font-size: var(--fs-lg); }
+.redis-identity { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.redis-title > span, .redis-summary, .redis-muted { color: var(--text-2); }
+.redis-db { margin-left: auto; }
+.redis-db input { width: 64px; }
+.redis-pane button, .redis-pane input:not([type='checkbox']), .redis-pane select, .redis-pane textarea {
+  border: 1px solid var(--border);
+  border-radius: var(--r-xs);
+  font: inherit;
+  background: var(--bg);
+  color: var(--text);
+}
+.redis-pane input:not([type='checkbox']), .redis-pane select, .redis-pane textarea { padding: var(--sp-1) var(--sp-3); }
+.redis-pane button { flex-shrink: 0; white-space: nowrap; min-height: 26px; padding: 0 var(--sp-3); }
+.redis-pane button:disabled { opacity: .45; }
+.redis-pane button:hover:not(:disabled) { background: var(--bg-alt); }
+.redis-pane button.primary { color: var(--primary-ink); background: var(--primary-fill); }
+.redis-pane button.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--primary-fill) 88%, var(--primary-ink)); }
+.redis-pane :is(button, input, select, textarea, summary, [role='listbox']):focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -1px; }
+.redis-pane input[type='checkbox'] { margin: 0; }
+.redis-filters { flex-wrap: wrap; }
+.redis-filters > input, .redis-local-filter > input { flex: 1 1 auto; min-width: 100px; }
+.redis-check { white-space: nowrap; }
+.redis-summary { background: var(--bg-alt); min-height: 30px; border-block: 1px solid var(--border); }
+.redis-summary > span:first-child { flex: 1 1 auto; }
+.redis-browser { display: grid; grid-template-columns: minmax(240px, 5fr) minmax(280px, 7fr); flex: 1; min-height: 0; }
+.redis-keys { min-height: 0; min-width: 0; display: flex; flex-direction: column; border-right: 1px solid var(--border); }
+.redis-local-filter { padding: var(--sp-3) var(--sp-5); border-bottom: var(--hairline) solid var(--border); }
+.redis-key-head, .redis-key-row { display: grid; grid-template-columns: minmax(0, 1fr) 58px minmax(70px, 23%); align-items: center; gap: var(--sp-2); }
+.redis-key-head { flex: 0 0 32px; padding: 0 var(--sp-5); background: var(--bg-panel); border-bottom: var(--hairline) solid var(--border); }
+.redis-key-head button { text-align: left; border: 0; background: transparent; padding: 0; color: var(--text-2); }
+.redis-key-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; position: relative; }
+.redis-key-track { position: relative; }
+.redis-key-row { box-sizing: border-box; position: absolute; left: 0; right: 0; height: 32px; padding: 0 var(--sp-5); border-bottom: var(--hairline) solid var(--border); cursor: default; }
+.redis-key-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.redis-key-row span:first-child, .redis-key-row span:last-child, .redis-pane code, .redis-pane pre, .redis-pane textarea, .redis-preview code {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.redis-key-row:hover { background: var(--row-hover); }
+.redis-key-row[aria-selected='true'] { background: var(--row-sel-solid); box-shadow: inset 2px 0 var(--accent); }
+.redis-detail { min-width: 0; min-height: 0; overflow: auto; }
+.redis-detail > header { display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: center; padding: var(--sp-4) var(--sp-5); border-bottom: 1px solid var(--border); }
+.redis-detail > header strong { flex: 1 1 100%; overflow-wrap: anywhere; }
+.redis-muted { margin: var(--sp-5); }
+.redis-message { margin: 0; padding: var(--sp-3) var(--sp-5); border-bottom: 1px solid var(--border); }
+.redis-message[role='alert'] { color: var(--error); }
+.redis-value-row { display: grid; grid-template-columns: minmax(50px, 1fr) minmax(0, 2fr) auto; align-items: start; gap: var(--sp-3); padding: var(--sp-3) var(--sp-5); border-bottom: var(--hairline) solid var(--border); overflow-wrap: anywhere; }
+.redis-value-row > span:first-child { color: var(--text-2); }
+.redis-pane pre, .redis-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+.redis-pane dl, .redis-preview dd { margin: 0; }
+.redis-pane dd { margin-inline-start: var(--sp-4); }
+.redis-actions { flex-wrap: wrap; padding: var(--sp-3) var(--sp-5); }
+.redis-edit { padding: var(--sp-5); background: var(--dirty-bg); box-shadow: inset 2px 0 var(--dirty-bar); }
+.redis-edit-field { display: flex; align-items: start; gap: var(--sp-3); margin-top: var(--sp-3); }
+.redis-edit-field label { display: grid; gap: var(--sp-1); flex: 1 1 auto; min-width: 0; }
+.redis-edit-field textarea { resize: vertical; }
+.redis-edit .redis-actions { padding: var(--sp-3) 0 0; justify-content: flex-end; }
+.redis-command { flex: 0 0 auto; max-height: 34%; overflow: auto; border-top: 1px solid var(--border); background: var(--bg); }
+.redis-command > summary { padding: var(--sp-3) var(--sp-5); font-weight: 500; cursor: pointer; }
+.redis-reply { padding: var(--sp-3) var(--sp-5); background: var(--bg-alt); }
+.redis-bytes { min-width: 0; overflow-wrap: anywhere; }
+.redis-bytes summary { cursor: pointer; }
+.redis-bytes .redis-actions { padding-inline: 0; }
+.redis-preview { width: min(620px, calc(100vw - 32px)); }
+.redis-preview .body { overflow-wrap: anywhere; }
+.redis-preview .redis-check { align-items: start; white-space: normal; margin-top: var(--sp-3); }
+@media (max-width: 850px) {
+  .redis-browser { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(110px, 2fr) minmax(140px, 3fr); }
+  .redis-keys { border-right: 0; border-bottom: 1px solid var(--border); }
+}

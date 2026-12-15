@@ -20,7 +20,7 @@
 
 export type DbType = 'mysql' | 'postgresql' | 'redis' | 'mongodb';
 
-export const SUPPORTED_TYPES: ReadonlySet<DbType> = new Set<DbType>(['mysql', 'postgresql']);
+export const SUPPORTED_TYPES: ReadonlySet<DbType> = new Set<DbType>(['mysql', 'postgresql', 'redis']);
 
 /** 端口按类型带默认值（§6.1.1） */
 export const DEFAULT_PORTS: Record<DbType, number> = {
@@ -70,6 +70,12 @@ export interface SslConfig {
 
 export const PG_SSL_MODES = ['verify-full', 'verify-ca', 'require', 'disable'] as const;
 export type PgSslMode = (typeof PG_SSL_MODES)[number];
+export const REDIS_AUTH_MODES = ['none', 'password', 'acl'] as const;
+export type RedisAuthMode = (typeof REDIS_AUTH_MODES)[number];
+
+export function isRedisDb(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
 
 export interface PgConnectionOptions {
   schema?: string;
@@ -98,6 +104,8 @@ export interface ConnectionConfig {
   ssh: SshConfig;
   ssl: SslConfig;
   postgres?: PgConnectionOptions;
+  redisDb?: number;
+  redisAuth?: RedisAuthMode;
   /**
    * 空闲多久自动断开（ms）。0 = 永不自动断开。
    *
@@ -160,7 +168,8 @@ export function defaultConnectionConfig(
     note: null,
     readOnly: type !== 'mysql',
     ssh: emptySsh(),
-    ssl: { ...emptySsl(), enabled: postgres != null && postgres.sslMode !== 'disable' },
+    ssl: { ...emptySsl(), enabled: type === 'redis' || (postgres != null && postgres.sslMode !== 'disable') },
+    ...(type === 'redis' ? { redisDb: 0 } : {}),
     idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS,
     ...over,
     ...(postgres ? { postgres } : {}),
@@ -204,12 +213,12 @@ export function validateConnectionConfig(
     err('port', '端口必须是 1~65535 的整数');
   }
 
-  if (cfg.type !== 'redis' && !cfg.user.trim()) {
+  if ((cfg.type !== 'redis' || cfg.redisAuth === 'acl') && !cfg.user.trim()) {
     err('user', '用户名不能为空');
   }
 
   // 密码：要么有密文，要么明确走"每次手输"。两者都没有 → 无法连接
-  if (!cfg.passwordEnc && !cfg.promptEveryTime) {
+  if (!(cfg.type === 'redis' && cfg.redisAuth === 'none') && !cfg.passwordEnc && !cfg.promptEveryTime) {
     err('password', '未保存密码且未勾选「每次手动输入」，无法确定认证方式');
   }
   // 红线：配置里出现疑似明文密码字段（防误把明文塞进 password 字段）
@@ -221,8 +230,21 @@ export function validateConnectionConfig(
     err('idleTimeoutMs', '空闲超时必须是非负数值');
   }
 
+  if (cfg.type === 'redis') {
+    if (/[\u0000-\u0020\u007f,/@?#\\]/u.test(cfg.host)) err('host', 'Redis 仅支持单主机地址');
+    if (cfg.redisAuth === undefined || !REDIS_AUTH_MODES.includes(cfg.redisAuth)) err('redisAuth', '请选择 Redis 认证方式');
+    if (cfg.redisAuth !== 'acl' && cfg.user) err('user', '仅 ACL 认证使用用户名');
+    if (cfg.user.includes('\0')) err('user', '用户名不能包含 NUL');
+    if (!isRedisDb(cfg.redisDb === undefined ? 0 : cfg.redisDb)) err('redisDb', 'Redis DB 编号必须是非负整数');
+    if (cfg.defaultDatabase !== null) err('defaultDatabase', 'Redis 请填写逻辑 DB 编号');
+    if (cfg.ssh.enabled) err('ssh.enabled', 'Redis 首版仅支持直连');
+    if (cfg.ssl.enabled && !cfg.ssl.rejectUnauthorized) err('ssl.rejectUnauthorized', 'Redis TLS 必须校验证书和主机名');
+    if (!cfg.ssl.enabled) warn('ssl.enabled', '未启用 TLS，Redis 连接使用明文');
+    if (Boolean(cfg.ssl.certPath) !== Boolean(cfg.ssl.keyPath)) err('ssl.certPath', '客户端证书和私钥须一起提供');
+  }
+
   // ---- SSH（§6.1.2）----
-  if (cfg.ssh.enabled) {
+  if (cfg.type !== 'redis' && cfg.ssh.enabled) {
     if (!cfg.ssh.host.trim()) err('ssh.host', 'SSH 主机不能为空');
     if (!Number.isInteger(cfg.ssh.port) || cfg.ssh.port < 1 || cfg.ssh.port > 65535) {
       err('ssh.port', 'SSH 端口必须是 1~65535 的整数');
@@ -726,10 +748,12 @@ export function parseMysqlUrl(raw: string): ParsedMysqlUrl | null {
 
 export type ParsedConnectionUrl =
   | (ParsedMysqlUrl & { type: 'mysql' })
-  | (ParsedMysqlUrl & { type: 'postgresql'; postgres: { sslMode: PgSslMode } });
+  | (ParsedMysqlUrl & { type: 'postgresql'; postgres: { sslMode: PgSslMode } })
+  | (ParsedMysqlUrl & { type: 'redis'; database: null; redisDb: number; redisAuth: RedisAuthMode; sslEnabled: boolean });
 
 export function parseConnectionUrl(raw: string): ParsedConnectionUrl | null {
   const text = raw.trim();
+  if (/^rediss?:\/\//i.test(text)) return parseRedisUrl(text);
   if (!/^postgres(?:ql)?:\/\//i.test(text)) {
     const mysql = parseMysqlUrl(text);
     return mysql && { ...mysql, type: 'mysql' };
@@ -755,6 +779,32 @@ export function parseConnectionUrl(raw: string): ParsedConnectionUrl | null {
       sslMode = value as PgSslMode;
     }
     return { type: 'postgresql', host, port, user, password, database, postgres: { sslMode } };
+  } catch {
+    return null;
+  }
+}
+
+function parseRedisUrl(text: string): Extract<ParsedConnectionUrl, { type: 'redis' }> | null {
+  try {
+    if (/[\u0000-\u0020\u007f?#\\]/u.test(text)) return null;
+    const parts = /^rediss?:\/\/([^/]+)(?:\/([^/]*))?$/i.exec(text);
+    if (!parts || parts[1].endsWith(':')) return null;
+    const [, authority, path = ''] = parts;
+    const uri = new URL(text);
+    const host = decodeURIComponent(uri.hostname).replace(/^\[|\]$/g, '');
+    const port = uri.port === '' ? DEFAULT_PORTS.redis : Number(uri.port);
+    const user = decodeURIComponent(uri.username);
+    const password = decodeURIComponent(uri.password) || null;
+    const database = decodeURIComponent(path);
+    const redisDb = database === '' ? 0 : Number(database);
+    if (!host || /[\u0000-\u0020\u007f,%/@?#\\]/u.test(host) || !port ||
+        authority.indexOf('@') !== authority.lastIndexOf('@') || (authority.includes('@') && password === null) ||
+        (user && !user.trim()) || user.includes('\0') || password?.includes('\0') ||
+        (database !== '' && !/^\d+$/.test(database)) || !isRedisDb(redisDb)) return null;
+    return {
+      type: 'redis', host, port, user, password, database: null, redisDb,
+      redisAuth: user ? 'acl' : password ? 'password' : 'none', sslEnabled: uri.protocol === 'rediss:',
+    };
   } catch {
     return null;
   }

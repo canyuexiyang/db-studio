@@ -148,6 +148,20 @@ const Field: React.FC<{
   );
 };
 
+interface CheckProps {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  children: string;
+  prominent?: boolean;
+}
+
+function Check({ checked, onChange, children, prominent }: CheckProps) {
+  return <label className={prominent ? 'ce-check prominent' : 'ce-check'}>
+    <input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} />
+    <span>{children}</span>
+  </label>;
+}
+
 export function ConnectionEditor({
   editing,
   initialUrl,
@@ -175,7 +189,9 @@ export function ConnectionEditor({
         user: seed.user,
         defaultDatabase: seed.database,
         ...(seed.type === 'postgresql' ? { postgres: seed.postgres } : {}),
+        ...(seed.type === 'redis' ? { redisDb: seed.redisDb, redisAuth: seed.redisAuth === 'none' ? undefined : seed.redisAuth } : {}),
       });
+      if (seed.type === 'redis') base.ssl.enabled = seed.sslEnabled;
     }
     /**
      * 编辑时把凭据字段归一成 `string | null`，但**必须保留 '' 这个区分**：
@@ -189,7 +205,7 @@ export function ConnectionEditor({
     const keep = (v: string | null | undefined): string | null => (typeof v === 'string' ? v : null);
     return {
       ...base,
-      readOnly: isDuplicate && base.type === 'postgresql' ? true : base.readOnly,
+      readOnly: isDuplicate && base.type !== 'mysql' ? true : base.readOnly,
       passwordEnc: keep(base.passwordEnc),
       ssh: {
         ...base.ssh,
@@ -205,6 +221,8 @@ export function ConnectionEditor({
   const [passphrase, setPassphrase] = useState('');
 
   const [showPassword, setShowPassword] = useState(false);
+  const secretType = showPassword ? 'text' : 'password';
+  const toggleLabel = showPassword ? '隐藏' : '显示';
   const [tab, setTab] = useState<Tab>('basic');
   const [busy, setBusy] = useState(false);
   const [testResult, setTestResult] = useState<{
@@ -214,7 +232,11 @@ export function ConnectionEditor({
   const [submitError, setSubmitError] = useState<string | null>(null);
   /** 用户是否动过表单 —— 决定蒙层点击关闭时要不要确认（防误点丢数据） */
   const [touched, setTouched] = useState(false);
-  const markTouched = useCallback(() => setTouched(true), []);
+  const editSecret = (setter: (text: string) => void, text: string) => {
+    setter(text);
+    setTouched(true);
+    setTestResult(null);
+  };
 
   const updateForm = useCallback((next: ConnectionConfig) => {
     if (databaseAuthTargetChanged(form, next)) setPassword('');
@@ -229,6 +251,8 @@ export function ConnectionEditor({
 
   const patch = (next: Partial<ConnectionConfig>) => updateForm({ ...form, ...next });
   const isPostgres = form.type === 'postgresql';
+  const isRedis = form.type === 'redis';
+  const hasPassword = !isRedis || (form.redisAuth !== undefined && form.redisAuth !== 'none');
   const pgMode = form.postgres?.sslMode ?? 'verify-full';
   const sslEnabled = isPostgres ? pgMode !== 'disable' : form.ssl.enabled;
   const patchPgMode = (sslMode: PgSslMode) => patch({
@@ -245,6 +269,8 @@ export function ConnectionEditor({
     patch({
       type, port: form.port === DEFAULT_PORTS[form.type] ? DEFAULT_PORTS[type] : form.port,
       readOnly: defaults.readOnly, ssl: defaults.ssl, postgres: defaults.postgres,
+      redisDb: defaults.redisDb, redisAuth: defaults.redisAuth,
+      ...(isRedis || type === 'redis' ? { user: '', defaultDatabase: null, ssh: defaults.ssh, promptEveryTime: false } : {}),
     });
   };
   const patchSsh = useCallback((next: Partial<ConnectionConfig['ssh']>) => updateForm({ ...form, ssh: { ...form.ssh, ...next } }),
@@ -281,8 +307,9 @@ export function ConnectionEditor({
   const blocking = hasBlockingError(issues);
 
   const errorList = issues.filter((i) => i.level === 'error');
-  const tlsWarning = issues.find((i) => i.field === 'postgres.sslMode' && i.level === 'warning')?.message;
-  const warnList = issues.filter((i) => i.level === 'warning' && i.field !== 'postgres.sslMode');
+  const tlsField = isRedis ? 'ssl.enabled' : 'postgres.sslMode';
+  const warnList = issues.filter((i) => i.level === 'warning');
+  const tlsWarning = warnList.find((i) => i.field === tlsField)?.message;
 
   // ---------- 动作 ----------
 
@@ -385,7 +412,7 @@ export function ConnectionEditor({
     if (!form.ssh.enabled || form.ssh.authType !== 'privateKey' || !form.ssh.privateKeyPath) return null;
     // 渲染层拿不到文件 mode（沙箱无 fs），这里只负责把"权限要求"讲清楚，
     // 真正的判定在主进程 tunnel-manager（会拒绝并给 chmod 命令）
-    return `私钥文件：${form.ssh.privateKeyPath}（权限必须为 0600，否则 SSH 会拒绝使用）`;
+    return `私钥文件 ${form.ssh.privateKeyPath} 的权限须为 0600。`;
   }, [form.ssh]);
 
   return (
@@ -394,7 +421,7 @@ export function ConnectionEditor({
         <header>{isNew ? '新建连接' : isDuplicate ? `创建副本 — ${form.name}` : `编辑连接 — ${form.name}`}</header>
 
         <div className="ce-tabs">
-          {(['basic', 'ssh', 'ssl'] as Tab[]).map((t) => (
+          {(['basic', 'ssh', 'ssl'] as Tab[]).filter((t) => t !== 'ssh' || !isRedis).map((t) => (
             <button key={t} className={tab === t ? 'active' : ''} onClick={() => setTab(t)}>
               {TAB_LABELS[t]}
               {t === 'ssh' && form.ssh.enabled ? <span className="ce-dot" title="已启用隧道" /> : null}
@@ -409,15 +436,15 @@ export function ConnectionEditor({
               正在复制「{editing?.name}」。数据库认证目标相同时，可沿用原连接已保存的密码。
             </div>
           ) : null}
-          {dbTargetChanged || (sshTargetChanged && form.ssh.enabled) ? (
+          {(dbTargetChanged && hasPassword) || (sshTargetChanged && form.ssh.enabled) ? (
             <div className="ce-note">
-              {dbTargetChanged ? '数据库认证目标已变更，请输入新密码。留空保存后，连接时会询问。' : ''}
-              {sshTargetChanged && form.ssh.enabled ? ' SSH 认证目标已变更，请填写新凭据。有口令的私钥需重新输入口令。' : ''}
+              {dbTargetChanged && hasPassword ? '认证目标已变更。密码留空时连接前询问。' : ''}
+              {sshTargetChanged && form.ssh.enabled ? ' SSH 认证目标已变更，请重新填写凭据。' : ''}
             </div>
           ) : null}
+          {tab !== 'ssh' && tlsWarning && <div className="ce-note warn">{tlsWarning}</div>}
           {tab === 'basic' ? (
             <>
-              {tlsWarning ? <div className="ce-note warn">{tlsWarning}</div> : null}
               <section className="ce-section">
                 <div className="ce-section-title">连接信息</div>
                 <div className="ce-grid">
@@ -453,40 +480,44 @@ export function ConnectionEditor({
                   </Field>
                 </div>
                 <div className="ce-grid">
-                  <Field label="用户名" field="user" issues={issues} touched={touched}>
+                  {isRedis ? <Field label="认证方式" field="redisAuth" issues={issues} touched={touched}>
+                    <select value={form.redisAuth ?? ''} onChange={(e) => {
+                      const redisAuth = (e.target.value || undefined) as ConnectionConfig['redisAuth'];
+                      patch({ redisAuth, user: '', promptEveryTime: false });
+                    }}>
+                      <option value="" disabled>请选择认证方式</option>
+                      <option value="none">无认证</option>
+                      <option value="password">仅密码</option>
+                      <option value="acl">ACL 用户名与密码</option>
+                    </select>
+                  </Field> : null}
+                  {(!isRedis || form.redisAuth === 'acl') && <Field label="用户名" field="user" issues={issues} touched={touched}>
                     <input value={form.user} onChange={(e) => patch({ user: e.target.value })} />
-                  </Field>
-                  <Field label="密码" field="password" issues={issues} touched={touched}>
+                  </Field>}
+                  {hasPassword && <Field label="密码" field="password" issues={issues} touched={touched}>
                     <div className="ce-secret">
                       <input
-                        type={showPassword ? 'text' : 'password'}
+                        type={secretType}
                         value={password}
-                        onChange={(e) => {
-                          setPassword(e.target.value);
-                          setTestResult(null);
-                          markTouched();
-                        }}
-                        placeholder={
-                          storedPassword
-                            ? isDuplicate
-                              ? '沿用原连接已保存的密码（留空即可）'
-                              : '已保存，留空表示不修改'
-                            : ''
-                        }
+                        onChange={(e) => editSecret(setPassword, e.target.value)}
+                      placeholder={storedPassword ? '已保存，留空表示不修改' : ''}
                       />
-                      <button type="button" onClick={() => setShowPassword((v) => !v)} title={showPassword ? '隐藏' : '显示'}>
-                        {showPassword ? '隐藏' : '显示'}
+                      <button type="button" onClick={() => setShowPassword((v) => !v)} title={toggleLabel}>
+                        {toggleLabel}
                       </button>
                     </div>
-                  </Field>
-                  <Field label="默认数据库" field="defaultDatabase" issues={issues} touched={touched}
+                  </Field>}
+                  {isRedis ? <Field label="默认 DB 编号" field="redisDb" issues={issues} touched={touched}>
+                    <input type="number" min={0} step={1} value={form.redisDb ?? 0}
+                      onChange={(e) => patch({ redisDb: Number(e.target.value) })} />
+                  </Field> : <Field label="默认数据库" field="defaultDatabase" issues={issues} touched={touched}
                     hint={isPostgres ? '留空则连接与用户同名的库' : '留空则连接后展示全部库'}
                     className={isPostgres ? undefined : 'span-2'}>
                     <input
                       value={form.defaultDatabase ?? ''}
                       onChange={(e) => patch({ defaultDatabase: e.target.value || null })}
                     />
-                  </Field>
+                  </Field>}
                   {isPostgres ? <Field label="默认 schema" field="postgres.schema" issues={issues} touched={touched}>
                     <input value={form.postgres?.schema ?? ''}
                       onChange={(e) => patch({ postgres: { ...form.postgres, schema: e.target.value || undefined } })} />
@@ -522,25 +553,15 @@ export function ConnectionEditor({
               <section className="ce-section">
                 <div className="ce-section-title">连接选项</div>
                 <div className="ce-grid">
-                  <label className="ce-check">
-                    <input type="checkbox" checked={form.readOnly} onChange={(e) => patch({ readOnly: e.target.checked })} />
-                    <span>只读模式，禁止写入</span>
-                  </label>
-                  <label className="ce-check">
-                    <input
-                      type="checkbox"
-                      checked={form.promptEveryTime}
-                      onChange={(e) => patch({ promptEveryTime: e.target.checked })}
-                    />
-                    <span>每次连接手动输入密码（不落盘）</span>
-                  </label>
+                  <Check checked={form.readOnly} onChange={(readOnly) => patch({ readOnly })}>只读模式，禁止写入</Check>
+                  {hasPassword && <Check checked={form.promptEveryTime} onChange={(promptEveryTime) => patch({ promptEveryTime })}>每次连接手动输入密码（不落盘）</Check>}
                   <Field
                     label="空闲超时（分钟）"
                     field="idleTimeoutMs"
                     issues={issues} touched={touched}
                     /* 0.7.1：默认 10 → 120 分钟。文案必须说清「0 = 不断开」，
                        否则用户不知道这个输入框能为 0 做什么 */
-                    hint={`默认 ${DEFAULT_IDLE_TIMEOUT_MS / 60000} 分钟；0 表示永不自动断开。工具会每 60 秒自动保活一次，长时间挂着也能直接查`}
+                    hint={`默认 ${DEFAULT_IDLE_TIMEOUT_MS / 60000} 分钟，0 表示保持连接。`}
                   >
                     <input
                       type="number"
@@ -550,7 +571,7 @@ export function ConnectionEditor({
                     />
                     {form.idleTimeoutMs === 0 ? (
                       <span className="ce-hint ce-hint-warn">
-                        不会自动断开：这条连接会一直占着服务端的一个连接名额（长连接请留意数据库的 max_connections）
+                        持续占用服务端连接名额。
                       </span>
                     ) : null}
                   </Field>
@@ -561,14 +582,7 @@ export function ConnectionEditor({
 
           {tab === 'ssh' ? (
             <>
-              <label className="ce-check prominent">
-                <input
-                  type="checkbox"
-                  checked={form.ssh.enabled}
-                  onChange={(e) => patchSsh({ enabled: e.target.checked })}
-                />
-                <span>通过 SSH 隧道连接（跳板机）</span>
-              </label>
+              <Check prominent checked={form.ssh.enabled} onChange={(enabled) => patchSsh({ enabled })}>通过 SSH 隧道连接（跳板机）</Check>
 
               {form.ssh.enabled ? (
                 <>
@@ -616,13 +630,9 @@ export function ConnectionEditor({
                           </Field>
                           <Field label="私钥口令（passphrase）" field="ssh.passphraseEnc" issues={issues} touched={touched} hint="无口令的私钥可留空" className="span-2">
                             <input
-                              type={showPassword ? 'text' : 'password'}
+                              type={secretType}
                               value={passphrase}
-                              onChange={(e) => {
-                                setPassphrase(e.target.value);
-                                setTestResult(null);
-                                markTouched();
-                              }}
+                              onChange={(e) => editSecret(setPassphrase, e.target.value)}
                               placeholder={storedPassphrase ? '已保存，留空表示不修改' : ''}
                             />
                           </Field>
@@ -631,17 +641,13 @@ export function ConnectionEditor({
                         <Field label="SSH 密码" field="ssh.passwordEnc" issues={issues} touched={touched} className="span-2">
                           <div className="ce-secret">
                             <input
-                              type={showPassword ? 'text' : 'password'}
+                              type={secretType}
                               value={sshPassword}
-                              onChange={(e) => {
-                                setSshPassword(e.target.value);
-                                setTestResult(null);
-                                markTouched();
-                              }}
+                              onChange={(e) => editSecret(setSshPassword, e.target.value)}
                               placeholder={storedSshPassword ? '已保存，留空表示不修改' : effective.ssh.promptEveryTime ? '连接时输入' : ''}
                             />
                             <button type="button" onClick={() => setShowPassword((v) => !v)}>
-                              {showPassword ? '隐藏' : '显示'}
+                              {toggleLabel}
                             </button>
                           </div>
                         </Field>
@@ -650,12 +656,11 @@ export function ConnectionEditor({
                   </section>
 
                   <div className="ce-note">
-                    隧道目标为上方「主机 / 端口」所填的数据库地址（跳板机会转发到该地址）。
-                    隧道建立超时默认 10 秒；关闭连接时隧道一并释放。
+                    转发到连接主机和端口，10 秒超时，断开时释放。
                   </div>
                 </>
               ) : (
-                <div className="ce-note">未启用隧道时，将直连上方填写的数据库地址。</div>
+                <div className="ce-note">未启用隧道，直接连接数据库。</div>
               )}
             </>
           ) : null}
@@ -666,41 +671,24 @@ export function ConnectionEditor({
                 <select value={pgMode} onChange={(e) => patchPgMode(e.target.value as PgSslMode)}>
                   {PG_SSL_MODES.map((mode) => <option key={mode}>{mode}</option>)}
                 </select>
-              </Field> : <label className="ce-check prominent">
-                <input
-                  type="checkbox"
-                  checked={form.ssl.enabled}
-                  onChange={(e) => patchSsl({ enabled: e.target.checked })}
-                />
-                <span>启用 SSL/TLS</span>
-              </label>}
+              </Field> : <Check prominent checked={form.ssl.enabled} onChange={(enabled) => patchSsl({ enabled })}>启用 SSL/TLS</Check>}
 
-              {tlsWarning ? <div className="ce-note warn">{tlsWarning}</div> : null}
               {sslEnabled ? (
                 <section className="ce-section">
                   <div className="ce-section-title">证书</div>
                   <div className="ce-grid">
-                    <Field label="CA 证书" field="ssl.caPath" issues={issues} touched={touched} className="span-2">
-                      <input value={form.ssl.caPath ?? ''} onChange={(e) => patchSsl({ caPath: e.target.value || null })} placeholder="/path/to/ca.pem" />
-                    </Field>
-                    <Field label="客户端证书" field="ssl.certPath" issues={issues} touched={touched}>
-                      <input value={form.ssl.certPath ?? ''} onChange={(e) => patchSsl({ certPath: e.target.value || null })} placeholder="/path/to/client-cert.pem" />
-                    </Field>
-                    <Field label="客户端密钥" field="ssl.keyPath" issues={issues} touched={touched}>
-                      <input value={form.ssl.keyPath ?? ''} onChange={(e) => patchSsl({ keyPath: e.target.value || null })} placeholder="/path/to/client-key.pem" />
-                    </Field>
+                    {([
+                      ['caPath', 'CA 证书', 'ca'], ['certPath', '客户端证书', 'client-cert'], ['keyPath', '客户端密钥', 'client-key'],
+                    ] as const).map(([field, label, file]) => <Field key={field} label={label} field={`ssl.${field}`} issues={issues}
+                      touched={touched} className={field === 'caPath' ? 'span-2' : undefined}>
+                      <input value={form.ssl[field] ?? ''} onChange={(e) => patchSsl({ [field]: e.target.value || null })} placeholder={`/path/to/${file}.pem`} />
+                    </Field>)}
                   </div>
-                  {!isPostgres ? <label className="ce-check">
-                    <input
-                      type="checkbox"
-                      checked={form.ssl.rejectUnauthorized}
-                      onChange={(e) => patchSsl({ rejectUnauthorized: e.target.checked })}
-                    />
-                    <span>校验证书（关闭后连接不安全）</span>
-                  </label> : null}
-                  {!isPostgres && !form.ssl.rejectUnauthorized ? (
+                  {!isPostgres && !isRedis && <Check checked={form.ssl.rejectUnauthorized}
+                    onChange={(rejectUnauthorized) => patchSsl({ rejectUnauthorized })}>校验证书（关闭后连接不安全）</Check>}
+                  {!isPostgres && !isRedis && !form.ssl.rejectUnauthorized ? (
                     <div className="ce-note warn">
-                      已关闭证书校验：连接可被中间人攻击。仅建议用于自建测试环境。
+                      证书校验关闭后可被中间人攻击，仅用于测试。
                     </div>
                   ) : null}
                 </section>
@@ -712,20 +700,9 @@ export function ConnectionEditor({
         {/* 校验错误只在用户动过表单后显示 —— 打开即一排红字既吵又把分区卡片
             挤出可视区（视觉验收抓到；Navicat/TablePlus 同样是保存时才报错）。
             保存禁用逻辑不受影响：blocking 仍由 issues 实时计算。 */}
-        {touched && errorList.length > 0 ? (
-          <div className="ce-issues ce-msg error">
-            {errorList.map((i) => (
-              <div key={i.field}>· {i.message}</div>
-            ))}
-          </div>
-        ) : null}
-        {touched && warnList.length > 0 ? (
-          <div className="ce-issues ce-msg warning">
-            {warnList.map((i) => (
-              <div key={i.field}>· {i.message}</div>
-            ))}
-          </div>
-        ) : null}
+        {touched && ([['error', errorList], ['warning', warnList.filter((i) => i.field !== tlsField)]] as const).map(([level, list]) => list.length ? (
+          <div key={level} className={`ce-issues ce-msg ${level}`}>{list.map((issue) => <div key={issue.field}>· {issue.message}</div>)}</div>
+        ) : null)}
         {submitError ? <div className="ce-issues ce-msg error">保存失败：{submitError}</div> : null}
         {testResult ? (
           <div className={`ce-issues ce-msg ${testResult.ok ? 'ok' : 'error'}`}>{testResult.text}</div>
@@ -739,18 +716,8 @@ export function ConnectionEditor({
           <button onClick={requestClose} disabled={busy}>
             取消
           </button>
-          <button onClick={() => void doSave()} disabled={busy || blocking}>
-            保存
-          </button>
-          {onConnect ? (
-            <button className="primary" onClick={() => void doSave(true)} disabled={busy || blocking} title="保存后立即建立连接">
-              保存并连接
-            </button>
-          ) : (
-            <button className="primary" onClick={() => void doSave()} disabled={busy || blocking}>
-              保存
-            </button>
-          )}
+          <button className={onConnect ? undefined : 'primary'} onClick={() => void doSave()} disabled={busy || blocking}>保存</button>
+          {onConnect && <button className="primary" onClick={() => void doSave(true)} disabled={busy || blocking} title="保存后立即建立连接">保存并连接</button>}
         </footer>
       </div>
       {confirmDialog}

@@ -28,6 +28,7 @@ import { defaultConnectionConfig, type ConnectionConfig, type ConnectionState } 
 import type { DatabaseMeta, ObjectKind, TableMeta } from '@dbstudio/core-schema-cache';
 import type { MySqlCredentials, QueryResult, QueryRowObserver, TunnelHandle, TableInfo, ForeignKeyMeta, ReferencedValueQuery, ReferencedValueLookup } from '@dbstudio/core-driver-mysql';
 import { PgDriver } from '@dbstudio/core-driver-postgresql';
+import type { RedisSessionDriver } from './redis-workspace.js';
 
 /** 可编程的替身驱动：想让它怎么返回就怎么返回 */
 class FakeDriver implements DriverLike {
@@ -1399,6 +1400,75 @@ function collectEvents(reg: SessionRegistry): { events: { id: string; state: Con
  * `normalizeError`（core-driver-mysql 有单测，`e2e:keepalive` 有真库门禁）。
  */
 const LOST = () => Object.assign(new Error('Connection lost: The server closed the connection.'), { code: 'PROTOCOL_CONNECTION_LOST' });
+
+describe('Redis 休眠释放', () => {
+  const config = defaultConnectionConfig({ id: 'redis-suspend', type: 'redis', redisAuth: 'none', idleTimeoutMs: 0 });
+  const handshake = { serverVersion: '7.4.12', elapsedMs: 0 };
+
+  function redisDriver(): RedisSessionDriver {
+    const fake: RedisSessionDriver = {
+      engine: 'redis', serverVersion: null, connected: false,
+      connect: vi.fn(async () => { Object.assign(fake, { connected: true }); return handshake; }),
+      close: vi.fn(async () => { Object.assign(fake, { connected: false }); }),
+      ping: vi.fn(), cancel: vi.fn(), abortQuery: vi.fn(), selectDb: vi.fn(),
+      scan: vi.fn(), read: vi.fn(), command: vi.fn(), prepareMutation: vi.fn(), commitMutation: vi.fn(),
+    };
+    return fake;
+  }
+
+  it('关闭正在握手的驱动，丢弃收到的迟到回执', async () => {
+    const fake = redisDriver();
+    let started!: () => void;
+    const connecting = new Promise<void>(resolve => { started = resolve; });
+    let finishHandshake!: (result: typeof handshake) => void;
+    const response = new Promise<typeof handshake>(resolve => { finishHandshake = resolve; });
+    vi.mocked(fake.connect).mockImplementation(() => { started(); return response; });
+    vi.mocked(fake.close).mockImplementation(async () => { finishHandshake(handshake); });
+    const reg = new SessionRegistry(cache, () => fake, null, null, 0);
+    const outcome = reg.connect(config, null).then(() => 'connected', (error: SessionError) => error.code);
+    await connecting;
+
+    const released = await reg.releaseAllForSuspend();
+    finishHandshake(handshake);
+    expect(await outcome).toBe('CONNECT_ABORTED');
+    expect(released).toEqual([config.id]);
+    expect(fake.close).toHaveBeenCalled();
+    expect(reg.stateOf(config.id)).toBe('idle');
+  });
+
+  it.each([false, true])('清除待重连会话，凭据读取是否已经开始为 %s', async (readingPassword) => {
+    vi.useFakeTimers();
+    try {
+      const fake = redisDriver();
+      vi.mocked(fake.command).mockImplementation(async () => {
+        Object.assign(fake, { connected: false });
+        throw LOST();
+      });
+      let finishPassword!: (value: string | null) => void;
+      const password = new Promise<string | null>(resolve => { finishPassword = resolve; });
+      const provider = vi.fn(() => password);
+      const factory = vi.fn(() => fake);
+      const reg = new SessionRegistry(cache, factory, null, provider, 0);
+      await reg.connect(config, null);
+      await expect(reg.redis.command({ connId: config.id, db: 0, args: ['PING'] }, 1)).rejects.toThrow();
+      expect(reg.stateOf(config.id)).toBe('disconnected');
+      if (readingPassword) {
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(provider).toHaveBeenCalledOnce();
+        expect(reg.stateOf(config.id)).toBe('connecting');
+      }
+
+      const released = await reg.releaseAllForSuspend();
+      finishPassword(null);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(released).toEqual([config.id]);
+      expect(factory).toHaveBeenCalledOnce();
+      expect(reg.stateOf(config.id)).toBe('idle');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe('D1 状态推送（每一次迁移都回调）', () => {
   beforeEach(() => {

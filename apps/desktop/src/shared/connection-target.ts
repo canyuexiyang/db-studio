@@ -1,6 +1,6 @@
 import type { ConnectionConfig } from '@dbstudio/core-connection';
 
-type ConnectionTarget = Pick<ConnectionConfig, 'type' | 'host' | 'port' | 'user' | 'defaultDatabase' | 'ssh' | 'ssl' | 'postgres'>;
+type ConnectionTarget = Pick<ConnectionConfig, 'type' | 'host' | 'port' | 'user' | 'defaultDatabase' | 'ssh' | 'ssl' | 'postgres' | 'redisDb' | 'redisAuth'>;
 
 function sshRoute(config: ConnectionTarget) {
   return config.ssh.enabled ? [config.ssh.host, config.ssh.port, config.ssh.user] : null;
@@ -27,6 +27,8 @@ export function databaseAuthTargetChanged(before: ConnectionTarget, after: Conne
       (before.defaultDatabase || before.user) !== (after.defaultDatabase || after.user) ||
       JSON.stringify(tlsTarget(before)) !== JSON.stringify(tlsTarget(after)) ||
       sshAuthTargetChanged(before, after)
+    )) || (before.type === 'redis' && after.type === 'redis' && (
+      before.redisAuth !== after.redisAuth || JSON.stringify(tlsTarget(before)) !== JSON.stringify(tlsTarget(after))
     ));
 }
 
@@ -43,5 +45,6 @@ export function connectionTargetIdentity(config: ConnectionTarget): string {
   return JSON.stringify([
     config.type, config.host, config.port, config.user, config.defaultDatabase || null,
     sshAuthTarget(config), tlsTarget(config), config.type === 'postgresql' ? config.postgres?.schema || null : null,
+    ...(config.type === 'redis' ? [config.redisDb ?? 0, config.redisAuth] : []),
   ]);
 }

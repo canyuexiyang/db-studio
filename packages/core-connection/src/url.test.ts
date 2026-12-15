@@ -52,3 +52,31 @@ describe('PostgreSQL URI', () => {
     expect(connections.parseConnectionUrl(url)).toBeNull();
   });
 });
+
+describe('Redis URI', () => {
+  it('识别 TLS、IPv6、ACL、DB 编号并逐字段解码一次', () => {
+    expect(connections.parseConnectionUrl('rediss://ops%20one:p%2540@[::1]:6380/%31')).toEqual({
+      type: 'redis', host: '::1', port: 6380, user: 'ops one', password: 'p%40',
+      database: null, redisDb: 1, redisAuth: 'acl', sslEnabled: true,
+    });
+  });
+
+  it('区分仅密码和无认证 URI，缺省使用 6379 和 DB 0', () => {
+    expect(connections.parseConnectionUrl('redis://:test%40case@localhost')).toMatchObject({
+      redisAuth: 'password', password: 'test@case', user: '', port: 6379, redisDb: 0, sslEnabled: false,
+    });
+    expect(connections.parseConnectionUrl('redis://localhost/')).toMatchObject({
+      redisAuth: 'none', password: null, user: '', redisDb: 0,
+    });
+  });
+
+  it.each([
+    'redis://host,other/0', 'redis://host%2Cother/0', 'redis://host/0?db=1',
+    'redis://host/0?', 'redis://host/0#', 'redis://host/1/2', 'redis://host/-1',
+    'redis://host/9007199254740992', 'redis://user@host/0', 'redis://:@host/0',
+    'redis://host:0/0', 'redis://host:/0', 'redis://host/%', 'redis://a@b:c@host/0',
+    'redis://host/..', 'redis://host/%2e%2e', 'redis://host/15/../3', 'redis://host/1/',
+  ])('拒绝歧义或不支持的 Redis URI %s', (url) => {
+    expect(connections.parseConnectionUrl(url)).toBeNull();
+  });
+});

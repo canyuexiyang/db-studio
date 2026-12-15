@@ -835,6 +835,7 @@ apps/desktop/renderer/src  React 渲染层：DOM、样式、交互
 | `detail-` / `dc-` | 详情面板/字段 |
 | `sql-` | SQL 编辑器/结果 |
 | `ce-` | 连接编辑器 |
+| `redis-` | Redis 键浏览器 |
 | `ob-` | 对象浏览 |
 | `gs-` | 网格状态块 |
 | `modal-` / `danger-` | 对话框/危险确认 |

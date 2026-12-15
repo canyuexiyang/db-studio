@@ -26,6 +26,9 @@ import { PgDriverError, listPgDatabases, readPgCatalog } from '@dbstudio/core-dr
 import type { DriverHandshake, SessionDriver, TunnelHandle } from '@dbstudio/core-connection';
 import { splitStatements } from '@dbstudio/core-sql-editor';
 import { createPgDriver } from './pg-driver-factory.js';
+import { createRedisDriver } from './redis-driver-factory.js';
+import { describeRedisError, RedisWorkspaceError } from './redis-errors.js';
+import { RedisWorkspace, type RedisContext, type RedisSessionDriver } from './redis-workspace.js';
 import type { PgCatalogCache } from './pg-catalog-cache.js';
 import { logger } from './logger.js';
 import { executePgPlan, preparePgPlan, type PgMutationPlan } from './pg-mutation-plan.js';
@@ -238,9 +241,9 @@ export type DriverFactory = (
   cfg: ConnectionConfig,
   password: string | null,
   ctx?: DriverContext,
-) => Promise<SqlDriver> | SqlDriver;
+) => Promise<ActiveDriver> | ActiveDriver;
 
-type SqlDriver = DriverLike | PgDriver;
+type ActiveDriver = DriverLike | PgDriver | RedisSessionDriver;
 
 
 /**
@@ -277,6 +280,7 @@ export async function readSslMaterial(ssl: SslConfig | null | undefined): Promis
 /** 生产工厂：真驱动 + 会话级守卫参数（隧道可选）。async：SSL 证书要先读成内容 */
 export const realDriverFactory: DriverFactory = async (cfg, password, ctx) => {
   if (cfg.type === 'postgresql') return createPgDriver(cfg, password, ctx);
+  if (cfg.type === 'redis') return createRedisDriver(cfg, password);
   if (cfg.type !== 'mysql') throw new SessionError('NOT_IMPLEMENTED', '该数据库类型尚未开放连接');
   const ssl = await readSslMaterial(cfg.ssl);
   return new MySqlDriver(
@@ -332,7 +336,7 @@ export class SessionError extends Error {
 interface Session {
   cfg: ConnectionConfig;
   runtime: ConnectionRuntime;
-  driver: SqlDriver | null;
+  driver: ActiveDriver | null;
   /**
    * SSH 隧道句柄。
    *
@@ -367,6 +371,7 @@ interface Session {
    */
   gen: number;
   pgPolicyEpoch: number;
+  redisPolicyEpoch: number;
 }
 
 /**
@@ -384,6 +389,9 @@ export class SessionRegistry {
   private readonly handshakes = new Map<string, Promise<DriverHandshake>>();
   private readonly pgCatalogs = new Map<string, { driver: PgDriver; result: PgCatalogResult }>();
   private readonly pgPlans = new Map<string, { plan: PgMutationPlan; ownerId: number; connId: string; generation: number }>();
+  private readonly redisHeartbeats = new Map<string, Promise<void>>();
+  private readonly redisDisconnects = new Map<string, Promise<void>>();
+  readonly redis = new RedisWorkspace((connId, action, wasCancelled) => this.withRedisSession(connId, action, wasCancelled));
   private readonly changingTargets = new Set<string>();
   private readonly running = new Map<string, RunningQuery>();
   /** D1 状态推送回调。null = 无人订阅 */
@@ -541,6 +549,10 @@ export class SessionRegistry {
     if (!s) return;
     // 作废在途建连/自动重连的结果（与 disconnect 同口径）
     s.gen++;
+    if (s.driver?.engine === 'redis') {
+      await this.releaseRedisConnection(s, s.driver);
+      return;
+    }
     this.pgInvalidateConnection(connId);
     this.pgCatalogs.delete(connId);
     try {
@@ -577,10 +589,17 @@ export class SessionRegistry {
       return;
     }
     s.reconnectBusy = true;
+    const redis = s.cfg.type === 'redis';
+    let generation = s.gen;
     try {
       const password = this.passwordProvider ? await this.passwordProvider(connId) : null;
-      await this.connect(s.cfg, password);
+      // 等待凭据时休眠或手动断开都能作废这轮 Redis 重连。
+      if (redis && (s.gen !== generation || s.runtime.state !== 'connecting')) return;
+      const handshake = this.connect(s.cfg, password);
+      generation = s.gen;
+      await handshake;
     } catch (e) {
+      if (redis && s.gen !== generation) return;
       const st = this.sessions.get(connId);
       const msg = e instanceof Error ? e.message : String(e);
       if (!st) return;
@@ -690,7 +709,7 @@ export class SessionRegistry {
     for (const [connId, s] of [...this.sessions]) {
       const driver = s.driver;
       if (!driver) continue;
-      if (driver.engine === 'postgresql' && this.isChangingTarget(connId)) continue;
+      if ((driver.engine === 'postgresql' || driver.engine === 'redis') && this.isChangingTarget(connId)) continue;
       const failures = this.keepAliveFailures.get(connId) ?? 0;
       const due = shouldKeepAlive({
         state: s.runtime.state,
@@ -701,6 +720,17 @@ export class SessionRegistry {
       });
       if (!due) continue;
 
+      if (driver.engine === 'redis') {
+        if (this.redisHeartbeats.has(connId) || this.redisDisconnects.has(connId)) continue;
+        const heartbeat = this.keepAliveRedis(s, driver, failures);
+        this.redisHeartbeats.set(connId, heartbeat);
+        try {
+          await heartbeat;
+        } finally {
+          this.redisHeartbeats.delete(connId);
+        }
+        continue;
+      }
       try {
         // 用驱动直查：不经过 runQuery 的守卫/忙碌闸门/结果编码（心跳不需要结果）
         if (driver.engine === 'postgresql') await driver.ping();
@@ -723,6 +753,21 @@ export class SessionRegistry {
     }
   }
 
+  private async keepAliveRedis(session: Session, driver: RedisSessionDriver, failures: number): Promise<void> {
+    const connId = session.cfg.id;
+    try {
+      await driver.ping();
+      this.keepAliveFailures.delete(connId);
+    } catch (error) {
+      if (this.redisDisconnects.has(connId) || session.driver !== driver) return;
+      if (driver.connected && !keepAliveDead(failures + 1)) {
+        this.keepAliveFailures.set(connId, failures + 1);
+        return;
+      }
+      await this.releaseRedisConnection(session, driver, describeRedisError(error).message);
+    }
+  }
+
   /**
    * 造一个"用完即弃"的驱动，用于测试连接。
    * 不进注册表 —— 测试连接不该占用会话槽位，也不该写 schema 缓存。
@@ -730,7 +775,7 @@ export class SessionRegistry {
    * ⚠️ 测试连接**也要走隧道**：否则"测试连接"通过、真正连接失败，
    *    用户会以为是应用的问题，实际是隧道配置没被验证到。
    */
-  async makeTestDriver(cfg: ConnectionConfig, password: string | null, input?: ConnectionCredentials): Promise<SqlDriver> {
+  async makeTestDriver(cfg: ConnectionConfig, password: string | null, input?: ConnectionCredentials): Promise<ActiveDriver> {
     const ctx = await this.openTunnel(cfg, input);
     // 工厂自身也可能失败（如 SSL 证书文件读取失败）：此时驱动还没被造出来、
     // 不持有隧道，必须在这里关掉，否则测试一次就漏一条孤儿隧道
@@ -749,6 +794,7 @@ export class SessionRegistry {
    *    连到一个完全不对的目标（PRD §6.1.2 跳板机语义）。
    */
   private async openTunnel(cfg: ConnectionConfig, input?: ConnectionCredentials): Promise<DriverContext> {
+    if (cfg.type === 'redis' && cfg.ssh.enabled) throw new RedisWorkspaceError('NOT_IMPLEMENTED', 'Redis 首版仅支持直连');
     if (!this.tunnels || !cfg.ssh?.enabled) {
       return { tunnel: null, streamFactory: null };
     }
@@ -779,6 +825,7 @@ export class SessionRegistry {
 
   /** 建立连接。密码由调用方（ConnectionStore）解密后传入，不在这里碰密钥环 */
   async connect(cfg: ConnectionConfig, password: string | null, input?: ConnectionCredentials): Promise<DriverHandshake> {
+    if (this.redisDisconnects.has(cfg.id)) throw new RedisWorkspaceError('BUSY', 'Redis 正在释放连接，请稍后再试');
     if (this.isChangingTarget(cfg.id)) throw new SessionError('BUSY', '正在更换连接目标，请稍后再试');
     const pending = this.handshakes.get(cfg.id);
     if (pending) return pending;
@@ -787,6 +834,14 @@ export class SessionRegistry {
       return {
         serverVersion: existing.driver.serverVersion ?? '', elapsedMs: 0, currentDatabase: existing.driver.database,
       };
+    }
+    if (existing?.runtime.isLive() && existing.driver?.engine === 'redis') {
+      if (existing.driver.connected) {
+        return { serverVersion: existing.driver.serverVersion ?? '', elapsedMs: 0, redisDb: existing.cfg.redisDb ?? 0 };
+      }
+      if (existing.runtime.state === 'busy') throw new RedisWorkspaceError('BUSY', 'Redis 正在结束当前操作');
+      await this.releaseRedisConnection(existing, existing.driver);
+      return this.connect(cfg, password, input);
     }
     if (!existing?.runtime.isLive()) {
       const occupied = [...this.sessions.values()].filter((session) =>
@@ -824,11 +879,13 @@ export class SessionRegistry {
         reconnectBusy: false,
         gen: 0,
         pgPolicyEpoch: 0,
+        redisPolicyEpoch: 0,
       };
       this.sessions.set(cfg.id, s);
     }
     s.cfg = cfg;
     this.pgInvalidateConnection(cfg.id);
+    if (cfg.type === 'redis') this.redis.invalidateConnection(cfg.id);
     // 代数 +1：本轮建连在飞期间，disconnect() 或另一次 connect() 会再次 +1，
     // 在途结果据此作废（防止断开后连接"复活"）
     const genAtStart = ++s.gen;
@@ -861,7 +918,7 @@ export class SessionRegistry {
         s.tunnel = null;
         s.runtime.onConnectFailed(msg);
         this.emitState(cfg.id);
-        throw new SessionError('SSH_FAILED', msg);
+        throw e instanceof RedisWorkspaceError ? e : new SessionError('SSH_FAILED', msg);
       }
       if (s.gen !== genAtStart) {
         await this.closeTunnel(ctx.tunnel);
@@ -871,18 +928,27 @@ export class SessionRegistry {
 
       // 工厂自身也可能失败（SSL 证书文件读取失败等）。不接住的话：隧道变孤儿、
       // 状态卡死在 connecting（retry 会被状态机拒绝），连接永远救不回来。
-      let driver: SqlDriver;
+      let driver: ActiveDriver;
       try {
         driver = await this.makeDriver(cfg, password, ctx);
       } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
+        const redisError = cfg.type === 'redis' ? describeRedisError(e) : null;
+        const msg = redisError?.message ?? (e instanceof Error ? e.message : String(e));
         await this.closeTunnel(s.tunnel);
         s.tunnel = null;
         s.runtime.onConnectFailed(msg);
         this.emitState(cfg.id);
-        throw e instanceof SessionError ? e : new SessionError('CONNECT_FAILED', msg);
+        throw redisError ?? (e instanceof SessionError ? e : new SessionError('CONNECT_FAILED', msg));
       }
       try {
+        if (driver.engine === 'redis') {
+          if (s.gen !== genAtStart) {
+            await driver.close();
+            throw new SessionError('CONNECT_ABORTED', 'Redis 建连已被取消');
+          }
+          // 暴露正在握手的驱动给 disconnect，使其能关闭真正的待连接 socket。
+          s.driver = driver;
+        }
         const info = await driver.connect();
         if (s.gen !== genAtStart) {
           // 建连期间会话被断开/被更新的建连取代：丢弃结果并释放刚建的资源（孤儿红线）
@@ -902,12 +968,13 @@ export class SessionRegistry {
         // 0.7.1：有活连接了才启动保活扫描器（懒启动，幂等）
         this.armKeepAlive();
         this.emitState(cfg.id);
-        return info;
+        return driver.engine === 'redis' ? { ...info, redisDb: info.redisDb ?? cfg.redisDb ?? 0 } : info;
       } catch (e) {
         // 归属已变的失败不再推进状态机（状态归新的持有者管）
         if (e instanceof SessionError && e.code === 'CONNECT_ABORTED') throw e;
-        const pgError = cfg.type === 'postgresql' ? describePgError(e) : null;
-        const msg = pgError?.message ?? (e instanceof DriverError ? e.message : String(e instanceof Error ? e.message : e));
+        if (driver.engine === 'redis' && s.driver === driver) s.driver = null;
+        const engineError = cfg.type === 'postgresql' ? describePgError(e) : cfg.type === 'redis' ? describeRedisError(e) : null;
+        const msg = engineError?.message ?? (e instanceof DriverError ? e.message : String(e instanceof Error ? e.message : e));
         if (s.gen === genAtStart) {
           s.runtime.onConnectFailed(msg);
           this.emitState(cfg.id);
@@ -921,7 +988,7 @@ export class SessionRegistry {
         // connect 失败不会触发 driver 内部的释放路径），这里必须关掉。
         await this.closeTunnel(ctx.tunnel);
         if (s.tunnel === ctx.tunnel) s.tunnel = null;
-        throw pgError ?? new SessionError('CONNECT_FAILED', msg);
+        throw engineError ?? new SessionError('CONNECT_FAILED', msg);
       }
     } finally {
       s.connecting = false;
@@ -929,8 +996,17 @@ export class SessionRegistry {
   }
 
   async disconnect(connId: string): Promise<void> {
+    const releasing = this.redisDisconnects.get(connId);
+    if (releasing) await releasing;
     const s = this.sessions.get(connId);
     if (!s) return;
+    if (s.driver?.engine === 'redis') {
+      s.gen++;
+      await this.releaseRedisConnection(s, s.driver, null, true);
+      const handshake = this.handshakes.get(connId);
+      if (handshake) await Promise.allSettled([handshake]);
+      return;
+    }
     // 作废在途建连/自动重连的结果（它们会自检代数并释放刚建的资源）
     s.gen++;
     this.pgInvalidateConnection(connId);
@@ -959,6 +1035,10 @@ export class SessionRegistry {
     // 手动断开也要推送（closed→idle 同步两跳，推最终态；lastError 保持原样，
     // 渲染层按 state 判定，idle 不在横幅的事故态集合里）
     if (s.runtime.state !== before) this.emitState(connId);
+    if (s.cfg.type === 'redis') {
+      const handshake = this.handshakes.get(connId);
+      if (handshake) await Promise.allSettled([handshake]);
+    }
   }
 
   isLive(connId: string): boolean {
@@ -972,7 +1052,7 @@ export class SessionRegistry {
 
   async changeTarget<T>(connId: string, save: () => Promise<T>): Promise<T> {
     const s = this.sessions.get(connId);
-    if (this.isChangingTarget(connId) || this.handshakes.has(connId) || s?.reconnectBusy ||
+    if (this.isChangingTarget(connId) || this.handshakes.has(connId) || this.redisDisconnects.has(connId) || s?.reconnectBusy ||
         s?.runtime.state === 'connecting' || s?.runtime.state === 'busy') {
       throw new SessionError('BUSY', '连接正在使用，请等当前操作结束后再更换目标');
     }
@@ -1007,6 +1087,7 @@ export class SessionRegistry {
     const s = this.sessions.get(connId);
     if (!s) throw new SessionError('NOT_CONNECTED', '连接未建立');
     if (s.cfg.type === 'postgresql') throw new SessionError('NOT_IMPLEMENTED', '请使用 PostgreSQL 目录入口');
+    if (s.cfg.type === 'redis') throw new RedisWorkspaceError('NOT_IMPLEMENTED', '请使用 Redis 键浏览器');
 
     if (s.schema) {
       if (s.schemaFromCache) this.refreshInBackground(connId);
@@ -1094,6 +1175,7 @@ export class SessionRegistry {
       throw new SessionError('NOT_CONNECTED', `当前状态 ${s.runtime.state}，无法读取元数据`);
     }
     if (driver.engine === 'postgresql') throw new SessionError('NOT_IMPLEMENTED', '请使用 PostgreSQL 目录入口');
+    if (driver.engine === 'redis') throw new RedisWorkspaceError('NOT_IMPLEMENTED', '请使用 Redis 键浏览器');
     if (!this.beginQueryTracked(s)) throw new SessionError('BUSY', '连接正在处理其它请求，无法读取元数据');
     try {
       /**
@@ -1329,9 +1411,91 @@ export class SessionRegistry {
     }
   }
 
-  private requireMysqlDriver(driver: SqlDriver): DriverLike {
-    if (driver.engine === 'postgresql') throw new SessionError('NOT_IMPLEMENTED', '此功能仅支持 MySQL');
+  private requireMysqlDriver(driver: ActiveDriver): DriverLike {
+    if (driver.engine === 'postgresql' || driver.engine === 'redis') throw new SessionError('NOT_IMPLEMENTED', '此功能仅支持 MySQL');
     return driver;
+  }
+
+  redisPolicyChanged(connId: string, saved: ConnectionConfig): void {
+    const session = this.sessions.get(connId);
+    if (!session || session.cfg.type !== 'redis') return;
+    const { readOnly, group, colorTag } = saved;
+    session.cfg = { ...session.cfg, readOnly, group, colorTag };
+    session.redisPolicyEpoch++;
+    this.redis.invalidatePolicy(connId);
+  }
+
+  private async withRedisSession<T>(connId: string, action: (context: RedisContext) => Promise<T>, wasCancelled: () => boolean): Promise<T> {
+    const heartbeat = this.redisHeartbeats.get(connId);
+    if (heartbeat) await heartbeat;
+    if (this.redisDisconnects.has(connId)) throw new RedisWorkspaceError('NOT_CONNECTED', 'Redis 连接正在释放');
+    const session = this.sessions.get(connId);
+    const driver = session?.driver;
+    if (!session || !driver) throw new RedisWorkspaceError('NOT_CONNECTED', 'Redis 连接未建立');
+    if (session.cfg.type !== 'redis' || driver.engine !== 'redis') {
+      throw new RedisWorkspaceError('NOT_IMPLEMENTED', '该操作只适用于 Redis');
+    }
+    if (!driver.connected) {
+      if (session.runtime.isLive()) await this.releaseRedisConnection(session, driver, 'Redis 连接已断开');
+      throw new RedisWorkspaceError('NOT_CONNECTED', 'Redis 连接未建立');
+    }
+    if (!this.beginQueryTracked(session)) throw new RedisWorkspaceError('BUSY', 'Redis 连接正在使用');
+    const generation = session.gen;
+    const checkWritable = (policyEpoch?: number) => {
+      if (this.readOnlyProvider?.(connId) ?? session.cfg.readOnly) {
+        throw new RedisWorkspaceError('READ_ONLY', '只读连接不允许 Redis 写入');
+      }
+      if (session.gen !== generation || session.driver !== driver ||
+          (policyEpoch !== undefined && session.redisPolicyEpoch !== policyEpoch)) {
+        throw new RedisWorkspaceError('SOURCE_CHANGED', 'Redis 连接或权限已变化，请重新预演');
+      }
+    };
+    let lostMessage: string | null = null;
+    try {
+      const result = await action({ driver, config: session.cfg, policyEpoch: session.redisPolicyEpoch, checkWritable });
+      if (!driver.connected) lostMessage = 'Redis 连接已断开';
+      return result;
+    } catch (error) {
+      const problem = describeRedisError(error);
+      if (!driver.connected || (error && typeof error === 'object' && 'reusable' in error && error.reusable === false)) {
+        lostMessage = problem.message;
+      }
+      throw problem;
+    } finally {
+      if (session.gen === generation && session.driver === driver) {
+        if (lostMessage !== null) await this.releaseRedisConnection(session, driver, wasCancelled() ? null : lostMessage);
+        else this.endQueryTracked(session);
+      }
+    }
+  }
+
+  private async releaseRedisConnection(session: Session, driver: RedisSessionDriver, errorMessage: string | null = null, explicit = false): Promise<void> {
+    const connId = session.cfg.id;
+    session.driver = null;
+    this.redis.invalidateConnection(connId);
+    const release = (async () => {
+      if (explicit) {
+        if (this.redisHeartbeats.has(connId)) driver.abortQuery();
+        await this.redis.cancelConnection(connId);
+      }
+      try {
+        await driver.close();
+      } catch (error) {
+        logger.warn('Redis 连接释放失败', describeRedisError(error));
+      }
+      this.keepAliveFailures.delete(connId);
+      this.disarmKeepAliveIfIdle();
+      const before = session.runtime.state;
+      if (errorMessage !== null) session.runtime.onNetworkBreak(errorMessage);
+      else if (explicit || session.runtime.isLive()) session.runtime.disconnect();
+      if (session.runtime.state !== before) this.emitState(connId);
+    })();
+    this.redisDisconnects.set(connId, release);
+    try {
+      await release;
+    } finally {
+      this.redisDisconnects.delete(connId);
+    }
   }
 
   private pgSession(connId: string): { session: Session; driver: PgDriver } {
@@ -1606,6 +1770,7 @@ export class SessionRegistry {
     const driver = s?.driver;
     if (!s || !driver) throw new SessionError('NOT_CONNECTED', '连接未建立');
     if (driver.engine === 'postgresql') throw new SessionError('NOT_IMPLEMENTED', '请使用 PostgreSQL 查询入口');
+    if (driver.engine === 'redis') throw new RedisWorkspaceError('NOT_IMPLEMENTED', 'Redis 连接不执行 SQL');
 
     const statementKind = statementKindOf(sql, 'mysql');
     const readOnly = this.readOnlyProvider?.(connId) ?? s.cfg.readOnly;
@@ -1995,8 +2160,10 @@ export class SessionRegistry {
     }
     this.keepAliveFailures.clear();
     const released: string[] = [];
-    for (const id of [...this.sessions.keys()]) {
-      if (!this.isLive(id)) continue;
+    for (const [id, session] of [...this.sessions]) {
+      const redisPending = session.cfg.type === 'redis' && (session.runtime.state === 'connecting' ||
+        session.runtime.pendingReconnect !== null || this.redisDisconnects.has(id));
+      if (!session.runtime.isLive() && !redisPending) continue;
       try {
         await this.disconnect(id);
         released.push(id);

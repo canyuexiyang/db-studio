@@ -30,6 +30,8 @@
       "@dbstudio/core-driver-mysql": ["./packages/core-driver-mysql/src/index.ts"],
       "@dbstudio/core-driver-postgresql/metadata": ["./packages/core-driver-postgresql/src/metadata.ts"],
       "@dbstudio/core-driver-postgresql": ["./packages/core-driver-postgresql/src/index.ts"],
+      "@dbstudio/core-driver-redis/protocol": ["./packages/core-driver-redis/src/protocol.ts"],
+      "@dbstudio/core-driver-redis": ["./packages/core-driver-redis/src/index.ts"],
       "@dbstudio/core-ipc-codec": ["./packages/core-ipc-codec/src/index.ts"],
       "@dbstudio/core-mutation": ["./packages/core-mutation/src/index.ts"],
       "@dbstudio/core-grid-view": ["./packages/core-grid-view/src/index.ts"],

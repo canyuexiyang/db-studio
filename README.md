@@ -4,7 +4,7 @@
 
 **面向开发者的 macOS 数据库查看器**
 
-连接 MySQL 和 PostgreSQL，按对象树找到数据，预览 SQL 后只提交改过的单元格。PostgreSQL 首版支持按 schema 浏览、查询、修改可定位的普通表，以及导出 CSV 结果。
+连接 MySQL 和 PostgreSQL，按对象树找到数据，预览 SQL 后只提交改过的单元格。连接 Redis 后可按逻辑 DB 浏览键、查看类型与 TTL，并预演单键修改。
 
 Electron 44 · React 19 · TypeScript strict · CodeMirror 6 · 列式 IPC · 虚拟滚动
 
@@ -13,7 +13,9 @@ Electron 44 · React 19 · TypeScript strict · CodeMirror 6 · 列式 IPC · �
 [![arch](https://img.shields.io/badge/arch-Apple%20Silicon-orange)](#适配芯片)
 [![license](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
 
-[下载 0.17.0 · Apple Silicon](https://github.com/canyuexiyang/db-studio/releases/download/v0.17.0/DB-Studio-0.17.0-arm64.dmg) · [SHA-256 校验清单](https://github.com/canyuexiyang/db-studio/releases/download/v0.17.0/SHA256SUMS-0.17.0.txt) · [版本说明](https://github.com/canyuexiyang/db-studio/releases/tag/v0.17.0)
+[下载 0.18.0 · Apple Silicon](https://github.com/canyuexiyang/db-studio/releases/download/v0.18.0/DB-Studio-0.18.0-arm64.dmg) · [SHA-256 校验清单](https://github.com/canyuexiyang/db-studio/releases/download/v0.18.0/SHA256SUMS-0.18.0.txt) · [版本说明](https://github.com/canyuexiyang/db-studio/releases/tag/v0.18.0)
+
+[Redis 上手](#redis-上手) · [0.18.0 迭代清单](docs/product/PLAN-0.18.0-迭代清单.md)
 
 </div>
 
@@ -90,10 +92,19 @@ Electron 44 · React 19 · TypeScript strict · CodeMirror 6 · 列式 IPC · �
 
 PostgreSQL 首版的文件导出仅支持将已加载的表格或查询结果保存为 CSV。更多流程及候选包钥匙串记录见[0.17.0 迭代清单](docs/product/PLAN-0.17.0-迭代清单.md)和[开发验收记录](docs/product/PLAN-多引擎接入.md#96-阶段-1-验收记录)。
 
+### Redis 上手
+
+新建连接时选择 Redis，填写主机、端口和逻辑 DB，也可粘贴单主机 `redis://` 或 `rediss://` URI。默认端口 6379、DB 0，可显式选择无认证、仅密码或 ACL 用户名加密码。新连接默认只读，TLS 默认验证证书链和主机名。
+
+连接后从对象树打开「键浏览器」，选择 DB，按前缀、通配模式或类型扫描。详情分批展示 String、Hash、List、Set、ZSet 和 Stream，附类型与 TTL。可写连接按 `⌘S` 预演单键修改，核对命令与参数后提交。用 `⌘.` 停止在途读取。
+
+首版范围限于单实例直连，Cluster、Sentinel、SSH、导入导出、脚本和订阅暂不支持。 [操作与能力边界](docs/product/PLAN-0.18.0-迭代清单.md#首版范围)
+
 ## 版本变化
 
 | 版本 | 适合解决的问题 | 迭代记录 |
 |---|---|---|
+| 0.18.0 | 直连 Redis，按 DB 浏览键，查看类型与 TTL，预演一次最小修改 | [Redis 首版](docs/product/PLAN-0.18.0-迭代清单.md) |
 | 0.17.0 | 连接 PostgreSQL，按 schema 浏览、执行查询、预演修改与导出 CSV 结果 | [PostgreSQL 首版](docs/product/PLAN-0.17.0-迭代清单.md) |
 | 0.16.0 | 定位和预览表、复核修改、追踪 SQL 批次与导入失败 | [查改与执行反馈](docs/product/PLAN-0.16.0-迭代清单.md) |
 | 0.15.0 | 慢查询先看预览，大文件分批传输，控制多标签结果缓存 | [大数据体验](docs/product/PLAN-0.15.0-迭代清单.md) |
@@ -117,7 +128,7 @@ PostgreSQL 首版的文件导出仅支持将已加载的表格或查询结果保
 
 ## 核心特性
 
-以下包含 MySQL 的现有能力。PostgreSQL 首版的功能范围见 [0.17.0 迭代清单](docs/product/PLAN-0.17.0-迭代清单.md)。
+以下包含 MySQL 的现有能力。其他引擎的首版范围见 [PostgreSQL 迭代清单](docs/product/PLAN-0.17.0-迭代清单.md)和 [Redis 迭代清单](docs/product/PLAN-0.18.0-迭代清单.md)。
 
 <details>
 <summary><b>数据网格（主战场）</b></summary>
@@ -250,6 +261,8 @@ MySQL（mysql2）/ PostgreSQL（pg-cursor）──▶ 主进程拉取 ──列�
 - **只读拦截**：两层，**只有第二层算数** —— UI 置灰只是体验，真正的安全层是主进程 `core-sql-guard` 的 AST 白名单（快捷键/粘贴/编辑器都能绕过 UI）。
 - **取消**：MySQL 查询走 `KILL QUERY`，PostgreSQL 查询由独立管理连接发送取消请求，导入导出终止对应的 `utilityProcess`。
 
+Redis 使用独立键浏览器和按页 IPC，保留键、字段和成员的原始字节。主进程在选定 DB 的会话内核对命令、权限和预演，停止在途读取时释放连接。 [Redis IPC](apps/desktop/README.md#redis-ipc)
+
 ### 模块职责
 
 | 包 | 职责 |
@@ -257,6 +270,7 @@ MySQL（mysql2）/ PostgreSQL（pg-cursor）──▶ 主进程拉取 ──列�
 | `core-connection` | 连接配置模型 / 校验 / 生命周期状态机 |
 | `core-driver-mysql` | mysql2 封装：流式 / KILL QUERY 取消 / 元数据 introspect（R10 参数规范直接决定数据正确性） |
 | `core-driver-postgresql` | PostgreSQL 业务与管理连接、目录、游标读取及取消 |
+| `core-driver-redis` | Redis 选库、按页读取、只读命令守卫及单键修改 |
 | `core-ipc-codec` | 列式 ArrayBuffer 编解码（只解可视区，内存有界） |
 | `core-grid-view` | 网格视图模型：虚拟滚动可视区 / 选择模型 / 键盘导航 / 排序三态 |
 | `core-mutation` ★ | 脏单元格 → SQL（头号红线的落地处；`isEditable()` 是可编辑判定的唯一权威） |
@@ -277,17 +291,17 @@ MySQL（mysql2）/ PostgreSQL（pg-cursor）──▶ 主进程拉取 ──列�
 
 ### 下载与升级
 
-从 [0.17.0 版本页](https://github.com/canyuexiyang/db-studio/releases/tag/v0.17.0) 下载 `DB-Studio-0.17.0-arm64.dmg` 和 `SHA256SUMS-0.17.0.txt`。面向 Apple Silicon 和 macOS 26+，使用 ad-hoc 签名，未经 Apple 公证。
+从 [0.18.0 版本页](https://github.com/canyuexiyang/db-studio/releases/tag/v0.18.0) 下载 `DB-Studio-0.18.0-arm64.dmg` 和 `SHA256SUMS-0.18.0.txt`。面向 Apple Silicon 和 macOS 26+，使用 ad-hoc 签名，未经 Apple 公证。
 
 把两份文件放在同一目录，在该目录执行以下命令，确认 DMG 文件名后显示 `OK`。文件缺失或校验失败时请停止安装。
 
 ```bash
-grep '  DB-Studio-0\.17\.0-arm64\.dmg$' SHA256SUMS-0.17.0.txt | shasum -a 256 -c -
+grep '  DB-Studio-0\.18\.0-arm64\.dmg$' SHA256SUMS-0.18.0.txt | shasum -a 256 -c -
 ```
 
 升级前先保存查询文件、处理待提交修改并等待后台任务结束。退出旧版，保留原应用副本，再把 DMG 内的 DB Studio 拖到「应用程序」。初次启动如遇系统拦截，请先确认下载来源及本机安全策略。
 
-[升级后要核对的操作](docs/product/PLAN-0.17.0-迭代清单.md#升级后核对) · [安装包验收与历史版本](docs/RELEASES.md)
+[升级后要核对的操作](docs/product/PLAN-0.18.0-迭代清单.md#升级后核对) · [安装包验收与历史版本](docs/RELEASES.md)
 
 ### 环境要求
 
@@ -295,7 +309,7 @@ grep '  DB-Studio-0\.17\.0-arm64\.dmg$' SHA256SUMS-0.17.0.txt | shasum -a 256 -c
 |---|---|
 | macOS | **26.0+**（Liquid Glass 需要；低版本自动降级为 CSS 毛玻璃，见[环境限制](#系统与环境限制)） |
 | Node.js | 根项目要求 ≥ 22.13 |
-| 数据库 | MySQL 8.0+ 或 PostgreSQL 16。真库测试需准备相应的本地 fixture |
+| 数据库 | MySQL 8.0+、PostgreSQL 16 或 Redis 7.4。真库测试需准备相应的本地 fixture |
 
 ### 安装与运行
 
@@ -320,6 +334,10 @@ npm run e2e:ui          # 起 vite dev server + 跑 UI 回归
 ### 本地 PostgreSQL 16 fixture
 
 阶段 1 的源码验收使用独立的 PostgreSQL fixture。宿主端口为 `127.0.0.1:15432`，TLS 证书由容器临时生成。运行 `npm run e2e:pg` 前先核对本轮允许创建和清理的双库及受限角色。 [PostgreSQL fixture 指南](spike/postgresql-fixture/README.md)
+
+### 本地 Redis 7.4 fixture
+
+阶段 2 使用独立 Redis 实例，回环端口为 `16379` 和 `16380`。运行 `npm run e2e:redis` 前按指南核对本轮测试实例、DB 和键前缀。 [Redis fixture 指南](spike/redis-fixture/README.md)
 
 ## 打包与构建
 
@@ -391,15 +409,15 @@ DB Studio 是**桌面客户端应用**，本身不是服务端。这里的「客
 |---|---|---|
 | **MySQL 8.0+** | 持续支持 | `mysql2` |
 | PostgreSQL 16 | 0.17.0 首次接入 | `pg`、`pg-cursor` |
-| Redis | 阶段 2 规划 | `@redis/client` |
+| Redis 7.4 | 0.18.0 首次接入，单实例直连 | `@redis/client` |
 | MongoDB | 阶段 3 规划 | `mongodb` |
 
 连接形态：
 - **直连**：主机 / 端口 / 用户 / 密码 / 默认库
-- **SSH 隧道**：通过密码或私钥认证的跳板机直接转发连接，无需监听本地端口
-- **SSL/TLS**：支持 CA、客户端证书和私钥。PostgreSQL 默认验证证书链与目标主机名
+- **SSH 隧道**：MySQL 与 PostgreSQL 可通过密码或私钥认证的跳板机连接，无需监听本地端口
+- **SSL/TLS**：支持 CA、客户端证书和私钥。PostgreSQL 和 Redis 默认验证证书链与目标主机名
 
-[PostgreSQL 上手](#postgresql-上手) · [多引擎方案](docs/product/PLAN-多引擎接入.md#阶段-1-实施状态)
+[PostgreSQL 上手](#postgresql-上手) · [Redis 上手](#redis-上手) · [多引擎方案](docs/product/PLAN-多引擎接入.md#阶段-2-实施状态)
 
 **运行 DB Studio 的宿主客户端**：仅 **macOS 桌面**（不做 Windows / Linux / Web / 移动端，见[环境限制](#系统与环境限制)）。
 
@@ -445,6 +463,7 @@ npm run build           # 生成当前桌面端及生产 worker
 npm run e2e:script:data # 在本机 MySQL 回读生产脚本 worker 的执行结果
 npm run e2e:transfer    # 流式导入导出和真库回读
 npm run e2e:pg          # PostgreSQL 16 真库、Electron 操作和独立回读
+npm run e2e:redis       # Redis 7.4 真库、Electron 操作和独立回读
 DB_STUDIO_USE_DIST=1 npm run e2e:transfer:ui # 验证本次构建的传输与查询预览
 npm run check:resources # 先运行 build，核对应用文件清单并报告未打包的构建残留
 npm run verify          # 类型、动作目录、单测、体积、运行时构建、资源核对与端到端回归

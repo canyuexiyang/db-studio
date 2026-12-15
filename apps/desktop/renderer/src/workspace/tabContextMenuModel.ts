@@ -11,7 +11,7 @@
  * 本文件不 import React、不碰 DOM —— 纯数据进、纯数据出。
  */
 
-import { pgTreeKey } from '@dbstudio/core-tree-view';
+import { pgTreeKey, redisTreeKey } from '@dbstudio/core-tree-view';
 import type { WorkspaceTab } from './useWorkspaceTabs';
 
 /** 菜单动作；同时用作 data-testid 后缀（`tab-menu-<key>`） */
@@ -112,7 +112,7 @@ export interface DirtyTabEntry {
   title: string;
   connId: string | null;
   database: string | null;
-  /** 表名；查询标签恒 null */
+  /** 表名或 Redis DB 标签；查询标签恒 null。 */
   name: string | null;
   dirtyCount: number;
   /** 列表里展示的一行：`<库>.<表>` */
@@ -144,14 +144,14 @@ export function dirtyEntriesOf(
   const out: DirtyTabEntry[] = [];
   for (const t of tabs) {
     if (!want.has(t.id)) continue;
-    const dirtyCount = t.kind === 'table' ? t.dirtyCount : Number(t.fileDirty === true);
+    const dirtyCount = t.kind === 'query' ? Number(t.fileDirty === true) : t.dirtyCount;
     if (dirtyCount <= 0) continue;
     out.push({
       id: t.id,
       title: t.title,
       connId: t.connId,
-      database: t.database,
-      name: t.kind === 'table' ? t.tableName : null,
+      database: t.kind === 'redis' ? t.title : t.database,
+      name: t.kind === 'table' ? t.tableName : t.kind === 'redis' ? t.title : null,
       dirtyCount,
       objectLabel: t.kind === 'table' ? [t.database, t.table?.postgres?.schema, t.tableName].filter(Boolean).join('.') : t.title,
     });
@@ -262,6 +262,7 @@ export function findTabByIdentity(
  * 拼不出来；展开祖先由宿主用 core-tree-view 的 `expandAncestors` 走真实树。
  */
 export function treeKeyOfTab(tab: WorkspaceTab): string | null {
+  if (tab.kind === 'redis') return redisTreeKey(tab.connId, tab.db);
   if (tab.kind === 'table') {
     if (!tab.connId || !tab.database || !tab.tableName) return null;
     const pgTab = tab as WorkspaceTab & { pgNodeKey?: string };

@@ -1,5 +1,5 @@
 import { isImeComposing } from '../ui/imeGuard';
-import { ACTIONS_BY_ID, acceleratorOf, displayOf, keySignature, labelOf } from '../../../src/shared/action-catalog.js';
+import { ACTIONS, ACTIONS_BY_ID, acceleratorOf, displayOf, keySignature, labelOf } from '../../../src/shared/action-catalog.js';
 
 export const WORKSPACE_TARGETS = ['tree', 'sql', 'grid', 'detail'] as const;
 export type WorkspaceTarget = (typeof WORKSPACE_TARGETS)[number];
@@ -18,7 +18,7 @@ export function workspaceFocusCommands() {
 export function focusWorkspaceTarget(target: WorkspaceTarget): boolean {
   const preferred = target === 'tree' ? '.tree'
     : target === 'sql' ? '[contenteditable="true"]'
-      : target === 'grid' ? '.grid-viewport' : '[role="tab"][aria-selected="true"], button';
+      : target === 'grid' ? '.grid-viewport, .redis-key-scroll' : '[role="tab"][aria-selected="true"], button';
   for (const region of document.querySelectorAll<HTMLElement>(`[data-workspace-focus="${target}"]`)) {
     if (!region.getClientRects().length) continue;
     const candidate = Array.from(region.querySelectorAll<HTMLElement>(preferred)).find((item) => item.getClientRects().length);
@@ -68,4 +68,11 @@ export function cycleWorkspaceFocus(direction: 1 | -1): void {
   for (let i = 1; i <= targets.length; i++) {
     if (focusWorkspaceTarget(targets[(start + i) % targets.length])) return;
   }
+}
+
+const redisBindings = new Map(ACTIONS.filter((action) => action.scope === 'redis').flatMap((action) =>
+  [action.accelerator, ...(action.aliases ?? [])].flatMap((key) => key ? [[keySignature(key), action.id] as const] : [])));
+
+export function redisActionForKey(key: string): string | undefined {
+  return redisBindings.get(keySignature(`Cmd+${key}`));
 }
