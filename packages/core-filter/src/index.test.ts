@@ -505,3 +505,85 @@ describe('快捷筛选', () => {
     expect(stripPlaceholderConditions(half)?.groups[0].conditions).toHaveLength(1);
   });
 });
+
+describe('MySQL 预览按完整绑定值生成，不依赖会话的反斜杠转义规则', () => {
+  const hexText = (s: string) => `CONVERT(X'${Buffer.from(s).toString('hex')}' USING utf8mb4)`;
+
+  it.each([
+    ['contains', 'LIKE', '%', '%'],
+    ['notContains', 'NOT LIKE', '%', '%'],
+    ['startsWith', 'LIKE', '', '%'],
+    ['endsWith', 'LIKE', '%', ''],
+    ['regexp', 'REGEXP', '', ''],
+  ] as const)('%s 正确处理单引号、问号和通配符，保留原参数', (operator, op, prefix, suffix) => {
+    const value = "O'Reilly?%_";
+    const result = buildWhere(model([cond({ column: 's?t', operator, value })]));
+    expect(result.sql).toBe('`s?t` ' + op + ' ?');
+    expect(result.params).toEqual([prefix + value + suffix]);
+    expect(result.preview).toBe("WHERE `s?t` " + op + " '" + prefix + "O''Reilly?%_" + suffix + "'");
+
+    const special = "路径\\'_%";
+    const pattern = prefix + special + suffix;
+    const escaped = buildWhere(model([cond({ operator, value: special })]));
+    expect(escaped.params).toEqual([pattern]);
+    expect(escaped.preview).toBe('WHERE `status` ' + op + ' ' + hexText(pattern));
+  });
+
+  it.each(['\\', '\0', '\b', '\t', '\n', '\r', '\x1a', '\x1f', '\x7f', '\u0085', '\u2028', '\u2029'])(
+    '预览中的特殊字符 %j 连同中文及补充平面字符按 UTF-8 展示', (separator) => {
+      const value = "中文" + separator + "𠮷'尾";
+      expect(buildWhere(model([cond({ value })]))).toEqual({
+        sql: '`status` = ?', params: [value], preview: 'WHERE `status` = ' + hexText(value),
+      });
+    },
+  );
+
+  it.each([['ne', '!='], ['gt', '>'], ['gte', '>='], ['lt', '<'], ['lte', '<=']] as const)(
+    '%s 预览处理末尾反斜杠', (operator, op) => {
+      const value = 'tail\\';
+      const result = buildWhere(model([cond({ operator, value })]));
+      expect(result.sql).toBe('`status` ' + op + ' ?');
+      expect(result.params).toEqual([value]);
+      expect(result.preview).toBe('WHERE `status` ' + op + ' ' + hexText(value));
+    },
+  );
+
+  it.each([['in', 'IN'], ['notIn', 'NOT IN']] as const)('%s 与 BETWEEN 混用仍保留参数顺序、NULL 和空串', (operator, op) => {
+    const values = ["O'Brien", 'NULL', '', 'a\tb'];
+    const result = buildWhere(model([
+      cond({ id: 'a', operator: 'between', value: 'a\n', value2: 'z' }),
+      cond({ id: 'b', operator, values }),
+    ]));
+    expect(result.sql).toBe('(`status` BETWEEN ? AND ? AND `status` ' + op + ' (?, ?, ?, ?))');
+    expect(result.params).toEqual(['a\n', 'z', "O'Brien", null, '', 'a\tb']);
+    expect(result.preview).toBe("WHERE (`status` BETWEEN CONVERT(X'610a' USING utf8mb4) AND 'z' AND `status` " +
+      op + " ('O''Brien', NULL, '', CONVERT(X'610962' USING utf8mb4)))");
+  });
+
+  it('精确文本反斜杠 N 与 NULL、二进制值互不混淆', () => {
+    const result = buildWhere(model([
+      cond({ id: 'a', value: '\\N', exactValue: 'literal' }),
+      cond({ id: 'b', value: '\\N' }),
+      cond({ id: 'c', value: '0027', exactValue: 'hex' }),
+    ]));
+    expect(result).toEqual({
+      sql: '(`status` = ? AND `status` = ? AND `status` = UNHEX(?))',
+      params: ['\\N', null, '0027'],
+      preview: "WHERE (`status` = CONVERT(X'5c4e' USING utf8mb4) AND `status` = NULL AND `status` = UNHEX('0027'))",
+    });
+  });
+
+  it('PostgreSQL 继续使用原来的模式转义和参数编号', () => {
+    const column = col('status', {
+      postgres: { oid: 25, attributeNumber: 1, typeKind: 'b', generated: false, insertable: true, updatable: true },
+    });
+    const result = buildWhere(model([cond({ operator: 'contains', value: "O'_%\\" })]), {
+      dialect: 'postgresql', columns: [column], startAt: 3,
+    });
+    expect(result).toEqual({
+      sql: '"status" LIKE $3',
+      params: ["%O'\\_\\%\\\\%"],
+      preview: "WHERE \"status\" LIKE '%O''\\_\\%\\\\%'",
+    });
+  });
+});

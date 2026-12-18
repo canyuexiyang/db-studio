@@ -366,113 +366,55 @@ function valueLiteral(v: unknown): string {
   return `'${String(v).replace(/'/g, "''")}'`;
 }
 
-function conditionSql(c: FilterCondition, colIdentifier: string, params: unknown[]): string | null {
-  switch (c.operator) {
-    case 'eq':
-    case 'ne': {
-      const operator = c.operator === 'eq' ? '=' : '!=';
-      const value = c.value ?? '';
-      const exact = c.exactValue === 'literal' || c.exactValue === 'hex';
-      params.push(exact ? value : textToParam(value));
-      return `${colIdentifier} ${operator} ${c.exactValue === 'hex' ? 'UNHEX(?)' : '?'}`;
-    }
-    case 'gt':
-      params.push(textToParam(c.value ?? ''));
-      return `${colIdentifier} > ?`;
-    case 'gte':
-      params.push(textToParam(c.value ?? ''));
-      return `${colIdentifier} >= ?`;
-    case 'lt':
-      params.push(textToParam(c.value ?? ''));
-      return `${colIdentifier} < ?`;
-    case 'lte':
-      params.push(textToParam(c.value ?? ''));
-      return `${colIdentifier} <= ?`;
-    case 'between':
-      params.push(textToParam(c.value ?? ''));
-      params.push(textToParam(c.value2 ?? ''));
-      return `${colIdentifier} BETWEEN ? AND ?`;
-    case 'contains':
-      params.push(`%${c.value ?? ''}%`);
-      return `${colIdentifier} LIKE ?`;
-    case 'notContains':
-      params.push(`%${c.value ?? ''}%`);
-      return `${colIdentifier} NOT LIKE ?`;
-    case 'startsWith':
-      params.push(`${c.value ?? ''}%`);
-      return `${colIdentifier} LIKE ?`;
-    case 'endsWith':
-      params.push(`%${c.value ?? ''}`);
-      return `${colIdentifier} LIKE ?`;
-    case 'regexp':
-      params.push(c.value ?? '');
-      return `${colIdentifier} REGEXP ?`;
-    case 'in': {
-      const vals = (c.values ?? []).map(textToParam);
-      if (vals.length === 0) return null;
-      params.push(...vals);
-      return `${colIdentifier} IN (${vals.map(() => '?').join(', ')})`;
-    }
-    case 'notIn': {
-      const vals = (c.values ?? []).map(textToParam);
-      if (vals.length === 0) return null;
-      params.push(...vals);
-      return `${colIdentifier} NOT IN (${vals.map(() => '?').join(', ')})`;
-    }
-    case 'isNull':
-      return `${colIdentifier} IS NULL`;
-    case 'isNotNull':
-      return `${colIdentifier} IS NOT NULL`;
-    default:
-      return null;
-  }
+/** 仅供预览。反斜杠的含义随 NO_BACKSLASH_ESCAPES 变化，控制字符也不宜直接显示。 */
+function mysqlPreviewLiteral(value: string | null): string {
+  if (value === null || !/[\\\p{Cc}\u2028\u2029]/u.test(value)) return valueLiteral(value);
+  let hex = '';
+  for (const byte of new TextEncoder().encode(value)) hex += byte.toString(16).padStart(2, '0');
+  return `CONVERT(X'${hex}' USING utf8mb4)`;
 }
 
-function conditionPreview(c: FilterCondition, colIdentifier: string): string | null {
-  switch (c.operator) {
-    case 'isNull':
-      return `${colIdentifier} IS NULL`;
-    case 'isNotNull':
-      return `${colIdentifier} IS NOT NULL`;
-    case 'between':
-      return `${colIdentifier} BETWEEN ${valueLiteral(textToParam(c.value ?? ''))} AND ${valueLiteral(textToParam(c.value2 ?? ''))}`;
-    case 'in': {
-      const vals = (c.values ?? []).map(textToParam);
-      return vals.length === 0 ? null : `${colIdentifier} IN (${vals.map(valueLiteral).join(', ')})`;
+function mysqlCondition(c: FilterCondition, params: unknown[]) {
+  const name = quoteIdentifier(c.column);
+  const value = c.value ?? '';
+  // SQL 与预览共用同一个条件结构。直接替换 SQL 里的问号会误改带问号的列名。
+  const build = (bind: (v: string | null) => string): string | null => {
+    switch (c.operator) {
+      case 'isNull': return `${name} IS NULL`;
+      case 'isNotNull': return `${name} IS NOT NULL`;
+      case 'eq':
+      case 'ne': {
+        const exact = c.exactValue === 'literal' || c.exactValue === 'hex';
+        const operand = bind(exact ? value : textToParam(value));
+        return `${name} ${c.operator === 'eq' ? '=' : '!='} ${c.exactValue === 'hex' ? `UNHEX(${operand})` : operand}`;
+      }
+      case 'gt': return `${name} > ${bind(textToParam(value))}`;
+      case 'gte': return `${name} >= ${bind(textToParam(value))}`;
+      case 'lt': return `${name} < ${bind(textToParam(value))}`;
+      case 'lte': return `${name} <= ${bind(textToParam(value))}`;
+      case 'between': return `${name} BETWEEN ${bind(textToParam(value))} AND ${bind(textToParam(c.value2 ?? ''))}`;
+      case 'in':
+      case 'notIn': {
+        const values = c.values ?? [];
+        if (values.length === 0) return null;
+        const operands = values.map((v) => bind(textToParam(v))).join(', ');
+        return `${name} ${c.operator === 'in' ? 'IN' : 'NOT IN'} (${operands})`;
+      }
+      case 'contains': return `${name} LIKE ${bind(`%${value}%`)}`;
+      case 'notContains': return `${name} NOT LIKE ${bind(`%${value}%`)}`;
+      case 'startsWith': return `${name} LIKE ${bind(`${value}%`)}`;
+      case 'endsWith': return `${name} LIKE ${bind(`%${value}`)}`;
+      case 'regexp': return `${name} REGEXP ${bind(value)}`;
+      default: return null;
     }
-    case 'notIn': {
-      const vals = (c.values ?? []).map(textToParam);
-      return vals.length === 0 ? null : `${colIdentifier} NOT IN (${vals.map(valueLiteral).join(', ')})`;
-    }
-    case 'contains':
-      return `${colIdentifier} LIKE '%${c.value ?? ''}%'`;
-    case 'notContains':
-      return `${colIdentifier} NOT LIKE '%${c.value ?? ''}%'`;
-    case 'startsWith':
-      return `${colIdentifier} LIKE '${c.value ?? ''}%'`;
-    case 'endsWith':
-      return `${colIdentifier} LIKE '%${c.value ?? ''}'`;
-    case 'regexp':
-      return `${colIdentifier} REGEXP '${c.value ?? ''}'`;
-    case 'eq':
-    case 'ne': {
-      const operator = c.operator === 'eq' ? '=' : '!=';
-      const value = c.value ?? '';
-      const exact = c.exactValue === 'literal' || c.exactValue === 'hex';
-      const literal = valueLiteral(exact ? value : textToParam(value));
-      return `${colIdentifier} ${operator} ${c.exactValue === 'hex' ? `UNHEX(${literal})` : literal}`;
-    }
-    case 'gt':
-      return `${colIdentifier} > ${valueLiteral(textToParam(c.value ?? ''))}`;
-    case 'gte':
-      return `${colIdentifier} >= ${valueLiteral(textToParam(c.value ?? ''))}`;
-    case 'lt':
-      return `${colIdentifier} < ${valueLiteral(textToParam(c.value ?? ''))}`;
-    case 'lte':
-      return `${colIdentifier} <= ${valueLiteral(textToParam(c.value ?? ''))}`;
-    default:
-      return null;
-  }
+  };
+  return {
+    sql: build((entry) => {
+      params.push(entry);
+      return '?';
+    }),
+    preview: build(mysqlPreviewLiteral),
+  };
 }
 
 function pgCondition(c: FilterCondition, options: PgFilterOptions, params: unknown[]): { sql: string; preview: string } {
@@ -540,11 +482,7 @@ export function buildWhere(model: FilterModel, options?: PgFilterOptions): Built
       const c = g.conditions[ci];
       if (!c.column || !isConditionActive(c)) continue;
 
-      const ident = options ? null : quoteIdentifier(c.column);
-      const { sql, preview } = options ? pgCondition(c, options, params) : {
-        sql: conditionSql(c, ident!, params),
-        preview: conditionPreview(c, ident!),
-      };
+      const { sql, preview } = options ? pgCondition(c, options, params) : mysqlCondition(c, params);
       if (!sql || !preview) continue;
 
       if (innerSql.length > 0) {
