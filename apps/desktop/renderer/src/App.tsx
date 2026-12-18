@@ -107,7 +107,6 @@ import {
 import { planCellFilterValue, planQuickFilterAppend, type CellFilterInput } from './grid/filterBarModel';
 import {
   buildMutationPlan,
-  buildBlankRowPlan,
   buildDuplicateRowPlan,
   isEditable,
   locateColumns,
@@ -134,7 +133,7 @@ import {
   IconPlug, IconPower, IconGear, IconX as IconXSmall, IconDatabase, IconTable, IconFileCode,
 } from './ui/icons';
 import { TreeContextMenu, type TreeContextMenuState, type ContextMenuItem } from './tree/TreeContextMenu';
-import { canWritePgCell, resolveEditability } from './workspace/editability';
+import { canWritePgCell, planBlankRowDraft, resolveEditability } from './workspace/editability';
 // T46：身份条与工具栏密度 / T47：行数口径（两者都是纯函数，单测钉住）
 import { isCollapsed, resolveIdentity, saveButton, toolbarDensity } from './workspace/identity';
 import { rowCountBasis } from './grid/gridStates';
@@ -580,6 +579,8 @@ export function App() {
   const [focusedWorkspace, setFocusedWorkspace] = useState<WorkspaceTarget | null>(null);
   /** 当前激活的 table tab（激活的是 query tab 时为 null） */
   const openTab: TableTabState | null = ws.active?.kind === 'table' ? ws.active : null;
+  const activeTableIdRef = useRef(openTab?.id);
+  activeTableIdRef.current = openTab?.id;
   const activeTab = ws.active;
   const redisTab = activeTab?.kind === 'redis' ? activeTab : null;
   const mongoTab = activeTab?.kind === 'mongo' ? activeTab : null;
@@ -2714,16 +2715,21 @@ export function App() {
   const onAddBlankRow = useCallback(
     (tabId: string, source: GridDataSource) => {
       const tab = ws.getTable(tabId);
-      if (!tab) return;
-      if (tab.table.postgres ? !tab.table.postgres.canInsert || readOnlyConns[tab.connId] : !isEditable(tab.table)) {
-        setToast('该表无主键/唯一键，网格只读，不支持新增行');
+      if (!tab) {
+        setToast('表标签已关闭，请重新打开后再新增行');
         return;
       }
-      const plan = buildBlankRowPlan(tab.table);
-      if (plan.rejected) {
-        setToast(plan.rejected);
+      const result = planBlankRowDraft(tab, source, {
+        activeTableId: activeTableIdRef.current,
+        currentSource: sourcesRef.current.get(tabId)?.source,
+        connection: connectionsRef.current.find(c => c.id === tab.connId),
+        activePgDatabase: pgCatalogRef.current[tab.connId]?.activeDatabase,
+      });
+      if (!result.ok) {
+        setToast(result.reason);
         return;
       }
+      const { plan } = result;
       const newRow = source.totalRows; // 追加到**当前总行数**末尾
       source.setExtraRows(source.extraRows + 1);
       // 「这一行要被插入」独立记账 —— 全部列都交给服务端/默认值时脏集合是空的
@@ -2753,7 +2759,7 @@ export function App() {
       setToast(plan.summary);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [ws],
+    [ws, pgCatalogRef, rerender, setToast],
   );
 
   // ---- D2/V1：从剪贴板粘贴多行 ----

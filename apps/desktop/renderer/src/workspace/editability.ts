@@ -25,7 +25,10 @@
  *   （AGENTS.md 已定：可编辑判定只在一处）。
  */
 
-import { isComparableColumn, isEditable } from '@dbstudio/core-mutation';
+import type { ConnectionConfig } from '@dbstudio/core-connection';
+import { gridColumnsMatchTable, type GridDataSource } from '../grid/useGridData';
+import type { TableTabState } from './useWorkspaceTabs';
+import { buildBlankRowPlan, isComparableColumn, isEditable } from '@dbstudio/core-mutation';
 import type { TableMeta } from '@dbstudio/core-schema-cache';
 
 export type EditabilityReason = 'ok' | 'no-locate-key' | 'read-only-conn' | 'read-only-role' | 'partial-role';
@@ -102,4 +105,35 @@ export function canWritePgCell(table: TableMeta, col: number, insert: boolean): 
   const details = column?.postgres;
   if (!details || details.generated) return false;
   return insert ? pg.canInsert && details.insertable : pg.canUpdate && details.updatable && isComparableColumn(column);
+}
+
+
+/** 新增空白行共用的入口检查。菜单回调可能晚于标签、载荷或连接状态变化。 */
+export function planBlankRowDraft(
+  tab: Pick<TableTabState, 'id' | 'connId' | 'database' | 'table' | 'payload' | 'staleSchema'>,
+  source: GridDataSource,
+  current: {
+    activeTableId?: string;
+    currentSource?: GridDataSource;
+    connection?: Pick<ConnectionConfig, 'id' | 'type' | 'readOnly'>;
+    activePgDatabase?: string | null;
+  },
+) {
+  const reject = (reason: string) => ({ ok: false as const, reason });
+  const { connection, activeTableId, currentSource, activePgDatabase } = current;
+  if (tab.id !== activeTableId) return reject('表标签已切换，请在当前表中新增行');
+  if (!connection || connection.id !== tab.connId || connection.type !== (tab.table.postgres ? 'postgresql' : 'mysql')) {
+    return reject('连接已变化，请重新打开表标签');
+  }
+  if (connection.readOnly) return reject('该连接为只读模式，不能新增空白行');
+  if (tab.table.postgres && activePgDatabase !== tab.database) {
+    return reject('请重载该表，切换到它的 PostgreSQL 数据库后再新增行');
+  }
+  if (tab.staleSchema || !tab.payload || currentSource !== source || source.reader.payload !== tab.payload ||
+      !gridColumnsMatchTable(tab.table, tab.payload)) {
+    return reject('表结构或数据已变化，请刷新后再新增行');
+  }
+  // 定位键与 PostgreSQL INSERT 权限由核心计划统一检查。
+  const plan = buildBlankRowPlan(tab.table);
+  return plan.rejected ? reject(plan.rejected) : { ok: true as const, plan };
 }

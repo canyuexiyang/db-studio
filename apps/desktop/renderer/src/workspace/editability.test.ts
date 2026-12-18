@@ -1,7 +1,10 @@
 import { describe, it, expect } from 'vitest';
+import { encodeColumnar } from '@dbstudio/core-ipc-codec';
+import { GridDataSource } from '../grid/useGridData';
 import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
 import {
   canWritePgCell,
+  planBlankRowDraft,
   resolveEditability,
   NO_LOCATE_KEY_MESSAGE,
   READ_ONLY_CONN_MESSAGE,
@@ -116,5 +119,83 @@ describe('canWritePgCell', () => {
     expect(canWritePgCell(pg, 0, false)).toBe(true);
     expect(canWritePgCell(pg, 1, true)).toBe(true);
     expect(canWritePgCell(pg, 1, false)).toBe(false);
+  });
+});
+
+describe('新增空白行在写入草稿前重新核验', () => {
+  function fixture(type: 'mysql' | 'postgresql' = 'mysql') {
+    const table: TableMeta = type === 'mysql' ? WITH_PK : {
+      ...WITH_PK,
+      columns: WITH_PK.columns.map((column, index) => ({
+        ...column,
+        postgres: { oid: 23, attributeNumber: index + 1, typeKind: 'b', generated: false, insertable: true, updatable: true },
+      })),
+      postgres: { schema: 'public', oid: 1, key: { kind: 'pk', columns: ['id'] }, canInsert: true, canUpdate: false, canDelete: false },
+    };
+    const payload = encodeColumnar([[1, 2]], ['id', 'note']);
+    const source = new GridDataSource(payload);
+    const tab = { id: 'tab', connId: 'connection', database: 'demo', table, payload, staleSchema: false };
+    const current = {
+      activeTableId: tab.id, currentSource: source, activePgDatabase: 'demo',
+      connection: { id: tab.connId, type, readOnly: false },
+    };
+    return { source, tab, current };
+  }
+
+  it.each(['mysql', 'postgresql'] as const)('%s 同一入口切换只读时按当前状态拒绝，恢复可写后允许', type => {
+    const { source, tab, current } = fixture(type);
+    source.setDirty(0, 1, '现有草稿');
+    const draft = () => planBlankRowDraft(tab, source, current);
+    expect(draft()).toMatchObject({ ok: true, plan: { needsInput: ['id', 'note'] } });
+    current.connection = { ...current.connection, readOnly: true };
+    expect(draft()).toMatchObject({ ok: false, reason: expect.stringContaining('只读') });
+    expect(source.extraRows).toBe(0);
+    expect(source.isBlankRow(1)).toBe(false);
+    expect(source.dirtyCount).toBe(1);
+    expect(source.value(0, 1)).toBe('现有草稿');
+    current.connection.readOnly = false;
+    expect(draft().ok).toBe(true);
+  });
+
+  it('只允许在当前 PostgreSQL 库新增，要求可用定位键和 INSERT 权限', () => {
+    const { source, tab, current } = fixture('postgresql');
+    const draft = () => planBlankRowDraft(tab, source, current);
+    expect(draft().ok).toBe(true);
+    current.activePgDatabase = 'archive';
+    expect(draft()).toMatchObject({ ok: false, reason: expect.stringContaining('PostgreSQL 数据库') });
+    current.activePgDatabase = tab.database;
+    const pg = tab.table.postgres!;
+    tab.table.postgres = { ...pg, canInsert: false, canUpdate: true };
+    expect(draft()).toMatchObject({ ok: false, reason: expect.stringContaining('INSERT') });
+    tab.table.postgres = { ...pg, key: null };
+    expect(draft()).toMatchObject({ ok: false, reason: expect.stringContaining('主键') });
+    tab.table.postgres = pg;
+    expect(draft().ok).toBe(true);
+  });
+
+  it('MySQL 不检查 PostgreSQL 当前库，仍拒绝无定位键表', () => {
+    const { source, tab, current } = fixture();
+    expect(planBlankRowDraft(tab, source, { ...current, activePgDatabase: null }).ok).toBe(true);
+    tab.table = table([col('id'), col('note')]);
+    expect(planBlankRowDraft(tab, source, current)).toMatchObject({ ok: false, reason: expect.stringContaining('主键') });
+  });
+
+  it('切换标签、连接失效、旧数据源、载荷更换、结构待刷新和列错序均不产生计划', () => {
+    const { source, tab, current } = fixture();
+    for (const result of [
+      planBlankRowDraft(tab, source, { ...current, activeTableId: 'other' }),
+      planBlankRowDraft(tab, source, { ...current, connection: undefined }),
+      planBlankRowDraft(tab, source, { ...current, connection: { ...current.connection, id: 'other' } }),
+      planBlankRowDraft(tab, source, { ...current, currentSource: new GridDataSource(tab.payload) }),
+      planBlankRowDraft({ ...tab, payload: null }, source, current),
+      planBlankRowDraft({ ...tab, payload: encodeColumnar([], ['id', 'note']) }, source, current),
+      planBlankRowDraft({ ...tab, staleSchema: true }, source, current),
+      planBlankRowDraft({ ...tab, table: table([col('note'), col('id', { isPrimaryKey: true })]) }, source, current),
+    ]) {
+      expect(result).toMatchObject({ ok: false, reason: expect.stringMatching(/标签|连接|刷新/) });
+      expect(result).not.toHaveProperty('plan');
+    }
+    expect(source.extraRows).toBe(0);
+    expect(source.dirtyCount).toBe(0);
   });
 });
