@@ -395,6 +395,45 @@ describe('0.7.1 心跳保活：shouldKeepAlive', () => {
   });
 });
 
+describe('更新空闲时长', () => {
+  it('在线改短从变更时起算，相同值不延后，心跳的空闲时间不受影响', () => {
+    const { clock, advance, pending } = fakeClock();
+    const rt = new ConnectionRuntime('c1', clock, 1000);
+    rt.connect();
+    rt.onConnected();
+    advance(900);
+    rt.setIdleTimeout(200);
+    expect(rt.idleFor()).toBe(900);
+    advance(199);
+    expect(rt.state).toBe('connected');
+    expect(pending()).toBe(1);
+    rt.setIdleTimeout(200);
+    advance(1);
+    expect(rt.state).toBe('closed');
+    expect(pending()).toBe(0);
+  });
+
+  it('关闭计时清掉旧任务，查询中开启计时要等查询结束', () => {
+    const { clock, advance, pending } = fakeClock();
+    const rt = new ConnectionRuntime('c1', clock, 200);
+    rt.connect();
+    rt.onConnected();
+    rt.setIdleTimeout(0);
+    expect(pending()).toBe(0);
+    advance(300);
+    expect(rt.beginQuery()).toBe(true);
+    rt.setIdleTimeout(50);
+    expect(pending()).toBe(0);
+    advance(300);
+    expect(rt.state).toBe('busy');
+    rt.endQuery();
+    advance(49);
+    expect(rt.state).toBe('connected');
+    advance(1);
+    expect(rt.state).toBe('closed');
+  });
+});
+
 describe('超长空闲计时', () => {
   const maxDelay = 2_147_483_647;
 

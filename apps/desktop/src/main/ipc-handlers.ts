@@ -229,7 +229,8 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
       if (sessions.isChangingTarget(id)) throw codedError(ERROR_CODES.BUSY, '正在更换连接目标，请稍后再试');
       if (!previous || !connectionTargetChanged(previous, normalizeConfig(input.config))) {
         const saved = await connections.save(input);
-        if (previous && (connectionCredentialsChanged(previous, saved) || previous.mysqlConnectTimeoutMs !== saved.mysqlConnectTimeoutMs)) {
+        if (previous && (connectionCredentialsChanged(previous, saved) ||
+            previous.mysqlConnectTimeoutMs !== saved.mysqlConnectTimeoutMs || previous.idleTimeoutMs !== saved.idleTimeoutMs)) {
           sessions.updateLoginSettings(saved);
         }
         if (previous?.type === 'postgresql' && (previous.readOnly !== saved.readOnly ||

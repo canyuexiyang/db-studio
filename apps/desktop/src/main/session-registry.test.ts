@@ -1782,6 +1782,41 @@ describe('D1 状态推送（每一次迁移都回调）', () => {
     expect(reg.isLive('c1')).toBe(false);
   });
 
+  it.each([[100, 0], [0, 100], [100, 500], [500, 100]])(
+    '更新空闲时长：同 ID 手动重连按新配置计时（%i → %i）', async (before, after) => {
+      const reg = new SessionRegistry(cache, () => driver, null, null, 0);
+      const close = vi.spyOn(driver, 'close');
+      await reg.connect(cfg({ idleTimeoutMs: before }), 'pwd');
+      await reg.disconnect('c1');
+      await reg.connect(cfg({ idleTimeoutMs: after }), 'pwd');
+      await vi.advanceTimersByTimeAsync(after ? after - 1 : 1000);
+      expect(reg.stateOf('c1')).toBe('connected');
+      expect(close).toHaveBeenCalledTimes(1);
+      if (after) {
+        await vi.advanceTimersByTimeAsync(1);
+        expect(reg.stateOf('c1')).toBe('closed');
+        expect(close).toHaveBeenCalledTimes(2);
+      }
+    },
+  );
+
+  it('更新空闲时长：重连排队期间保存设置，重连照常执行并应用新值', async () => {
+    const password = vi.fn(async () => 'pwd');
+    const reg = new SessionRegistry(cache, () => driver, null, password, 0);
+    await reg.connect(cfg({ idleTimeoutMs: 0 }), 'pwd');
+    driver.throwOn = () => LOST();
+    await expect(reg.runQuery('c1', 'SELECT 1')).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(900);
+    reg.updateLoginSettings(cfg({ idleTimeoutMs: 50 }));
+    await vi.advanceTimersByTimeAsync(99);
+    expect(reg.stateOf('c1')).toBe('disconnected');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(reg.stateOf('c1')).toBe('connected');
+    expect(password).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(reg.stateOf('c1')).toBe('closed');
+  });
+
   it('保存为手输后断网恢复不能携带先前会话的密码自动重连', async () => {
     const password = vi.fn(async () => null);
     const reg = new SessionRegistry(cache, () => driver, null, password);

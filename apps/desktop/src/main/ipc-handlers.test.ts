@@ -441,6 +441,36 @@ describe('连接 handler', () => {
     expect(connections.get('c1')).toMatchObject({ host: '127.0.0.1', name: '新名字' });
   });
 
+  it('更新空闲时长：保存成功才调整在线计时，不重开驱动或切走活动库', async () => {
+    vi.useFakeTimers();
+    try {
+      const connect = vi.spyOn(driver, 'connect');
+      const close = vi.spyOn(driver, 'close');
+      const original = await connections.save({ config: cfg({ idleTimeoutMs: 100 }), password: 'pwd' });
+      expect(await ipc.call(IPC.CONN_CONNECT, { id: 'c1' })).toMatchObject({ ok: true });
+      await sessions.runQuery('c1', 'SELECT 1', [], { database: 'app_db' });
+      const update = (idleTimeoutMs: number, name = 'test') =>
+        ipc.call(IPC.CONN_UPDATE, { config: cfg({ idleTimeoutMs, name }) });
+      expect(await update(0)).toMatchObject({ ok: true });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(sessions.stateOf('c1')).toBe('connected');
+      const result = await sessions.runQuery('c1', 'SELECT 2');
+      expect(result.currentDatabase).toBe('app_db');
+      expect(await update(100)).toMatchObject({ ok: true });
+      await vi.advanceTimersByTimeAsync(90);
+      expect(await update(0, '')).toMatchObject({ ok: false });
+      expect(connections.get('c1')).toMatchObject({ idleTimeoutMs: 100, passwordEnc: original.passwordEnc });
+      expect(connect).toHaveBeenCalledOnce();
+      expect(close).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(sessions.stateOf('c1')).toBe('closed');
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      await sessions.closeAll();
+      vi.useRealTimers();
+    }
+  });
+
   it('换目标后断开驱动并丢弃旧快照，改名称保留当前会话', async () => {
     await connections.save({ config: cfg(), password: 'pwd' });
     expect((await ipc.call(IPC.CONN_CONNECT, { id: 'c1' })).ok).toBe(true);
