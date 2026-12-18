@@ -235,3 +235,21 @@ describe('T24 列头快筛浮层', () => {
     expect(render({})).not.toContain('data-testid="fb-qf"');
   });
 });
+
+it('已停用条件只计数，不留下空白的删除按钮，重新启用时可核对草稿值', () => {
+  const active = cond({ id: 'a', column: 'status', value: 'active' });
+  const paused = cond({ id: 'b', column: 'id', value: '42', enabled: false });
+  const applied = model(active, paused);
+  const html = render({ applied });
+  expect(html).toContain('1 条条件已生效 · 1 条已停用');
+  expect(html).not.toContain('data-cond-id="b"');
+  expect(html.match(/data-testid="fb-bar-chip-del"/g)).toHaveLength(1);
+  const draft = model(active, { ...paused, enabled: true });
+  const resumed = render({ applied, draft });
+  expect(resumed).toContain('重新启用');
+  expect(resumed).toContain("`id` = '42'");
+  expect(resumed).not.toContain('草稿新增');
+  const disabled = render({ applied: draft, draft: applied });
+  expect(disabled).toContain('草稿：已停用');
+  expect(disabled).not.toContain('草稿中已移除');
+});

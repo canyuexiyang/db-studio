@@ -522,3 +522,59 @@ describe('planBarStatus：整条状态与计数口径', () => {
     expect(planBarStatus({ applied: emptyFilter() }).effective).toBe(0);
   });
 });
+
+describe('条件条区分已生效、停用与未填完', () => {
+  const active = cond({ id: 'a', column: 'id', value: '2' });
+  const paused = cond({ id: 'b', column: 'remark', value: 'hello', enabled: false });
+  const resumed = { ...paused, enabled: true };
+  const incomplete = cond({ id: 'c', column: '' });
+
+  it('停用的已填和未填条件都没有空白徽标，仍保留可清空的记录', () => {
+    const applied = model(paused, { ...incomplete, enabled: false });
+    expect(planFilterChips({ applied })).toEqual([]);
+    expect(planBarStatus({ applied })).toMatchObject({ label: '2 条已停用', effective: 0, total: 2, draftDiff: 0 });
+    expect(planFilterChips({ applied, draft: applied })).toEqual([]);
+    expect(planBarStatus({ applied, draft: applied, loading: true }).tone).toBe('pending');
+  });
+
+  it('混合时仅统计进入 WHERE 的条件，未填完仍能删除', () => {
+    const applied = model(active, paused, incomplete);
+    expect(planBarStatus({ applied })).toMatchObject({
+      label: '1 条条件已生效 · 1 条已停用', effective: 1, total: 3,
+    });
+    expect(planFilterChips({ applied })).toMatchObject([
+      { id: 'a', incomplete: false }, { id: 'c', incomplete: true, text: null },
+    ]);
+    expect(buildWhere(applied).params).toEqual(['2']);
+  });
+
+  it('草稿停用保留原始生效值，和删除、未填完分开标注', () => {
+    const applied = model(resumed);
+    const draft = model(paused);
+    expect(planFilterChips({ applied, draft })[0]).toMatchObject({
+      text: "`remark` = 'hello'", draft: { kind: 'changed', text: '已停用' },
+    });
+    expect(planBarStatus({ applied, draft })).toMatchObject({ effective: 1, draftDiff: 1, tone: 'draft' });
+    expect(planFilterChips({ applied, draft: model() })[0].draft?.kind).toBe('removed');
+    expect(planFilterChips({ applied, draft: model({ ...resumed, column: '' }) })[0].draft?.text).toBeNull();
+  });
+
+  it('草稿重新启用标为变更，应用后恢复原值，原模型不变', () => {
+    const applied = model(active, paused);
+    const draft = model(active, resumed);
+    expect(planFilterChips({ applied, draft })[1]).toMatchObject({
+      text: '已停用', draft: { kind: 'changed', text: expect.stringContaining('重新启用') },
+    });
+    expect(planBarStatus({ applied, draft })).toMatchObject({ effective: 1, draftDiff: 1, total: 2 });
+    expect(planBarStatus({ applied: draft })).toMatchObject({ effective: 2, draftDiff: 0 });
+    expect(planFilterChips({ applied: draft })[1].text).toBe("`remark` = 'hello'");
+    expect(buildWhere(draft).params).toEqual(['2', 'hello']);
+    expect(buildWhere(applied).params).toEqual(['2']);
+  });
+
+  it('草稿里新加后停用的条件不会产生空白徽标', () => {
+    expect(planFilterChips({ applied: model(active), draft: model(active, paused) })).toMatchObject([
+      { id: 'a', draft: null },
+    ]);
+  });
+});

@@ -20,6 +20,7 @@
 import { IN_LIST_LIMIT } from '@dbstudio/core-clipboard';
 import {
   buildWhere,
+  effectiveConditionCount,
   isConditionComplete,
   isListOperator,
   isRangeOperator,
@@ -371,7 +372,7 @@ export type DraftKind = 'changed' | 'new' | 'removed';
 export interface FilterChip {
   id: string;
   groupId: string;
-  /** 已生效条件的原文；null = 这条还没填完，不进 WHERE */
+  /** 已生效条件的原文或停用状态，null 表示未填完或草稿新增。 */
   text: string | null;
   /** 未填完（在筛选器里存在，但被 buildWhere 跳过） */
   incomplete: boolean;
@@ -411,37 +412,42 @@ export function planFilterChips({ applied, draft, loading = false }: ChipPlanInp
   const draftRows = draft ? flatten(draft) : null;
   const draftById = new Map(draftRows?.map((r) => [r.cond.id, r.cond]) ?? []);
 
-  const chips: FilterChip[] = appliedRows.map(({ groupId, cond }) => {
+  const chips: FilterChip[] = [];
+  for (const { groupId, cond } of appliedRows) {
+    const dc = draftById.get(cond.id);
+    const disabled = cond.enabled === false;
+    // 停用条件不进入 WHERE。仅当草稿重新启用或删除时才显示其变更。
+    if (disabled && (!draftRows || dc?.enabled === false)) continue;
     const complete = isConditionComplete(cond);
-    const text = complete ? conditionText(cond) : null;
+    const text = disabled ? '已停用' : complete ? conditionText(cond) : null;
     let d: FilterChip['draft'] = null;
     if (draftRows) {
-      const dc = draftById.get(cond.id);
       if (!dc) {
         d = { text: null, kind: 'removed' };
+      } else if (dc.enabled === false) {
+        d = { text: '已停用', kind: 'changed' };
       } else {
         const dt = isConditionComplete(dc) ? conditionText(dc) : null;
-        // 未填完的草稿原文是 null，未填完的已生效原文也是 null —— 都是「没生效」，
-        // 不算差异；只有**两边都能拼出 SQL 且原文不同**才算「草稿改了值」。
-        if (dt !== text) d = { text: dt, kind: 'changed' };
+        if (disabled) d = { text: `重新启用 ${dt ?? '未填完'}`, kind: 'changed' };
+        else if (dt !== text) d = { text: dt, kind: 'changed' };
       }
     }
-    return {
+    chips.push({
       id: cond.id,
       groupId,
       text,
-      incomplete: !complete,
+      incomplete: !disabled && !complete,
       pending: loading,
       draft: d,
       isList: isListOperator(cond.operator),
-    };
-  });
+    });
+  }
 
   // 只在草稿里新增的条件：没有已生效值，但用户得看见「还没应用」
   if (draftRows) {
     const appliedIds = new Set(appliedRows.map((r) => r.cond.id));
     for (const { groupId, cond } of draftRows) {
-      if (appliedIds.has(cond.id)) continue;
+      if (cond.enabled === false || appliedIds.has(cond.id)) continue;
       chips.push({
         id: cond.id,
         groupId,
@@ -481,16 +487,18 @@ export interface BarStatus {
 export function planBarStatus(input: ChipPlanInput): BarStatus {
   const chips = planFilterChips(input);
   const appliedRows = flatten(input.applied);
-  const effective = appliedRows.filter((r) => isConditionComplete(r.cond)).length;
+  const effective = input.applied ? effectiveConditionCount(input.applied) : 0;
+  const disabled = appliedRows.filter((r) => r.cond.enabled === false).length;
   const draftDiff = chips.filter((c) => c.draft != null).length;
   const total = appliedRows.length + chips.filter((c) => c.draft?.kind === 'new').length;
   const label = input.loading
     ? '正在应用筛选…'
     : draftDiff > 0
       ? `${draftDiff} 条改动尚未应用`
-      : effective > 0
-        ? `${effective} 条条件已生效`
-        : '无筛选条件';
+      : [
+          effective > 0 && `${effective} 条条件已生效`,
+          disabled > 0 && `${disabled} 条已停用`,
+        ].filter(Boolean).join(' · ') || '无筛选条件';
   return {
     label,
     tone: input.loading ? 'pending' : draftDiff > 0 ? 'draft' : 'ok',
