@@ -127,14 +127,10 @@ export function planInValues(input: SplitInInput, limit: number = QUICK_IN_LIMIT
   });
 
   if (limit <= 0) return fail('上限设置无效');
-  if (input.values.length === 0) {
-    return fail(
-      input.hasNull
-        ? ''
-        : input.emptySkipped > 0
-          ? "只有空片段：请输入值，查空串要写成 ''"
-          : '请输入至少一个值（逗号或换行分隔）',
-    );
+  if (input.values.length === 0 && !input.hasNull) {
+    return fail(input.emptySkipped > 0
+      ? "只有空片段：请输入值，查空串要写成 ''"
+      : '请输入至少一个值（逗号或换行分隔）');
   }
 
   const seen = new Set<string>();
@@ -155,7 +151,6 @@ export function planInValues(input: SplitInInput, limit: number = QUICK_IN_LIMIT
     values.push(v);
   }
 
-  if (values.length === 0) return fail('可进入 IN 列表的值去重后为空');
   return {
     values,
     hasNull: input.hasNull,
@@ -168,12 +163,12 @@ export function planInValues(input: SplitInInput, limit: number = QUICK_IN_LIMIT
 }
 
 /** 给浮层用的中文摘要（去重 / NULL / 截断 / 空片段都必须说出来） */
-export function describeInPlan(plan: InValuePlan, limit: number = QUICK_IN_LIMIT): string {
+export function describeInPlan(plan: InValuePlan, limit: number = QUICK_IN_LIMIT, negated = false): string {
   if (!plan.ok) return plan.reason || '尚未输入值';
-  const parts = [`${plan.values.length} 个值`];
+  const parts = [plan.values.length ? `${plan.values.length} 个值` : negated ? 'IS NOT NULL' : 'IS NULL'];
   if (plan.deduped > 0) parts.push(`去重 ${plan.deduped} 个`);
   if (plan.emptySkipped > 0) parts.push(`忽略 ${plan.emptySkipped} 个空片段（查空串请写 ''）`);
-  if (plan.hasNull) parts.push('含 NULL → 拆成 OR IS NULL');
+  if (plan.hasNull && plan.values.length) parts.push(negated ? '含 NULL → AND IS NOT NULL' : '含 NULL → OR IS NULL');
   if (plan.truncated) parts.push(`已达上限 ${limit}，多余的值未包含`);
   return parts.join(' · ');
 }
@@ -248,10 +243,13 @@ export interface SingleValueResolution {
  */
 export function resolveSingleValue(operator: FilterOperator, raw: string): SingleValueResolution {
   if (!needsValue(operator)) return { ok: true, operator, value: null, reason: '' };
-  if (!isNullToken(raw)) {
-    // 空串是合法输入（查空串），与「没填」区分：这里由调用方判定是否填过
-    return { ok: true, operator, value: raw, reason: '' };
+  // 空串标记仅用于等值比较，不能把「包含」静默放宽为 LIKE '%%'。
+  if (isEmptyStringToken(raw)) {
+    return operator === 'eq' || operator === 'ne'
+      ? { ok: true, operator, value: '', reason: '' }
+      : { ok: false, operator, value: null, reason: '空串只能用于等于或不等于' };
   }
+  if (!isNullToken(raw)) return { ok: true, operator, value: raw, reason: '' };
   if (operator === 'eq') return { ok: true, operator: 'isNull', value: null, reason: '' };
   if (operator === 'ne') return { ok: true, operator: 'isNotNull', value: null, reason: '' };
   return {
@@ -265,7 +263,7 @@ export function resolveSingleValue(operator: FilterOperator, raw: string): Singl
 // ---------- 模型变换 ----------
 
 export interface PendingFilterGroup {
-  /** 组内条件的连接方式。IN + NULL 要同组用 OR，否则会撞上 AND/OR 优先级 */
+  /** 组内条件的连接方式。匹配 NULL 用 OR，排除 NULL 用 AND。 */
   logic?: LogicOp;
   /** 与上一组的连接方式（首组忽略） */
   join?: LogicOp;
@@ -326,7 +324,8 @@ export function removeConditionFromModel(
  * NULL 的处理是这里唯一有实质性复杂度的点：
  *  - 只有非 NULL 值 → 单条 `col IN (?, ?, …)`（参数化，值不进 SQL 文本）；
  *  - 全是 NULL → 单条 `col IS NULL`（绝不产出 `IN ()` 这种语法错误）；
- *  - 混合 → **同一组内 OR**：`(col IN (…) OR col IS NULL)`。
+ *  - 混合 → 匹配用 `(col IN (…) OR col IS NULL)`。排除要同时满足 NOT IN 和 IS NOT NULL，
+ *    否则所有非空值都能通过后半个条件。
  *    🔴 必须同组：拆成两组用 join:'OR' 会拼成 `a AND (col IN (…)) OR col IS NULL`，
  *    而 SQL 里 AND 优先级高于 OR —— 后半段会脱离其它条件，静默放宽结果集。
  */
@@ -350,7 +349,7 @@ export function buildInGroups(
   if (plan.hasNull) {
     conditions.push({ column, operator: negated ? 'isNotNull' : 'isNull' });
   }
-  return { ok: true, groups: [{ logic: 'OR', conditions }], reason: '' };
+  return { ok: true, groups: [{ logic: negated && plan.hasNull ? 'AND' : 'OR', conditions }], reason: '' };
 }
 
 // ---------- 条件条（T26）----------

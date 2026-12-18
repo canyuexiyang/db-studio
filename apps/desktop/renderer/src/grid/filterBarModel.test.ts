@@ -6,6 +6,7 @@
  * 东西全下沉成了纯函数（这里不需要 jsdom）。
  */
 
+import { DatabaseSync } from 'node:sqlite';
 import { describe, it, expect } from 'vitest';
 import { buildInList, IN_LIST_LIMIT } from '@dbstudio/core-clipboard';
 import {
@@ -117,9 +118,13 @@ describe('planInValues：去重与上限', () => {
     expect(QUICK_IN_LIMIT).toBe(IN_LIST_LIMIT);
   });
 
-  it('全是 NULL → 不可用于 IN，但 hasNull 保留（调用方据此退化成 IS NULL）', () => {
-    const p = planInValues(splitInInput('NULL,NULL'));
-    expect(p.ok).toBe(false);
+  it('全是 NULL 也能应用，保留空片段计数，不会绕过上限校验', () => {
+    const input = splitInInput('NULL,NULL,');
+    const p = planInValues(input);
+    expect(p.ok).toBe(true);
+    expect(p.emptySkipped).toBe(1);
+    expect(describeInPlan(p)).toContain('忽略 1 个空片段');
+    expect(planInValues(input, 0).ok).toBe(false);
     expect(p.hasNull).toBe(true);
     expect(p.values).toEqual([]);
   });
@@ -184,6 +189,22 @@ describe('resolveSingleValue：NULL 不进「= / LIKE」', () => {
     expect(r.value).toBe('');
     expect(isConditionComplete(cond({ id: 'c1', column: 'a', value: '' }))).toBe(true);
   });
+
+  it.each(['eq', 'ne'] as const)('%s 把两个单引号绑定成空串，其他文本保留空白', (operator) => {
+    const r = resolveSingleValue(operator, " '' ");
+    expect(r).toMatchObject({ ok: true, operator, value: '' });
+    const m = model(cond({ id: 'c1', column: 'a', operator, value: r.value ?? undefined }));
+    expect(buildWhere(m).params).toEqual(['']);
+    expect(resolveSingleValue(operator, " a'b ").value).toBe(" a'b ");
+  });
+
+  it.each(['contains', 'notContains', 'startsWith', 'endsWith', 'regexp', 'gt', 'gte', 'lt', 'lte'] as const)(
+    '%s 拒绝空串标记，不产生匹配所有文本的条件', (operator) => {
+      const r = resolveSingleValue(operator, "''");
+      expect(r.ok).toBe(false);
+      expect(r.reason).toContain('空串');
+    },
+  );
 
   it('为空 / 不为空不需要值', () => {
     expect(resolveSingleValue('isNull', '').value).toBe(null);
@@ -315,21 +336,57 @@ describe('buildInGroups：NULL 拆分支且不破坏 AND/OR 优先级', () => {
     expect(buildWhere(twoGroups).sql).not.toBe(sql);
   });
 
-  it('全是 NULL → 退化成 IS NULL，绝不产出 IN ()', () => {
-    const plan = planInValues(splitInInput('NULL,NULL'));
-    expect(plan.ok).toBe(false);
-    const g = buildInGroups('id', plan, false);
-    expect(g.ok).toBe(false);
-    // 调用方（appendFilterGroups 之前）由 plan.hasNull 走 IS NULL 分支
-    const m = appendFilterGroups(null, [{ conditions: [{ column: 'id', operator: plan.hasNull ? 'isNull' : 'in' }] }]);
-    expect(buildWhere(m).sql).toBe('`id` IS NULL');
+  it.each([false, true])('全是 NULL 直接生成判空条件，排除=%s', (negated) => {
+    const plan = planInValues(splitInInput('NULL,\\N'));
+    const g = buildInGroups('id', plan, negated);
+    expect(plan.ok).toBe(true);
+    expect(g.ok).toBe(true);
+    const m = appendFilterGroups(null, g.groups);
+    const test = negated ? 'IS NOT NULL' : 'IS NULL';
+    expect(buildWhere(m)).toEqual({ sql: '`id` ' + test, params: [], preview: 'WHERE `id` ' + test });
     expect(buildWhere(m).sql).not.toContain('IN ()');
+    expect(describeInPlan(plan, QUICK_IN_LIMIT, negated)).toBe(test);
   });
 
-  it('不属于（notIn）与 NULL 的组合语义正确', () => {
+  it('排除 1、NULL 只保留 2，普通 NOT IN 不附加判空条件', () => {
     const plan = planInValues(splitInInput('1,NULL'));
     const m = appendFilterGroups(null, buildInGroups('id', plan, true).groups);
-    expect(buildWhere(m).sql).toBe('(`id` NOT IN (?) OR `id` IS NOT NULL)');
+    const { sql, params } = buildWhere(m);
+    expect(params).toEqual(['1']);
+    const db = new DatabaseSync(':memory:');
+    try {
+      const rows = db.prepare("SELECT * FROM (SELECT '1' id UNION ALL SELECT '2' UNION ALL SELECT NULL) WHERE " + sql)
+        .all(...params as string[]);
+      expect(rows.map((row) => row.id)).toEqual(['2']);
+    } finally {
+      db.close();
+    }
+    expect(sql).toBe('(`id` NOT IN (?) AND `id` IS NOT NULL)');
+    const plain = buildInGroups('id', planInValues(splitInInput('1')), true);
+    expect(buildWhere(appendFilterGroups(null, plain.groups)).sql).toBe('`id` NOT IN (?)');
+  });
+
+  it.each([false, true])('与已有筛选组合时，摘要和两种方言的分组及绑定一致，排除=%s', (negated) => {
+    const base = model(cond({ id: 'c1', column: 'region', value: 'west' }));
+    const plan = planInValues(splitInInput("O'Connor,NULL,''"));
+    const m = appendFilterGroups(base, buildInGroups('name', plan, negated).groups);
+    const suffix = negated ? 'AND IS NOT NULL' : 'OR IS NULL';
+    expect(describeInPlan(plan, QUICK_IN_LIMIT, negated)).toContain(suffix);
+    const params = ['west', "O'Connor", ''];
+    const mysql = buildWhere(m);
+    expect(mysql.params).toEqual(params);
+    expect(mysql.sql).toBe(negated
+      ? '`region` = ? AND (`name` NOT IN (?, ?) AND `name` IS NOT NULL)'
+      : '`region` = ? AND (`name` IN (?, ?) OR `name` IS NULL)');
+    const columns = ['region', 'name'].map((name, i) => ({
+      ...col(name, 'text'),
+      postgres: { oid: 25, attributeNumber: i + 1, typeKind: 'b', generated: false, insertable: true, updatable: true },
+    }));
+    const pg = buildWhere(m, { dialect: 'postgresql', columns, startAt: 3 });
+    expect(pg.params).toEqual(params);
+    expect(pg.sql).toBe(negated
+      ? '"region" = $3 AND ("name" NOT IN ($4, $5) AND "name" IS NOT NULL)'
+      : '"region" = $3 AND ("name" IN ($4, $5) OR "name" IS NULL)');
   });
 
   it('没选列 → 判不可用', () => {

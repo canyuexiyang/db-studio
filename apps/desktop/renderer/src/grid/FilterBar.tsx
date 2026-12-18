@@ -217,28 +217,24 @@ function QuickFilter(props: {
 
   const single = resolveSingleValue(effectiveOp, value);
   const plan = planInValues(splitInInput(valuesText), QUICK_IN_LIMIT);
+  const summary = describeInPlan(plan, QUICK_IN_LIMIT, negate);
+  const equality = effectiveOp === 'eq' || effectiveOp === 'ne';
 
   /** 当前输入能不能应用（不能应用时按钮禁用并说明，绝不静默什么都不做） */
   const gate: { ok: boolean; reason: string } = !column
     ? { ok: false, reason: '请先选择一列' }
     : inMode
-      ? plan.ok
-        ? { ok: true, reason: '' }
-        : { ok: false, reason: plan.reason || '请输入至少一个值（逗号或换行分隔）' }
-      : needsValue(effectiveOp)
-        ? single.ok
-          ? value.trim() === ''
-            ? { ok: false, reason: "请输入值；查 NULL 写 NULL，查空串写 ''" }
-            : { ok: true, reason: '' }
-          : { ok: false, reason: single.reason }
-        : { ok: true, reason: '' };
+      ? plan
+      : needsValue(effectiveOp) && value.trim() === ''
+        ? { ok: false, reason: equality ? "请输入值，查 NULL 写 NULL，查空串写 ''" : '请输入要匹配的值' }
+        : single;
 
   function apply(): void {
     if (!gate.ok) return;
     if (inMode) {
       const r = buildInGroups(column, plan, negate);
       if (!r.ok) return;
-      onApplyModel(appendFilterGroups(base, r.groups), describeInPlan(plan));
+      onApplyModel(appendFilterGroups(base, r.groups), summary);
       return;
     }
     const next = appendFilterGroups(base, [
@@ -335,7 +331,7 @@ function QuickFilter(props: {
             排除这些值（NOT IN）
           </label>
           <div className="fbbar-summary" data-testid="fb-qf-summary">
-            {describeInPlan(plan)}
+            {summary}
           </div>
         </>
       ) : (
@@ -358,7 +354,7 @@ function QuickFilter(props: {
             data-testid="fb-qf-value"
             value={value}
             disabled={!needsValue(effectiveOp)}
-            placeholder={needsValue(effectiveOp) ? "值：写 NULL 筛 NULL，写 '' 筛空串" : '该条件不需要值'}
+            placeholder={equality ? "写 NULL 筛 NULL，写 '' 筛空串" : needsValue(effectiveOp) ? '输入要匹配的值' : '该条件不需要值'}
             onChange={(e) => setValue(e.target.value)}
           />
         </div>
