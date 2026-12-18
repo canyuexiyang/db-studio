@@ -40,7 +40,7 @@ for (const args of stages) {
     let skipped = false;
     const processStage = spawn('npm', ['run', ...args], {
       stdio: ['inherit', 'pipe', 'pipe'],
-      env: { ...process.env, DB_STUDIO_USE_DIST: '1' },
+      env: { ...process.env, DB_STUDIO_USE_DIST: '1', DB_STUDIO_E2E_KEYCHAIN: '0' },
     });
     for (const name of ['stdout', 'stderr']) {
       let carry = '';

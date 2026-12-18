@@ -14,6 +14,7 @@
  */
 
 import type { DatabaseMeta, ColumnMeta, TableMeta, ObjectKind } from '@dbstudio/core-schema-cache';
+import { DEFAULT_MYSQL_CONNECT_TIMEOUT_MS } from '@dbstudio/core-connection';
 import { quoteIdentifier } from '@dbstudio/core-sql-ident';
 
 // 标识符转义已抽到零依赖的 core-sql-ident（原因见该包文件头）。
@@ -45,6 +46,7 @@ export interface MySqlSslOptions {
 export interface MySqlCredentials {
   host: string;
   port: number;
+  mysqlConnectTimeoutMs?: number;
   user: string;
   password: string | null;
   database?: string | null;
@@ -119,6 +121,7 @@ export function mysqlConnectionOptions(
   return {
     host: cred.host,
     port: cred.port,
+    connectTimeout: cred.mysqlConnectTimeoutMs ?? DEFAULT_MYSQL_CONNECT_TIMEOUT_MS,
     user: cred.user,
     password: cred.password ?? '',
     ...(cred.database ? { database: cred.database } : {}),
@@ -247,14 +250,35 @@ export interface DriverDeps {
 }
 
 async function defaultLoadModule(): Promise<MySqlModuleLike> {
-  // 懒加载：冷启动路径上不 require 驱动（§5.1 第 1 条）
-  const mod: any = await import('mysql2/promise');
+  // promise 入口直到握手完成才交付连接。使用同一驱动的原生入口观测首包，不另发探测请求。
+  const { default: mysql } = await import('mysql2');
   return {
-    createConnection: (opts) => mod.createConnection(opts),
+    createConnection: (opts) => new Promise((resolve, reject) => {
+      const raw = mysql.createConnection(opts);
+      const { stream } = raw as typeof raw & { stream: import('node:stream').Duplex };
+      // SSH 通道在传入前已经完成端口转发。握手中断时只报告观察到的最后一个阶段。
+      let stage: DriverError['handshakeStage'] = opts.stream ? '等待首包' : '网络连接';
+      if (!opts.stream) stream.once('connect', () => { stage = '等待首包'; });
+      stream.prependOnceListener('data', () => { stage = '握手'; });
+      raw.once('connect', () => {
+        stage = undefined;
+        resolve(raw.promise());
+      });
+      raw.once('error', error => {
+        if (!stage) return; // 握手后的错误由查询或保活路径处理。
+        const failure = normalizeError(error);
+        failure.handshakeStage = stage;
+        stream.destroy();
+        reject(failure);
+      });
+    }),
   };
 }
 
 export class DriverError extends Error {
+  connectionStage?: '业务连接' | '管理连接' | '会话初始化';
+  handshakeStage?: '网络连接' | '等待首包' | '握手';
+
   constructor(
     message: string,
     /** MySQL 原始错误码（如 ER_ACCESS_DENIED_ERROR） */
@@ -458,21 +482,24 @@ export class MySqlDriver {
     const mod = await load();
     const base = mysqlConnectionOptions(this.cred);
 
-    this.conn = await createConn(mod, base, this.cred);
-    // 管理连接：专门用于 KILL QUERY（MySQL 无带内取消，§4.3）
-    this.admin = await createConn(mod, base, this.cred);
-
-    const [vRows] = await this.conn.query('SELECT VERSION() AS v, CONNECTION_ID() AS id');
-    const first = (vRows as unknown[][])[0] ?? [];
-    this._serverVersion = String(first[0] ?? '');
-    this._connectionId = Number(first[1] ?? 0);
-
-    await this.applySessionGuards();
-
-    return {
-      serverVersion: this._serverVersion,
-      elapsedMs: this.now() - started,
-    };
+    let stage: DriverError['connectionStage'] = '业务连接';
+    try {
+      this.conn = await createConn(mod, base, this.cred);
+      // 管理连接专门用于 KILL QUERY，需要独立的建连超时。
+      stage = '管理连接';
+      this.admin = await createConn(mod, base, this.cred);
+      stage = '会话初始化';
+      const [vRows] = await this.conn.query('SELECT VERSION() AS v, CONNECTION_ID() AS id');
+      const first = (vRows as unknown[][])[0] ?? [];
+      this._serverVersion = String(first[0] ?? '');
+      this._connectionId = Number(first[1] ?? 0);
+      await this.applySessionGuards();
+      return { serverVersion: this._serverVersion, elapsedMs: this.now() - started };
+    } catch (error) {
+      const failure = normalizeError(error);
+      failure.connectionStage = stage;
+      throw failure;
+    }
   }
 
   private async applySessionGuards(): Promise<void> {

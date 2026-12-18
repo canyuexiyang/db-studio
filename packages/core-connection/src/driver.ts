@@ -1,8 +1,11 @@
+export type RedisCatalog = { count: number } | { reason: 'denied' | 'unsupported' | 'invalid' | 'oversized' };
+
 export interface DriverHandshake {
   serverVersion: string;
   elapsedMs: number;
   currentDatabase?: string;
   redisDb?: number;
+  redisCatalog?: RedisCatalog;
   mongoRole?: 'standalone' | 'primary' | 'secondary' | 'unknown';
 }
 

@@ -317,7 +317,8 @@ describe('PostgreSQL 窗口与权限归属', () => {
     vi.spyOn(pg, 'query').mockResolvedValue({ command: 'SELECT', rowCount: 1, rows: [['another_db']], fields: [], oid: 0 });
     vi.mocked(pg.connect).mockRejectedValueOnce(Object.assign(new Error('fixture-only'), { code: '3D000' }));
     await expect(reg.pgSwitchDatabase(initial, 'another_db', null, {})).rejects.toMatchObject({
-      code: '3D000', message: '目标 PostgreSQL 库不存在。请核对库名并选择有权连接的已有数据库。',
+      code: '3D000',
+      message: expect.stringMatching(/^业务连接（3D000，耗时 \d+ ms）目标 PostgreSQL 库不存在。请核对库名并选择有权连接的已有数据库。$/),
     });
   });
 
@@ -1142,6 +1143,41 @@ describe('SSH 隧道生命周期', () => {
     expect(FakeTunnel.live).toBe(0);
   });
 
+  it.each([
+    ['SSH_AUTH_FAILED', 'All configured authentication methods failed', 'SSH_AUTH_FAILED', /SSH 认证/],
+    ['SSH_FAILED', 'Cannot parse privateKey: OpenSSH key integrity check failed -- bad passphrase?', 'PASSPHRASE_UNAVAILABLE', /私钥.*口令/],
+    ['SSH_FAILED', 'Cannot parse privateKey: Unsupported key format', 'SSH_FAILED', /私钥.*格式/],
+  ])('SSH 故障区分跳板认证、私钥口令和格式 · %s %s', async (code, cause, expected, reason) => {
+    const mgr = new FakeTunnelManager();
+    vi.spyOn(mgr, 'open').mockRejectedValue(Object.assign(new Error('fixture-only', { cause: new Error(cause) }), { code }));
+    const reg = new SessionRegistry(cache, () => driver, mgr);
+    await expect(reg.connect(sshCfg(), 'pwd')).rejects.toMatchObject({ code: expected, message: expect.stringMatching(reason) });
+    expect(reg.lastError('ssh1')).not.toContain('fixture-only');
+    expect(reg.liveTunnelCount()).toBe(0);
+  });
+
+  it.each(['SSH_PASSWORD_UNAVAILABLE', 'PASSPHRASE_UNAVAILABLE'])('SSH 凭据读取失败时保留 %s，隐藏原始错误', async code => {
+    const mgr = new FakeTunnelManager();
+    vi.spyOn(mgr, 'open').mockRejectedValue(Object.assign(new Error('private fixture detail'), { code }));
+    const reg = new SessionRegistry(cache, () => driver, mgr);
+    await expect(reg.connect(sshCfg(), null)).rejects.toMatchObject({ code });
+    expect(reg.lastError('ssh1')).not.toContain('private fixture detail');
+    expect(reg.lastError('ssh1')).toContain(code);
+  });
+
+  it('SSH 目标转发失败时呈现管理连接阶段，释放整条隧道', async () => {
+    const mgr = new FakeTunnelManager();
+    vi.spyOn(driver, 'connect').mockRejectedValueOnce(Object.assign(new Error('fixture-only'), {
+      connectionStage: '管理连接', code: 'SSH_CHANNEL_FAILED',
+    }));
+    const reg = new SessionRegistry(cache, () => driver, mgr);
+    await expect(reg.connect(sshCfg(), 'pwd')).rejects.toMatchObject({
+      message: expect.stringMatching(/管理连接.*SSH 转发.*SSH_CHANNEL_FAILED.*跳板机/),
+    });
+    expect(reg.lastError('ssh1')).not.toContain('fixture-only');
+    expect(FakeTunnel.live).toBe(0);
+  });
+
   it('🔴 隧道通了但数据库连不上 → 隧道也要关掉（孤儿进程红线）', async () => {
     const mgr = new FakeTunnelManager();
     driver.failConnect = 'Access denied';
@@ -1427,6 +1463,54 @@ describe('Redis 休眠释放', () => {
     return fake;
   }
 
+  it('Redis 并发建连和会话复用共享目录，断线后自动重连只推送当次结果', async () => {
+    vi.useFakeTimers();
+    try {
+      const first = redisDriver();
+      vi.mocked(first.connect).mockImplementation(async () => {
+        Object.assign(first, { connected: true });
+        return { ...handshake, redisCatalog: { count: 16 } };
+      });
+      vi.mocked(first.command).mockImplementation(async () => {
+        Object.assign(first, { connected: false });
+        throw LOST();
+      });
+      const failed = redisDriver();
+      vi.mocked(failed.connect).mockRejectedValue(new Error('network unavailable'));
+      const second = redisDriver();
+      vi.mocked(second.connect).mockImplementation(async () => {
+        Object.assign(second, { connected: true });
+        return { ...handshake, redisCatalog: { reason: 'denied' } };
+      });
+      const factory = vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(failed).mockReturnValueOnce(second);
+      const reg = new SessionRegistry(cache, factory, null, null, 0);
+      const events: unknown[] = [];
+      reg.setOnStateChange((id, state) => events.push([state, reg.redisCatalog(id)]));
+      const results = await Promise.all([reg.connect(config, null), reg.connect(config, null)]);
+      expect(first.connect).toHaveBeenCalledExactlyOnceWith({ discoverCatalog: true });
+      for (const result of results) expect(result.redisCatalog).toEqual({ count: 16 });
+      await expect(reg.connect(config, null)).resolves.toMatchObject({ redisCatalog: { count: 16 } });
+      expect(factory).toHaveBeenCalledOnce();
+      await expect(reg.redis.command({ connId: config.id, db: 0, args: ['PING'] }, 1)).rejects.toThrow();
+      expect(reg.redisCatalog(config.id)).toBeUndefined();
+      expect(events).toContainEqual(['busy', { count: 16 }]);
+      expect(events.at(-1)).toEqual(['disconnected', undefined]);
+
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(failed.connect).toHaveBeenCalledExactlyOnceWith({ discoverCatalog: true });
+      expect(events).toContainEqual(['failed', undefined]);
+      expect(reg.redisCatalog(config.id)).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(second.connect).toHaveBeenCalledExactlyOnceWith({ discoverCatalog: true });
+      expect(events.at(-1)).toEqual(['connected', { reason: 'denied' }]);
+      await expect(reg.connect(config, null)).resolves.toMatchObject({ redisCatalog: { reason: 'denied' } });
+      await reg.disconnect(config.id);
+      expect(reg.redisCatalog(config.id)).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('关闭正在握手的驱动，丢弃收到的迟到回执', async () => {
     const fake = redisDriver();
     let started!: () => void;
@@ -1490,6 +1574,170 @@ describe('D1 状态推送（每一次迁移都回调）', () => {
     vi.useRealTimers();
   });
 
+  it.each(['非流式查询', '元数据', '心跳', '事务'])('MySQL %s 断线后先释放业务、管理连接与 SSH，再用新实例重连', async source => {
+    const first = Object.assign(new FakeDriver(), { abortQuery: vi.fn() });
+    const second = new FakeDriver();
+    const close = vi.spyOn(first, 'close');
+    const replacementClose = vi.spyOn(second, 'close');
+    const mgr = new FakeTunnelManager();
+    const factory = vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(second);
+    const reg = new SessionRegistry(cache, factory, mgr, null, 1000);
+    const config = sshCfg({ idleTimeoutMs: 0 });
+    await reg.connect(config, null);
+    first.throwOn = () => LOST();
+    first.foreignKeysThrow = LOST();
+    if (source === '心跳') {
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(close).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1000);
+    } else {
+      const operation = source === '元数据' ? reg.getForeignKeys(config.id, 'app', 'orders')
+        : source === '事务' ? reg.applyMutation(config.id, 'app', [{ sql: 'DELETE FROM t WHERE id = ?', params: [1] }])
+        : reg.runQuery(config.id, 'SELECT 42');
+      await expect(operation).rejects.toMatchObject({ code: 'PROTOCOL_CONNECTION_LOST' });
+    }
+    expect(reg.stateOf(config.id)).toBe('disconnected');
+    expect(first.abortQuery).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenCalledOnce();
+    expect(mgr.tunnels[0].closed).toBe(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(factory).toHaveBeenCalledTimes(2);
+    expect(reg.stateOf(config.id)).toBe('connected');
+    expect(second.calls).toEqual([]);
+    expect(mgr.tunnels[1].closed).toBe(false);
+    await reg.runQuery(config.id, 'SELECT 99');
+    expect(second.calls.map(call => call.sql)).toEqual(['SELECT 99']);
+    await reg.disconnect(config.id);
+    expect(replacementClose).toHaveBeenCalledOnce();
+    expect(mgr.tunnels.every(t => t.closed)).toBe(true);
+  });
+
+  it('MySQL 断线清理遇到已销毁的传输和关闭失败时仍释放隧道并保留原错误', async () => {
+    const first = Object.assign(new FakeDriver(), { abortQuery: () => { throw new Error('已销毁'); } });
+    const close = vi.spyOn(first, 'close').mockRejectedValue(new Error('关闭失败'));
+    const mgr = new FakeTunnelManager();
+    const reg = new SessionRegistry(cache, () => first, mgr, null, 0);
+    const config = sshCfg();
+    await reg.connect(config, null);
+    const lost = LOST();
+    first.throwOn = () => lost;
+    await expect(reg.runQuery(config.id, 'SELECT 42')).rejects.toBe(lost);
+    expect(close).toHaveBeenCalledOnce();
+    expect(mgr.tunnels[0].closed).toBe(true);
+    await reg.disconnect(config.id);
+    expect(reg.stateOf(config.id)).toBe('idle');
+  });
+
+  it('MySQL 隧道关闭前禁止并发复用，强制断开等待清理且不复活旧连接', async () => {
+    const mgr = new FakeTunnelManager();
+    const factory = vi.fn(() => driver);
+    const reg = new SessionRegistry(cache, factory, mgr, null, 0);
+    const config = sshCfg();
+    await reg.connect(config, null);
+    let finish!: () => void;
+    let signal!: () => void;
+    const started = new Promise<void>(resolve => { signal = resolve; });
+    const hold = new Promise<void>(resolve => { finish = resolve; });
+    const tunnel = mgr.tunnels[0];
+    const close = tunnel.close.bind(tunnel);
+    vi.spyOn(tunnel, 'close').mockImplementation(async () => { signal(); await hold; await close(); });
+    driver.throwOn = () => LOST();
+    const pending = reg.runQuery(config.id, 'SELECT 42').catch((error: unknown) => error);
+    await started;
+    await expect(reg.connect(config, null)).rejects.toMatchObject({ code: 'BUSY' });
+    const stopped = reg.disconnect(config.id);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(tunnel.closed).toBe(false);
+    finish();
+    await stopped;
+    expect(tunnel.closed).toBe(true);
+    expect(await pending).toMatchObject({ code: 'PROTOCOL_CONNECTION_LOST' });
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(factory).toHaveBeenCalledOnce();
+    expect(reg.stateOf(config.id)).toBe('idle');
+  });
+
+  it('MySQL 达到连接数上限时，失效实例释放的名额可供重连使用', async () => {
+    const first = new FakeDriver();
+    const factory = vi.fn(() => new FakeDriver()).mockReturnValueOnce(first);
+    const reg = new SessionRegistry(cache, factory, null, null, 0);
+    for (let i = 0; i < MAX_LIVE_SESSIONS; i++) await reg.connect(cfg({ id: 'slot' + i }), null);
+    await expect(reg.connect(cfg(), null)).rejects.toMatchObject({ code: 'TOO_MANY_CONNECTIONS' });
+    first.throwOn = () => LOST();
+    await expect(reg.runQuery('slot0', 'SELECT 1')).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(reg.stateOf('slot0')).toBe('connected');
+    expect(factory).toHaveBeenCalledTimes(MAX_LIVE_SESSIONS + 1);
+    await reg.closeAll();
+  });
+
+  it('MySQL 旧实例第二次心跳失败迟到，不断开新会话', async () => {
+    const first = new FakeDriver();
+    const second = new FakeDriver();
+    const factory = vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(second);
+    const reg = new SessionRegistry(cache, factory, null, null, 1000);
+    let fail!: (error: Error) => void;
+    const stalled = new Promise<QueryResult>((_, reject) => { fail = reject; });
+    const ping = vi.spyOn(first, 'query').mockRejectedValueOnce(LOST()).mockReturnValueOnce(stalled);
+    const config = cfg({ idleTimeoutMs: 0 });
+    await reg.connect(config, null);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(ping).toHaveBeenCalledTimes(2);
+    await reg.disconnect(config.id);
+    await reg.connect(config, null);
+    fail(LOST());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reg.stateOf(config.id)).toBe('connected');
+    expect(reg.lastError(config.id)).toBeNull();
+    await reg.runQuery(config.id, 'SELECT 99');
+    expect(second.calls.map(call => call.sql)).toEqual(['SELECT 99']);
+    await reg.closeAll();
+  });
+
+  it.each([
+    'CREDENTIAL_UNAVAILABLE', 'SSH_PASSWORD_UNAVAILABLE', 'PASSPHRASE_UNAVAILABLE',
+    '28P01', 'ER_ACCESS_DENIED_ERROR', 'SSH_AUTH_FAILED', 'WRONGPASS', 'MONGO_AUTHENTICATION_FAILED',
+  ])('自动重连遇到 %s 只读一次凭据，然后等待手动重连', async code => {
+    const provider = vi.fn(async () => null);
+    const mgr = new FakeTunnelManager();
+    const reg = new SessionRegistry(cache, () => driver, mgr, provider, 0);
+    const config = sshCfg({ idleTimeoutMs: 0 });
+    await reg.connect(config, null);
+    const error = Object.assign(new Error('认证失败，需用户处理'), { code });
+    if (code === 'CREDENTIAL_UNAVAILABLE') provider.mockRejectedValue(error);
+    else if (code.startsWith('SSH_') || code === 'PASSPHRASE_UNAVAILABLE') vi.spyOn(mgr, 'open').mockRejectedValue(error);
+    else if (code === 'ER_ACCESS_DENIED_ERROR') vi.spyOn(driver, 'connect').mockRejectedValue(error);
+    else vi.spyOn(reg, 'connect').mockRejectedValue(error);
+    driver.throwOn = () => LOST();
+    await expect(reg.runQuery(config.id, 'SELECT 42')).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(provider).toHaveBeenCalledOnce();
+    expect(reg.stateOf(config.id)).toBe('failed');
+    expect(reg.lastError(config.id)).toBeTruthy();
+    expect(driver.calls.map(call => call.sql)).toEqual(['SELECT 42']);
+    await reg.closeAll();
+  });
+
+  it('MySQL 在断网后等待凭据期间手动断开，旧凭据返回不能复活连接或重放请求', async () => {
+    let release!: (value: string) => void;
+    const pending = new Promise<string>(resolve => { release = resolve; });
+    const provider = vi.fn(() => pending);
+    const factory = vi.fn(() => driver);
+    const reg = new SessionRegistry(cache, factory, null, provider, 0);
+    await reg.connect(cfg(), 'pwd');
+    driver.throwOn = () => LOST();
+    await expect(reg.runQuery('c1', 'SELECT 42')).rejects.toThrow();
+    expect(reg.stateOf('c1')).toBe('disconnected');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(provider).toHaveBeenCalledOnce();
+    await reg.disconnect('c1');
+    release('pwd');
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(factory).toHaveBeenCalledOnce();
+    expect(driver.calls.map(call => call.sql)).toEqual(['SELECT 42']);
+    expect(reg.stateOf('c1')).toBe('idle');
+  });
+
   it('连接 → 查询 → 手动断开：迁移序列完整，成功推送 lastError 为 null', async () => {
     const reg = new SessionRegistry(cache, () => driver);
     const { events } = collectEvents(reg);
@@ -1534,6 +1782,18 @@ describe('D1 状态推送（每一次迁移都回调）', () => {
     expect(reg.isLive('c1')).toBe(false);
   });
 
+  it('保存为手输后断网恢复不能携带先前会话的密码自动重连', async () => {
+    const password = vi.fn(async () => null);
+    const reg = new SessionRegistry(cache, () => driver, null, password);
+    await reg.connect(cfg(), 'pwd');
+    reg.updateLoginSettings({ ...cfg(), passwordEnc: null, promptEveryTime: true });
+    driver.throwOn = () => LOST();
+    await expect(reg.runQuery('c1', 'SELECT 1')).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(password).not.toHaveBeenCalled();
+    expect(reg.stateOf('c1')).toBe('failed');
+  });
+
   it('断线后自动重连成功：connecting → connected，密码经 provider 现取，查询恢复', async () => {
     let passwordCalls = 0;
     const reg = new SessionRegistry(cache, () => driver, null, async () => {
@@ -1572,7 +1832,9 @@ describe('D1 状态推送（每一次迁移都回调）', () => {
 
     driver.throwOn = () => LOST();
     await expect(reg.runQuery('c1', 'SELECT 1')).rejects.toThrow();
-    driver.failConnect = 'still down';
+    const unavailable = vi.spyOn(driver, 'connect').mockRejectedValue(
+      Object.assign(new Error('still down'), { code: 'ENETUNREACH' }),
+    );
     driver.throwOn = null;
 
     await vi.advanceTimersByTimeAsync(1000); // 第 1 次重连失败
@@ -1580,11 +1842,12 @@ describe('D1 状态推送（每一次迁移都回调）', () => {
     await vi.advanceTimersByTimeAsync(4000); // 第 3 次 → 额度耗尽
 
     expect(reg.stateOf('c1')).toBe('failed');
-    expect(reg.lastError('c1')).toContain('still down');
+    expect(reg.lastError('c1')).toMatch(/ENETUNREACH.*不可达/);
+    expect(unavailable).toHaveBeenCalledTimes(3);
     expect(passwordCalls).toBe(3); // 恰好三次，不多不少
 
     // 手动重试（走正常 connect 流程）可以恢复，且 attempts 清零
-    driver.failConnect = null;
+    unavailable.mockRestore();
     await reg.connect(cfg(), 'pwd');
     expect(reg.stateOf('c1')).toBe('connected');
     expect(reg.isLive('c1')).toBe(true);

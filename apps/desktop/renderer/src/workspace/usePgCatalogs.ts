@@ -2,9 +2,10 @@ import { useCallback, useRef, useState } from 'react';
 import type { ConnectionConfig } from '@dbstudio/core-connection';
 import type { PgCatalogResult } from '@dbstudio/shared-ipc';
 import type { Backend } from '../backend';
+import { withCredentialRetry } from '../credentialRetry';
 import type { ConnectionCredentials } from '../../../src/shared/ipc-channels';
 
-export function usePgCatalogs(backend: Backend) {
+export function usePgCatalogs(backend: Pick<Backend, 'pgCatalog' | 'pgSwitchDatabase'>) {
   const [catalogs, setCatalogs] = useState<Record<string, PgCatalogResult>>({});
   const latest = useRef(catalogs);
   const revisions = useRef(new Map<string, number>());
@@ -45,12 +46,18 @@ export function usePgCatalogs(backend: Backend) {
       const catalog = latest.current[config.id] ?? await refresh(config.id);
       if (catalog.activeDatabase === database) return true;
       if (isDirty()) throw new Error('请先保存或撤销此连接中未提交的改动，再切换数据库');
-      const initialDatabase = config.defaultDatabase || config.user;
-      const credentials = await prompt({ ...config, promptEveryTime: config.promptEveryTime || initialDatabase !== database });
+      const revision = revisions.current.get(config.id);
+      const credentials = await prompt(config);
       if (!credentials) return false;
-      if (isDirty()) throw new Error('等待期间出现了新改动，请先保存或撤销');
-      await backend.pgSwitchDatabase(config.id, database, credentials);
-      await refresh(config.id);
+      const result = await withCredentialRetry(config, credentials, prompt, input => {
+        if (revisions.current.get(config.id) !== revision) throw new Error('PostgreSQL 连接配置或目录已变更，请重试');
+        if (isDirty()) throw new Error('等待期间出现了新改动，请先保存或撤销');
+        return backend.pgSwitchDatabase(config.id, database, input);
+      });
+      // 密码补录取消时原会话可能已经释放，目录也要同步。
+      const current = await refresh(config.id);
+      if (!result) return false;
+      if (current.activeDatabase !== database) throw new Error('PostgreSQL 当前数据库已变化，请重试');
       return true;
     } catch (error) {
       // 主进程可能已释放之前的会话，保留错误并以真实目录为准。

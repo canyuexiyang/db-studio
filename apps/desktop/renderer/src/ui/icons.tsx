@@ -7,8 +7,26 @@
  * 线宽约定:外形图标 2,小尺寸(≤14px)下的加粗图标 2.4~2.6,保证 120Hz 屏上不发虚。
  */
 
+import type { DbType } from '@dbstudio/core-connection';
+
 interface IconProps {
   size?: number;
+}
+
+// 行首在 12 px 下只保留海豚、象头、叠层和叶片的识别特征。
+const ENGINE_PATHS: Record<DbType, string> = {
+  mysql: 'M3 17C4 12 7 8 11 6L9 3Q13 3 15 5C19 5 20 7 20 9L22 11Q19 12 16 10L12 11L10 15L9 12Q6 14 5 17L8 20L4 19L2 22L3 17Z',
+  postgresql: 'M8 5Q12 2 16 5C21 2 23 6 21 12Q20 16 16 14V17C16 22 9 23 9 18M8 5C3 2 1 6 3 12Q4 16 8 14L7 9M17 9L16 14M11 12V16',
+  redis: 'M2 7L12 2L22 7L12 12ZM2 12L12 17L22 12M2 17L12 22L22 17',
+  mongodb: 'M12 2C5 8 4 15 12 20C20 15 19 8 12 2ZM12 10V22',
+};
+
+export function IconEngine({ engine, size = 12 }: IconProps & { engine: DbType }) {
+  return (
+    <svg className="ic" data-engine={engine} width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
+      <path d={ENGINE_PATHS[engine]} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
 }
 
 export function IconCheck({ size = 12 }: IconProps) {

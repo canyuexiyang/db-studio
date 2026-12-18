@@ -2,7 +2,7 @@ import type { IpcMainInvokeEvent } from 'electron';
 import type { ConnectionConfig, DriverHandshake } from '@dbstudio/core-connection';
 import type { ColumnarPayload } from '@dbstudio/core-ipc-codec';
 import { PgDriverError } from '@dbstudio/core-driver-postgresql/metadata';
-import { connectionTargetChanged } from '../shared/connection-target.js';
+import { connectionCredentialsChanged } from '../shared/connection-target.js';
 import {
   IPC, EVENT_QUERY_PROGRESS, type ConnectResult, type ConnectionCredentials, type IpcResult,
   type PgCatalogResult, type PgConfirmMutationResult, type PgOpenTableRequest, type PgOpenTableResult,
@@ -15,7 +15,8 @@ import { PgSnapshots } from './pg-snapshot.js';
 
 interface PgIpcSessions {
   pgCatalog(config: ConnectionConfig, refresh: boolean): Promise<PgCatalogResult>;
-  pgSwitchDatabase(config: ConnectionConfig, database: string, password: string | null, credentials: ConnectionCredentials): Promise<DriverHandshake>;
+  pgSwitchDatabase(config: ConnectionConfig, database: string, password: string | null, credentials: ConnectionCredentials,
+    beforeRelease: () => void): Promise<DriverHandshake>;
   pgOpenTable(req: PgOpenTableRequest, ownerId: number): Promise<PgOpenTableResult>;
   pgObjectInfo(req: PgObjectInfoRequest): Promise<PgObjectInfoResult>;
   pgForeignKeys(connId: string, target: PgTableTarget): Promise<PgForeignKeysResult>;
@@ -80,19 +81,23 @@ export function registerPgIpcHandlers(deps: PgIpcDeps, wrap: Wrap): PgSnapshots 
           Buffer.byteLength(req.database, 'utf8') > 63) {
         throw new PgDriverError('VALIDATION', 'PostgreSQL 库名无效');
       }
-      const initial = cfg.defaultDatabase || cfg.user;
-      const fromOtherDatabase = req.database !== initial;
-      const password = req.credentials?.password ?? (fromOtherDatabase ? null : await connections.passwordFor(cfg.id));
-      if (password === null && (fromOtherDatabase || cfg.promptEveryTime)) {
+      const password = req.credentials?.password ?? (cfg.promptEveryTime ? null : await connections.passwordFor(cfg.id));
+      if (!password) {
         throw new PgDriverError('VALIDATION', '请输入目标 PostgreSQL 库的数据库密码');
       }
       const ssh = await connections.sshCredentialsFor(cfg, req.credentials);
-      const current = config(req.connId);
-      if (connectionTargetChanged(cfg, current)) throw new PgDriverError('SOURCE_CHANGED', 'PostgreSQL 连接配置已变更，请重试');
-      assertAvailable();
-      const result = await sessions.pgSwitchDatabase(current, req.database, password, {
+      if (cfg.ssh.enabled && cfg.ssh.authType === 'password' && !ssh.password) {
+        throw new PgDriverError('VALIDATION', '请输入 SSH 密码');
+      }
+      const recheck = () => {
+        const current = config(req.connId);
+        if (connectionCredentialsChanged(cfg, current)) throw new PgDriverError('SOURCE_CHANGED', 'PostgreSQL 连接配置已变更，请重试');
+        assertAvailable();
+        return current;
+      };
+      const result = await sessions.pgSwitchDatabase(recheck(), req.database, password, {
         sshPassword: ssh.password, passphrase: ssh.passphrase,
-      });
+      }, recheck);
       return { ...result, state: sessions.stateOf(req.connId) };
     }));
 

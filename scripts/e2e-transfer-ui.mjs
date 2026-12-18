@@ -17,6 +17,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, w
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { mysqlFixturePassword, submitFixturePassword, useManualPassword } from './e2e-credentials.mjs';
 import { e2eFixtureSuffix } from './e2e-fixture-suffix.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -47,7 +48,7 @@ try {
 // ---------- 准备 fixture 库（真库，跑完好删） ----------
 const { quoteQualified } = await import('../packages/core-sql-ident/src/index.ts');
 const { MySqlDriver } = await import('../packages/core-driver-mysql/src/index.ts');
-const FIXTURE = { host: '127.0.0.1', port: 13306, user: 'root', password: 'dbstudio_local_2026' };
+const FIXTURE = { host: '127.0.0.1', port: 13306, user: 'root', password: mysqlFixturePassword() };
 
 const admin = new MySqlDriver(FIXTURE, {});
 let ownsDatabase = false;
@@ -102,6 +103,8 @@ writeFileSync(
 const userData = mkdtempSync(join(tmpdir(), 'dbstudio-xfer-user-'));
 const childEnv = { ...process.env };
 delete childEnv.ELECTRON_RUN_AS_NODE;
+delete childEnv.DB_STUDIO_E2E_PWD;
+delete childEnv.DB_STUDIO_DEV_URL;
 childEnv.DB_STUDIO_E2E_USER_DATA = userData;
 childEnv.DB_STUDIO_E2E_TRANSFER_DIR = exportDir;
 childEnv.DB_STUDIO_E2E_SAVE_DIR = saveDir;
@@ -152,6 +155,7 @@ async function exportViaModal(format) {
   await openExportModal();
   await page.locator(`[data-testid="export-format-${format}"]`).check();
   await page.locator('[data-testid="export-start"]').click();
+  await submitFixturePassword(page, CONN_NAME, FIXTURE.password);
   await page.waitForSelector('[data-testid="export-done"]', { timeout: 30_000 });
   const text = await page.locator('[data-testid="export-done"]').innerText();
   await page.locator('.export-modal footer button', { hasText: '关闭' }).click();
@@ -176,11 +180,10 @@ try {
   await page.locator('.ce-field', { hasText: /^主机/ }).first().locator('input').fill(FIXTURE.host);
   await page.locator('.ce-field', { hasText: '端口' }).locator('input').fill(String(FIXTURE.port));
   await page.locator('.ce-field', { hasText: '用户名' }).locator('input').fill(FIXTURE.user);
-  await page.locator('.ce-secret input').first().fill(FIXTURE.password);
+  await useManualPassword(page);
   await page.locator('.connection-editor footer button.primary').click();
   await page.waitForSelector('.connection-editor', { state: 'detached', timeout: 10_000 });
-  const connRow = page.locator('.tree-row', { hasText: CONN_NAME }).first();
-  await connRow.click();
+  await submitFixturePassword(page, CONN_NAME, FIXTURE.password);
   let dbsReady = false;
   for (let i = 0; i < 30; i++) {
     await page.waitForTimeout(300);
@@ -266,6 +269,7 @@ try {
   await page.locator('.ctx-item', { hasText: '导出数据…' }).click();
   await page.waitForSelector('[data-testid="export-modal"]', { timeout: 10_000 });
   await page.locator('[data-testid="export-start"]').click();
+  await submitFixturePassword(page, CONN_NAME, FIXTURE.password);
   await page.waitForSelector('[data-testid="export-done"]', { timeout: 30_000 });
   await page.locator('.export-modal footer button', { hasText: '关闭' }).click();
   ok('树右键导出全链路走通', true);
@@ -319,6 +323,7 @@ try {
   await page.locator('[data-testid="import-next-4"]').click();
   await page.waitForTimeout(200);
   await page.locator('[data-testid="import-confirm"]').click();
+  await submitFixturePassword(page, CONN_NAME, FIXTURE.password);
   await page.waitForSelector('[data-testid="import-done"]', { timeout: 60_000 });
   const doneText = await page.locator('[data-testid="import-done"]').innerText();
   ok('🔴 导入 3 行有效 + 1 行非法被拦', /已插入 3 行/.test(doneText) && /1 行校验未通过/.test(doneText),
@@ -347,6 +352,7 @@ try {
   // 文件修复后旧行号不能直接用于重试，应返回正式预检并保留上一批数据。
   writeFileSync(csvPath, readFileSync(csvPath, 'utf8').replace(',abc,', ',456,'));
   await page.getByTestId('import-retry').click();
+  await submitFixturePassword(page, CONN_NAME, FIXTURE.password);
   const stale = page.getByTestId('import-error');
   await stale.waitFor();
   ok('🔴 编辑源文件后按旧版本重试被拒绝', /源文件已变化/.test(await stale.innerText()));

@@ -27,16 +27,14 @@ function tlsTarget(config: ConnectionTarget) {
 /** 同一数据库地址经不同跳板访问，可能落到不同实例。 */
 export function databaseAuthTargetChanged(before: ConnectionTarget, after: ConnectionTarget): boolean {
   return before.type !== after.type || before.host !== after.host || before.port !== after.port ||
-    before.user !== after.user || JSON.stringify(sshRoute(before)) !== JSON.stringify(sshRoute(after)) ||
+    before.user !== after.user || sshAuthTargetChanged(before, after) ||
+    JSON.stringify(tlsTarget(before)) !== JSON.stringify(tlsTarget(after)) ||
     (before.type === 'postgresql' && after.type === 'postgresql' && (
-      (before.defaultDatabase || before.user) !== (after.defaultDatabase || after.user) ||
-      JSON.stringify(tlsTarget(before)) !== JSON.stringify(tlsTarget(after)) ||
-      sshAuthTargetChanged(before, after)
+      (before.defaultDatabase || before.user) !== (after.defaultDatabase || after.user)
     )) || (before.type === 'redis' && after.type === 'redis' && (
-      before.redisAuth !== after.redisAuth || JSON.stringify(tlsTarget(before)) !== JSON.stringify(tlsTarget(after))
+      before.redisAuth !== after.redisAuth
     )) || (before.type === 'mongodb' && after.type === 'mongodb' && (
-      before.mongoAuth !== after.mongoAuth || mongoAuthDatabase(before) !== mongoAuthDatabase(after) ||
-      JSON.stringify(tlsTarget(before)) !== JSON.stringify(tlsTarget(after))
+      before.mongoAuth !== after.mongoAuth || mongoAuthDatabase(before) !== mongoAuthDatabase(after)
     ));
 }
 
@@ -47,6 +45,13 @@ export function sshAuthTargetChanged(before: ConnectionTarget, after: Connection
 /** 改变实际建连参数后，旧驱动和元数据不再属于这份配置。 */
 export function connectionTargetChanged(before: ConnectionTarget, after: ConnectionTarget): boolean {
   return connectionTargetIdentity(before) !== connectionTargetIdentity(after);
+}
+
+export function connectionCredentialsChanged(before: ConnectionConfig, after: ConnectionConfig): boolean {
+  return before.id !== after.id || connectionTargetChanged(before, after) ||
+    before.passwordEnc !== after.passwordEnc || before.promptEveryTime !== after.promptEveryTime ||
+    before.ssh.passwordEnc !== after.ssh.passwordEnc || before.ssh.passphraseEnc !== after.ssh.passphraseEnc ||
+    before.ssh.promptEveryTime !== after.ssh.promptEveryTime;
 }
 
 export function connectionTargetIdentity(config: ConnectionTarget): string {

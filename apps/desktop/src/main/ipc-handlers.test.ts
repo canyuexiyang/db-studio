@@ -12,6 +12,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { EventEmitter, once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
+import { createConnection as mysqlPeer } from 'mysql2';
+import { MongoDriverError } from '@dbstudio/core-driver-mongodb';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -542,6 +544,179 @@ describe('连接 handler', () => {
     expect(r.data.serverVersion).toBe('8.4.0-fake');
   });
 
+  function checkDiagnosis(test: any, saved: any, config: ConnectionConfig, pattern: RegExp) {
+    expect(test).toMatchObject({ ok: true, data: { ok: false, message: expect.stringMatching(pattern) } });
+    expect(saved).toMatchObject({ ok: false, error: { message: expect.stringMatching(pattern) } });
+    expect(test.data.message).toContain(`耗时 ${test.data.elapsedMs} ms`);
+    expect(saved.error.message).toMatch(/耗时 \d+ ms/);
+    const withoutElapsed = (text: string) => text.replace(/耗时 \d+ ms/, '');
+    expect(withoutElapsed(saved.error.message)).toBe(withoutElapsed(test.data.message));
+    expect(sessions.lastError(config.id)).toBe(saved.error.message);
+    expect(saved.error.message).not.toContain('fixture-only');
+  }
+
+  it.each(['mysql', 'postgresql', 'redis'] as const)('回环拒绝 %s 建连，测试和正式连接定位一致', async (type) => {
+    const server = createServer();
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    if (!address || typeof address === 'string') throw new Error('回环端口不可用');
+    useRealDriver = true;
+    const config = cfg({ type, port: address.port,
+      ...(type === 'redis' ? { redisAuth: 'password', user: '', ssl: cfg().ssl } : {}),
+    });
+    await connections.save({ config, password: 'fixture-only' });
+    const test = await ipc.call(IPC.CONN_TEST, { config });
+    const saved = await ipc.call(IPC.CONN_CONNECT, { id: config.id });
+    checkDiagnosis(test, saved, config, /ECONNREFUSED.*拒绝.*端口/);
+    expect(test.data.code).toBe('ECONNREFUSED');
+    expect(saved.error.code).toBe(type === 'mysql' ? 'CONNECT_FAILED' : 'ECONNREFUSED');
+    expect(test.data.message).not.toContain(config.host);
+  });
+
+  it.each([
+    ['无首包', /业务连接.*等待首包.*ETIMEDOUT.*超时/],
+    ['管理连接超时', /管理连接.*等待首包.*ETIMEDOUT.*超时/],
+    ['握手中断', /业务连接.*握手.*PROTOCOL_CONNECTION_LOST.*中断/],
+    ['TLS 协商失败', /业务连接.*TLS.*HANDSHAKE_NO_SSL_SUPPORT/],
+    ['认证拒绝', /业务连接.*认证.*ER_ACCESS_DENIED_ERROR.*密码/],
+  ] as const)('MySQL 回环故障定位与释放 · %s', async (scenario, pattern) => {
+    useRealDriver = true;
+    const sockets = new Set<Socket>();
+    let connectionsSeen = 0;
+    const server = createServer(socket => {
+      sockets.add(socket);
+      const id = ++connectionsSeen;
+      // 旧驱动忽略定制超时，兜底关掉模拟服务，避免测试等待默认十秒。
+      const stop = setTimeout(() => socket.destroy(), 1000);
+      socket.once('close', () => { clearTimeout(stop); sockets.delete(socket); });
+      if (scenario === '无首包' || (scenario === '管理连接超时' && id % 2 === 0)) return;
+      if (scenario === '握手中断') {
+        socket.end(Buffer.from([80, 0, 0, 0, 10]));
+        return;
+      }
+      const peer = mysqlPeer({ stream: socket, isServer: true, connectTimeout: 0 });
+      peer.on('error', () => {});
+      peer.serverHandshake({
+        protocolVersion: 10, serverVersion: '8.0.99', connectionId: id,
+        statusFlags: 2, characterSet: 45, capabilityFlags: 0x88201,
+        authCallback: (_reply: unknown, respond: (err: null, rejected?: object) => void) => {
+          if (scenario === '认证拒绝') respond(null, { code: 1045, message: 'fixture-only' });
+          else respond(null);
+        },
+      });
+    });
+    try {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('回环端口不可用');
+      const config = cfg({ port: address.port, mysqlConnectTimeoutMs: 120,
+        ssl: { ...cfg().ssl, enabled: scenario === 'TLS 协商失败' } });
+      await connections.save({ config, password: 'fixture-only' });
+      const test = await ipc.call(IPC.CONN_TEST, { config });
+      const saved = await ipc.call(IPC.CONN_CONNECT, { id: config.id });
+      checkDiagnosis(test, saved, config, pattern);
+      expect(saved.error.code).toBe(scenario === '认证拒绝' ? 'ER_ACCESS_DENIED_ERROR' : 'CONNECT_FAILED');
+      if (scenario === '无首包' || scenario === '管理连接超时') {
+        expect(test.data.elapsedMs).toBeGreaterThanOrEqual(100);
+        expect(test.data.code).toBe('ETIMEDOUT');
+      }
+      expect(connectionsSeen).toBe(scenario === '管理连接超时' ? 4 : 2);
+      await vi.waitFor(() => expect(sockets.size).toBe(0), { timeout: 500 });
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it('首次连接网络不可达后只在手动重试时重新建连，保留凭据且错误不泄露连接串', async () => {
+    const config = cfg();
+    await connections.save({ config, password: 'fixture-only' });
+    const connect = vi.spyOn(driver, 'connect').mockRejectedValueOnce(Object.assign(
+      new Error('mysql://fixture-only@internal.invalid'), { code: 'ENETUNREACH' },
+    ));
+    const failed = await ipc.call(IPC.CONN_CONNECT, { id: config.id });
+    expect(failed.error.message).toMatch(/ENETUNREACH.*不可达.*VPN/);
+    expect(failed.error.message).not.toContain('fixture-only');
+    expect(sessions.stateOf(config.id)).toBe('failed');
+    expect(connect).toHaveBeenCalledOnce();
+    expect(await connections.passwordFor(config.id)).toBe('fixture-only');
+    expect(await ipc.call(IPC.CONN_CONNECT, { id: config.id })).toMatchObject({ ok: true });
+    expect(connect).toHaveBeenCalledTimes(2);
+    expect(driver.calls).toEqual([]);
+  });
+
+  it('诊断忽略未知驱动字段，不能把原始连接串伪装成阶段传给渲染层', async () => {
+    vi.spyOn(driver, 'connect').mockRejectedValueOnce(Object.assign(new Error('fixture-only'), {
+      connectionStage: 'mysql://fixture-only@internal.invalid', code: 'UNKNOWN',
+    }));
+    const test = await ipc.call(IPC.CONN_TEST, { config: cfg(), password: 'fixture-only' });
+    expect(test.data.message).toMatch(/^业务连接.*CONNECT_FAILED/);
+    expect(test.data.message).not.toContain('fixture-only');
+  });
+
+  it('MongoDB 保留驱动错误类别和原生错误码，定位网络与认证失败', async () => {
+    const config = cfg({ type: 'mongodb', mongoAuth: 'password' });
+    await connections.save({ config, password: 'fixture-only' });
+    for (const [code, native, pattern] of [
+      ['MONGO_DISCONNECTED', 'ENOTFOUND', /DNS.*ENOTFOUND.*域名/],
+      ['MONGO_AUTHENTICATION_FAILED', 18, /认证.*18.*密码/],
+    ] as const) {
+      vi.spyOn(driver, 'connect').mockRejectedValue(new MongoDriverError(code, 'MongoDB 测试', false, native));
+      const test = await ipc.call(IPC.CONN_TEST, { config });
+      const saved = await ipc.call(IPC.CONN_CONNECT, { id: config.id });
+      checkDiagnosis(test, saved, config, pattern);
+      expect(test.data.code).toBe(code);
+      expect(saved.error.code).toBe(code);
+    }
+  });
+
+  it('MySQL 超时保存重开后仍生效，传输 worker 与交互连接使用同一设置', async () => {
+    const config = cfg({ mysqlConnectTimeoutMs: 3210 });
+    await connections.save({ config, password: 'fixture-only' });
+    const secrets = new SecretStore(new FakeSafeStorage());
+    await secrets.init();
+    const reopened = new ConnectionStore(dir, secrets);
+    expect(reopened.get(config.id)?.mysqlConnectTimeoutMs).toBe(3210);
+    expect(await ipc.call(IPC.CONN_CONNECT, { id: config.id })).toMatchObject({ ok: true });
+    const res = await ipc.call(IPC.EXPORT_START, {
+      connId: config.id, format: 'csv', outputPath: join(dir, 'query.csv'), database: 'app_db',
+      table: 'orders', sql: 'SELECT 1',
+    });
+    expect(res.ok).toBe(true);
+    expect(workerJobs.at(-1)!.payload.connection.connectTimeout).toBe(3210);
+    await ipc.call(IPC.EXPORT_CANCEL, res.data.jobId);
+  });
+
+  it.each(['连接', '测试', '导出'])('%s 等待解密时同一连接密码被替换，放弃原请求', async (action) => {
+    const config = cfg();
+    await connections.save({ config, password: 'old' });
+    if (action === '导出') expect(await ipc.call(IPC.CONN_CONNECT, { id: config.id })).toMatchObject({ ok: true });
+    const dial = vi.spyOn(driver, 'connect');
+    vi.spyOn(connections, 'passwordFor').mockImplementationOnce(async () => {
+      await connections.save({ config, password: 'new' });
+      return 'old';
+    });
+    if (action === '连接') {
+      const result = await ipc.call(IPC.CONN_CONNECT, { id: config.id });
+      expect(result).toMatchObject({ ok: false, error: { code: 'BUSY' } });
+      expect(dial).not.toHaveBeenCalled();
+    } else if (action === '测试') {
+      const result = await ipc.call(IPC.CONN_TEST, { config });
+      expect(result).toMatchObject({ ok: true, data: { ok: false, code: 'BUSY' } });
+      expect(dial).not.toHaveBeenCalled();
+    } else {
+      const result = await ipc.call(IPC.EXPORT_START, {
+        connId: config.id, format: 'csv', outputPath: join(dir, 'query.csv'), database: 'app_db',
+        table: 'orders', sql: 'SELECT 1',
+      });
+      expect(result).toMatchObject({ ok: false, error: { code: 'BUSY' } });
+      expect(workerJobs).toHaveLength(0);
+    }
+  });
+
   async function checkHandshake(
     options: Partial<ConnectionConfig>,
     respond: (socket: Socket, request: Buffer) => void,
@@ -572,8 +747,8 @@ describe('连接 handler', () => {
       expect(connections.get(config.id)).toBeNull();
       await connections.save({ config, password });
       const saved = await ipc.call(IPC.CONN_CONNECT, { id: config.id });
-      expect(saved).toMatchObject({ ok: false, error: { code: expected.code, message: test.data.message } });
-      expect(sessions.lastError(config.id)).toBe(test.data.message);
+      expect(saved).toMatchObject({ ok: false, error: { code: expected.code } });
+      checkDiagnosis(test, saved, config, expected.message);
       expect(handshakes).toHaveLength(2);
       return test.data.message as string;
     } finally {
@@ -583,10 +758,11 @@ describe('连接 handler', () => {
   }
 
   it('PostgreSQL SSLRequest 收到 N 时提示核对 TLS 服务端口及可信本地明文配置', async () => {
-    await checkHandshake({ type: 'postgresql', postgres: { sslMode: 'verify-full' } }, (socket, request) => {
+    const message = await checkHandshake({ type: 'postgresql', postgres: { sslMode: 'verify-full' } }, (socket, request) => {
       expect(request.equals(Buffer.from([0, 0, 0, 8, 4, 210, 22, 47]))).toBe(true);
       socket.write('N');
     }, { code: 'POSTGRES_ERROR', message: /不支持 TLS.*可信本地.*传输加密.*关闭（disable）/ });
+    expect(message).toContain('业务连接');
   });
 
   it('PostgreSQL 初始库不存在时保留 SQLSTATE 并解释留空行为', async () => {
@@ -597,6 +773,62 @@ describe('连接 handler', () => {
       header.writeUInt32BE(body.length + 4, 1);
       socket.end(Buffer.concat([header, body]));
     }, { code: '3D000', message: /「默认数据库」留空.*用户名同名.*postgres/ });
+  });
+
+  it('Redis 回环实测仅正式握手发现目录，连接、复用、推送与列表一致，IPC 拒绝 CONFIG', async () => {
+    useRealDriver = true;
+    const commands: string[][] = [];
+    const server = createServer(socket => {
+      // 本例只接收无二进制参数的 RESP2 握手命令，兼容 CLIENT 帧合包。
+      let pending = '';
+      socket.on('data', chunk => {
+        pending += chunk.toString();
+        const lines = pending.split('\r\n');
+        while (lines.length > 1) {
+          const length = Number(lines[0].slice(1)) * 2 + 1;
+          if (length >= lines.length) break;
+          const args = lines.splice(0, length).filter((_, index) => index > 0 && index % 2 === 0);
+          if (args[0] !== 'CLIENT') commands.push(args);
+          if (args[0] === 'INFO') socket.write('+redis_version:7.4.12\r\n');
+          else if (args[0] === 'CONFIG') socket.write('*2\r\n$9\r\ndatabases\r\n$2\r\n16\r\n');
+          else socket.write('+OK\r\n');
+        }
+        pending = lines.join('\r\n');
+      });
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('测试监听地址不可用');
+    const config = cfg({
+      type: 'redis', user: '', port: address.port, redisAuth: 'none', ssl: cfg().ssl, redisDb: 3, redisDbCount: 8,
+    });
+    try {
+      const test = await ipc.call(IPC.CONN_TEST, { config });
+      expect(test).toMatchObject({ ok: true, data: { ok: true } });
+      expect(test.data.redisCatalog).toBeUndefined();
+      expect(commands).toEqual([['INFO', 'server'], ['SELECT', '3']]);
+      commands.length = 0;
+      await connections.save({ config });
+      const live = { state: 'connected', redisCatalog: { count: 16 } };
+      for (let i = 0; i < 2; i++) {
+        expect(await ipc.call(IPC.CONN_CONNECT, { id: config.id })).toMatchObject({ ok: true, data: live });
+        expect(pushed.at(-1)).toMatchObject({ channel: 'event:connState', payload: { ...live, id: config.id } });
+      }
+      const listed = await ipc.call(IPC.CONN_LIST);
+      expect(listed.data.states[config.id]).toMatchObject(live);
+      expect(listed.data.connections[0].redisDbCount).toBe(8);
+      const sender = Object.assign(new EventEmitter(), { id: 1, isDestroyed: () => false });
+      const invoke = ipc.handlers.get(IPC.REDIS_RUN_COMMAND)!;
+      expect(await invoke({ sender }, { connId: config.id, db: 1, args: ['CONFIG', 'GET', 'databases'] }))
+        .toMatchObject({ ok: false, error: { code: 'REDIS_INVALID_COMMAND' } });
+      expect(commands).toEqual([['INFO', 'server'], ['SELECT', '3'], ['CONFIG', 'GET', 'databases']]);
+      await ipc.call(IPC.CONN_DISCONNECT, config.id);
+      expect((await ipc.call(IPC.CONN_LIST)).data.states[config.id].redisCatalog).toBeUndefined();
+    } finally {
+      await sessions.disconnect(config.id);
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
   });
 
   it('Redis TLS 握手收到明文时保留握手错误码并提示核对端口协议', async () => {

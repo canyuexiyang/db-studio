@@ -47,7 +47,7 @@ import {
 } from './favorites';
 import { TreeContextMenu, type TreeContextMenuState, type ContextMenuItem } from './TreeContextMenu';
 import {
-  IconPlus, IconGear, IconX, IconPlug, IconPower, IconDatabase, IconTable, IconEye,
+  IconPlus, IconGear, IconX, IconPlug, IconPower, IconEngine, IconDatabase, IconTable, IconEye,
   IconBraces, IconFn, IconStar, IconStarFilled, IconZap, IconClock, IconFileCode, IconCopy, IconFolder, IconCheck,
 } from '../ui/icons';
 import { isImeComposing } from '../ui/imeGuard';
@@ -134,6 +134,10 @@ export interface TreeTableActionRequest {
 export interface TreeExtraMenuItems {
   treeItems: ContextMenuItem[];
 }
+
+const ENGINE_NAMES: Record<ConnectionConfig['type'], string> = {
+  mysql: 'MySQL', postgresql: 'PostgreSQL', redis: 'Redis', mongodb: 'MongoDB',
+};
 
 /** 对象类别 → 图标（对象节点）：trigger/event 为 C1 新增（IconZap 闪电 / IconClock 时钟） */
 const KIND_ICONS: Record<ObjectKind, (p: { size?: number }) => React.ReactNode> = {
@@ -530,6 +534,8 @@ export function TreeView({
       if (isImeComposing(e)) return;
       // 搜索框/输入类元素里的按键不属于树导航
       const target = e.target as HTMLElement | null;
+      // 连接操作按钮的原生激活优先，不能误开树中另一条已选连接。
+      if ((e.key === 'Enter' || e.key === ' ') && target?.closest('[data-node-kind="connection"] .tree-act')) return;
       const inInput =
         !!target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
 
@@ -692,11 +698,12 @@ export function TreeView({
         const n = f.node;
         const st = n.connection ? connStates?.[n.connection.id] : undefined;
         const live = isLiveState(st?.state);
+        const connectionLabel = n.connection
+          ? `${n.label} · ${ENGINE_NAMES[n.connection.type]} · ${stateLabel(st?.state ?? 'idle')}${n.danger ? ' · 生产环境' : ''}`
+          : undefined;
         const title =
-          n.kind === 'connection'
-            ? st
-              ? `${stateLabel(st.state)}${st.lastError ? ' — ' + st.lastError : ''}${live ? '（双击展开库；电源按钮断开）' : '（单击连接）'}`
-              : '单击连接'
+          connectionLabel
+            ? `${connectionLabel}${st?.lastError ? ' · ' + st.lastError : ''}${live ? '（双击展开库，电源按钮断开）' : '（单击连接）'}`
             : n.kind === 'database' && n.postgres
               ? n.postgres.active ? '当前数据库' : '双击切换到此库'
               : n.label;
@@ -747,6 +754,9 @@ export function TreeView({
               else rowEls.current.delete(n.key);
             }}
             className={`tree-row${activeKey === n.key ? ' active' : ''}${selection.has(n.key) ? ' selected' : ''}`}
+            role={connectionLabel ? 'group' : undefined}
+            aria-label={connectionLabel}
+            title={connectionLabel ? title : undefined}
             style={{ paddingLeft: 8 + f.depth * 15 }}
             data-testid={n.kind === 'connection' ? `tree-conn-${n.connection?.name ?? ''}` : n.redis ? 'redis-db-node' : n.mongo ? n.mongo.target ? 'mongo-collection-node' : 'mongo-database-node' : undefined}
             data-redis-db={n.redis?.db}
@@ -804,9 +814,8 @@ onSelectNode?.(n);
               {f.hasChildren ? (f.expanded ? '▾' : '▸') : ''}
             </span>
 
-            {/* 节点图标：连接用插头/电源，库与对象按类别取 */}
-            {n.kind === 'connection' ? (
-              live ? <IconPower size={12} /> : <IconPlug size={12} />
+            {n.connection ? (
+              <IconEngine engine={n.connection.type} size={12} />
             ) : KindIcon ? (
               <KindIcon size={12} />
             ) : null}

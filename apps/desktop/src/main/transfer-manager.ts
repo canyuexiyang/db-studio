@@ -22,6 +22,8 @@ import { existsSync, mkdtempSync, realpathSync, renameSync, rmSync } from 'node:
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import type { ExportJob } from '@dbstudio/core-export';
 import { checkReadOnly } from '@dbstudio/core-sql-guard';
+import { DEFAULT_MYSQL_CONNECT_TIMEOUT_MS } from '@dbstudio/core-connection';
+import { connectionCredentialsChanged } from '../shared/connection-target.js';
 import type { ConnectionStore } from './connection-store.js';
 import { readSslMaterial, type SessionRegistry } from './session-registry.js';
 import { buildTunnelConfig } from './tunnel-manager.js';
@@ -259,6 +261,7 @@ export class TransferManager {
   /** 连接参数 + 解密密码（只进 worker 内存）。database 用请求里表实际所在的库 */
   private async connectionFor(input: ConnectionCredentials & { connId: string; database: string }): Promise<{
     host: string; port: number; user: string; password: string | null; database: string;
+    connectTimeout: number;
     ssl: Awaited<ReturnType<typeof readSslMaterial>>;
     ssh: Awaited<ReturnType<typeof buildTunnelConfig>> | null;
   }> {
@@ -282,9 +285,14 @@ export class TransferManager {
     if (cfg.ssh.enabled && cfg.ssh.authType === 'password' && !ssh?.password) {
       throw Object.assign(new Error('请输入 SSH 密码'), { code: 'VALIDATION' });
     }
+    const current = this.deps.connections.get(connId);
+    if (!current || connectionCredentialsChanged(cfg, current)) {
+      throw Object.assign(new Error('连接配置已更改，请重新启动传输任务'), { code: 'BUSY' });
+    }
     return {
       host: cfg.host,
       port: cfg.port,
+      connectTimeout: cfg.mysqlConnectTimeoutMs ?? DEFAULT_MYSQL_CONNECT_TIMEOUT_MS,
       user: cfg.user,
       password,
       ssl,

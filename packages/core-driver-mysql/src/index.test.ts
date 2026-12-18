@@ -114,6 +114,29 @@ describe('标识符转义（防注入）', () => {
 });
 
 describe('驱动生命周期', () => {
+  it('MySQL 建连超时独立作用于业务和管理连接，建连失败指明阶段', async () => {
+    const host = { host: 'h', port: 3306, user: 'u', password: null };
+    expect(mysqlConnectionOptions(host).connectTimeout).toBe(20_000);
+    for (const stage of ['业务连接', '管理连接', '会话初始化']) {
+      const timeouts: unknown[] = [];
+      let closed = 0;
+      const failure = Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' });
+      const driver = new MySqlDriver({ ...host, mysqlConnectTimeoutMs: 3500 }, {}, {
+        loadModule: async () => ({
+          createConnection: async (options) => {
+            timeouts.push(options.connectTimeout);
+            if (stage === (timeouts.length === 1 ? '业务连接' : '管理连接')) throw failure;
+            return { query: async () => { throw failure; }, end: async () => { closed++; } };
+          },
+        }),
+      });
+      await expect(driver.connect()).rejects.toMatchObject({ connectionStage: stage, code: 'ETIMEDOUT' });
+      await driver.close();
+      expect(timeouts).toEqual(stage === '业务连接' ? [3500] : [3500, 3500]);
+      expect(closed).toBe(['业务连接', '管理连接', '会话初始化'].indexOf(stage));
+    }
+  });
+
   it('connect 返回服务端版本与耗时', async () => {
     const d = new MySqlDriver(
       { host: 'h', port: 3306, user: 'u', password: null },

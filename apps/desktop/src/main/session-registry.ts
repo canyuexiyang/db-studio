@@ -23,9 +23,10 @@ import { quoteIdentifier } from '@dbstudio/core-sql-ident';
 import { randomUUID } from 'node:crypto';
 import type { PgDriver } from '@dbstudio/core-driver-postgresql';
 import { PgDriverError, listPgDatabases, readPgCatalog } from '@dbstudio/core-driver-postgresql/metadata';
-import type { DriverHandshake, SessionDriver, TunnelHandle } from '@dbstudio/core-connection';
+import type { DriverHandshake, RedisCatalog, SessionDriver, TunnelHandle } from '@dbstudio/core-connection';
 import { splitStatements } from '@dbstudio/core-sql-editor';
 import { createPgDriver } from './pg-driver-factory.js';
+import { connectionFailure, type ConnectionStage } from './connection-diagnostics.js';
 import { createRedisDriver } from './redis-driver-factory.js';
 import { describeRedisError, RedisWorkspaceError } from './redis-errors.js';
 import { RedisWorkspace, type RedisContext, type RedisSessionDriver } from './redis-workspace.js';
@@ -33,10 +34,11 @@ import { createMongoDriver } from './mongo-driver-factory.js';
 import { describeMongoError, MongoWorkspaceError } from './mongo-errors.js';
 import { MongoWorkspace, type MongoContext, type MongoSessionDriver } from './mongo-workspace.js';
 import type { PgCatalogCache } from './pg-catalog-cache.js';
+import { connectionCredentialsChanged, connectionTargetChanged } from '../shared/connection-target.js';
 import { logger } from './logger.js';
 import { executePgPlan, preparePgPlan, type PgMutationPlan } from './pg-mutation-plan.js';
 import {
-  buildPgOpenTable, describePgConnectionError, describePgError, pgConnectionLost, pgForeignKeys, pgObjectInfo,
+  buildPgOpenTable, describePgError, pgConnectionLost, pgForeignKeys, pgObjectInfo,
   requirePgDatabase, requirePgRelation, runPgRead,
 } from './pg-workspace.js';
 import { readFile } from 'node:fs/promises';
@@ -56,6 +58,7 @@ import {
 } from '@dbstudio/core-driver-mysql';
 import {
   ConnectionRuntime,
+  isMysqlConnectTimeoutMs,
   systemClock,
   DEFAULT_KEEPALIVE_MS,
   shouldKeepAlive,
@@ -286,11 +289,15 @@ export const realDriverFactory: DriverFactory = async (cfg, password, ctx) => {
   if (cfg.type === 'redis') return createRedisDriver(cfg, password);
   if (cfg.type === 'mongodb') return createMongoDriver(cfg, password);
   if (cfg.type !== 'mysql') throw new SessionError('NOT_IMPLEMENTED', '该数据库类型尚未开放连接');
+  if (cfg.mysqlConnectTimeoutMs !== undefined && !isMysqlConnectTimeoutMs(cfg.mysqlConnectTimeoutMs)) {
+    throw new SessionError('VALIDATION', 'MySQL 建连超时无效');
+  }
   const ssl = await readSslMaterial(cfg.ssl);
   return new MySqlDriver(
     {
       host: cfg.host,
       port: cfg.port,
+      mysqlConnectTimeoutMs: cfg.mysqlConnectTimeoutMs,
       user: cfg.user,
       password,
       database: cfg.defaultDatabase,
@@ -336,11 +343,27 @@ export class SessionError extends Error {
   }
 }
 
+const AUTHENTICATION_ERRORS = new Set([
+  'CREDENTIAL_UNAVAILABLE', 'SSH_PASSWORD_UNAVAILABLE', 'PASSPHRASE_UNAVAILABLE',
+  '28P01', 'ER_ACCESS_DENIED_ERROR', 'SSH_AUTH_FAILED', 'WRONGPASS', 'MONGO_AUTHENTICATION_FAILED',
+]);
+
+/** MySQL 的既有通道用 CONNECT_FAILED 表示普通建连错误，具体原生码保留在诊断中。 */
+function sessionConnectionError(cfg: ConnectionConfig, error: unknown, started: number, stage: ConnectionStage) {
+  const { code, message } = connectionFailure(error, cfg, started, stage);
+  if (cfg.type === 'postgresql') return new PgDriverError(code, message);
+  if (cfg.type === 'redis') return new RedisWorkspaceError(code, message);
+  if (cfg.type === 'mongodb') return new MongoWorkspaceError(code, message);
+  if (AUTHENTICATION_ERRORS.has(code)) return new SessionError(code, message);
+  return new SessionError(stage === 'SSH 隧道' ? 'SSH_FAILED' : error instanceof SessionError ? error.code : 'CONNECT_FAILED', message);
+}
+
 /** 一条连接的全部运行时状态 */
 interface Session {
   cfg: ConnectionConfig;
   runtime: ConnectionRuntime;
   driver: ActiveDriver | null;
+  mysqlRelease?: Promise<void>;
   /**
    * SSH 隧道句柄。
    *
@@ -376,6 +399,7 @@ interface Session {
   gen: number;
   pgPolicyEpoch: number;
   redisPolicyEpoch: number;
+  redisCatalog?: RedisCatalog;
   mongoPolicyEpoch: number;
 }
 
@@ -469,6 +493,14 @@ export class SessionRegistry {
    */
   setPasswordProvider(provider: ((connId: string) => Promise<string | null>) | null): void {
     this.passwordProvider = provider;
+  }
+
+  /** 保存到同一目标时保留当前活动库，只刷新下次建连需要的设置。 */
+  updateLoginSettings(config: ConnectionConfig): void {
+    const session = this.sessions.get(config.id);
+    if (!session) return;
+    const { passwordEnc, promptEveryTime, ssh, mysqlConnectTimeoutMs } = config;
+    session.cfg = { ...session.cfg, passwordEnc, promptEveryTime, ssh, mysqlConnectTimeoutMs };
   }
 
   /** 自动重连和已建会话都可能保留旧配置，写入权限必须在执行时读取。 */
@@ -567,19 +599,21 @@ export class SessionRegistry {
     }
     this.pgInvalidateConnection(connId);
     this.pgCatalogs.delete(connId);
+    // 关闭 PostgreSQL 双会话期间可能已重连，旧操作只能清理自己持有的驱动和隧道。
+    const { driver, tunnel } = s;
     try {
       await this.cancelAll(connId);
-      await s.driver?.close();
+      await driver?.close();
     } catch {
       // 空闲断开时驱动可能早已被服务端踢掉，close 失败是常态而非异常
     }
     try {
-      await this.closeTunnel(s.tunnel);
+      await this.closeTunnel(tunnel);
     } catch {
       // 隧道关不掉不掩盖主流程（closeTunnel 内部已吞错，这里只是双保险）
     }
-    s.driver = null;
-    s.tunnel = null;
+    if (s.driver === driver) s.driver = null;
+    if (s.tunnel === tunnel) s.tunnel = null;
     // schema 保留：树仍要基于它渲染，下次 getSchema 会优先内存命中；
     // 真要回源刷新时（force）会走 introspect —— 那时会话已重新连上。
   }
@@ -601,17 +635,22 @@ export class SessionRegistry {
       return;
     }
     s.reconnectBusy = true;
-    const direct = s.cfg.type === 'redis' || s.cfg.type === 'mongodb';
     let generation = s.gen;
     try {
+      const source = s.cfg;
       const password = this.passwordProvider ? await this.passwordProvider(connId) : null;
       // 等待凭据期间，休眠或手动断开能作废这轮重连。
-      if (direct && (s.gen !== generation || s.runtime.state !== 'connecting')) return;
+      if (this.sessions.get(connId) !== s || s.gen !== generation || s.runtime.state !== 'connecting') return;
+      if (connectionCredentialsChanged(source, s.cfg)) {
+        s.runtime.onConnectFailed('凭据已更新，请重新连接');
+        this.emitState(connId);
+        return;
+      }
       const handshake = this.connect(s.cfg, password);
       generation = s.gen;
       await handshake;
     } catch (e) {
-      if (direct && s.gen !== generation) return;
+      if (this.sessions.get(connId) !== s || s.gen !== generation) return;
       const st = this.sessions.get(connId);
       const msg = e instanceof Error ? e.message : String(e);
       if (!st) return;
@@ -620,6 +659,8 @@ export class SessionRegistry {
         st.runtime.onConnectFailed(`自动重连失败：${msg}`);
         this.emitState(st.cfg.id);
       }
+      // 钥匙串拒绝或账号认证失败需要用户介入，重复尝试会再次触发授权。
+      if (e && typeof e === 'object' && 'code' in e && typeof e.code === 'string' && AUTHENTICATION_ERRORS.has(e.code)) return;
       if (st.runtime.state === 'failed') {
         // 还有额度 → onNetworkBreak 排下一轮计时器（到点重新进入本方法）；
         // 额度耗尽 → 不迁移，停在 failed 等手动重试（走正常 connConnect 流程）
@@ -642,19 +683,39 @@ export class SessionRegistry {
   }
 
   /** endQuery + 推送（只有真的从 busy 回到 connected 才推） */
-  private endQueryTracked(s: Session): void {
+  private endQueryTracked(s: Session, driver?: DriverLike): void {
+    if (driver && s.driver !== driver) return;
     const before = s.runtime.state;
     s.runtime.endQuery();
     if (s.runtime.state !== before) this.emitState(s.cfg.id);
   }
 
-  /**
-   * 查询路径上的驱动报错归类：连接级错误 → 推进断线状态机。
-   * 🔴 "查询中连接断开"必须走这里 —— 否则 endQuery 会把死连接标回 connected，
-   *    UI 显示正常但每条查询都在报错，用户只能靠反复断开重连自救。
-   */
-  private noteDriverFailure(s: Session, e: unknown): void {
+  /** 先终止旧会话的业务与管理连接、释放隧道，再允许重连复用名额。 */
+  private async releaseFailedMysqlSession(s: Session, driver: DriverLike, e: unknown): Promise<void> {
     if (!isConnectionLostError(e)) return;
+    if (s.driver !== driver) return s.mysqlRelease;
+    const { tunnel, gen } = s;
+    s.driver = null;
+    s.tunnel = null;
+    s.currentDb = null;
+    this.keepAliveFailures.delete(s.cfg.id);
+    this.disarmKeepAliveIfIdle();
+    s.mysqlRelease = (async () => {
+      try {
+        driver.abortQuery?.();
+      } catch {
+        // 底层传输可能已经销毁，仍要让驱动释放管理连接。
+      }
+      try {
+        await driver.close();
+      } catch {
+        // 清理错误不能覆盖最初的断线原因。
+      }
+      await this.closeTunnel(tunnel);
+    })();
+    await s.mysqlRelease;
+    s.mysqlRelease = undefined;
+    if (s.gen !== gen) return;
     const msg = e instanceof Error ? e.message : String(e);
     s.runtime.onNetworkBreak(msg);
     this.emitState(s.cfg.id);
@@ -713,7 +774,7 @@ export class SessionRegistry {
    *  1. **不走 runQuery** —— 那会过 `beginQueryTracked` 的串行闸门，把连接标成
    *     busy 并推送状态；用户在心跳那一刻点执行会直接吃 `BUSY`（"已有查询在执行"）。
    *     心跳是后台行为，不该让 UI 有任何变化。
-   *  2. **不自己推进状态机** —— 失败交给 `noteDriverFailure`（判定连接级错误后
+   *  2. **不自己推进状态机** —— 失败交给驱动对应的断线处理（判定连接级错误后
    *     走既有 `onNetworkBreak` → 自动重连链路），所以偶发一次抖动不会把连接打成
    *     失败态、也不会弹横幅。连续 `KEEPALIVE_MAX_FAILURES` 次才判死。
    */
@@ -754,15 +815,18 @@ export class SessionRegistry {
         }
         continue;
       }
+      const generation = s.gen;
       try {
         // 用驱动直查：不经过 runQuery 的守卫/忙碌闸门/结果编码（心跳不需要结果）
         if (driver.engine === 'postgresql') await driver.ping();
         else await driver.query('SELECT 1');
+        if (driver.engine !== 'postgresql' && (s.driver !== driver || s.gen !== generation)) continue;
         this.keepAliveFailures.delete(connId);
         // 刷新活跃时间 + 重置空闲计时器（否则 idle 会从「上次真实查询」起算，
         // 心跳再健康用户也会在 120 分钟整被断开 —— 那不符合「保活」的语义）
         if (driver.engine !== 'postgresql') s.runtime.touchActive();
       } catch (e) {
+        if (driver.engine !== 'postgresql' && (s.driver !== driver || s.gen !== generation)) continue;
         const n = failures + 1;
         if (!keepAliveDead(n)) {
           this.keepAliveFailures.set(connId, n);
@@ -771,7 +835,7 @@ export class SessionRegistry {
         this.keepAliveFailures.delete(connId);
         // 判死：交给既有断线链路（识别连接级错误 → onNetworkBreak → 自动重连）
         if (driver.engine === 'postgresql') await this.releaseFailedPgSession(s, driver, e);
-        else this.noteDriverFailure(s, e);
+        else await this.releaseFailedMysqlSession(s, driver, e);
       }
     }
   }
@@ -867,6 +931,12 @@ export class SessionRegistry {
     return session?.driver?.engine === 'mongodb' ? session.driver.role : session?.cfg.type === 'mongodb' ? null : undefined;
   }
 
+  redisCatalog(connId: string): RedisCatalog | undefined {
+    const session = this.sessions.get(connId);
+    return session?.runtime.isLive() && session.driver?.engine === 'redis' && session.driver.connected
+      ? session.redisCatalog : undefined;
+  }
+
   /** 建立连接。密码由调用方（ConnectionStore）解密后传入，不在这里碰密钥环 */
   async connect(cfg: ConnectionConfig, password: string | null, input?: ConnectionCredentials): Promise<DriverHandshake> {
     if (this.redisDisconnects.has(cfg.id)) throw new RedisWorkspaceError('BUSY', 'Redis 正在释放连接，请稍后再试');
@@ -875,6 +945,7 @@ export class SessionRegistry {
     const pending = this.handshakes.get(cfg.id);
     if (pending) return pending;
     const existing = this.sessions.get(cfg.id);
+    if (existing?.mysqlRelease) throw new SessionError('BUSY', 'MySQL 正在释放连接，请稍后再试');
     if (existing?.runtime.isLive() && existing.driver?.engine === 'postgresql') {
       return {
         serverVersion: existing.driver.serverVersion ?? '', elapsedMs: 0, currentDatabase: existing.driver.database,
@@ -882,7 +953,10 @@ export class SessionRegistry {
     }
     if (existing?.runtime.isLive() && existing.driver?.engine === 'redis') {
       if (existing.driver.connected) {
-        return { serverVersion: existing.driver.serverVersion ?? '', elapsedMs: 0, redisDb: existing.cfg.redisDb ?? 0 };
+        return {
+          serverVersion: existing.driver.serverVersion ?? '', elapsedMs: 0,
+          redisDb: existing.cfg.redisDb ?? 0, redisCatalog: existing.redisCatalog,
+        };
       }
       if (existing.runtime.state === 'busy') throw new RedisWorkspaceError('BUSY', 'Redis 正在结束当前操作');
       await this.releaseRedisConnection(existing, existing.driver);
@@ -903,6 +977,11 @@ export class SessionRegistry {
       if (occupied >= MAX_LIVE_SESSIONS) {
         throw new SessionError('TOO_MANY_CONNECTIONS', `已达连接数上限（${MAX_LIVE_SESSIONS} 条）。请先断开不用的连接再试。`);
       }
+    }
+    // PostgreSQL 空闲释放只关闭物理会话，保留用户正在浏览的库。主动断开后回到配置默认库。
+    if (cfg.type === 'postgresql' && existing?.runtime.state === 'closed' && existing.currentDb &&
+        !connectionTargetChanged(existing.cfg, { ...cfg, defaultDatabase: existing.cfg.defaultDatabase })) {
+      cfg = { ...cfg, defaultDatabase: existing.currentDb };
     }
     const handshake = this.connectSession(cfg, password, input);
     this.handshakes.set(cfg.id, handshake);
@@ -944,6 +1023,7 @@ export class SessionRegistry {
     // 在途结果据此作废（防止断开后连接"复活"）
     const genAtStart = ++s.gen;
     s.connecting = true;
+    const started = performance.now();
 
     try {
       const began = s.runtime.connect();
@@ -967,14 +1047,14 @@ export class SessionRegistry {
       try {
         ctx = await this.openTunnel(cfg, input);
       } catch (e) {
-        const msg = String(e instanceof Error ? e.message : e);
+        const problem = sessionConnectionError(cfg, e, started, 'SSH 隧道');
         await this.closeTunnel(s.tunnel);
         s.tunnel = null;
         if (s.gen === genAtStart) {
-          s.runtime.onConnectFailed(msg);
+          s.runtime.onConnectFailed(problem.message);
           this.emitState(cfg.id);
         }
-        throw e instanceof RedisWorkspaceError || e instanceof MongoWorkspaceError ? e : new SessionError('SSH_FAILED', msg);
+        throw problem;
       }
       if (s.gen !== genAtStart) {
         await this.closeTunnel(ctx.tunnel);
@@ -988,15 +1068,14 @@ export class SessionRegistry {
       try {
         driver = await this.makeDriver(cfg, password, ctx);
       } catch (e) {
-        const engineError = cfg.type === 'redis' ? describeRedisError(e) : cfg.type === 'mongodb' ? describeMongoError(e) : null;
-        const msg = engineError?.message ?? (e instanceof Error ? e.message : String(e));
+        const problem = sessionConnectionError(cfg, e, started, '连接设置');
         await this.closeTunnel(s.tunnel);
         s.tunnel = null;
         if (s.gen === genAtStart) {
-          s.runtime.onConnectFailed(msg);
+          s.runtime.onConnectFailed(problem.message);
           this.emitState(cfg.id);
         }
-        throw engineError ?? (e instanceof SessionError ? e : new SessionError('CONNECT_FAILED', msg));
+        throw problem;
       }
       try {
         if (driver.engine === 'redis' || driver.engine === 'mongodb') {
@@ -1007,7 +1086,7 @@ export class SessionRegistry {
           // 暴露正在握手的驱动给 disconnect，使其能关闭真正的待连接 socket。
           s.driver = driver;
         }
-        const info = await driver.connect();
+        const info = driver.engine === 'redis' ? await driver.connect({ discoverCatalog: true }) : await driver.connect();
         if (s.gen !== genAtStart) {
           // 建连期间会话被断开/被更新的建连取代：丢弃结果并释放刚建的资源（孤儿红线）
           try {
@@ -1020,6 +1099,7 @@ export class SessionRegistry {
           throw new SessionError('CONNECT_ABORTED', '建连已被取消（会话已断开或重新连接）');
         }
         s.driver = driver;
+        if (driver.engine === 'redis') s.redisCatalog = info.redisCatalog;
         // 首连、手动重连和自动重连都从新驱动的默认库开始。
         s.currentDb = info.currentDatabase ?? (cfg.defaultDatabase || null);
         s.runtime.onConnected();
@@ -1037,11 +1117,9 @@ export class SessionRegistry {
         // 归属已变的失败不再推进状态机（状态归新的持有者管）
         if (e instanceof SessionError && e.code === 'CONNECT_ABORTED') throw e;
         if ((driver.engine === 'redis' || driver.engine === 'mongodb') && s.driver === driver) s.driver = null;
-        const engineError = cfg.type === 'postgresql' ? describePgConnectionError(e, cfg) : cfg.type === 'redis' ? describeRedisError(e)
-          : cfg.type === 'mongodb' ? describeMongoError(e) : null;
-        const msg = engineError?.message ?? (e instanceof DriverError ? e.message : String(e instanceof Error ? e.message : e));
+        const problem = sessionConnectionError(cfg, e, started, '业务连接');
         if (s.gen === genAtStart) {
-          s.runtime.onConnectFailed(msg);
+          s.runtime.onConnectFailed(problem.message);
           this.emitState(cfg.id);
         }
         try {
@@ -1053,7 +1131,7 @@ export class SessionRegistry {
         // connect 失败不会触发 driver 内部的释放路径），这里必须关掉。
         await this.closeTunnel(ctx.tunnel);
         if (s.tunnel === ctx.tunnel) s.tunnel = null;
-        throw engineError ?? new SessionError('CONNECT_FAILED', msg);
+        throw problem;
       }
     } finally {
       s.connecting = false;
@@ -1061,7 +1139,7 @@ export class SessionRegistry {
   }
 
   async disconnect(connId: string): Promise<void> {
-    const releasing = this.redisDisconnects.get(connId) ?? this.mongoDisconnects.get(connId);
+    const releasing = this.redisDisconnects.get(connId) ?? this.mongoDisconnects.get(connId) ?? this.sessions.get(connId)?.mysqlRelease;
     if (releasing) await releasing;
     const s = this.sessions.get(connId);
     if (!s) return;
@@ -1271,10 +1349,10 @@ export class SessionRegistry {
       const targets = visible.length > 0 ? visible : s.cfg.defaultDatabase ? [s.cfg.defaultDatabase] : [];
       return await driver.introspect(targets);
     } catch (e) {
-      this.noteDriverFailure(s, e);
+      await this.releaseFailedMysqlSession(s, driver, e);
       throw e;
     } finally {
-      this.endQueryTracked(s);
+      this.endQueryTracked(s, driver);
     }
   }
 
@@ -1315,10 +1393,10 @@ export class SessionRegistry {
         const [db] = await driver.introspect([database], table);
         return db?.tables.find((t) => t.name === table) ?? null;
       } catch (e) {
-        this.noteDriverFailure(s, e);
+        await this.releaseFailedMysqlSession(s, driver, e);
         throw e;
       } finally {
-        this.endQueryTracked(s);
+        this.endQueryTracked(s, driver);
       }
     }
     const dbs = await this.getSchema(connId);
@@ -1348,14 +1426,14 @@ export class SessionRegistry {
       const ddl = await driver.showCreateObject(req.database, req.name, req.kind);
       return { kind: req.kind, name: req.name, database: req.database, ddl };
     } catch (e) {
-      this.noteDriverFailure(s, e);
+      await this.releaseFailedMysqlSession(s, driver, e);
       if (isMissingObjectError(e)) {
         const original = e instanceof Error ? e.message : String(e);
         throw new SessionError('NOT_FOUND', `对象 ${req.database}.${req.name} 不存在或无权查看：${original}`);
       }
       throw e;
     } finally {
-      this.endQueryTracked(s);
+      this.endQueryTracked(s, driver);
     }
   }
 
@@ -1385,10 +1463,10 @@ export class SessionRegistry {
       }
       return info;
     } catch (e) {
-      this.noteDriverFailure(s, e);
+      await this.releaseFailedMysqlSession(s, driver, e);
       throw e;
     } finally {
-      this.endQueryTracked(s);
+      this.endQueryTracked(s, driver);
     }
   }
 
@@ -1421,10 +1499,10 @@ export class SessionRegistry {
       }));
     } catch (e) {
       if (isMissingObjectError(e)) return [];
-      this.noteDriverFailure(s, e);
+      await this.releaseFailedMysqlSession(s, driver, e);
       throw e;
     } finally {
-      this.endQueryTracked(s);
+      this.endQueryTracked(s, driver);
     }
   }
 
@@ -1436,10 +1514,10 @@ export class SessionRegistry {
     try {
       return await driver.listReferencingForeignKeys(database, table);
     } catch (e) {
-      this.noteDriverFailure(s, e);
+      await this.releaseFailedMysqlSession(s, driver, e);
       throw e;
     } finally {
-      this.endQueryTracked(s);
+      this.endQueryTracked(s, driver);
     }
   }
 
@@ -1478,10 +1556,10 @@ export class SessionRegistry {
         limit: o.limit,
       });
     } catch (e) {
-      this.noteDriverFailure(s, e);
+      await this.releaseFailedMysqlSession(s, driver, e);
       throw e;
     } finally {
-      this.endQueryTracked(s);
+      this.endQueryTracked(s, driver);
     }
   }
 
@@ -1546,6 +1624,7 @@ export class SessionRegistry {
   private async releaseRedisConnection(session: Session, driver: RedisSessionDriver, errorMessage: string | null = null, explicit = false): Promise<void> {
     const connId = session.cfg.id;
     session.driver = null;
+    session.redisCatalog = undefined;
     this.redis.invalidateConnection(connId);
     const release = (async () => {
       if (explicit) {
@@ -1723,6 +1802,7 @@ export class SessionRegistry {
 
   async pgSwitchDatabase(
     config: ConnectionConfig, database: string, password: string | null, credentials: ConnectionCredentials,
+    beforeRelease?: () => void,
   ): Promise<DriverHandshake> {
     if (config.type !== 'postgresql') throw new PgDriverError('NOT_IMPLEMENTED', '连接类型不支持 PostgreSQL 切库');
     const connId = config.id;
@@ -1731,17 +1811,28 @@ export class SessionRegistry {
         session?.runtime.state === 'connecting' || session?.runtime.state === 'busy') {
       throw new PgDriverError('BUSY', '请等当前 PostgreSQL 操作结束后再切换数据库');
     }
-    const next = { ...config, defaultDatabase: database, promptEveryTime: config.promptEveryTime || database !== (config.defaultDatabase || config.user) };
-    if (!session) return this.connect(next, password, credentials);
-    const driver = session.driver;
-    if (driver?.engine === 'postgresql' && driver.database === database) {
+    const next = { ...config, defaultDatabase: database };
+    const driver = session?.driver;
+    if (!session || driver?.engine !== 'postgresql' || !session.runtime.isLive()) {
+      // 旧会话已经为切库释放时，只允许补录凭据重试刚刚校验过的目标。
+      if (session?.runtime.state === 'failed' && !connectionTargetChanged(session.cfg, next)) {
+        return this.connect(next, password, credentials);
+      }
+      throw new PgDriverError('NOT_CONNECTED', '请先建立 PostgreSQL 连接再切换数据库');
+    }
+    if (connectionTargetChanged(session.cfg, { ...config, defaultDatabase: session.cfg.defaultDatabase })) {
+      throw new PgDriverError('SOURCE_CHANGED', 'PostgreSQL 连接配置已变更，请重新连接');
+    }
+    if (driver.database === database) {
       return { serverVersion: driver.serverVersion ?? '', elapsedMs: 0, currentDatabase: database };
     }
     this.changingTargets.add(connId);
     try {
-      if (driver?.engine === 'postgresql' && !(await listPgDatabases(driver.query.bind(driver))).includes(database)) {
+      if (!(await listPgDatabases(driver.query.bind(driver))).includes(database)) {
         throw new PgDriverError('NOT_FOUND', '当前账号无权连接此 PostgreSQL 库或库已不存在');
       }
+      if (session.driver !== driver || !session.runtime.isLive()) throw new PgDriverError('NOT_CONNECTED', 'PostgreSQL 连接已断开');
+      beforeRelease?.();
       await this.disconnect(connId);
       return await this.connectSession(next, password, credentials);
     } finally {
@@ -2096,22 +2187,13 @@ export class SessionRegistry {
         source,
       };
     } catch (e) {
-      if (streamRows && isConnectionLostError(e) && s.driver === driver) {
-        const tunnel = s.tunnel;
-        s.driver = null;
-        s.tunnel = null;
-        s.currentDb = null;
-        driver.abortQuery?.();
-        await driver.close().catch(() => {});
-        await this.closeTunnel(tunnel);
-      }
-      this.noteDriverFailure(s, e);
+      await this.releaseFailedMysqlSession(s, driver, e);
       throw e;
     } finally {
       await stopRequest;
       clearTimeout(stopTimer);
       this.running.delete(queryId);
-      this.endQueryTracked(s);
+      this.endQueryTracked(s, driver);
     }
   }
 
@@ -2264,10 +2346,10 @@ export class SessionRegistry {
       return { affected, elapsedMs: Date.now() - startedAt, insertIds, outcome: 'ok', conflicts: [], committed: true };
     } catch (e) {
       // 事务中途断线同样要推进断线状态机（否则死连接顶着 connected 的牌位）
-      this.noteDriverFailure(s, e);
+      await this.releaseFailedMysqlSession(s, driver, e);
       throw e;
     } finally {
-      this.endQueryTracked(s);
+      this.endQueryTracked(s, driver);
     }
   }
 

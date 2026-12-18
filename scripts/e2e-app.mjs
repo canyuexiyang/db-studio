@@ -22,6 +22,7 @@ import { existsSync, readFileSync, writeFileSync, mkdtempSync, mkdirSync, rmSync
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { mysqlFixturePassword } from './e2e-credentials.mjs';
 import { e2eFixtureSuffix } from './e2e-fixture-suffix.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -31,7 +32,7 @@ const FIXTURE = {
   host: '127.0.0.1',
   port: 13306,
   user: 'root',
-  password: process.env.DB_STUDIO_E2E_PWD ?? 'dbstudio_local_2026',
+  password: mysqlFixturePassword(),
 };
 const dbName = `e2e_app_${e2eFixtureSuffix(() => Date.now().toString(36))}`;
 
@@ -239,6 +240,8 @@ writeFileSync(
  */
 const childEnv = { ...process.env };
 delete childEnv.ELECTRON_RUN_AS_NODE;
+delete childEnv.DB_STUDIO_E2E_PWD;
+delete childEnv.DB_STUDIO_DEV_URL;
 
 /**
  * ⚠️ 自动化下必须 --no-sandbox，否则进程直接 SIGTRAP 自杀。
@@ -321,46 +324,12 @@ try {
     await page.evaluate(() => window.dbStudioChannels?.QUERY_RUN === 'query:run'),
   );
 
-  // ---------- 1.5 真机上核对 safeStorage 契约 ----------
-  /**
-   * 🔴 这组断言防的是【Electron 升级时签名悄悄变了】。
-   *
-   * 背景：Electron 44 的 decryptStringAsync() 返回的不是 string，
-   * 而是 { result, shouldReEncrypt }。本项目最初按旧签名写死了接口，
-   * 单测里的替身又照着错误签名实现 —— 于是 562 个单测全绿，
-   * 真机一跑密码变成了对象，mysql2 直接报 "data must be of type string"。
-   *
-   * 结论：**凡是对外部 API 的形态假设，都必须有一条真机断言看着它。**
-   * 单测替身只能验证「我们的逻辑」，验证不了「对方的契约」。
-   */
-  console.log('\n【1.5】真机核对 safeStorage 契约（防升级后签名悄悄变）');
-  const secretState = await page.evaluate(() => window.dbStudio.secretState());
-  ok('safeStorage 可用（密码可落盘）', secretState.ok === true && secretState.data?.available === true,
-    secretState.ok ? `mode=${secretState.data?.mode ?? '?'}` : secretState.error?.message);
-
-  // 真加解密一轮：走完 seal → open 的完整路径，取回的必须是字符串
-  const roundTrip = await page.evaluate(async () => {
-    // connCreate 内部会 seal（加密），connConnect 内部会 open（解密）。
-    // 这里复用真实链路做往返，而不是另起一套探针。
-    const probe = 'e2e-probe-' + Math.random().toString(36).slice(2);
-    const r = await window.dbStudio.connCreate({
-      config: {
-        id: 'secret-probe', type: 'mysql', host: '127.0.0.1', port: 1, user: 'u',
-        name: 'secret-probe', defaultDatabase: '',
-      },
-      password: probe,
-    });
-    // 取回的 passwordEnc 必须是密文且不含明文
-    return { ok: r.ok, leak: (r.data?.passwordEnc ?? '').includes(probe) };
-  });
-  ok('加密后的密文不含明文', roundTrip.ok === true && roundTrip.leak === false,
-    roundTrip.ok ? '往返成功，无明文泄漏' : String(roundTrip.error ?? ''));
-
+  // 真实 safeStorage 契约和跨启动复连由 e2e-keychain.mjs 独立验收。
   // ---------- 2. 连接 ----------
   console.log('\n【2】连接真库');
   const createRes = await page.evaluate(
     async (args) => {
-      const { cfg, pwd, db } = args;
+      const { cfg, db } = args;
       const r = await window.dbStudio.connCreate({
         config: {
           ...cfg,
@@ -368,7 +337,7 @@ try {
           defaultDatabase: db,
           group: '测试',
         },
-        password: pwd,
+        promptEveryTime: true,
       });
       return r;
     },
@@ -380,19 +349,18 @@ try {
         port: FIXTURE.port,
         user: FIXTURE.user,
       },
-      pwd: FIXTURE.password,
       db: dbName,
     },
   );
   ok('connCreate 成功', createRes.ok === true, createRes.ok ? createRes.data.name : createRes.error?.message);
   ok(
-    '🔴 返回体不含密码密文（渲染层不该拿到凭据材料）',
-    !(createRes.data?.passwordEnc ?? '').startsWith('ey') &&
-      (createRes.data?.passwordEnc === '' || createRes.data?.passwordEnc === null),
-    `passwordEnc=${JSON.stringify(createRes.data?.passwordEnc)}`,
+    '手输连接未保存凭据，返回体不含密码密文',
+    createRes.data?.promptEveryTime === true && createRes.data.passwordEnc === null,
   );
+  const missing = await page.evaluate(() => window.dbStudio.connConnect('e2e-conn'));
+  ok('未提供本次密码时拒绝建连', !missing.ok && missing.error?.code === 'VALIDATION');
 
-  const connRes = await page.evaluate(async () => window.dbStudio.connConnect('e2e-conn'));
+  const connRes = await page.evaluate((pwd) => window.dbStudio.connConnect('e2e-conn', pwd), FIXTURE.password);
   ok('connConnect 成功', connRes.ok === true && connRes.data.state === 'connected',
     connRes.ok ? `${connRes.data.serverVersion} / ${connRes.data.elapsedMs}ms` : connRes.error?.message);
 
@@ -453,9 +421,10 @@ try {
           id: 'ro-conn', type: 'mysql', host: t.host, port: t.port, user: t.user,
           name: 'e2e-readonly', defaultDatabase: t.db, readOnly: true,
         },
-        password: t.password,
+        promptEveryTime: true,
       });
-      await window.dbStudio.connConnect('ro-conn');
+      const connected = await window.dbStudio.connConnect('ro-conn', t.password);
+      if (!connected.ok) throw new Error('只读连接未建立');
     },
     { host: FIXTURE.host, port: FIXTURE.port, user: FIXTURE.user, password: FIXTURE.password, db: dbName },
   );
@@ -1067,33 +1036,22 @@ try {
   ok('V23 真机多开了一个窗口', afterCount === beforeCount + 1, `${beforeCount} → ${afterCount}`);
 
   // 新窗口必须带上初始标签（经 additionalArguments 注入，preload 阶段可读）
-  const newWinTab = await electronApp.evaluate(({ BrowserWindow }) => {
-    const wins = BrowserWindow.getAllWindows();
-    const w = wins[wins.length - 1];
-    // webContents.getURL() 之外没有直接的 argv 读取口，用 executeJavaScript 问渲染层
-    return { count: wins.length, url: w?.webContents.getURL() ?? '' };
-  });
-  ok('V23 新窗口加载了页面（不是空白窗口）', String(newWinTab?.url ?? '').length > 0, String(newWinTab?.url ?? '').slice(0, 80));
-
-  const newWinInitial = await (async () => {
-    const wins = await electronApp.windows();
-    const last = wins[wins.length - 1];
-    if (!last) return null;
-    return last
-      .waitForFunction(() => true, null, { timeout: 3000 })
-      .then(() => last.evaluate(() => window.dbStudioInitialTab))
-      .catch(() => null);
-  })();
+  const extraPage = electronApp.windows().find(w => w !== page);
+  if (!extraPage) throw new Error('未找到任务窗口');
+  await extraPage.waitForFunction(() => window.dbStudioInitialTab != null, null, { timeout: 5000 });
+  ok('V23 新窗口加载了页面（不是空白窗口）', extraPage.url().startsWith('file:'), extraPage.url().slice(0, 80));
+  const newWinInitial = await extraPage.evaluate(() => window.dbStudioInitialTab);
   ok('🔴 V23 新窗口拿到初始标签（additionalArguments 注入生效）',
-    newWinInitial && newWinInitial.database === 'e2e_open_db' && newWinInitial.table === 'e2e_open_tbl',
+    newWinInitial?.connId === 'e2e-open-conn' && newWinInitial.database === 'e2e_open_db' && newWinInitial.table === 'e2e_open_tbl',
     JSON.stringify(newWinInitial));
 
-  const extraPage = (await electronApp.windows()).find((w) => w !== page);
-  if (!extraPage) throw new Error('未找到任务窗口');
   await extraPage.locator('.workspace').waitFor();
   // DOM 外壳先于菜单订阅提交。预热已完成代表渲染层启动 effect 已经执行。
   await extraPage.waitForFunction(() => globalThis.__dbstudioEditorWarmed === true &&
     !document.querySelector('.tree-empty')?.textContent.includes('加载连接'), null, { timeout: 5000 });
+  // 预热和恢复初始表标签由不同 effect 提交。确认实际表标签已挂载后再计数。
+  const initialTable = extraPage.getByTestId('ws-tab-e2e_open_tbl');
+  await initialTable.waitFor({ state: 'visible', timeout: 5000 });
   const beforeMain = await page.locator('.ws-tab').count();
   const beforeExtra = await extraPage.locator('.ws-tab').count();
   const targetWindow = await electronApp.browserWindow(extraPage);
@@ -1138,10 +1096,12 @@ try {
     ]);
     const focusDetail = `目标窗口 ${targetId}，原生焦点 ${menuAttempt.focusedId ?? '无'}，窗口 ${JSON.stringify(menuAttempt.windows)}`;
     const deliveryDetail = `菜单事件 主窗口 ${mainReceived} / 任务窗口 ${extraReceived}；标签 主窗口 ${beforeMain} → ${afterMain} / 任务窗口 ${beforeExtra} → ${afterExtra}`;
+    const kinds = await extraPage.locator('.ws-tab').evaluateAll(tabs => tabs.map(tab => tab.dataset.tabId));
+    const exactlyOneQuery = await extraPage.locator('.ws-tab.active[data-testid^="ws-tab-查询 "]').count() === 1;
     ok('V23 原生菜单只在当前焦点窗口新建查询',
       menuAttempt.clicked && mainReceived === 0 && extraReceived === 1 &&
-      afterMain === beforeMain && afterExtra === beforeExtra + 1,
-      `${menuAttempt.clicked ? '' : '环境未就绪，5 秒内任务窗口未获原生焦点；'}${focusDetail}；${deliveryDetail}`);
+      afterMain === beforeMain && afterExtra === beforeExtra + 1 && exactlyOneQuery && await initialTable.count() === 1,
+      `${menuAttempt.clicked ? '' : '环境未就绪，5 秒内任务窗口未获原生焦点；'}${focusDetail}；${deliveryDetail}；任务标签 ${kinds.join(", ")}`);
   } finally {
     await Promise.all([mainMenu, extraMenu].map(async (handle) => {
       await handle.evaluate((probe) => probe.unsubscribe());
@@ -1354,7 +1314,7 @@ try {
   ok(
     '🔴 P2-18j 文件里手工塞的密文不进内存模型（且强制回手输）',
     !!probe1 && !probe1.passwordEnc && probe1.promptEveryTime === true,
-    probe1 ? `passwordEnc=${String(probe1.passwordEnc)} promptEveryTime=${probe1.promptEveryTime}` : '未找到导入的连接',
+    probe1 ? `包含密文=${Boolean(probe1.passwordEnc)} promptEveryTime=${probe1.promptEveryTime}` : '未找到导入的连接',
   );
   ok(
     'P2-18j 保留重建所需字段（user/host/port/颜色/备注）',

@@ -107,11 +107,13 @@ export class PgDriver implements SessionDriver {
 
   async connect(): Promise<DriverHandshake> {
     const started = performance.now();
+    let connectionStage = '业务连接';
     try {
       const [{ default: pg }, { default: cursor }] = await Promise.all([import('pg'), import('pg-cursor')]);
       this.CursorClass = cursor;
       this.business = await this.createClient(pg.Client, false);
       await this.business.connect();
+      connectionStage = '会话初始化';
       const { rows: [[database, version, identifierLength, pid, timeout]] } = await this.query(
         `SELECT current_database(), current_setting('server_version'), current_setting('max_identifier_length'),
             pg_backend_pid(), EXTRACT(EPOCH FROM current_setting('statement_timeout')::interval) * 1000`,
@@ -126,6 +128,7 @@ export class PgDriver implements SessionDriver {
       const configuredTimeout = Number(timeout);
       if (configuredTimeout > 0) this.timeoutMs = Math.min(configuredTimeout, STATEMENT_TIMEOUT_MS);
       await this.query("SELECT set_config('statement_timeout', $1, false)", [String(this.timeoutMs)]);
+      connectionStage = '管理连接';
       this.management = await this.createClient(pg.Client, true);
       await this.management.connect();
       const managementTarget = await this.management.query<{ database: string }>(
@@ -137,6 +140,7 @@ export class PgDriver implements SessionDriver {
       this.version = version;
       return { serverVersion: version, elapsedMs: Math.round(performance.now() - started), currentDatabase: this.database };
     } catch (error) {
+      if (error instanceof Error) Object.assign(error, { connectionStage });
       try {
         await this.close();
       } catch (cleanup) {

@@ -180,7 +180,10 @@ async function boot(): Promise<void> {
   //    第二个窗口的连接横幅永远不会更新（"另一个窗口已连接，这个还写着连接中"）。
   sessions.setOnStateChange((id, state, lastError) => {
     const mongoRole = sessions.mongoRole(id);
-    windows.broadcast(EVENT_CONN_STATE, { id, state, lastError, ...(mongoRole !== undefined ? { mongoRole } : {}) });
+    const redisCatalog = sessions.redisCatalog(id);
+    windows.broadcast(EVENT_CONN_STATE, {
+      id, state, lastError, ...(mongoRole !== undefined ? { mongoRole } : {}), ...(redisCatalog && { redisCatalog }),
+    });
   });
 
   // ③ v0.6.0：schema 后台回源完成 → 推送新结构。
@@ -235,6 +238,7 @@ async function boot(): Promise<void> {
 
   // ---- 退出清理 ----
   const shutdown = async (): Promise<void> => {
+    connections.clearCredentials();
     // 先摘电源监听，避免退出过程中 suspend 事件再触发一次释放
     try {
       powerEvents.dispose();

@@ -306,9 +306,9 @@ v0.4 写于 2026-09-21，当时**渲染层还在吃 demo 数据**，主进程与
 
 **行为要求**
 - 系统应始终在保存前提供「测试连接」按钮，返回**耗时（ms）+ 服务端版本 + 错误详情**
-- 测试失败时，系统应展示**原始错误码与错误信息原文**，不做翻译或包装（便于自查）
-- 密码字段在 UI 上默认遮蔽，提供显示切换；**密码只写入 macOS 钥匙串，配置文件只存非敏感信息**
-- 钥匙串读取失败时，系统应提示"钥匙串不可用"并允许用户临时输入密码（不落盘），而不是静默失败
+- 连接失败时展示可确定的阶段、耗时、脱敏原因、可安全展示的错误码和排查建议。测试与正式建连使用相同的诊断规则。
+- 密码字段默认遮蔽。数据库密码、SSH 密码和私钥口令由主进程分别加密保存，重开应用后按需解密。认证目标变化时不复用对应凭据。
+- 临时解密失败时保留原密文，提示解锁后重试或仅为本次连接补录。单独测试和补录均不覆盖原密码。
 
 #### 6.1.2 SSH 隧道
 
@@ -1173,10 +1173,10 @@ Navicat 大量使用 Ctrl 且快捷键数量少，是被吐槽的点。我们全
 
 | 数据 | 存储位置 | 说明 |
 |---|---|---|
-| 连接配置（非敏感） | `~/Library/Application Support/DB Studio/connections.json` | 明文 JSON，便于备份迁移 |
-| 密码 / 私钥 passphrase | **macOS 钥匙串，经 `safeStorage` 异步 API 加密**（R9 修订：不再使用 keytar，该库已停止维护） | 密文 base64 存 `connections.json` 的 `passwordEnc` 字段，**不存明文** |
+| 连接配置 | 应用数据目录的 `connections.json` | 配置包含密文字段。迁移时用应用导出的脱敏连接包，重新补录凭据和私钥路径 |
+| 密码和私钥口令 | Electron `safeStorage` 加密，密文以 Base64 保存在连接配置 | 数据库、SSH 和私钥口令分别使用 `passwordEnc`、`ssh.passwordEnc` 和 `ssh.passphraseEnc`。不保存明文 |
 | Schema 快照（R11 新增） | `.../schema-cache/<connId>.json` | 带版本号与 TTL（7 天），服务树首屏 |
-| 查询历史 / 片段 | `~/Library/Application Support/DB Studio/history.db`（SQLite，**用 Node 内置 `node:sqlite`**，R9 修订） | 免 native 依赖、免重建 |
+| 查询历史 / 片段 | 应用数据目录的 `history.db` | SQLite，使用 Node 内置 `node:sqlite` |
 | 偏好设置 | `~/Library/Preferences/com.dbstudio.app.plist` 或 JSON | |
 | 使用统计（可选，默认关） | `.../telemetry.log` | 仅本地 |
 | 导出默认目录 | 记住上次选择 | |
@@ -1188,7 +1188,7 @@ Navicat 大量使用 Ctrl 且快捷键数量少，是被吐槽的点。我们全
 
 **凭据**
 - 统一使用 `safeStorage` 的**异步 API**（`encryptStringAsync` / `decryptStringAsync`）。原因是 macOS 上访问钥匙串可能弹权限确认并**阻塞当前线程**，同步 API 会卡住主进程
-- 启动顺序：`app.whenReady()` 之后先 `await safeStorage.isAsyncEncryptionAvailable()`；不可用则整连接进入"每次手动输密码、不落盘"模式（降级策略见 §6.1.1）
+- 应用就绪后按需探测加密能力。并发请求共用探测结果，拒绝后可重试。无法加密时，对应凭据改为每次手输，不写新密文。
 - 私钥 passphrase 同样走 safeStorage
 
 **🔴 safeStorage 异步解密契约（R14，最高优先级正确性修订）**
@@ -1329,7 +1329,7 @@ Navicat 大量使用 Ctrl 且快捷键数量少，是被吐槽的点。我们全
 > 勾选口径（2026-09-26 对齐）：只勾**有门禁或实测依据**的项（`npm run verify` 各层脚本、Spike 实测、真机验收），依据随项标注；未勾选项在行尾注明缺口。
 
 - [x] 能新建/编辑/删除连接，支持直连 + SSH 隧道 + SSL（e2e:app 连接链路 + e2e:ssh 真机 18 项；2026-09-26 修复连接树交互后真机验收通过）
-- [x] 密码正确写入钥匙串，配置文件中不含明文密码（connection-store 单测 + e2e-app 密文往返断言）
+- [x] 配置文件不含明文密码。独立[钥匙串专项](../../scripts/e2e-keychain.mjs)验证加解密和跨进程复连，日常回归使用替身或一次性输入。
 - [x] 双击连接在 1s 内展开库表树（e2e-app connConnect→schemaGet 链路；本轮修复「双击无法连接」反转缺陷后真机验收通过）
 - [x] 打开 1000 万行表，1s 内渲染首屏，滚动 ≥ 55 FPS（S5 表首屏 8.4ms；S1 网格 P50 120.5 FPS）
 - [x] 网格排序、筛选（含组合条件）、编辑、保存完整可用（e2e:ui 排序三态/筛选器/脏标记）
@@ -1403,7 +1403,7 @@ Navicat 大量使用 Ctrl 且快捷键数量少，是被吐槽的点。我们全
 2. 任何写操作必须可预览 SQL 原文
 3. 生产环境危险操作必须有第三层确认
 4. **Electron 版本 ≥ 42（锁定 44.x）**（同时满足 macOS 26+ GPU 空转修复、原生玻璃要求与 EOL 现实）
-5. 密码绝不写入本地配置文件
+5. 本地配置严禁保存明文密码和私钥口令，只能保存 `safeStorage` 生成的密文。
 6. 原生玻璃任何失败路径都必须降级，不允许崩溃或白屏
 7. **无主键/唯一键的表，网格必须为只读**（红线 1 的技术前提）
 8. **只读模式下任何写语句均被拦截**（含 `CALL` / 多语句第二条 / 解析失败场景）
@@ -1424,7 +1424,7 @@ Navicat 大量使用 Ctrl 且快捷键数量少，是被吐槽的点。我们全
 - [x] 只读模式下解析器报错时，语句被拒绝执行（fail-closed）（core-sql-guard 单测）
 - [ ] 编辑保存时，被他人修改过的行被识别为冲突且不覆盖（`affectedRows=0`）（R5 语义已建模，缺并发场景真库验证）
 - [x] 配置文件中不出现任何明文密码（`grep` 验证）（connection-store 单测 + 拒存明文逻辑）
-- [x] safeStorage 异步解密契约断言（R14：对象返回形态 + `shouldReEncrypt` 轮换重加密）进入真机门禁（e2e-app §1.5）
+- [x] R14 由[独立真机专项](plan-0.20.0-iteration.md#跨启动专项)检查异步解密的对象结构和实际往返。单独记录是否触发 `shouldReEncrypt`。
 
 进程与资源：
 - [ ] 长查询取消后，服务端该查询确实被终止（`SHOW PROCESSLIST` 验证）（§十四 #10 待办）

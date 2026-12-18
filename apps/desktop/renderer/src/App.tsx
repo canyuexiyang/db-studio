@@ -1,4 +1,4 @@
-import { loadRedisVisits, redisDbsForConnections, saveRedisVisits } from './redis/redisVisits';
+import { loadRedisVisits, redisCatalogCount, redisCatalogNotice, redisDbsForConnections, saveRedisVisits } from './redis/redisVisits';
 import { connectionTargetIdentity } from '../../src/shared/connection-target';
 import { displayOf, labelOf } from '../../src/shared/action-catalog';
 import { RedisPane, type RedisPaneHandle } from './redis/RedisPane';
@@ -61,7 +61,9 @@ import { RequestGate } from './workspace/requestGate';
 import { QueryCancelGate } from './editor/queryCancelGate';
 // 0.8.0（#79）：单槽位模态（脏改动守卫）的并发收口
 import { SingleModalGate } from './workspace/singleModalGate';
-import { useCredentialPrompt } from './credentialPrompt';
+import { useCredentialPrompt, type Credentials } from './credentialPrompt';
+import { withCredentialRetry } from './credentialRetry';
+import { ConnectionAttempts } from './workspace/connectionAttempts';
 import { connectionTargetChanged } from '../../src/shared/connection-target';
 import { useWorkspaceClose } from './workspace/useWorkspaceClose';
 import { cycleWorkspaceFocus, workspaceActionForKey, workspaceCommands, type WorkspaceAction, focusWorkspaceTarget, workspaceFocusCommands, workspaceFocusHotkey, redisActionForKey, mongoActionForKey, WORKSPACE_TARGETS, type WorkspaceTarget } from './workspace/workspaceFocus';
@@ -120,7 +122,7 @@ import { planPasteFromText } from '@dbstudio/core-clipboard';
 import { joinIdentifiers, quoteQualified, quotePgQualified } from '@dbstudio/core-sql-ident';
 // ⚠️ core-sql-guard（node-sql-parser ~500KB gzip）不能同步进首屏：
 //    classifyDanger 走动态 import，第一次执行危险语句时才加载（异步路径无感）
-import type { ConnectionConfig } from '@dbstudio/core-connection';
+import type { ConnectionConfig, RedisCatalog } from '@dbstudio/core-connection';
 import type { ConnectionEditorProps } from './connection/ConnectionEditor';
 import type { TableMeta, DatabaseMeta } from '@dbstudio/core-schema-cache';
 import { toPgTableMeta } from '@dbstudio/core-schema-cache/postgresql';
@@ -517,10 +519,16 @@ export function App() {
     setSchemas(prev => ({ ...prev, [id]: value.databases }));
     setCaptureTimes(prev => ({ ...prev, [id]: value.capturedAt }));
   }, []);
-  const [connStates, setConnStates] = useState<Record<string, { state: string; lastError: string | null; mongoRole?: MongoRole | null }>>({});
+  const [connStates, setConnStates] = useState<Record<string, {
+    state: string; lastError: string | null; mongoRole?: MongoRole | null; redisCatalog?: RedisCatalog;
+  }>>({});
   /** onConnectNode 的守卫要同步读最新状态，不经 state 闭包（setState 异步） */
+  const [attempts] = useState(() => new ConnectionAttempts());
   const connStatesRef = useRef(connStates);
   connStatesRef.current = connStates;
+  useEffect(() => {
+    for (const [id, { state }] of Object.entries(connStates)) attempts.update(id, state);
+  }, [attempts, connStates]);
   const [bootError, setBootError] = useState<string | null>(null);
   const [booting, setBooting] = useState(true);
   /**
@@ -590,7 +598,11 @@ export function App() {
   const mongoPaneRef = useRef<MongoPaneHandle>(null);
   const redisPaneRef = useRef<RedisPaneHandle>(null);
   const [redisVisits, setRedisVisits] = useState(loadRedisVisits);
-  const redisDatabases = useMemo(() => redisDbsForConnections(connections, redisVisits), [connections, redisVisits]);
+  // 树只依赖本次发现的数量。切换 busy 或其他引擎执行查询时，避免重建整棵树。
+  const redisCounts = useMemo(() => connections.filter(c => c.type === 'redis')
+    .map(c => redisCatalogCount(connStates[c.id])).join(','), [connections, connStates]);
+  const redisDatabases = useMemo(() => redisDbsForConnections(connections, redisVisits, connStates),
+    [connections, redisVisits, redisCounts]);
   const recordRedisDb = useCallback((id: string, db: number) => {
     const config = connectionsRef.current.find((connection) => connection.id === id);
     if (config?.type !== 'redis') return;
@@ -1169,7 +1181,7 @@ export function App() {
       const state = typeof ev.state === 'string' ? ev.state : '';
       if (!state) return;
       const lastError = typeof ev.lastError === 'string' ? ev.lastError : null;
-      setConnStates((prev) => ({ ...prev, [ev.id]: { state, lastError, mongoRole: ev.mongoRole } }));
+      setConnStates((prev) => ({ ...prev, [ev.id]: { state, lastError, mongoRole: ev.mongoRole, redisCatalog: ev.redisCatalog } }));
     });
     return unsub;
   }, []);
@@ -1616,17 +1628,23 @@ export function App() {
    * 成功后自动展开该连接节点（conn:<id>）—— 用户单击连接的本意就是看库，
    * 连上了还要再手动展开一次是纯摩擦（2026-09-26 真机反馈）。
    */
-  const onConnectNode = useCallback(async (cfg: ConnectionConfig): Promise<boolean> => {
-    if (!cfg) return false;
-    // 连接中不接受重复触发（双击会连发 click + dblclick 两次握手意图）
-    if (connStatesRef.current[cfg.id]?.state === 'connecting') return false;
-    const credentials = await promptCredentials(cfg);
+  const connectNode = useCallback(async (cfg: ConnectionConfig, input?: Credentials): Promise<boolean> => {
+    const credentials = await promptCredentials(cfg, 'connect', input);
     if (!credentials) return false;
-    setConnStates((s) => ({ ...s, [cfg.id]: { state: 'connecting', lastError: null } }));
     try {
-      const r = await backend.connConnect(cfg.id, credentials.password, credentials.sshPassword, credentials.passphrase);
-      setConnStates((s) => ({ ...s, [cfg.id]: { state: r.state, lastError: null, mongoRole: r.mongoRole } }));
-      setToast(`已连接 ${cfg.name}：${r.serverVersion ?? ''}（${Math.round(r.elapsedMs)} ms）`);
+      const r = await withCredentialRetry(cfg, credentials, promptCredentials, (answer) => {
+        const current = connectionsRef.current.find(c => c.id === cfg.id);
+        if (!current || connectionTargetChanged(cfg, current)) throw new Error('连接目标已更改，请重新连接');
+        setConnStates((s) => ({ ...s, [cfg.id]: { state: 'connecting', lastError: null } }));
+        return backend.connConnect(cfg.id, answer.password, answer.sshPassword, answer.passphrase);
+      });
+      if (!r) {
+        setConnStates((s) => ({ ...s, [cfg.id]: { state: 'failed', lastError: '已取消补录凭据' } }));
+        return false;
+      }
+      setConnStates((s) => ({ ...s, [cfg.id]: { state: r.state, lastError: null, mongoRole: r.mongoRole, redisCatalog: r.redisCatalog } }));
+      const notice = redisCatalogNotice(r.redisCatalog, cfg.redisDbCount);
+      setToast(`已连接 ${cfg.name}：${r.serverVersion ?? ''}（${Math.round(r.elapsedMs)} ms）${notice}`);
       /**
        * 🔴 握手与读结构是两件事，不能共用一个 catch。
        *    schemaGet 失败（权限不足 / 默认库不存在 / 快照损坏）时 TCP 认证
@@ -1668,6 +1686,11 @@ export function App() {
     }
   }, [refreshPgCatalog, refreshMongoCatalog, promptCredentials, recordRedisDb, initialTreeMemory]);
 
+  const onConnectNode = useCallback((cfg: ConnectionConfig, input?: Credentials) => {
+    if (connStatesRef.current[cfg.id]?.state === 'connecting') return attempts.wait(cfg.id);
+    return attempts.join(cfg.id, () => connectNode(cfg, input));
+  }, [attempts, connectNode]);
+
   /**
    * 确保会话可用（Navicat 语义：看到了库表就应该能直接用）。
    *
@@ -1678,19 +1701,8 @@ export function App() {
    */
   const ensureConnection = useCallback(
     async (connId: string): Promise<'ready' | 'failed'> => {
-      const state = () => connStatesRef.current[connId]?.state;
-      const st = state();
+      const st = connStatesRef.current[connId]?.state;
       if (st === 'connected' || st === 'busy') return 'ready';
-      if (st === 'connecting') {
-        // 别的握手正在进行：等它落定（最多 ~15s），不并发二次握手
-        for (let i = 0; i < 100; i++) {
-          await new Promise((r) => setTimeout(r, 150));
-          const s = state();
-          if (s === 'connected' || s === 'busy') return 'ready';
-          if (s !== 'connecting') break;
-        }
-        return 'failed';
-      }
       const cfg = connections.find((c) => c.id === connId);
       if (!cfg) {
         setToast('连接不存在或已被删除');
@@ -3521,6 +3533,7 @@ export function App() {
         setActiveKey(null);
       }
       const r = await backend.connList();
+      connectionsRef.current = r.connections;
       setConnections(r.connections);
       setConnStates(r.states);
       setSchemas(r.schemas);
@@ -3530,7 +3543,9 @@ export function App() {
       const roots = buildTree({ connections: r.connections });
       setExpanded((prev) => expandAncestors(prev, roots, `conn:${saved.id}`));
 
-      setToast(input.config.id ? '连接已保存' : '连接已创建');
+      const downgraded = (input.password && !input.promptEveryTime && saved.promptEveryTime) ||
+        ((input.sshPassword || input.passphrase) && saved.ssh.enabled && saved.ssh.promptEveryTime);
+      setToast(downgraded ? '系统加密不可用，未保存的凭据改为每次手输' : input.config.id ? '连接已保存' : '连接已创建');
       // 返回保存后的配置（含主进程生成的 id）：连接编辑器「保存并连接」要用它发起握手
       return saved;
     },
@@ -4238,7 +4253,14 @@ export function App() {
     }
     setToast(`正在测试 ${cfg.name}…`);
     try {
-      const r = await backend.connTest({ config: current, ...credentials });
+      const r = await withCredentialRetry(cfg, credentials, request => promptCredentials(request, 'test'), async answer => {
+        const latest = connectionsRef.current.find(c => c.id === cfg.id);
+        if (!latest || connectionTargetChanged(cfg, latest)) throw new Error('连接目标已更改，请重新测试');
+        const result = await backend.connTest({ config: latest, ...answer });
+        if (!result.ok && result.code) throw Object.assign(new Error(result.message ?? '连接失败'), { code: result.code });
+        return result;
+      });
+      if (!r) { setToast('已取消测试'); return; }
       if (r.ok) {
         setToast(`${cfg.name}：连接成功（${r.serverVersion ?? '版本未知'}，${r.elapsedMs} ms）`);
       } else {
@@ -6517,6 +6539,8 @@ if (table.kind === 'table') {
             backend={backend} paneRef={active ? redisPaneRef : undefined} readOnly={config?.readOnly ?? true}
             connectionName={config?.name ?? '原连接已移除'} environment={config?.group || (config?.colorTag === 'red' ? '生产环境' : '未分组')}
             targetValid={config?.type === 'redis' && connectionTargetIdentity(config) === t.target}
+            catalogNotice={redisCatalogNotice(connStates[t.connId]?.redisCatalog, config?.redisDbCount)}
+            onEditCount={() => { if (config) setEditorState({ config, duplicateOf: null }); }}
             available={state === 'connected' || state === 'busy'} ensureConnection={ensureConnection}
             onVisited={recordRedisDb} onDirty={ws.setDocumentDirty} onToast={setToast} memory={memory}
             onOpenDb={(db) => openRedis(t.connId, db)} />;
@@ -7045,8 +7069,8 @@ if (table.kind === 'table') {
             onSave={onSaveConnection}
             onTest={onTestConnection}
             onPickKeyFile={onPickPrivateKey}
-            onConnect={(cfg) => {
-              void onConnectNode(cfg).then((ok) => { if (ok && cfg.type === 'redis') openRedis(cfg.id); });
+            onConnect={(cfg, input) => {
+              void onConnectNode(cfg, input).then((ok) => { if (ok && cfg.type === 'redis') openRedis(cfg.id); });
             }}
           />
         </Suspense>

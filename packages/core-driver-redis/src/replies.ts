@@ -1,3 +1,4 @@
+import { isRedisDbCount, type RedisCatalog } from '@dbstudio/core-connection';
 import { RedisDriverError } from './errors';
 import { isCursor, isStreamId } from './command-guard';
 import {
@@ -21,6 +22,21 @@ export function text(value: unknown): string {
   if (typeof value === 'string') return value;
   if (value instanceof Uint8Array) return Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString();
   return badReply();
+}
+
+export function redisCatalogReply(value: unknown): RedisCatalog {
+  const invalid = { reason: 'invalid' } as const;
+  if (!Array.isArray(value) || value.length !== 2) return invalid;
+  const [key, raw] = value;
+  if ((typeof key !== 'string' && !(key instanceof Uint8Array)) ||
+      key.length !== 'databases'.length || text(key) !== 'databases') return invalid;
+  if (typeof raw !== 'string' && !(raw instanceof Uint8Array)) return invalid;
+  // 先限制字节数，避免把异常大回复再复制为字符串。
+  if (raw.length > 20) return { reason: 'oversized' };
+  const digits = text(raw);
+  if (!/^[1-9]\d*$/.test(digits)) return invalid;
+  const count = Number(digits);
+  return isRedisDbCount(count) ? { count } : { reason: 'oversized' };
 }
 
 export function integer(value: unknown): number | string {

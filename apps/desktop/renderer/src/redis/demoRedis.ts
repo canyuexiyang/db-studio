@@ -6,6 +6,7 @@ import type { RedisBackend } from '../backend';
 import { compareRedisBytes, readRedisBytes, redisHex } from './redisWorkspace';
 
 export const DEMO_REDIS_VERSION = '7.4.0-demo';
+export const DEMO_REDIS_DB_COUNT = 16;
 type Row = { key: Uint8Array; type: RedisValueType; entries: RedisValueEntry[]; expires: number };
 const fromText = (value: string) => readRedisBytes(value, 'text');
 const stringEntry = (value: string): RedisValueEntry => ({ type: 'string', offset: 0, value: fromText(value) });
@@ -132,7 +133,7 @@ export function redisDemo(connection: (id: string) => ConnectionConfig | undefin
   };
   const getDb = ({ connId, db }: RedisOperationRequest) => {
     getConnection(connId);
-    if (!Number.isInteger(db) || db < 0 || db > 15) throw new Error('演示 Redis 的 DB 编号为 0 至 15');
+    if (!Number.isInteger(db) || db < 0 || db >= DEMO_REDIS_DB_COUNT) throw new Error(`演示 Redis 的 DB 编号为 0 至 ${DEMO_REDIS_DB_COUNT - 1}`);
     const key = JSON.stringify([connId, db]);
     if (!databases.has(key)) databases.set(key, new Map(seed(db).map((row) => [redisHex(row.key), row])));
     const rows = databases.get(key)!;
@@ -271,7 +272,8 @@ export function redisDemo(connection: (id: string) => ConnectionConfig | undefin
     connect: (id: string) => {
       const db = getConnection(id).redisDb ?? 0;
       getDb({ connId: id, db });
-      return { state: 'connected' as const, elapsedMs: 1, serverVersion: DEMO_REDIS_VERSION, redisDb: db };
+      return { state: 'connected' as const, elapsedMs: 1, serverVersion: DEMO_REDIS_VERSION, redisDb: db,
+        redisCatalog: { count: DEMO_REDIS_DB_COUNT } };
     },
     forget: (id: string) => {
       clearPlans(id);

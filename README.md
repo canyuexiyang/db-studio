@@ -13,9 +13,9 @@ Electron 44 · React 19 · TypeScript strict · CodeMirror 6 · 列式 IPC · �
 [![arch](https://img.shields.io/badge/arch-Apple%20Silicon-orange)](#适配芯片)
 [![license](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
 
-[下载 0.19.2 · Apple Silicon](https://github.com/canyuexiyang/db-studio/releases/download/v0.19.2/DB-Studio-0.19.2-arm64.dmg) · [SHA-256 校验清单](https://github.com/canyuexiyang/db-studio/releases/download/v0.19.2/SHA256SUMS-0.19.2.txt) · [版本说明](https://github.com/canyuexiyang/db-studio/releases/tag/v0.19.2)
+[下载 0.20.0 · Apple Silicon](https://github.com/canyuexiyang/db-studio/releases/download/v0.20.0/DB-Studio-0.20.0-arm64.dmg) · [SHA-256 校验清单](https://github.com/canyuexiyang/db-studio/releases/download/v0.20.0/SHA256SUMS-0.20.0.txt) · [版本说明](https://github.com/canyuexiyang/db-studio/releases/tag/v0.20.0)
 
-[0.19.2 迭代清单](docs/product/PLAN-0.19.2-迭代清单.md) · [新建连接](#新建连接) · [MongoDB 上手](#mongodb-上手)
+[0.20.0 迭代清单](docs/product/plan-0.20.0-iteration.md) · [新建连接](#新建连接) · [MongoDB 上手](#mongodb-上手)
 
 </div>
 
@@ -91,6 +91,10 @@ Electron 44 · React 19 · TypeScript strict · CodeMirror 6 · 列式 IPC · �
 
 **常规信息。** 填写连接名，选择数据库类型，核对主机和端口。带 `*` 的字段必填，用户名和密码随认证方式显示。先选认证方式和传输加密，再输入密码。更换认证目标后，按提示重新输入密码。
 
+**记住凭据。** 创建连接时输入数据库密码及所需的 SSH 密码或私钥口令，点击「保存并连接」。默认由 macOS 系统加密，重开应用后可用原连接。选择「每次连接手动输入密码」只影响数据库密码。钥匙串拒绝访问时可取消并解锁后重试，临时补录不会覆盖已存密码。永久修改请用「编辑连接」。
+
+**MySQL 建连超时。** 在「常规」的「组织与超时」中设置秒数，留空时业务连接和管理连接各有 20 秒。该设置不改变 SQL 执行、SSH 隧道或空闲超时。VPN 下可根据错误中显示的连接阶段、耗时和错误码，先核对目标路由、网络、端口和 TLS，再检查认证。应用不会更改系统路由。
+
 **分组。** 直接选择已有分组或「未分组」。也可选「新建分组…」，输入名称或多级路径，如 `开发/订单`。保存连接时才会创建分组并展开对应路径。
 
 **PostgreSQL。** 「默认数据库」留空时会尝试连接与用户名同名的库。也可填写有权连接的现有库，例如 `postgres`。
@@ -99,7 +103,7 @@ Electron 44 · React 19 · TypeScript strict · CodeMirror 6 · 列式 IPC · �
 
 **传输加密。** PostgreSQL、Redis 和 MongoDB 可在「常规」页选择加密方式。确认可信本机 Docker 容器的映射端口未启用 TLS 时，PostgreSQL 选「关闭（disable）」，Redis 和 MongoDB 选「关闭 TLS（明文）」。配置完成后先点「测试连接」，核对结果再保存。
 
-**测试已保存的连接。** 右键选择「测试连接」，按提示输入本次需要的凭据，成功后核对服务端版本和耗时。测试不会保存本次输入的凭据。表单里的连接设置改动后，请重新测试。 [认证与 TLS 排障](docs/product/PLAN-0.19.1-迭代清单.md#使用与排障)
+**测试已保存的连接。** 右键选择「测试连接」，已保存的凭据自动复用，成功后核对服务端版本和耗时。测试不会保存本次输入的凭据。表单里的连接设置改动后，请重新测试。 [认证与 TLS 排障](docs/product/PLAN-0.19.1-迭代清单.md#使用与排障)
 
 **从备份恢复。** 导入使用 SSH 私钥认证的连接时，按提示为每条连接选择本机私钥。数据库密码、SSH 密码和私钥口令按实际认证方式在连接时补录。Redis 和 MongoDB 的连接副本创建时固定为只读，保存后可到连接设置调整。
 
@@ -107,7 +111,7 @@ Electron 44 · React 19 · TypeScript strict · CodeMirror 6 · 列式 IPC · �
 
 新建连接时选择 PostgreSQL，填写主机和用户。新连接默认只读，TLS 默认使用 `verify-full` 校验证书链和主机名。需要手输密码时，勾选「每次连接手动输入密码（不落盘）」。
 
-连接后按「数据库 → schema → 表」浏览。SQL 编辑器中的基础表使用 `"schema"."table"` 限定，例如 `SELECT * FROM "public"."orders" LIMIT 100;`。可写连接在有可靠定位键的普通表中修改，按 `⌘S` 预演并确认。编辑已有行时，无法比较原值的列（例如数组列）只读。
+连接后按「数据库 → schema → 表」浏览。同一连接切库复用已保存的凭据，切换同库 schema 沿用现有会话。切库前先处理未提交的改动。SQL 编辑器中的基础表使用 `"schema"."table"` 限定，例如 `SELECT * FROM "public"."orders" LIMIT 100;`。可写连接在有可靠定位键的普通表中修改，按 `⌘S` 预演并确认。编辑已有行时，无法比较原值的列（例如数组列）只读。
 
 PostgreSQL 首版的文件导出仅支持将已加载的表格或查询结果保存为 CSV。更多流程及候选包钥匙串记录见[0.17.0 迭代清单](docs/product/PLAN-0.17.0-迭代清单.md)和[开发验收记录](docs/product/PLAN-多引擎接入.md#96-阶段-1-验收记录)。
 
@@ -115,7 +119,11 @@ PostgreSQL 首版的文件导出仅支持将已加载的表格或查询结果保
 
 新建连接时选择 Redis，填写主机、端口和逻辑 DB，也可粘贴单主机 `redis://` 或 `rediss://` URI。默认端口 6379、DB 0，可显式选择无认证、仅密码或 ACL 用户名加密码。新连接默认只读，TLS 默认验证证书链和主机名。
 
-连接后从对象树打开「键浏览器」，选择 DB，按前缀、通配模式或类型扫描。详情分批展示 String、Hash、List、Set、ZSet 和 Stream，附类型与 TTL。可写连接按 `⌘S` 预演单键修改，核对连接名、DB、键及命令参数后提交。若预演提示字符串原值已变化，先「回读当前值」并读完所有分片，再基于回读结果重新编辑。
+正式连接时尝试一次固定的 `CONFIG GET databases`。左侧按编号列出包括空库在内的全部逻辑库，双击或按 Enter 打开。同一连接的同一个库复用标签。仅测试连接不会读取配置。
+
+如果账号无权读取或服务端不支持，可在连接设置中填写「逻辑库总数」（1 至 1024）。清空后只列默认库和已访问的库。实际总数超过 1024 时会提示，仍可在键浏览器输入 DB 编号。下次重连能读到有效总数时优先使用服务端结果。命令面板不开放 `CONFIG`。
+
+从对象树打开「键浏览器」，选择 DB，按前缀、通配模式或类型扫描。详情分批展示 String、Hash、List、Set、ZSet 和 Stream，附类型与 TTL。可写连接按 `⌘S` 预演单键修改，核对连接名、DB、键及命令参数后提交。若预演提示字符串原值已变化，先「回读当前值」并读完所有分片，再基于回读结果重新编辑。
 
 焦点在「只读命令」区域时，用 `⌘Enter` 或 `⌘R` 执行受限命令。用 `⌘.` 停止在途读取。
 
@@ -133,6 +141,7 @@ PostgreSQL 首版的文件导出仅支持将已加载的表格或查询结果保
 
 | 版本 | 适合解决的问题 | 迭代记录 |
 |---|---|---|
+| 0.20.0 | 跨启动复用凭据、PostgreSQL 跨库、连接诊断、Redis 空库目录、四种引擎图标 | [连接体验与多引擎优化](docs/product/plan-0.20.0-iteration.md) |
 | 0.19.2 | 保护未修改的数据、脚本权限和写入目标，修复连接测试、SSH 备份导入、MongoDB 草稿恢复及快捷键搜索 | [四引擎可靠性与交互修复](docs/product/PLAN-0.19.2-迭代清单.md) |
 | 0.19.1（随 0.19.2 分发） | 选择或创建多级连接分组，简化认证与加密设置，按提示排查连接失败 | [新建连接优化](docs/product/PLAN-0.19.1-迭代清单.md) |
 | 0.19.0 | 直连 MongoDB，查找、筛选和浏览文档，预演单文档字段修改 | [MongoDB 首版](docs/product/PLAN-0.19.0-迭代清单.md) |
@@ -326,17 +335,17 @@ MongoDB 使用独立文档浏览器。驱动按游标分批读取 BSON，列表�
 
 ### 下载与升级
 
-从 [0.19.2 版本页](https://github.com/canyuexiyang/db-studio/releases/tag/v0.19.2) 下载 `DB-Studio-0.19.2-arm64.dmg` 和 `SHA256SUMS-0.19.2.txt`。面向 Apple Silicon 和 macOS 26+，使用 ad-hoc 签名，未经 Apple 公证。
+从 [0.20.0 版本页](https://github.com/canyuexiyang/db-studio/releases/tag/v0.20.0) 下载 `DB-Studio-0.20.0-arm64.dmg` 和 `SHA256SUMS-0.20.0.txt`。面向 Apple Silicon 和 macOS 26+，使用 ad-hoc 签名，未经 Apple 公证。
 
 把两份文件放在同一目录，在该目录执行以下命令，确认 DMG 文件名后显示 `OK`。文件缺失或校验失败时请停止安装。
 
 ```bash
-grep '  DB-Studio-0\.19\.2-arm64\.dmg$' SHA256SUMS-0.19.2.txt | shasum -a 256 -c -
+grep '  DB-Studio-0\.20\.0-arm64\.dmg$' SHA256SUMS-0.20.0.txt | shasum -a 256 -c -
 ```
 
 升级前先保存查询文件、处理待提交修改并等待后台任务结束。退出旧版，保留原应用副本，再把 DMG 内的 DB Studio 拖到「应用程序」。初次启动如遇系统拦截，请先确认下载来源及本机安全策略。
 
-0.19.2 包含 0.19.1 的连接表单和分组优化，可从 0.19.0 直接升级。 [本版改动](docs/product/PLAN-0.19.2-迭代清单.md) · [安装包与历史版本](docs/RELEASES.md)
+从 0.19.2 升级时保留原连接、加密凭据和偏好设置。正常解锁后可直接复用已保存的连接。首次使用系统加密或授权发生变化时，macOS 可能要求确认。 [本版改动](docs/product/plan-0.20.0-iteration.md) · [安装包与历史版本](docs/RELEASES.md)
 
 ### 环境要求
 
@@ -368,7 +377,7 @@ npm run e2e:ui          # 起 vite dev server + 跑 UI 回归
 
 ### 本地 PostgreSQL 16 fixture
 
-阶段 1 的源码验收使用独立的 PostgreSQL fixture。宿主端口为 `127.0.0.1:15432`，TLS 证书由容器临时生成。运行 `npm run e2e:pg` 前先核对本轮允许创建和清理的双库及受限角色。 [PostgreSQL fixture 指南](spike/postgresql-fixture/README.md)
+阶段 1 的源码验收使用独立的 PostgreSQL fixture。宿主端口为 `127.0.0.1:15432`，TLS 证书由容器临时生成。常规 `npm run e2e:pg` 使用两个临时库和一个受限角色。启用 `DB_STUDIO_E2E_KEYCHAIN=1` 的独立专项时，还需将第三个临时库（后缀 `_c`）纳入本轮创建和清理授权。 [PostgreSQL fixture 指南](spike/postgresql-fixture/README.md)
 
 ### 本地 Redis 7.4 fixture
 
@@ -507,9 +516,11 @@ npm run e2e:mongodb     # MongoDB 8.0 TLS 真库、Electron 操作和独立回�
 DB_STUDIO_USE_DIST=1 npm run e2e:transfer:ui # 验证本次构建的传输与查询预览
 npm run check:resources # 先运行 build，核对应用文件清单并报告未打包的构建残留
 npm run verify          # 类型、动作目录、单测、体积、运行时构建、资源核对与端到端回归
-npm run verify:installed # 已安装 .app 的真机验收（22 项，含版本一致性断言）
+npm run verify:installed # 已安装 .app 的真机验收（含版本一致性断言）
 npm run verify:traffic-lights # 原生交通灯像素级门禁（6 项，渲染层之外验证）
 ```
+
+日常 `verify` 使用替身或一次性测试凭据。真实加解密、退出重开与跨版本升级需单独运行[钥匙串专项](docs/product/plan-0.20.0-iteration.md#跨启动专项)。
 
 `verify` 在本次桌面构建上运行 `e2e:transfer:ui`。独立验包时不设 `DB_STUDIO_USE_DIST`，用 `DB_STUDIO_INSTALLED_APP` 指定应用。`verify:installed` 和 `verify:traffic-lights` 仍须单独运行。原生菜单、真实输入法、系统剪贴板及完整焦点矩阵另行人工验收。各版本的实测结果与发版门禁基线见[版本总览](docs/RELEASES.md#版本总览)。
 

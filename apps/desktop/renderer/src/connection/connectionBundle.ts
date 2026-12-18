@@ -19,8 +19,8 @@
  */
 
 import {
-  MONGO_AUTH_MODES, PG_SSL_MODES, REDIS_AUTH_MODES, SUPPORTED_TYPES, emptySsh, emptySsl, isMongoDatabaseName, isRedisDb, type ConnectionConfig,
-  type SshConfig, type SslConfig,
+  MONGO_AUTH_MODES, PG_SSL_MODES, REDIS_AUTH_MODES, SUPPORTED_TYPES, emptySsh, emptySsl, isMysqlConnectTimeoutMs, isMongoDatabaseName,
+  isRedisDb, isRedisDbCount, type ConnectionConfig, type SshConfig, type SslConfig,
 } from '@dbstudio/core-connection';
 
 /** 文件格式标识（导入时先认它，防止把别家的 JSON 当成本产品配置） */
@@ -102,8 +102,9 @@ function exportConnection(c: ExportedConnection): ExportedConnection {
     ssh: exportSsh(c.ssh),
     ssl: exportSsl(c.ssl ?? (c.type === 'redis' || c.type === 'mongodb' ? { ...emptySsl(), enabled: true } : undefined)),
     ...(c.type === 'postgresql' ? { postgres: exportPostgres(c.postgres) } : {}),
-    ...(c.type === 'redis' ? { redisAuth: c.redisAuth, redisDb: c.redisDb ?? 0 } : {}),
+    ...(c.type === 'redis' ? { redisAuth: c.redisAuth, redisDb: c.redisDb ?? 0, redisDbCount: c.redisDbCount } : {}),
     ...(c.type === 'mongodb' ? { mongoAuth: c.mongoAuth, mongoAuthSource: c.mongoAuthSource } : {}),
+    ...(c.type === 'mysql' && c.mysqlConnectTimeoutMs !== undefined ? { mysqlConnectTimeoutMs: c.mysqlConnectTimeoutMs } : {}),
     idleTimeoutMs: c.idleTimeoutMs,
   };
 }
@@ -176,6 +177,10 @@ export function parseConnectionBundle(text: string): ParseBundleResult {
     else if (typeof c.port !== 'number') bad.push(`第 ${i + 1} 条（${c.name}）缺少 port`);
     else if (c.type !== undefined && !SUPPORTED_TYPES.has(c.type as ConnectionConfig['type'])) {
       bad.push(`第 ${i + 1} 条使用当前不支持的数据库类型`);
+    } else if (c.mysqlConnectTimeoutMs !== undefined && (c.type !== 'mysql' || !isMysqlConnectTimeoutMs(c.mysqlConnectTimeoutMs))) {
+      bad.push(`第 ${i + 1} 条的 MySQL 建连超时不合法`);
+    } else if (c.redisDbCount !== undefined && (c.type !== 'redis' || !isRedisDbCount(c.redisDbCount))) {
+      bad.push(`第 ${i + 1} 条的 Redis 逻辑库总数不合法`);
     } else if (c.type === 'postgresql' && c.postgres !== undefined) {
       const { postgres } = c as unknown as ConnectionConfig;
       if (!postgres || typeof postgres !== 'object' || Array.isArray(postgres) ||

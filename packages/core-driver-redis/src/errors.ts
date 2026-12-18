@@ -25,6 +25,9 @@ const SERVER_ERRORS = new Map([
 const SOCKET_ERRORS = new Map([
   ['ECONNREFUSED', 'Redis 拒绝连接，请检查主机和端口'],
   ['ENOTFOUND', '找不到 Redis 主机，请检查连接地址'],
+  ['EAI_AGAIN', 'Redis 域名解析暂时失败，请检查 DNS'],
+  ['ENETUNREACH', 'Redis 网络不可达，请核对 VPN 和路由'],
+  ['EHOSTUNREACH', 'Redis 主机不可达，请核对 VPN 和路由'],
   ['ECONNRESET', 'Redis 连接已重置'],
   ['CERT_HAS_EXPIRED', 'Redis TLS 证书已过期'],
   ['DEPTH_ZERO_SELF_SIGNED_CERT', 'Redis TLS 证书不受信任'],

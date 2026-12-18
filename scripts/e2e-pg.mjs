@@ -34,6 +34,8 @@ if (!installedApp && !existsSync(appMain)) {
 }
 const databaseA = 'dbs_pg_' + suffix;
 const databaseB = databaseA + '_b';
+const keychain = process.env.DB_STUDIO_E2E_KEYCHAIN === '1';
+const databases = keychain ? [databaseA, databaseB, databaseA + '_c'] : [databaseA, databaseB];
 const role = databaseA + '_role';
 const rolePassword = randomBytes(24).toString('hex');
 const sshPassword = randomBytes(24).toString('hex');
@@ -44,6 +46,7 @@ const table = 'Order"x';
 const target = { database: databaseA, schema, table };
 const primaryTable = quotePgQualified([schema, table]);
 const auditTable = quotePgQualified([audit, table]);
+const identityView = quotePgQualified([schema, 'session_identity']);
 const labelType = quotePgQualified([schema, 'label']);
 const compositeTable = quotePgQualified([schema, 'composite']);
 const generatedTable = quotePgQualified([schema, 'generated']);
@@ -102,6 +105,9 @@ async function seed(client, database) {
   await client.query(`CREATE TABLE ${generatedTable} (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     note text, auxiliary text NOT NULL DEFAULT 'server-default', upper_note text GENERATED ALWAYS AS (upper(note)) STORED)`);
   await client.query(`CREATE VIEW ${namespace}.visible_view AS SELECT id, note FROM ${primaryTable}`);
+  // 只读 SQL 守卫不开放会话函数。由临时库视图返回当前业务连接实际所在库和 PID。
+  if (keychain) await client.query(`CREATE VIEW ${identityView} AS
+    SELECT current_database()::text AS db, pg_backend_pid()::text AS backend_pid`);
   await client.query(`CREATE MATERIALIZED VIEW ${namespace}.material AS SELECT id, note FROM ${primaryTable}`);
   await client.query(`CREATE TABLE ${namespace}.reference (ref bigint REFERENCES ${primaryTable}(id))`);
   await client.query(`GRANT CONNECT ON DATABASE ${quotePgIdentifier(database)} TO ${roleIdentifier}`);
@@ -114,6 +120,72 @@ async function seed(client, database) {
 function checked(response) {
   assert.ok(response?.ok, response?.error ? response.error.code + ' ' + response.error.message : '缺少 Electron IPC 回执');
   return response.data;
+}
+
+// Playwright 会把页内 ArrayBuffer 序列化为对象，显式取出同一列式载荷的字节。
+async function readColumnar(page, method, request) {
+  const result = checked(await page.evaluate(async ([method, request]) => {
+    const response = await window.dbStudio[method](request);
+    if (!response.ok) return response;
+    const payload = response.data.payload;
+    return { ...response, data: { ...response.data, payload: {
+      ...payload, buffers: payload.buffers.map(buffer => Array.from(new Uint8Array(buffer))),
+    } } };
+  }, [method, request]));
+  result.payload.buffers = result.payload.buffers.map(bytes => Uint8Array.from(bytes).buffer);
+  return result;
+}
+
+async function activePgConnections() {
+  return (await admin.query(`SELECT datname, application_name, pid FROM pg_stat_activity
+    WHERE usename = $1 AND application_name LIKE 'DB Studio%' ORDER BY application_name`, [role])).rows;
+}
+
+async function testSavedPgSwitch(page, call, cfg) {
+  testStage = '真实加密保存 PostgreSQL 凭据并切库';
+  const connId = connectionId + '-saved';
+  const saved = checked(await call('connCreate', {
+    config: { ...cfg, id: connId, name: connId, promptEveryTime: false },
+    promptEveryTime: false, password: rolePassword,
+  }));
+  assert.ok(!saved.promptEveryTime && saved.passwordEnc === '', '必须真实保存加密凭据，不能把密文交给渲染层');
+  let previous;
+  for (const database of [...databases, databaseA]) {
+    const handshake = previous ? checked(await call('pgSwitchDatabase', connId, database))
+      : checked(await call('connConnect', connId));
+    assert.equal(handshake.currentDatabase, database);
+    assert.equal(checked(await call('pgCatalog', connId)).activeDatabase, database);
+    if (previous) {
+      const stale = await call('pgOpenTable', { connId, target: { ...target, database: previous } });
+      assert.equal(stale.error?.code, 'SOURCE_CHANGED');
+    }
+    const sessions = await activePgConnections();
+    assert.deepEqual(sessions.map(row => [row.datname, row.application_name]), [
+      [database, 'DB Studio'], [database, 'DB Studio cancel'],
+    ]);
+    for (const namespace of [schema, audit, schema]) {
+      const opened = await readColumnar(page, 'pgOpenTable', {
+        connId, target: { database, schema: namespace, table }, limit: 1, orderBy: [{ column: 'id', direction: 'ASC' }],
+      });
+      const expected = namespace === audit ? 'audit-' + database : database === databaseA ? 'new-value' : database;
+      assert.equal(materialize(opened.payload)[0][1], expected);
+      const identity = await readColumnar(page, 'pgRunQuery', {
+        connId, database, schema: namespace, sql: `SELECT db, backend_pid FROM ${identityView}`,
+      });
+      assert.deepEqual(materialize(identity.payload), [[database, String(sessions[0].pid)]]);
+      assert.deepEqual(await activePgConnections(), sessions);
+    }
+    const write = await call('pgPrepareMutation', {
+      connId, mode: 'grid', target: { ...target, database }, inserts: [], deletes: [],
+      edits: [{ rowId: firstKey, locate: 'pk', locateValues: [firstKey], column: 'note',
+        oldValue: database === databaseA ? 'new-value' : database, newValue: 'blocked' }],
+    });
+    assert.equal(write.error?.code, 'READ_ONLY');
+    previous = database;
+  }
+  checked(await call('connDisconnect', connId));
+  await until(async () => (await activePgConnections()).length === 0);
+  passed('加密保存后无密码参数切库 A → B → C → A，回读库名、双会话 PID 和同名表，旧目标与写入被拒，断开后全部回收');
 }
 
 async function inspectInstalledPgModules(electronApp) {
@@ -530,8 +602,13 @@ async function testDesktopWorkflow(page, call, independentA, independentB, value
     assert.equal((await first.locator('.grid-cell[data-col="0"]').innerText()).trim(), firstKey);
     return { pane, note };
   };
+  const beforeSchemaChange = await activePgConnections();
+  assert.equal(beforeSchemaChange.length, 2);
   await open(audit, 'audit-' + databaseA);
+  assert.deepEqual(await activePgConnections(), beforeSchemaChange);
   const { pane, note } = await open(schema, 'new-value');
+  assert.deepEqual(await activePgConnections(), beforeSchemaChange);
+  assert.equal(await prompt.count(), 0);
   await testUntouchedGridCells(page, pane, independentA);
   await testReadOnlyPgArray(page, pane);
   testStage = '界面修改一格并核对保存预演绑定';
@@ -578,12 +655,12 @@ try {
   admin = await connect('postgres');
   const version = Number((await admin.query('SHOW server_version_num')).rows[0].server_version_num);
   assert.ok(version >= 160000 && version < 170000, '本轮 fixture 必须是 PostgreSQL 16');
-  const sameDatabase = await admin.query('SELECT datname FROM pg_database WHERE datname = ANY($1)', [[databaseA, databaseB]]);
+  const sameDatabase = await admin.query('SELECT datname FROM pg_database WHERE datname = ANY($1)', [databases]);
   const sameRole = await admin.query('SELECT rolname FROM pg_roles WHERE rolname = $1', [role]);
   assert.equal(sameDatabase.rowCount + sameRole.rowCount, 0, '发现同名库或角色，停止并保持原对象');
   await admin.query(`CREATE ROLE ${roleIdentifier} LOGIN PASSWORD '${rolePassword}'`);
   ownsRole = true;
-  for (const database of [databaseA, databaseB]) {
+  for (const database of databases) {
     await admin.query('CREATE DATABASE ' + quotePgIdentifier(database));
     createdDatabases.push(database);
     await seed(await connect(database), database);
@@ -662,7 +739,7 @@ try {
     [quotePgQualified([schema, 'restricted_number'])])).rows[0].relkind, 'S');
   assert.equal(gridRelation.columns.find(column => column.name === 'js')?.postgres.oid, 3802);
   assert.equal((await independentA.query(`SELECT reltoastrelid <> 0 AS has_toast FROM pg_class WHERE oid = $1::regclass`, [primaryTable])).rows[0].has_toast, true);
-  const view = selected.objects.find(item => item.kind === 'view');
+  const view = selected.objects.find(item => item.kind === 'view' && item.name === 'visible_view');
   const info = checked(await call('pgObjectInfo', {
     connId: connectionId, database: databaseA, schema, oid: view.oid, kind: view.kind,
   }));
@@ -680,15 +757,9 @@ try {
   assert.equal(pageData.rowCount, 1);
   assert.equal(pageData.hasMore, false);
   assert.equal(pageData.estimatedRows, null);
-  const ordered = checked(await page.evaluate(async (targetRequest) => {
-    const response = await window.dbStudio.pgOpenTable(targetRequest);
-    if (!response.ok) return response;
-    const payload = response.data.payload;
-    return { ...response, data: { ...response.data, payload: {
-      ...payload, buffers: payload.buffers.map(buffer => Array.from(new Uint8Array(buffer))),
-    } } };
-  }, { connId: connectionId, target, limit: 1, orderBy: [{ column: 'id', direction: 'DESC' }] }));
-  ordered.payload.buffers = ordered.payload.buffers.map(bytes => Uint8Array.from(bytes).buffer);
+  const ordered = await readColumnar(page, 'pgOpenTable', {
+    connId: connectionId, target, limit: 1, orderBy: [{ column: 'id', direction: 'DESC' }],
+  });
   assert.equal(ordered.hasMore, true);
   assert.equal(ordered.stableOrder, true);
   assert.equal(materialize(ordered.payload)[0][0], secondKey);
@@ -696,19 +767,10 @@ try {
     connId: connectionId, database: databaseA,
     sql: `SELECT id AS same, amount AS same, ts, js, items, bytes, uid, state, auxiliary, note FROM ${primaryTable} ORDER BY id`,
   }));
-  // Playwright 把页内 ArrayBuffer 序列化为对象。将同一列式载荷的字节在页面侧显式取出。
-  const query = await page.evaluate(async ({ connId, database, sql }) => {
-    const response = await window.dbStudio.pgRunQuery({ connId, database, sql });
-    if (!response.ok) return response;
-    return { ...response, data: { ...response.data, payload: {
-      ...response.data.payload, buffers: response.data.payload.buffers.map(buffer => Array.from(new Uint8Array(buffer))),
-    } } };
-  }, {
+  const { payload, snapshotQueryId } = await readColumnar(page, 'pgRunQuery', {
     connId: connectionId, database: databaseA,
     sql: `SELECT id AS same, amount AS same, ts, js, items, bytes, uid, state, auxiliary, note FROM ${primaryTable} ORDER BY id`,
   });
-  const payload = checked(query).payload;
-  payload.buffers = payload.buffers.map(bytes => Uint8Array.from(bytes).buffer);
   const rows = materialize(payload);
   assert.deepEqual(payload.columns.slice(0, 2).map(column => column.name), ['same', 'same']);
   assert.deepEqual(rows[0].slice(0, 2), [firstKey, '9007199254740993.123456789012']);
@@ -727,7 +789,7 @@ try {
   const pgExportPath = join(profile, 'snapshot.csv');
   const exportJob = checked(await call('exportStart', {
     connId: connectionId, database: databaseA, table, outputPath: pgExportPath, format: 'csv', scope: 'snapshot',
-    snapshotRowCount: rows.length, snapshotQueryId: checked(query).snapshotQueryId, snapshotColumnIndices: [5, 8, 9],
+    snapshotRowCount: rows.length, snapshotQueryId, snapshotColumnIndices: [5, 8, 9],
     columns: [{ name: 'bytes', dataType: 'bytea' }, { name: 'auxiliary', dataType: 'text' }, { name: 'note', dataType: 'text' }],
   }));
   // 来自真查询的字节恢复为 TypedArray 后再送入沙箱桥。
@@ -911,18 +973,17 @@ try {
   passed('另一会话持锁造成真实等待，取消后活动消失且同会话可继续查询');
 
   testStage = '切换 PostgreSQL 数据库、验证旧目标拒绝和物理释放';
-  assert.equal((await call('pgSwitchDatabase', connectionId, databaseB)).ok, false);
+  assert.equal((await call('pgSwitchDatabase', connectionId, databaseB)).error?.code, 'VALIDATION');
   const switched = checked(await call('pgSwitchDatabase', connectionId, databaseB, { password: rolePassword }));
   assert.equal(switched.currentDatabase, databaseB);
-  assert.equal((await call('pgOpenTable', { connId: connectionId, target })).ok, false);
+  assert.equal((await call('pgOpenTable', { connId: connectionId, target })).error?.code, 'SOURCE_CHANGED');
   assert.equal(checked(await call('pgOpenTable', {
     connId: connectionId, target: { ...target, database: databaseB },
   })).currentDatabase, databaseB);
   checked(await call('connDisconnect', connectionId));
-  await until(async () => (await admin.query(
-    "SELECT pid FROM pg_stat_activity WHERE usename = $1 AND application_name LIKE 'DB Studio%'", [role],
-  )).rowCount === 0);
-  passed('切库要求重新核对凭据，旧完整目标被拒，断开回收业务和管理连接');
+  await until(async () => (await activePgConnections()).length === 0);
+  passed('明确手输的连接切库缺少密码被拒，旧完整目标被拒，断开回收业务和管理连接');
+  if (keychain) await testSavedPgSwitch(page, call, cfg);
   await testDesktopWorkflow(page, call, independentA, independentB, valueFor);
 } catch (error) {
   failure = error;

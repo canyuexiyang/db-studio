@@ -536,7 +536,7 @@ describe('多选：selectAllTables', () => {
 });
 
 describe('Redis 连接树', () => {
-  it('仅按已访问 DB 编号建节点，与关系型快照隔离', () => {
+  it('按传入的 DB 编号去重、升序建节点，与关系型快照隔离', () => {
     const roots = buildTree({
       connections: [defaultConnectionConfig({ id: 'cache:prod', name: '缓存', type: 'redis' })],
       redisDatabases: { 'cache:prod': [3, 0, 3] },

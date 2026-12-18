@@ -14,7 +14,7 @@
 
 ### 2. 不可用 → 密码**不落盘**
 
-`isEncryptionAvailable()` 为 false 时，整连接进入「每次手动输密码」模式（PRD §6.1.1 已定义该降级）。
+主进程按需调用 `init()`。优先使用 `isAsyncEncryptionAvailable()`，并发探测共用同一次请求。失败后允许重试。数据库和 SSH 凭据分别处理，无法加密时仅对应凭据改为手输。临时解密失败保留已有密文。
 
 `sealSecrets()` 在此情况下返回 `{ passwordEnc: null, promptEveryTime: true }` —— **绝不存明文**。测试断言序列化后的 JSON 里不含明文。
 
@@ -40,8 +40,10 @@
 
 ## 测试
 
+日常回归使用替身。真实钥匙串往返与跨启动登录见[独立专项](../../docs/product/plan-0.20.0-iteration.md#跨启动专项)。
+
 ```bash
-npm test   # 17 passed
+npm test -- packages/core-secret
 ```
 
 覆盖：三种模式探测、异步/同步往返、Unicode 与恶意字符串无损、不可用时拒绝加解密、绝不落明文、明文扫描。

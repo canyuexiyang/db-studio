@@ -2,11 +2,11 @@
 
 [常用操作](../README.md#常用操作) · [快捷键和动作目录](product/ACTION-CATALOG-自动生成.md) · [各版下载与验收](RELEASES.md#版本总览) · [桌面端](../apps/desktop/README.md) · [核心模块](../packages/README.md)
 
-## 使用 0.19.2
+## 使用 0.20.0
 
 [下载与升级](../README.md#下载与升级) · [新建与测试连接](../README.md#新建连接) · [PostgreSQL 上手](../README.md#postgresql-上手) · [Redis 上手](../README.md#redis-上手) · [MongoDB 上手](../README.md#mongodb-上手)
 
-相比 0.19.0，本版包含 0.19.1 的连接表单与分组选项，并修复只读切换目标、关系型网格原值保护、Redis 字符串预演，以及 MongoDB 唯一约束冲突后的草稿恢复。连接测试、SSH 备份恢复和快捷键搜索也有调整。 [本版改动](product/PLAN-0.19.2-迭代清单.md) · [多引擎能力边界](product/PLAN-多引擎接入.md)
+保存连接后可跨启动复用加密凭据。PostgreSQL 在同一连接内跨库复用密码，Redis 可列出空库。连接树显示各引擎图标，MySQL 可分别查看业务连接和管理连接的失败阶段。[版本说明](RELEASES.md#v0200-连接体验与多引擎优化) · [多引擎能力边界](product/PLAN-多引擎接入.md)
 
 ## 近期迭代
 
@@ -14,6 +14,7 @@
 
 | 迭代 | 重点 | 源码验收 |
 |---|---|---|
+| [0.20.0 连接体验与多引擎优化](product/plan-0.20.0-iteration.md) | [凭据、切库、连接诊断、Redis 目录与引擎图标](product/req-0.20.0-connections.md) | 开发回归 29/29，安装验收 22/22，UniVPN 现场登录待验 |
 | [0.19.2 缺陷修复](product/PLAN-0.19.2-迭代清单.md) | 四引擎的数据保护、连接表单、交互一致性和门禁 | [逐项修复与验证](product/REQ-0.19.2-缺陷与优化落地.md) |
 | [0.19.1 新建连接优化](product/PLAN-0.19.1-迭代清单.md) | 分组选择与多级路径、常规表单、PostgreSQL 和 Redis 连接诊断，随 0.19.2 分发 | [当时的离线验收范围](product/PLAN-0.19.1-迭代清单.md#验收范围) |
 | [0.19.0 MongoDB 首版](product/PLAN-0.19.0-迭代清单.md) | 单机和副本集主节点直连、BSON 文档浏览、受限查询和单文档字段修改 | [开发阶段 29/29，隔离候选包通过](product/PLAN-0.19.0-迭代清单.md#开发与候选包验收证据) |

@@ -767,6 +767,18 @@ async function testElectron(fixture, replica) {
   }
   const file = readFileSync(join(appData, 'connections.json'), 'utf8');
   assert.ok(!file.includes(password) && !file.includes(adminPassword), '隔离连接文件含有明文凭据');
+  if (process.env.DB_STUDIO_E2E_KEYCHAIN === '1') {
+    const id = 'mongo-saved';
+    const stored = checked(await ipc(page, 'connCreate', { config: { ...config, id, name: id, promptEveryTime: false }, password }));
+    assert.ok(stored.passwordEnc === '' && !stored.promptEveryTime);
+    assert.ok(checked(await ipc(page, 'connTest', { config: stored })).ok);
+    for (let i = 0; i < 2; i++) {
+      assert.equal(checked(await ipc(page, 'connConnect', id)).mongoRole, fixture.role);
+      checked(await ipc(page, 'connDisconnect', id));
+    }
+    checked(await ipc(page, 'connDelete', id));
+    pass('加密保存后测试及两次连接均不再传入 MongoDB 密码');
+  }
   const connected = checked(await ipc(page, 'connConnect', config.id, password));
   assert.equal(connected.mongoRole, fixture.role);
   const after = await loadedModules();

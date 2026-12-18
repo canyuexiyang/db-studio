@@ -13,8 +13,7 @@ PRD §6.1。纯逻辑，不依赖 Electron、不依赖任何驱动。
 
 ### 1. 配置里永不明文密码
 
-`ConnectionConfig` **只有** `passwordEnc`（base64 密文）与 `promptEveryTime`。
-明文只在 `core-secret` 解密后的内存里短暂存在。
+`ConnectionConfig` 中的 `passwordEnc`、`ssh.passwordEnc`、`ssh.passphraseEnc` 分别保存数据库密码、SSH 密码和私钥口令的密文。数据库和 SSH 的手输标志独立。主进程仅在本次运行内按连接和凭据类型复用解密结果，目标变化、密文更新、删除连接或退出时释放相应引用。
 
 `validateConnectionConfig` 会对 `passwordEnc` 做 base64 形态检查，
 发现疑似明文直接 error —— 这是"工程验收：配置文件不含明文密码"的静态防线。

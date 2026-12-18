@@ -1,9 +1,9 @@
 import { isIP } from 'node:net';
 import type { ConnectionOptions } from 'node:tls';
-import { isRedisDb, type DriverHandshake, type RedisAuthMode, type SessionDriver } from '@dbstudio/core-connection';
+import { isRedisDb, type DriverHandshake, type RedisAuthMode, type RedisCatalog, type SessionDriver } from '@dbstudio/core-connection';
 import { guardRedisCommand, isCursor, isStreamId, prefixPattern } from './command-guard';
 import { RedisDriverError, redisConnectError, redisError } from './errors';
-import { array, badReply, binary, boundedPage, commandValue, integer, keyType, scanReply, size, streamEntry, text } from './replies';
+import { array, badReply, binary, boundedPage, commandValue, integer, keyType, redisCatalogReply, scanReply, size, streamEntry, text } from './replies';
 import { applyMutation, prepareMutation, type RedisMutation } from './mutation';
 import {
   REDIS_EDIT_BYTES, REDIS_PAGE_BYTES, REDIS_PAGE_ITEMS, REDIS_STRING_CHUNK_BYTES, REDIS_VALUE_TYPES,
@@ -65,7 +65,7 @@ export class RedisDriver implements SessionDriver {
   get connected(): boolean { return this.ready && this.client?.isReady === true; }
   get serverVersion(): string | null { return this.version; }
 
-  async connect(): Promise<DriverHandshake> {
+  async connect(options?: { discoverCatalog: boolean }): Promise<DriverHandshake> {
     if (this.client) throw new RedisDriverError('REDIS_ALREADY_CONNECTED', 'Redis 连接正在使用');
     const sequence = ++this.connectSequence;
     this.failure = null;
@@ -110,9 +110,12 @@ export class RedisDriver implements SessionDriver {
       const version = /^redis_version:([\d.]+(?:[-+][\w.-]+)?)\r?$/m.exec(payload)?.[1];
       if (!version) return badReply();
       await this.select(redisDb);
+      // 在放行首个 SCAN 之前完成一次发现。测试连接不读取配置。
+      const redisCatalog = options?.discoverCatalog ? await this.discoverCatalog() : undefined;
+      if (sequence !== this.connectSequence || !client.isReady) throw disconnected();
       this.version = version;
       this.ready = true;
-      return { serverVersion: version, redisDb, elapsedMs: performance.now() - started };
+      return { serverVersion: version, redisDb, elapsedMs: performance.now() - started, ...(redisCatalog && { redisCatalog }) };
     } catch (error) {
       const failure = redisConnectError(error, this.client?.isReady === true, redisAuth, ssl !== false);
       if (sequence === this.connectSequence) await this.close();
@@ -317,6 +320,18 @@ export class RedisDriver implements SessionDriver {
       this.operation = null;
       if (this.pending === pending) this.pending = null;
       release();
+    }
+  }
+
+  private async discoverCatalog(): Promise<RedisCatalog> {
+    try {
+      return redisCatalogReply(await this.send(['CONFIG', 'GET', 'databases']));
+    } catch (error) {
+      if (error instanceof RedisDriverError && error.reusable) {
+        if (error.code === 'NOPERM') return { reason: 'denied' };
+        if (error.code === 'ERR') return { reason: 'unsupported' };
+      }
+      throw error;
     }
   }
 

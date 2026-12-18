@@ -35,7 +35,9 @@ webPreferences: {
 
 [分组选择器](renderer/src/connection/ConnectionGroupField.tsx)列出已有连接所在的分组、空分组及其父路径。新路径通过[分组校验](renderer/src/workspace/connectionGroups.ts)后随连接保存，[工作区](renderer/src/App.tsx)逐级展开该连接所在的分组。
 
-连接树右键测试按认证方式复用凭据弹窗，主进程使用临时会话测试并关闭，本次凭据不落盘。测试连接和正式建连共用引擎对应的错误提示。PostgreSQL 在主进程识别拒绝 TLS 和 `3D000`，Redis 依据认证模式和 TLS 设置生成诊断。 [测试连接](src/main/ipc-handlers.ts) · [正式建连](src/main/session-registry.ts) · [用户操作与排障](../../README.md#新建连接)
+连接树右键测试优先复用已保存的凭据，按需补录对应字段。临时测试会话结束即关闭。[凭据补录](renderer/src/credentialRetry.ts)只在建连或启动任务前处理相应错误，禁止重放已执行的操作。
+
+[测试连接](src/main/ipc-handlers.ts)和[正式建连](src/main/session-registry.ts)共用[连接诊断](src/main/connection-diagnostics.ts)。MySQL 业务和管理连接默认各有 20 秒。建连期间的开表请求[等待同一次握手](renderer/src/workspace/connectionAttempts.ts)，网络错误不重置已存密码。
 
 ### 结构、批次和文件
 
@@ -47,13 +49,15 @@ MySQL 的 `schemaGet` 成功时返回 `{ databases, capturedAt }`。树结构与
 
 ### PostgreSQL IPC
 
-沿用 `connConnect`、`connDisconnect` 和取消查询通道。`pgCatalog` 返回数据库清单和当前数据库的 schema 目录，`pgSwitchDatabase` 重建当前连接的业务与管理会话。开表、定义、外键使用 `pgOpenTable`、`pgObjectInfo`、`pgForeignKeys`，对象身份包含独立的库、schema 和对象名。开表传结构化筛选和排序，冲突回读按实时完整定位键绑定等值条件，最多读取两行。 [PostgreSQL IPC](src/main/pg-ipc.ts) · [查询与目录构造](src/main/pg-workspace.ts)
+沿用 `connConnect`、`connDisconnect` 和取消查询通道。`pgCatalog` 返回数据库清单和当前数据库的 schema 目录，`pgSwitchDatabase` 重建当前连接的业务与管理会话。同一连接在认证目标不变时复用凭据，切换 schema 沿用现有会话。开表、定义、外键使用 `pgOpenTable`、`pgObjectInfo`、`pgForeignKeys`，对象身份包含独立的库、schema 和对象名。开表传结构化筛选和排序，冲突回读按实时完整定位键绑定等值条件，最多读取两行。 [PostgreSQL IPC](src/main/pg-ipc.ts) · [查询与目录构造](src/main/pg-workspace.ts)
 
 `pgRunQuery` 执行单条经校验的只读语句，预览只回发起窗口。`pgPrepareMutation` 接收网格草稿或编辑器批次，主进程校验整个批次并生成 SQL、绑定参数及定位信息。写入由所属窗口用一次性 ID 调用 `pgConfirmMutation`，放弃时可调用 `pgDiscardMutation`。确认前按目标复核结构，逐条发送前检查在线权限和取消状态。网格写入采用单事务，编辑器按语句保留结果。 [主进程预演与执行](src/main/pg-mutation-plan.ts)
 
 PG 的 `exportStart` 只接受已完成结果的 CSV 快照。结果返回的 `snapshotQueryId` 绑定发起窗口、连接目标与已加载范围，源表页还绑定实际 schema 与表。主进程核对列下标和行数，`exportSnapshotWrite` 按批次偏移写入，收到 worker 应答再提交下一批。快照路径只使用已加载结果。 [快照校验](src/main/pg-snapshot.ts) · [传输管理](src/main/transfer-manager.ts)
 
 ### Redis IPC
+
+正式建连时驱动只读一次固定的 `CONFIG GET databases`，测试连接和复用现有会话时不重复探测。[目录与访问记录](renderer/src/redis/redisVisits.ts)优先使用本次有效总数，再用手填总数，均不可用时只列默认库和已访问的库。目录上限为 1024，保留手输编号入口。
 
 `redisScan`、`redisRead` 和 `redisRunCommand` 在同一会话排他区内按请求 DB 执行，键和值保留原始字节。主进程签发的游标绑定窗口、连接、DB 和查询目标，单次使用。`redisCancel` 仅接受发起窗口当前操作的句柄，在途读取通过释放该连接停止。 [通道授权](src/main/redis-ipc.ts) · [窗口与请求归属](src/main/redis-workspace.ts)
 

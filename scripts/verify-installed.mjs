@@ -1,5 +1,5 @@
 /**
- * 安装包真机验收 —— 驱动 /Applications/DB Studio.app（真实打包产物 + 真实 userData）
+ * 安装包真机验收，使用真实打包产物和独立配置。
  *
  * 与 e2e-app.mjs 的区别：那个脚本用仓库内 Electron + 一次性临时 userData 验证 IPC 接线；
  * 这个脚本模拟「真实用户第一次坐下来用装好的应用」：
@@ -13,14 +13,15 @@
  *   VERIFY_SKIP_DELETE=1     收尾不删除测试连接（保留给用户肉眼复核）
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { mysqlFixturePassword, submitFixturePassword, useManualPassword } from './e2e-credentials.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const APP = process.env.DB_STUDIO_INSTALLED_APP ?? '/Applications/DB Studio.app';
 const BIN = join(APP, 'Contents/MacOS/DB Studio');
-const FIXTURE = { host: '127.0.0.1', port: 13306, user: 'root', password: 'dbstudio_local_2026' };
+const FIXTURE = { host: '127.0.0.1', port: 13306, user: 'root', password: mysqlFixturePassword() };
 const CONN_NAME = '真机验证-中文';
 
 if (!existsSync(BIN)) {
@@ -43,11 +44,15 @@ function ok(name, pass, detail = '') {
   console.log(`${pass ? '✅' : '❌'} ${name}${detail ? ' — ' + detail : ''}`);
 }
 
-// 指定 profile 时独立存储，否则沿用已安装应用的默认目录。两种模式均保留单实例锁。
+// 无显式目录时也避免加载真实连接，防止恢复标签时读取已有凭据。
 const childEnv = { ...process.env };
-const profile = process.env.DB_STUDIO_VERIFY_PROFILE;
-if (profile) childEnv.DB_STUDIO_E2E_USER_DATA = join(profile, 'data');
+const tempRoot = join(ROOT, '.tmp');
+mkdirSync(tempRoot, { recursive: true });
+const profile = process.env.DB_STUDIO_VERIFY_PROFILE || mkdtempSync(join(tempRoot, 'verify-installed-'));
+childEnv.DB_STUDIO_E2E_USER_DATA = join(profile, 'data');
 delete childEnv.ELECTRON_RUN_AS_NODE;
+delete childEnv.DB_STUDIO_E2E_PWD;
+delete childEnv.DB_STUDIO_DEV_URL;
 // ⚠️ 宿主的 NODE_OPTIONS 注入（node-language-shim.cjs，IDE 沙箱专用）对打包应用无意义，
 //    会触发 Electron 的 "Most NODE_OPTIONs are not supported in packaged apps" ERROR 噪音
 //    （真机验收输出里容易被误读成被测应用的问题）。清掉，让被测环境等价于用户双击启动。
@@ -65,8 +70,7 @@ delete childEnv.NODE_OPTIONS;
  *    自动附加，绕开整类问题。
  */
 const { spawn } = await import('node:child_process');
-const args = ['--remote-debugging-port=0'];
-if (profile) args.push(`--user-data-dir=${profile}`);
+const args = ['--remote-debugging-port=0', `--user-data-dir=${profile}`];
 const child = spawn(BIN, args, {
   env: childEnv,
   stdio: ['ignore', 'ignore', 'pipe'],
@@ -248,7 +252,9 @@ try {
 
   await page.locator('.ce-field', { hasText: '端口' }).locator('input').fill(String(FIXTURE.port));
   await page.locator('.ce-field', { hasText: '用户名' }).locator('input').fill(FIXTURE.user);
-  await page.locator('.ce-secret input').first().fill(FIXTURE.password);
+  await useManualPassword(page);
+  const passwordInput = page.locator('.ce-secret input').first();
+  await passwordInput.fill(FIXTURE.password).catch(() => { throw new Error('测试凭据输入失败'); });
   await page.waitForTimeout(300);
 
   // ---------- 2. 测试连接（真库） ----------
@@ -258,7 +264,9 @@ try {
   ok('测试连接对真库返回成功', /连接成功/.test(testMsg), testMsg.slice(0, 60));
 
   // ---------- 3. 保存 → 树里出现新连接 ----------
-  await page.locator('.connection-editor footer button.primary').click();
+  // 首次执行查询必须触发真实握手，不能提前用「保存并连接」建好会话。
+  await passwordInput.fill('');
+  await page.locator('.connection-editor footer').getByRole('button', { name: '保存', exact: true }).click();
   // 🔴 超时时先 dump 弹窗现场（有无「保存失败：」红字），别对着一句 timeout 猜
   try {
     await page.waitForSelector('.connection-editor', { state: 'detached', timeout: 20_000 });
@@ -295,6 +303,7 @@ try {
     await page.waitForTimeout(200);
     // 语义钩子（文案会随 T29 演进，别再绑死「▶ 执行 ⌘R」）
     await page.locator('[data-testid="sql-run-all"]:visible').last().click();
+    await submitFixturePassword(page, CONN_NAME, FIXTURE.password);
     await page.waitForSelector('.sql-message >> visible=true', { timeout: 20_000 });
     await page.waitForTimeout(400);
     const runMsg = await page.locator('.sql-message:visible').last().innerText();
@@ -408,7 +417,7 @@ try {
 
   // ---------- 收尾：删除测试连接（不污染真实 userData） ----------
   if (process.env.VERIFY_SKIP_DELETE === '1') {
-    console.log('ℹ️ VERIFY_SKIP_DELETE=1，保留测试连接供肉眼复核');
+    console.log('保留测试连接供肉眼复核，验收目录', profile);
   } else {
     const del = page.locator(`[data-testid="btn-del-conn-${CONN_NAME}"]`);
     const rowCount = () => page.locator('.tree-row', { hasText: CONN_NAME }).count();
@@ -446,6 +455,9 @@ try {
   child.kill('SIGTERM');
   await new Promise((r) => setTimeout(r, 500));
   if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  if (!process.env.DB_STUDIO_VERIFY_PROFILE && process.env.VERIFY_SKIP_DELETE !== '1') {
+    rmSync(profile, { recursive: true, force: true });
+  }
 }
 
 const failed = results.filter((r) => !r.pass);

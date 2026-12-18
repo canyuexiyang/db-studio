@@ -42,6 +42,22 @@ function cfg(over: Partial<ConnectionConfig> = {}): ConnectionConfig {
 }
 
 describe('导出（P2-18j）', () => {
+  it('Redis 仅备份手填总数，保留独立的默认 DB，拒绝无效总数', () => {
+    const redis = cfg({ type: 'redis', defaultDatabase: null, user: '', redisDb: 14, redisAuth: 'password', redisDbCount: 8 });
+    const bundle = buildConnectionBundle([Object.assign(redis, { redisCatalog: { count: 16 } })], 1000);
+    const text = serializeConnectionBundle(bundle);
+    expect(text).not.toContain('redisCatalog');
+    expect(text).not.toContain(redis.passwordEnc);
+    const result = parseConnectionBundle(text);
+    if (!result.ok) throw new Error(result.reason);
+    const [imported] = planConnectionImport(result.bundle, []).toCreate;
+    expect(imported).toMatchObject({ redisDb: 14, redisDbCount: 8, readOnly: true, passwordEnc: null, promptEveryTime: true });
+    for (const redisDbCount of [0, -1, 1.5, 1025, null, '8']) {
+      const entry = { ...bundle.connections[0], redisDbCount };
+      expect(parseConnectionBundle(JSON.stringify({ ...bundle, connections: [entry] })).ok).toBe(false);
+    }
+  });
+
   it('Redis 连接包保留 DB 和显式认证方式，导入从只读开始', () => {
     const original = cfg({ type: 'redis', defaultDatabase: null, user: '', redisDb: 14, redisAuth: 'none' });
     const bundle = buildConnectionBundle([original], 1000);
@@ -278,4 +294,13 @@ it('MongoDB 连接包只保留认证方式和认证库，剥离密码和 TLS 路
     passwordEnc: null, promptEveryTime: true, readOnly: true, ssl: { enabled: true, rejectUnauthorized: true, caPath: null },
   });
   expect(parseConnectionBundle(JSON.stringify({ ...bundle, connections: [{ ...bundle.connections[0], mongoAuth: 'none' }] })).ok).toBe(false);
+});
+
+it('MySQL 自定义握手超时随脱敏备份恢复，非法值直接拒绝', () => {
+  const bundle = buildConnectionBundle([cfg({ mysqlConnectTimeoutMs: 34567 })], 0);
+  const parsed = parseConnectionBundle(serializeConnectionBundle(bundle));
+  if (!parsed.ok) throw new Error(parsed.reason);
+  expect(planConnectionImport(parsed.bundle, []).toCreate[0].mysqlConnectTimeoutMs).toBe(34567);
+  bundle.connections[0].mysqlConnectTimeoutMs = -1;
+  expect(parseConnectionBundle(serializeConnectionBundle(bundle)).ok).toBe(false);
 });

@@ -54,12 +54,12 @@ import type { SessionRegistry, QueryOutcome, DriverFactory } from './session-reg
 import type { TransferManager } from './transfer-manager.js';
 import type { WindowManager } from './window-manager.js';
 import { PgDriverError } from '@dbstudio/core-driver-postgresql/metadata';
-import { describePgConnectionError } from './pg-workspace.js';
+import { connectionFailure } from './connection-diagnostics.js';
 import { registerPgIpcHandlers } from './pg-ipc.js';
 import { registerRedisIpcHandlers } from './redis-ipc.js';
-import { describeRedisError, RedisWorkspaceError } from './redis-errors.js';
+import { RedisWorkspaceError } from './redis-errors.js';
 import { registerMongoIpcHandlers } from './mongo-ipc.js';
-import { describeMongoError, MongoWorkspaceError } from './mongo-errors.js';
+import { MongoWorkspaceError } from './mongo-errors.js';
 import { getGlassState, setGlassEnabled, darwinMajor } from './window.js';
 import { buildColumnIndex } from '@dbstudio/core-schema-cache';
 import { checkReadOnly } from '@dbstudio/core-sql-guard';
@@ -72,7 +72,7 @@ import { randomUUID } from 'node:crypto';
 import { getObjectDdl, getTableInfo } from './object-meta.js';
 // V21：更新检查（函数内部再动态 import electron-updater，避免拖进启动路径）
 import { checkForUpdate } from './updater.js';
-import { connectionTargetChanged, databaseAuthTargetChanged, sshAuthTargetChanged, usesNoDatabaseAuth } from '../shared/connection-target.js';
+import { connectionCredentialsChanged, connectionTargetChanged, databaseAuthTargetChanged, sshAuthTargetChanged, usesNoDatabaseAuth } from '../shared/connection-target.js';
 
 /** 连接状态变化的推送通道（渲染侧用 dbStudio.on 订阅） */
 export const EVENT_CONN_STATE = 'event:connState';
@@ -175,10 +175,12 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
       const stale: ConnListResult['stale'] = {};
 
       for (const cfg of list) {
+        const redisCatalog = sessions.redisCatalog(cfg.id);
         states[cfg.id] = {
           state: sessions.stateOf(cfg.id),
           lastError: sessions.lastError(cfg.id),
           ...(cfg.type === 'mongodb' ? { mongoRole: sessions.mongoRole(cfg.id) ?? null } : {}),
+          ...(redisCatalog && { redisCatalog }),
         };
         // 磁盘快照：树首屏靠它立刻出结构，不必等 introspect（PRD §6.2.1）
         const cached = cfg.type === 'mysql' ? sessions.snapshotInfo(cfg.id) : null;
@@ -227,6 +229,9 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
       if (sessions.isChangingTarget(id)) throw codedError(ERROR_CODES.BUSY, '正在更换连接目标，请稍后再试');
       if (!previous || !connectionTargetChanged(previous, normalizeConfig(input.config))) {
         const saved = await connections.save(input);
+        if (previous && (connectionCredentialsChanged(previous, saved) || previous.mysqlConnectTimeoutMs !== saved.mysqlConnectTimeoutMs)) {
+          sessions.updateLoginSettings(saved);
+        }
         if (previous?.type === 'postgresql' && (previous.readOnly !== saved.readOnly ||
             previous.group !== saved.group || previous.colorTag !== saved.colorTag)) sessions.pgInvalidateConnection(id, saved);
         if (previous?.type === 'redis' && (previous.readOnly !== saved.readOnly ||
@@ -274,11 +279,15 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
         throw codedError(ERROR_CODES.VALIDATION, '请输入 SSH 密码');
       }
       const current = connections.get(input.id);
-      if (!current || connectionTargetChanged(cfg, current)) {
+      if (!current || connectionCredentialsChanged(cfg, current)) {
         throw codedError(ERROR_CODES.BUSY, '连接配置已更改，请重新连接');
       }
       const info = await sessions.connect(current, password, { sshPassword: ssh.password, passphrase: ssh.passphrase });
-      push(EVENT_CONN_STATE, { id: cfg.id, state: sessions.stateOf(cfg.id), ...(info.mongoRole ? { mongoRole: info.mongoRole } : {}) });
+      push(EVENT_CONN_STATE, {
+        id: cfg.id, state: sessions.stateOf(cfg.id),
+        ...(info.mongoRole ? { mongoRole: info.mongoRole } : {}),
+        ...(info.redisCatalog && { redisCatalog: info.redisCatalog }),
+      });
       return { ...info, state: sessions.stateOf(cfg.id) };
     }),
   );
@@ -298,40 +307,34 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
       const stored = connections.get(cfg.id);
       const dbTargetChanged = !!stored && databaseAuthTargetChanged(stored, cfg);
       const storedSsh = stored && !sshAuthTargetChanged(stored, cfg) ? stored.ssh : undefined;
+      const started = performance.now();
       let driver: Awaited<ReturnType<SessionRegistry['makeTestDriver']>> | undefined;
       try {
         const noDatabaseAuth = usesNoDatabaseAuth(cfg);
         if (!noDatabaseAuth && dbTargetChanged && input.password === undefined) {
-          const message = '数据库认证目标已变更，请输入新密码后测试';
-          if (cfg.type === 'redis') throw new RedisWorkspaceError('VALIDATION', message);
-          if (cfg.type === 'mongodb') throw new MongoWorkspaceError('VALIDATION', message);
-          throw new Error(message);
+          throw codedError(ERROR_CODES.VALIDATION, '数据库认证目标已变更，请输入新密码后测试');
         }
         const password = input.password === undefined && stored && !noDatabaseAuth ? await connections.passwordFor(cfg.id) : input.password ?? null;
         const ssh = await connections.sshCredentialsFor({
           ...cfg,
           ssh: { ...cfg.ssh, passwordEnc: storedSsh?.passwordEnc ?? null, passphraseEnc: storedSsh?.passphraseEnc ?? null },
         }, input);
-        if (cfg.ssh.enabled && cfg.ssh.authType === 'password' && !ssh.password) throw new Error('请输入 SSH 密码');
+        if (cfg.ssh.enabled && cfg.ssh.authType === 'password' && !ssh.password) throw codedError(ERROR_CODES.VALIDATION, '请输入 SSH 密码');
+        if (stored) {
+          const current = connections.get(cfg.id);
+          if (!current || connectionCredentialsChanged(stored, current)) {
+            throw codedError(ERROR_CODES.BUSY, '连接配置已更改，请重新测试');
+          }
+        }
         driver = await sessions.makeTestDriver({ ...cfg, id: cfg.id || randomUUID() }, password, { sshPassword: ssh.password, passphrase: ssh.passphrase });
         const info = await driver.connect();
         return { ok: true, serverVersion: info.serverVersion, elapsedMs: info.elapsedMs, message: null,
           ...(info.mongoRole ? { mongoRole: info.mongoRole } : {}) };
       } catch (e: any) {
-        // 测试失败是预期内的正常结果 —— 不算 handler 异常，把原因带回给 UI
-        if (cfg.type === 'postgresql') {
-          const problem = describePgConnectionError(e, cfg);
-          return { ok: false, serverVersion: null, elapsedMs: 0, message: problem.message, code: problem.code };
-        }
-        if (cfg.type === 'redis') {
-          const problem = describeRedisError(e);
-          return { ok: false, serverVersion: null, elapsedMs: 0, message: problem.message, code: problem.code };
-        }
-        if (cfg.type === 'mongodb') {
-          const problem = describeMongoError(e);
-          return { ok: false, serverVersion: null, elapsedMs: 0, message: problem.message, code: problem.code };
-        }
-        return { ok: false, serverVersion: null, elapsedMs: 0, message: String(e?.message ?? e) };
+        // 解密失败由宿主补录对应凭据。驱动失败只回传可安全展示的诊断。
+        if (!driver && (e?.code === 'CREDENTIAL_UNAVAILABLE' || e?.code === 'SSH_PASSWORD_UNAVAILABLE' ||
+            e?.code === 'PASSPHRASE_UNAVAILABLE')) throw e;
+        return { ok: false, serverVersion: null, ...connectionFailure(e, cfg, started, driver ? '业务连接' : '连接设置') };
       } finally {
         try {
           await driver?.close();

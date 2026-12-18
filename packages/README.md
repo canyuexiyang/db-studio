@@ -20,7 +20,7 @@ npm run e2e:perf   # 真库性能预算（1000 万行表）
 | 任务 | 核心包与桌面端边界 |
 |---|---|
 | 连接树展开 | 核心树模块按节点类型默认展开有子项的分组和连接，覆盖多级分组。保存连接后，桌面端调用同一模块展开该连接的全部祖先。 [树模型](core-tree-view/src/index.ts) · [工作区](../apps/desktop/renderer/src/App.tsx) |
-| 连接诊断 | Redis 驱动结合认证模式及 TLS 设置识别握手阶段错误。PostgreSQL 由桌面主进程根据连接配置为拒绝 TLS 和数据库不存在补充提示。 [Redis 建连错误](core-driver-redis/src/errors.ts) · [PostgreSQL 建连错误](../apps/desktop/src/main/pg-workspace.ts) |
+| 连接诊断 | 引擎驱动提供握手和连接阶段信息，主进程统一生成测试与正式连接的耗时、脱敏错误和建议。[诊断入口](../apps/desktop/src/main/connection-diagnostics.ts) · [MySQL 驱动](core-driver-mysql/src/index.ts) · [Redis 建连错误](core-driver-redis/src/errors.ts) |
 | 发起和停止查询 | 会话注册表按引擎选择驱动，负责选库、只读检查、结果预算和连接释放。MySQL 逐行读取，PostgreSQL 按游标分批读取并通过独立管理连接取消。 [会话注册表](../apps/desktop/src/main/session-registry.ts) · [MySQL 驱动](core-driver-mysql/src/index.ts) · [PostgreSQL 驱动](core-driver-postgresql/src/index.ts) |
 | Redis 键浏览与修改 | 驱动串行选库，按页返回原始键和值，限制只读命令并复核单键写入的旧值和 TTL。桌面端负责窗口归属、在线权限和一次性预演。 [Redis 驱动](core-driver-redis/src/index.ts) · [Redis 工作区](../apps/desktop/src/main/redis-workspace.ts) |
 | MongoDB 文档浏览与修改 | 驱动按页读取原始 BSON，保留缺失位图与 BSON 类型，限制查询表达式。主进程绑定窗口、标签、集合和会话，生成一次性预演。确认提交时，驱动核对集合 UUID，并用带类型的 `_id`、原值和路径条件限定单文档 `$set`。 [MongoDB 驱动](core-driver-mongodb/src/index.ts) · [写入构造](core-driver-mongodb/src/mutation.ts) · [MongoDB 工作区](../apps/desktop/src/main/mongo-workspace.ts) |

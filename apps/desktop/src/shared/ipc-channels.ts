@@ -12,7 +12,7 @@
  */
 
 import type { ColumnarPayload } from '@dbstudio/core-ipc-codec';
-import type { ConnectionConfig, ConnectionState } from '@dbstudio/core-connection';
+import type { ConnectionConfig, ConnectionState, RedisCatalog } from '@dbstudio/core-connection';
 import type { DatabaseMeta, PgDatabase, TableMeta } from '@dbstudio/core-schema-cache';
 import type { PgObject } from '@dbstudio/core-schema-cache';
 import type { FilterModel } from '@dbstudio/core-filter';
@@ -218,6 +218,11 @@ export function err<T>(code: string, message: string): IpcResult<T> {
 export const ERROR_CODES = {
   NOT_CONNECTED: 'NOT_CONNECTED',
   SOURCE_CHANGED: 'SOURCE_CHANGED',
+  CREDENTIAL_UNAVAILABLE: 'CREDENTIAL_UNAVAILABLE',
+  SSH_PASSWORD_UNAVAILABLE: 'SSH_PASSWORD_UNAVAILABLE',
+  PASSPHRASE_UNAVAILABLE: 'PASSPHRASE_UNAVAILABLE',
+  ER_ACCESS_DENIED_ERROR: 'ER_ACCESS_DENIED_ERROR',
+  SSH_AUTH_FAILED: 'SSH_AUTH_FAILED',
   CONNECT_FAILED: 'CONNECT_FAILED',
   /** SSH 隧道建立失败（超时 / 认证失败 / 端口转发被拒） */
   SSH_FAILED: 'SSH_FAILED',
@@ -239,7 +244,9 @@ export interface ConnListResult {
   /** 连接列表（扁平，树由渲染层用 buildTree 组装） */
   connections: ConnectionConfig[];
   /** 连接 id → 运行时状态 */
-  states: Record<string, { state: ConnectionState; lastError: string | null; mongoRole?: MongoRole | null }>;
+  states: Record<string, {
+    state: ConnectionState; lastError: string | null; mongoRole?: MongoRole | null; redisCatalog?: RedisCatalog;
+  }>;
   /** 可立即渲染的 schema 快照（磁盘缓存），没有的不出现在 key 里 */
   schemas: Record<string, DatabaseMeta[]>;
   /** 已持有的结构快照各自的采集时间。 */
@@ -265,6 +272,7 @@ export interface ConnectResult {
   elapsedMs: number;
   currentDatabase?: string;
   redisDb?: number;
+  redisCatalog?: RedisCatalog;
   mongoRole?: MongoRole;
 }
 

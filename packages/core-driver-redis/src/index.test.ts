@@ -56,9 +56,98 @@ function unexpected(args: ReadonlyArray<string | Buffer>): never {
 
 beforeEach(() => createClient.mockReset());
 
+describe('Redis 逻辑库发现', () => {
+  const config = ['CONFIG', 'GET', 'databases'];
+
+  it.each([8, 16, 32, 1024])('正式握手读取一次 %i 个 DB，面板仍拒绝 CONFIG', async count => {
+    const peer = new RedisPeer(() => [bytes('databases'), bytes(String(count))]);
+    createClient.mockReturnValueOnce(peer);
+    const driver = new RedisDriver({ ...options, redisDb: 3 });
+    await expect(driver.connect({ discoverCatalog: true })).resolves.toMatchObject({ redisDb: 3, redisCatalog: { count } });
+    await expect(driver.command(6, config)).rejects.toMatchObject({ code: 'REDIS_INVALID_COMMAND' });
+    expect(peer.calls).toEqual([['INFO', 'server'], ['SELECT', '3'], config]);
+    await driver.close();
+  });
+
+  it('普通测试连接与选库失败都不探测', async () => {
+    const { driver, peer } = await session(unexpected);
+    expect(peer.calls).toEqual([['INFO', 'server'], ['SELECT', '14']]);
+    await driver.close();
+    const refused = new RedisPeer(unexpected);
+    createClient.mockReturnValueOnce(refused);
+    await expect(new RedisDriver({ ...options, redisDb: 20 }).connect({ discoverCatalog: true }))
+      .rejects.toMatchObject({ code: 'REDIS_INVALID_DB' });
+    expect(refused.calls).toEqual([['INFO', 'server'], ['SELECT', '20']]);
+  });
+
+  it.each([
+    { reply: new Error('NOPERM denied'), reason: 'denied' },
+    { reply: new Error('ERR unknown command CONFIG'), reason: 'unsupported' },
+    { reply: ['databases', '1025'], reason: 'oversized' },
+    { reply: ['databases', '9'.repeat(200)], reason: 'oversized' },
+    ...[[], null, {}, ['other', '16'], ['databases', '16', 'db'], ['databases', 16],
+      ['databases', '0'], ['databases', '-1'], ['databases', '1.5'], ['databases', ' 16'], ['databases', '16\n']]
+      .map(reply => ({ reply, reason: 'invalid' })),
+  ])('按 $reason 降级，原会话仍可使用', async ({ reply, reason }) => {
+    const peer = new RedisPeer(([command]) => {
+      if (command === 'PING') return 'PONG';
+      if (reply instanceof Error) throw reply;
+      return reply;
+    });
+    createClient.mockReturnValueOnce(peer);
+    const driver = new RedisDriver(options);
+    const handshake = await driver.connect({ discoverCatalog: true });
+    expect(handshake.redisCatalog).toEqual({ reason });
+    await driver.ping();
+    expect(peer.calls).toEqual([['INFO', 'server'], ['SELECT', '14'], config, ['PING']]);
+    await driver.close();
+  });
+
+  it.each([
+    [new Error('NOAUTH authentication required'), 'NOAUTH'],
+    [new Error('WRONGPASS denied'), 'WRONGPASS'],
+    [new Error('MOVED 0 elsewhere'), 'MOVED'],
+    [Object.assign(new Error('disconnected'), { code: 'ECONNRESET' }), 'ECONNRESET'],
+  ])('不把 %s 当成可用连接', async (error, code) => {
+    const peer = new RedisPeer(() => { throw error; });
+    createClient.mockReturnValueOnce(peer);
+    const driver = new RedisDriver(options);
+    await expect(driver.connect({ discoverCatalog: true })).rejects.toMatchObject({ code });
+    expect(driver.connected).toBe(false);
+    expect(peer.isOpen).toBe(false);
+  });
+
+  it('探测未返回时不允许扫描，主动断开后不能用迟到结果恢复连接', async () => {
+    let finish!: (reply: string[]) => void;
+    const slow = new Promise<string[]>(resolve => { finish = resolve; });
+    const peer = new RedisPeer(() => slow);
+    createClient.mockReturnValueOnce(peer);
+    const driver = new RedisDriver(options);
+    const connecting = driver.connect({ discoverCatalog: true });
+    await vi.waitFor(() => expect(peer.calls).toContainEqual(config), { timeout: 300 });
+    await expect(driver.scan(2, {})).rejects.toMatchObject({ code: 'REDIS_DISCONNECTED' });
+    await driver.close();
+    finish(['databases', '16']);
+    await expect(connecting).rejects.toMatchObject({ code: 'REDIS_DISCONNECTED' });
+    expect(driver.serverVersion).toBeNull();
+    expect(peer.calls).toEqual([['INFO', 'server'], ['SELECT', '14'], config]);
+  });
+
+  it('探测超时释放连接，不冒充权限受限', async () => {
+    const peer = new RedisPeer(() => new Promise(() => {}));
+    createClient.mockReturnValueOnce(peer);
+    const driver = new RedisDriver({ ...options, commandTimeoutMs: 20 });
+    await expect(driver.connect({ discoverCatalog: true })).rejects.toMatchObject({ code: 'REDIS_TIMEOUT' });
+    expect(peer.isOpen).toBe(false);
+  });
+});
+
 describe('Redis 建连错误指引', () => {
   it.each([
     [new Error('Connection timeout'), 'REDIS_TIMEOUT', /连接超时.*检查网络和端口.*确认目标端口支持 TLS/],
+    [Object.assign(new Error('socket details'), { code: 'EAI_AGAIN' }), 'EAI_AGAIN', /域名解析/],
+    [Object.assign(new Error('socket details'), { code: 'ENETUNREACH' }), 'ENETUNREACH', /网络不可达/],
+    [Object.assign(new Error('socket details'), { code: 'EHOSTUNREACH' }), 'EHOSTUNREACH', /主机不可达/],
     [Object.assign(new Error('socket details'), { code: 'ETIMEDOUT' }), 'ETIMEDOUT', /连接超时.*检查网络和端口.*确认目标端口支持 TLS/],
     [Object.assign(new Error('socket details'), { code: 'ECONNRESET' }), 'ECONNRESET', /连接已重置.*检查网络和端口.*确认目标端口支持 TLS/],
     [Object.assign(new Error('socket details'), { code: 'ERR_TLS_CERT_ALTNAME_INVALID' }), 'ERR_TLS_CERT_ALTNAME_INVALID', /^Redis TLS 证书与目标主机名不匹配$/],

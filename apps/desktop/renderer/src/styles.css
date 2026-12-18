@@ -7043,6 +7043,7 @@ button.es-card:hover {
 /* ---------- 侧栏 ---------- */
 
 .sidebar {
+  container: sidebar / inline-size;
   border-right: var(--hairline) solid var(--border);
 }
 
@@ -7098,6 +7099,23 @@ button.es-card:hover {
   color: var(--text);
   font-size: var(--fs-md);
   font-weight: 500;
+}
+
+.tree-row[data-node-kind='connection'] .ic { margin-right: 0; }
+.tree-row[data-node-kind='connection'] > svg { color: var(--text-2); }
+/* 操作区仅在鼠标或键盘进入时占宽，避免隐藏按钮挤掉连接名。 */
+.tree-row[data-node-kind='connection']:not(:hover, :focus-within) .tree-acts {
+  width: 0;
+  overflow: hidden;
+}
+.tree-row[data-node-kind='connection'] .tree-acts:focus-within { opacity: 1; }
+
+@container sidebar (width < 210px) {
+  .sidebar-head { gap: var(--sp-1); }
+  .sidebar-head .sidebar-btn { width: 28px; padding: 0; }
+  .sidebar-head .ic { margin-right: 0; }
+  .tree-row[data-node-kind='connection'] { gap: var(--sp-1); }
+  .tree-row[data-node-kind='connection'] .tree-act { padding-inline: 2px; }
 }
 
 .tree-row:hover {
@@ -8926,7 +8944,8 @@ button.es-card:hover {
 .native-data-title strong { font-size: var(--fs-lg); }
 .native-data-identity { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .native-data-title > span, .native-data-summary, .native-data-muted { color: var(--text-2); }
-.redis-db { margin-left: auto; }
+.redis-pane .native-data-title strong { flex: none; white-space: nowrap; }
+.redis-db { margin-left: auto; flex: none; }
 .redis-db input { width: 64px; }
 .native-data-pane button, .native-data-pane input:not([type='checkbox']), .native-data-pane select, .native-data-pane textarea {
   border: 1px solid var(--border);

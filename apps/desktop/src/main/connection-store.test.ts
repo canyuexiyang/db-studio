@@ -7,6 +7,7 @@
  * 才是这个模块存在的意义 —— mock 掉 fs 就测不到真正的泄漏。
  */
 
+import { connectionCredentialsChanged } from '../shared/connection-target.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, rmSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -87,6 +88,80 @@ afterEach(() => {
 });
 
 describe('连接配置持久化', () => {
+  it('跨启动后并发与顺序复用按连接和类型隔离，改名不重读，显式清理后才重读', async () => {
+    const config = baseCfg();
+    config.ssh = { ...config.ssh, enabled: true, host: 'jump', user: 'ssh-user', authType: 'password' };
+    await store.save({ config, password: 'db', sshPassword: 'jump' });
+    await store.save({ config: { ...config, id: 'c2' }, copySecretsFrom: config.id });
+    const cold = new ConnectionStore(dir, secrets);
+    const read = vi.spyOn(secrets, 'decrypt');
+    const first = cold.get('c1')!;
+    const login = () => Promise.all([cold.passwordFor(first.id), cold.sshCredentialsFor(first)]);
+    const pair = await Promise.all([login(), login()]);
+    expect(pair[0]).toEqual(['db', { password: 'jump', passphrase: null }]);
+    expect(pair[1]).toEqual(pair[0]);
+    await cold.save({ config: { ...first, name: 'renamed' } });
+    expect(await login()).toEqual(pair[0]);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(await cold.passwordFor('c2')).toBe('db');
+    expect(read).toHaveBeenCalledTimes(3);
+    cold.clearCredentials();
+    await login();
+    expect(read).toHaveBeenCalledTimes(5);
+  });
+
+  it('解密拒绝只提示受影响的字段，不泄漏底层错误，解锁后可重试', async () => {
+    const config = baseCfg();
+    config.ssh = { ...config.ssh, enabled: true, host: 'jump', user: 'ssh-user', privateKeyPath: '/tmp/key' };
+    await store.save({ config, password: 'db', passphrase: 'key' });
+    const cold = new ConnectionStore(dir, secrets);
+    const saved = cold.get(config.id)!;
+    const disk = rawFile();
+    const refused = () => vi.spyOn(secrets, 'decrypt').mockRejectedValueOnce(new Error('internal-secret'));
+    refused();
+    await expect(cold.passwordFor(saved.id)).rejects.toMatchObject({ code: 'CREDENTIAL_UNAVAILABLE', message: expect.not.stringContaining('internal-secret') });
+    expect(await cold.passwordFor(saved.id)).toBe('db');
+    refused();
+    await expect(cold.sshCredentialsFor(saved)).rejects.toMatchObject({ code: 'PASSPHRASE_UNAVAILABLE' });
+    expect((await cold.sshCredentialsFor(saved)).passphrase).toBe('key');
+    expect(rawFile()).toBe(disk);
+  });
+
+  it('钥匙串暂时不可用不以空密码建连，再次操作允许重新探测', async () => {
+    await store.save({ config: baseCfg(), password: 'db' });
+    const storage = new FakeSafeStorage();
+    vi.spyOn(storage, 'isEncryptionAvailable').mockReturnValueOnce(false);
+    const cold = new ConnectionStore(dir, new SecretStore(storage));
+    await expect(cold.passwordFor('c1')).rejects.toMatchObject({ code: 'CREDENTIAL_UNAVAILABLE' });
+    expect(await cold.passwordFor('c1')).toBe('db');
+  });
+
+  it.each(['修改密码', '删除'] as const)('等待解密期间%s使旧请求失效', async action => {
+    const config = baseCfg();
+    await store.save({ config, password: 'before' });
+    const cold = new ConnectionStore(dir, secrets);
+    let resolve!: (value: string) => void;
+    let entered!: () => void;
+    const promise = new Promise<string>(done => { resolve = done; });
+    const started = new Promise<void>(done => { entered = done; });
+    vi.spyOn(secrets, 'decrypt').mockImplementationOnce(() => { entered(); return promise; });
+    const pending = cold.passwordFor('c1');
+    await started;
+    if (action === '删除') cold.remove('c1');
+    else await cold.save({ config, password: 'after' });
+    resolve('before');
+    await expect(pending).rejects.toMatchObject({ code: 'SOURCE_CHANGED' });
+    expect(await cold.passwordFor('c1')).toBe(action === '删除' ? null : 'after');
+  });
+
+  it('MySQL 更换 TLS 信任后不沿用已存密码', async () => {
+    const saved = await store.save({ config: baseCfg(), password: 'db' });
+    await store.passwordFor(saved.id);
+    const next = await store.save({ config: { ...saved, ssl: { ...saved.ssl, enabled: true } } });
+    expect(next).toMatchObject({ passwordEnc: null, promptEveryTime: true });
+    expect(await store.passwordFor(next.id)).toBeNull();
+  });
+
   it.each(['mysql', 'postgresql'] as const)('脱敏导入恢复 %s 直连及两种 SSH 认证', async (type) => {
     const direct = baseCfg({ type, postgres: type === 'postgresql' ? { sslMode: 'disable' } : undefined });
     const jump = { ...direct.ssh, enabled: true, host: 'jump.example.test', user: 'dbuser' };
@@ -127,6 +202,23 @@ describe('连接配置持久化', () => {
     const none = await store.save({ config: { ...changed, user: '', mongoAuth: 'none', mongoAuthSource: undefined } });
     expect(none).toMatchObject({ passwordEnc: null, promptEveryTime: false });
     expect(await store.passwordFor(none.id)).toBeNull();
+  });
+
+  it('Redis 仅持久化手填总数，清空或不填保留默认 DB，非法总数不落盘', async () => {
+    const config = baseCfg({ type: 'redis', user: '', redisAuth: 'none', redisDb: 3 });
+    await store.save({ config });
+    const cold = new ConnectionStore(dir, secrets);
+    expect(cold.get(config.id)?.redisDbCount).toBeUndefined();
+    const edited = { ...config, redisDbCount: 8, redisCatalog: { count: 32 } };
+    await store.save({ config: edited });
+    expect(new ConnectionStore(dir, secrets).get(config.id)).toMatchObject({ redisDb: 3, redisDbCount: 8 });
+    expect(rawFile()).not.toContain('redisCatalog');
+    const before = rawFile();
+    await expect(store.save({ config: { ...config, redisDbCount: 1025 } })).rejects.toThrow(/总数/);
+    expect(rawFile()).toBe(before);
+    await store.save({ config: { ...config, redisDbCount: undefined } });
+    expect(rawFile()).not.toContain('redisDbCount');
+    expect(new ConnectionStore(dir, secrets).get(config.id)?.redisDb).toBe(3);
   });
 
   it('Redis 改认证方式不会复用原密码，无认证的连接不接触钥匙串', async () => {
@@ -415,7 +507,10 @@ describe('连接配置持久化', () => {
     const newCipher = await secrets.encrypt('rotate-pw');
     expect(newCipher).not.toBe(oldCipher); // 否则这条测试恒等，等于没测
 
+    const pending = store.get('c1')!;
     const hits = await store.replaceCipher(oldCipher, newCipher);
+    expect(connectionCredentialsChanged(pending, store.get('c1')!)).toBe(false);
+
 
     expect(hits).toBe(1);
     expect(store.get('c1')?.passwordEnc).toBe(newCipher);
@@ -531,4 +626,11 @@ describe('创建副本（copySecretsFrom）', () => {
     expect(rawFile()).not.toContain('dup_secret_plain');
     expect(store.auditPlaintext()).toEqual([]);
   });
+});
+
+it('IPC 将 SSH 密码误放进 config 时，禁止落盘或返回该字段', async () => {
+  const config = { ...baseCfg(), sshPassword: 'misplaced' };
+  await expect(store.save({ config, promptEveryTime: true })).rejects.toBeInstanceOf(PlaintextSecretError);
+  expect(store.get(config.id)).toBeNull();
+  expect(existsSync(store.filePath)).toBe(false);
 });

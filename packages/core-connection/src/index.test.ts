@@ -5,12 +5,14 @@ import {
   DEFAULT_KEEPALIVE_MS,
   KEEPALIVE_MAX_FAILURES,
   MAX_RECONNECT_ATTEMPTS,
+  MAX_REDIS_DB_COUNT,
   RECONNECT_DELAYS_MS,
   buildGroupTree,
   checkPrivateKeyPermissions,
   defaultConnectionConfig,
   hasBlockingError,
   isProduction,
+  isRedisDbCount,
   keepAliveDead,
   shouldKeepAlive,
   validateConnectionConfig,
@@ -65,6 +67,16 @@ function validCfg(over: Partial<ConnectionConfig> = {}): ConnectionConfig {
 }
 
 describe('配置校验', () => {
+  it('MySQL 建连超时仅接受计时器范围内的正整数毫秒，留空使用默认值', () => {
+    for (const mysqlConnectTimeoutMs of [undefined, 1, 20_000, 2_147_483_647]) {
+      expect(hasBlockingError(validateConnectionConfig(validCfg({ mysqlConnectTimeoutMs })))).toBe(false);
+    }
+    for (const value of [0, -1, 0.5, Infinity, NaN, 2_147_483_648, '1000', null]) {
+      const issues = validateConnectionConfig(validCfg({ mysqlConnectTimeoutMs: value as number }));
+      expect(issues).toContainEqual(expect.objectContaining({ field: 'mysqlConnectTimeoutMs', level: 'error' }));
+    }
+  });
+
   it('合法配置无 error', () => {
     const issues = validateConnectionConfig(validCfg());
     expect(hasBlockingError(issues)).toBe(false);
@@ -113,6 +125,22 @@ describe('配置校验', () => {
     expect(issues.filter(issue => issue.level === 'error').map(issue => issue.field)).toEqual(expect.arrayContaining([
       'redisDb', 'defaultDatabase', 'ssl.rejectUnauthorized', 'ssh.enabled',
     ]));
+  });
+
+  it('Redis 手填总数限制为 1 至 1024，默认 DB 和手输编号不受目录展开限制', () => {
+    const redis = defaultConnectionConfig({ type: 'redis', name: 'Redis', redisAuth: 'none', redisDb: 2048 });
+    expect(MAX_REDIS_DB_COUNT).toBe(1024);
+    expect(redis.redisDbCount).toBeUndefined();
+    expect(hasBlockingError(validateConnectionConfig(redis))).toBe(false);
+    for (const redisDbCount of [1, 8, 1024]) {
+      expect(isRedisDbCount(redisDbCount)).toBe(true);
+      expect(hasBlockingError(validateConnectionConfig({ ...redis, redisDbCount }))).toBe(false);
+    }
+    for (const redisDbCount of [0, -1, 1.5, NaN, Infinity, 1025, '8', null]) {
+      expect(isRedisDbCount(redisDbCount)).toBe(false);
+      expect(validateConnectionConfig({ ...redis, redisDbCount } as ConnectionConfig))
+        .toContainEqual(expect.objectContaining({ field: 'redisDbCount', level: 'error' }));
+    }
   });
 
   it('端口越界被拒', () => {

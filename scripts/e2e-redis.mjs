@@ -574,10 +574,15 @@ async function openIndependentWindow() {
   return { id, window };
 }
 
+const blockedCommands = [['CONFIG', 'GET', 'databases'], ['CONFIG', 'GET', '*'], ['CONFIG', 'SET']];
+
 async function testIpc(page, independent, a, b, config, hash, set, textKey, stream) {
   stage = '真实 Electron IPC、一次性预演、跨窗口和只读权限';
   const save = () => ipc(page, 'connUpdate', { config, promptEveryTime: true }).then(checked);
   const target = { connId: config.id, db: 14 };
+  for (const args of blockedCommands) {
+    denied(await ipc(page, 'redisRunCommand', { ...target, args }), 'REDIS_INVALID_COMMAND');
+  }
   const edit = { kind: 'set-hash-field', field: makeBytes('f'), value: makeBytes([0, 255, 0x3a]) };
   const scanOptions = { ...target, pattern: key('page:'), count: 1 };
   const scan = checked(await ipc(page, 'redisScan', scanOptions));
@@ -804,6 +809,64 @@ async function testUi(page, a, b, config, hash, string) {
   passed('真实界面拒绝 65,537 字节的混合草稿，回读不替换旧草稿基线，稳定回读可提交且保持 TTL 与另一 DB');
 }
 
+async function testRestrictedCatalog(page, config) {
+  stage = 'Redis 受限账号目录、手填总数、手输编号与 CONFIG 拦截';
+  const pane = page.locator('[data-testid="pane-redis"]:visible');
+  await pane.getByTestId('status-redis-catalog').waitFor();
+  const titleLines = await pane.locator('.native-data-title strong').evaluate(title => {
+    const range = document.createRange();
+    range.selectNodeContents(title);
+    return range.getClientRects().length;
+  });
+  assert.equal(titleLines, 1, '长连接名应截断，键浏览器标题不得换行');
+  const closeToast = page.getByTestId('toast').locator('.toast-close');
+  if (await closeToast.isVisible()) await closeToast.click();
+  await pane.locator('.redis-command summary').click();
+  for (const args of blockedCommands) {
+    await pane.getByTestId('input-redis-command').fill(args.join(' '));
+    await pane.getByTestId('btn-redis-command').click();
+    await pane.getByTestId('status-redis-error').filter({ hasText: '只读面板允许范围' }).waitFor();
+    await closeToast.click();
+    // 用一条合法命令清掉上一轮结果，避免连续拒绝时复用旧提示。
+    await pane.getByTestId('input-redis-command').fill('PING');
+    await pane.getByTestId('btn-redis-command').click();
+    await pane.getByTestId('status-redis-command').filter({ hasText: 'PONG' }).waitFor();
+    await pane.getByTestId('status-redis-error').waitFor({ state: 'detached' });
+  }
+  const nodes = page.locator('[data-node-key^="redis:Redis%20UI%20fixture:"]');
+  const dbs = () => nodes.evaluateAll(items => items.map(el => Number(el.dataset.redisDb)));
+  const form = page.locator('.connection-editor');
+  const count = form.locator('[data-field="redisDbCount"] input');
+  const save = form.getByRole('button', { name: '保存', exact: true });
+  await pane.getByTestId('btn-redis-edit-count').click();
+  for (const invalid of ['0', '-1', '1.5', '1025']) {
+    await count.fill(invalid);
+    assert.ok(await save.isDisabled(), '错误总数不能保存');
+  }
+  await count.fill('8');
+  await save.click();
+  await form.waitFor({ state: 'detached' });
+  const current = async () => checked(await ipc(page, 'connList')).connections.find(c => c.id === config.id);
+  assert.equal((await current()).redisDbCount, 8);
+  await nodes.nth(7).waitFor({ state: 'attached' });
+  const visible = await dbs();
+  assert.deepEqual(visible, [0, 1, 2, 3, 4, 5, 6, 7]);
+  await pane.getByTestId('btn-redis-edit-count').click();
+  assert.equal(await count.inputValue(), '8');
+  await count.fill('');
+  await save.click();
+  await form.waitFor({ state: 'detached' });
+  assert.equal((await current()).redisDbCount, undefined);
+  await nodes.nth(1).waitFor({ state: 'detached' });
+  assert.deepEqual(await dbs(), [14]);
+  await pane.getByTestId('input-redis-db').fill('15');
+  await pane.getByTestId('btn-redis-open-db').click();
+  await pane.locator('.native-data-identity').filter({ hasText: 'DB 15' }).waitFor();
+  await nodes.nth(1).waitFor({ state: 'attached' });
+  assert.deepEqual(await dbs(), [14, 15]);
+  passed('受限账号拒绝 CONFIG，手填 8、清空和手输 DB 15 有效，面板与 IPC 禁止管理命令');
+}
+
 async function testElectron(a, b) {
   stage = '隔离 Electron 和 Redis 驱动按需加载检查';
   const ipcHash = key('workflow:ipc');
@@ -854,6 +917,20 @@ async function testElectron(a, b) {
   checked(await ipc(page, 'connCreate', { config: uiConfig, promptEveryTime: true }));
   const connection = checked(await ipc(page, 'connConnect', config.id, password));
   assert.equal(connection.redisDb, 14);
+  assert.deepEqual(connection.redisCatalog, { reason: 'denied' });
+  assert.deepEqual(checked(await ipc(page, 'connConnect', config.id, password)).redisCatalog, connection.redisCatalog);
+  if (process.env.DB_STUDIO_E2E_KEYCHAIN === '1') {
+    const id = 'redis-saved';
+    const stored = checked(await ipc(page, 'connCreate', { config: { ...config, id, name: id, promptEveryTime: false }, password }));
+    assert.ok(stored.passwordEnc === '' && !stored.promptEveryTime);
+    assert.ok(checked(await ipc(page, 'connTest', { config: stored })).ok);
+    for (let i = 0; i < 2; i++) {
+      assert.equal(checked(await ipc(page, 'connConnect', id)).redisDb, 14);
+      checked(await ipc(page, 'connDisconnect', id));
+    }
+    checked(await ipc(page, 'connDelete', id));
+    passed('加密保存后测试及两次连接均不再传入 Redis 密码');
+  }
   const after = await installedModules();
   assert.equal(after.loaded, true);
   if (installedApp) assert.equal(after.packedOnly, true, '安装包 Redis 客户端需从本应用归档加载');
@@ -867,6 +944,7 @@ async function testElectron(a, b) {
   }
   await page.bringToFront();
   await testUi(page, a, b, uiConfig, uiHash, uiString);
+  await testRestrictedCatalog(page, uiConfig);
 }
 
 async function releaseKeys() {

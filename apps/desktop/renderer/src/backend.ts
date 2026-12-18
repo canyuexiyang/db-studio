@@ -72,15 +72,15 @@ import type {
   /** V21：检查更新结论 */
   UpdateCheckResult,
 } from '@dbstudio/shared-ipc';
-import type { ConnectionConfig } from '@dbstudio/core-connection';
+import type { ConnectionConfig, RedisCatalog } from '@dbstudio/core-connection';
 import type { DatabaseMeta } from '@dbstudio/core-schema-cache';
 import type { HistoryEntry, HistoryListOptions, Snippet } from '@dbstudio/core-history';
 import { encodeColumnar } from '@dbstudio/core-ipc-codec';
-import { requestTaskCredentials } from './credentialPrompt';
+import { startWithCredentials } from './credentialPrompt';
 import { connectionTargetChanged, databaseAuthTargetChanged, sshAuthTargetChanged } from '../../src/shared/connection-target';
 import { databaseSelectedByUse } from '../../src/shared/sql-database';
 import { DEMO_PG_VERSION, postgresDemo } from './demoPostgres';
-import { redisDemo, DEMO_REDIS_VERSION } from './redis/demoRedis';
+import { redisDemo, DEMO_REDIS_DB_COUNT, DEMO_REDIS_VERSION } from './redis/demoRedis';
 import { mongoDemo, DEMO_MONGO_VERSION } from './mongo/demoMongo';
 import type { MongoRole } from '@dbstudio/core-driver-mongodb/protocol';
 import {
@@ -263,7 +263,7 @@ export interface Backend extends RedisBackend, MongoBackend {
   /** 弹保存框写 UTF-8 JSON（取消返回 null） */
   connBundleSave(suggestedName: string, text: string): Promise<string | null>;
   /** 订阅连接状态变化（D1 断线横幅）。返回退订函数 */
-  onConnState(cb: (p: { id: string; state: string; lastError?: string | null; mongoRole?: MongoRole | null }) => void): () => void;
+  onConnState(cb: (p: { id: string; state: string; lastError?: string | null; mongoRole?: MongoRole | null; redisCatalog?: RedisCatalog }) => void): () => void;
   /**
    * v0.6.0：订阅结构回源结果。结构未变时只推送采集时间。
    * 没有它，磁盘快照会把新表永久挡在树外（刷新失效的第三处根因）。
@@ -352,17 +352,17 @@ export const ipcBackend: Backend = {
 
   mutationApply: (req) => unwrap(api().mutationApply(req)),
 
-  exportStart: async (req) => unwrap(api().exportStart({ ...req,
-    ...(req.rows || req.snapshotRowCount !== undefined ? {} : await requestTaskCredentials(req.connId)),
-  })),
+  exportStart: (req) => req.rows || req.snapshotRowCount !== undefined
+    ? unwrap(api().exportStart(req))
+    : startWithCredentials(req.connId, input => unwrap(api().exportStart({ ...req, ...input }))),
   exportSnapshotWrite: (batch) => unwrap(api().exportSnapshotWrite(batch)),
   exportCancel: (jobId) => unwrap(api().exportCancel(jobId)),
   exportPickPath: (table, format) => unwrap(api().exportPickPath(table, format)),
-  importStart: async (req) => unwrap(api().importStart({ ...req, ...await requestTaskCredentials(req.connId) })),
+  importStart: (req) => startWithCredentials(req.connId, input => unwrap(api().importStart({ ...req, ...input }))),
   importCancel: (jobId) => unwrap(api().importCancel(jobId)),
   importPickPath: () => unwrap(api().importPickPath()),
   importPeek: (filePath, maxRows, opts) => unwrap(api().importPeek(filePath, maxRows, opts)),
-  scriptStart: async (req) => unwrap(api().scriptStart({ ...req, ...await requestTaskCredentials(req.connId) })),
+  scriptStart: (req) => startWithCredentials(req.connId, input => unwrap(api().scriptStart({ ...req, ...input }))),
   scriptConfirm: (jobId) => unwrap(api().scriptConfirm(jobId)),
   scriptCancel: (jobId) => unwrap(api().scriptCancel(jobId)),
   scriptPickPath: () => unwrap(api().scriptPickPath()),
@@ -598,7 +598,10 @@ const demoBackend: Backend = {
    */
   connList: async () => ({
     connections: DEMO_CONNECTIONS.map((c) => ({ ...c })),
-    states: Object.fromEntries(DEMO_CONNECTIONS.map((c) => [c.id, { state: demoDisconnected.has(c.id) ? 'idle' as const : 'connected' as const, lastError: null }])),
+    states: Object.fromEntries(DEMO_CONNECTIONS.map((c) => [c.id, {
+      state: demoDisconnected.has(c.id) ? 'idle' as const : 'connected' as const, lastError: null,
+      redisCatalog: c.type === 'redis' && !demoDisconnected.has(c.id) ? { count: DEMO_REDIS_DB_COUNT } : undefined,
+    }])),
     schemas: Object.fromEntries([...demoSchemaTimes.keys()].map((id) => [id, demoDatabases])),
     capturedAt: Object.fromEntries(demoSchemaTimes),
     stale: {},

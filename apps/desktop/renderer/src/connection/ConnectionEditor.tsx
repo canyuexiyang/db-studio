@@ -36,6 +36,8 @@ import {
   checkPrivateKeyPermissions,
   DEFAULT_PORTS,
   DEFAULT_IDLE_TIMEOUT_MS,
+  DEFAULT_MYSQL_CONNECT_TIMEOUT_MS,
+  MAX_REDIS_DB_COUNT,
   COLOR_TAGS,
   SUPPORTED_TYPES,
   parseConnectionUrl,
@@ -46,6 +48,7 @@ import {
   type ColorTag,
   type ValidationIssue,
 } from '@dbstudio/core-connection';
+import type { Credentials } from '../credentialPrompt';
 import { duplicateSaveConfig, hasStoredSecret } from './duplicate';
 import { ConnectionGroupField } from './ConnectionGroupField';
 import { useEscapeClose } from '../ui/useEscapeClose';
@@ -95,7 +98,7 @@ export interface ConnectionEditorProps {
   /** 弹私钥匙文件的绝对路径（走主进程 dialog，渲染层无 fs） */
   onPickKeyFile: () => Promise<string | null>;
   /** 保存并连接（TablePlus 式保存即连）：保存成功后由宿主发起握手 */
-  onConnect?: (cfg: ConnectionConfig) => void;
+  onConnect?: (cfg: ConnectionConfig, input: Credentials) => void;
 }
 
 type Tab = 'basic' | 'ssh' | 'ssl';
@@ -244,7 +247,7 @@ export function ConnectionEditor({
   const toggleLabel = showPassword ? '隐藏' : '显示';
   const [tab, setTab] = useState<Tab>('basic');
   const [showAdvanced, setShowAdvanced] = useState(() =>
-    Boolean(form.colorTag || form.note || form.idleTimeoutMs !== DEFAULT_IDLE_TIMEOUT_MS));
+    Boolean(form.colorTag || form.note || form.mysqlConnectTimeoutMs || form.idleTimeoutMs !== DEFAULT_IDLE_TIMEOUT_MS));
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
   const testRevision = useRef(0);
@@ -307,8 +310,8 @@ export function ConnectionEditor({
     const defaults = defaultConnectionConfig({ type });
     patch({
       type, port: form.port === DEFAULT_PORTS[form.type] ? DEFAULT_PORTS[type] : form.port,
-      readOnly: defaults.readOnly, ssl: defaults.ssl, postgres: defaults.postgres,
-      redisDb: defaults.redisDb, redisAuth: type === 'redis' && isNew && !seed ? 'password' : defaults.redisAuth,
+      mysqlConnectTimeoutMs: undefined, readOnly: defaults.readOnly, ssl: defaults.ssl, postgres: defaults.postgres,
+      redisDb: defaults.redisDb, redisDbCount: undefined, redisAuth: type === 'redis' && isNew && !seed ? 'password' : defaults.redisAuth,
       mongoAuth: defaults.mongoAuth, mongoAuthSource: defaults.mongoAuthSource,
       ...(nonSql || type === 'redis' || type === 'mongodb' ? { user: '', defaultDatabase: null, ssh: defaults.ssh, promptEveryTime: false } : {}),
     }, false);
@@ -400,7 +403,7 @@ export function ConnectionEditor({
         ...secretInput,
       });
       if (testRevision.current !== revision) return;
-      // 测试失败要展示【原始错误原文】，不做翻译（PRD §6.1.1 明确要求）
+      // 展示主进程脱敏后的连接阶段、耗时和错误码。
       setTestResult({
         ok: r.ok,
         code: r.ok ? undefined : r.code,
@@ -425,6 +428,7 @@ export function ConnectionEditor({
   const { confirm, dialog: confirmDialog } = useConfirm();
 
   const requestClose = useCallback(async () => {
+    if (busy) return;
     if (touched) {
       // 0.11.0 FX-03：原生 window.confirm → 项目对话框。
       // 调用点不会并发（一次关闭请求只问一次），满足 useConfirm 的单槽位前提。
@@ -437,7 +441,7 @@ export function ConnectionEditor({
       if (!ok) return;
     }
     onCancel();
-  }, [touched, onCancel, confirm]);
+  }, [busy, touched, onCancel, confirm]);
 
   // Esc 关闭退路：与遮罩点击 /「取消」按钮共用 requestClose，未保存确认守卫原样继承。
   useEscapeClose(requestClose, true, ':has(> .connection-editor)');
@@ -457,8 +461,15 @@ export function ConnectionEditor({
           copySecretsFrom: isDuplicate ? duplicateOf : null,
         });
         if (saved) {
-          // 保存并连接：宿主发起握手（promptEveryTime 会弹密码框，由宿主处理）
-          if (connectAfterSave && onConnect) onConnect(saved);
+          // 加密降级也沿用刚输入的值，仅传给本次握手。
+          if (connectAfterSave && onConnect) {
+            const manual = (secretInput.password && !form.promptEveryTime && saved.promptEveryTime) ||
+              ((secretInput.sshPassword || secretInput.passphrase) && saved.ssh.enabled && saved.ssh.promptEveryTime);
+            if (!manual || await confirm({
+              title: '凭据未保存', message: '系统加密不可用。下次需手动输入，是否使用刚输入的凭据连接？',
+              confirmLabel: '继续连接',
+            })) onConnect(saved, secretInput);
+          }
           onCancel();
         }
       } catch (e) {
@@ -468,7 +479,7 @@ export function ConnectionEditor({
         setBusy(false);
       }
     },
-    [blocking, group, onSave, form, secretInput, onConnect, onCancel, isDuplicate, duplicateOf],
+    [blocking, group, onSave, form, secretInput, onConnect, onCancel, isDuplicate, duplicateOf, confirm],
   );
 
   // ---------- 渲染辅助 ----------
@@ -620,6 +631,12 @@ export function ConnectionEditor({
                     </div>
                   </Field>}
                   {!isPostgres && databaseField}
+                  {isRedis && <Field label="逻辑库总数" field="redisDbCount" issues={errorList} showIssues={showIssues}
+                    hint={`无法自动读取时，可手填 1 至 ${MAX_REDIS_DB_COUNT}，仅影响目录显示。`}>
+                    <input type="number" min={1} max={MAX_REDIS_DB_COUNT} step={1} placeholder="自动读取"
+                      value={form.redisDbCount ?? ''}
+                      onChange={(e) => patch({ redisDbCount: e.target.value === '' ? undefined : e.target.valueAsNumber })} />
+                  </Field>}
                   {isMongo && hasPassword && <Field label="认证数据库" field="mongoAuthSource" issues={errorList} showIssues={showIssues}>
                     <input value={form.mongoAuthSource ?? ''} placeholder={form.defaultDatabase || 'admin'}
                       onChange={(e) => patch({ mongoAuthSource: e.target.value || undefined })} />
@@ -652,6 +669,12 @@ export function ConnectionEditor({
                     <Field label="备注" field="note" issues={errorList} showIssues={showIssues}>
                       <input value={form.note ?? ''} onChange={(e) => patch({ note: e.target.value || null })} />
                     </Field>
+                    {form.type === 'mysql' && <Field label="建连超时（秒）" field="mysqlConnectTimeoutMs" issues={errorList} showIssues={showIssues}
+                      hint="业务和管理连接分别计时。留空使用默认值。">
+                      <input type="number" min="0.001" step="0.001" placeholder={String(DEFAULT_MYSQL_CONNECT_TIMEOUT_MS / 1000)}
+                        value={form.mysqlConnectTimeoutMs == null ? '' : form.mysqlConnectTimeoutMs / 1000}
+                        onChange={e => patch({ mysqlConnectTimeoutMs: e.target.value === '' ? undefined : Number(e.target.value) * 1000 })} />
+                    </Field>}
                     <Field label="空闲超时（分钟）" field="idleTimeoutMs" issues={errorList} showIssues={showIssues}
                       hint={`默认 ${DEFAULT_IDLE_TIMEOUT_MS / 60000} 分钟，0 表示保持连接。`}>
                       <input type="number" min={0} value={Math.floor(form.idleTimeoutMs / 60000)}

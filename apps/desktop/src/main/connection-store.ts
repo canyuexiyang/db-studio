@@ -23,7 +23,6 @@ import {
 import {
   SecretStore,
   sealSecrets,
-  openSecrets,
   scanForPlaintextSecrets,
 } from '@dbstudio/core-secret';
 import type { ConnectionCredentials } from '../shared/ipc-channels.js';
@@ -67,6 +66,7 @@ export class PlaintextSecretError extends Error {
 
 export class ConnectionStore {
   private readonly file: string;
+  private readonly credentials = new Map<string, { cipher: string; value: Promise<string> }>();
   private list: ConnectionConfig[] = [];
   /**
    * 0.8.0（P1-8）：上一次从磁盘加载时遇到的问题（损坏 / 版本不兼容）。
@@ -163,7 +163,9 @@ export class ConnectionStore {
 
   get(id: string): ConnectionConfig | null {
     const hit = this.list.find((c) => c.id === id);
-    return hit ? { ...hit } : null;
+    // save 会替换整条记录，只有同一凭据的密钥轮换会原地更新密文。
+    // 保留对本条记录的读取，避免把解密期间的轮换误判为换了密码。
+    return hit ? { ...hit, get passwordEnc() { return hit.passwordEnc; } } : null;
   }
 
   // ---------- 写 ----------
@@ -284,6 +286,14 @@ export class ConnectionStore {
     else next.push(cfg);
     this.writeToDisk(next);
     this.list = next;
+    if (dbTargetChanged || existing?.passwordEnc !== cfg.passwordEnc || existing?.promptEveryTime !== cfg.promptEveryTime) {
+      this.credentials.delete(`password:${cfg.id}`);
+    }
+    if (sshTargetChanged || existing?.ssh.passwordEnc !== cfg.ssh.passwordEnc ||
+        existing?.ssh.passphraseEnc !== cfg.ssh.passphraseEnc || existing?.ssh.promptEveryTime !== cfg.ssh.promptEveryTime) {
+      this.credentials.delete(`sshPassword:${cfg.id}`);
+      this.credentials.delete(`passphrase:${cfg.id}`);
+    }
     return { ...cfg };
   }
 
@@ -304,44 +314,67 @@ export class ConnectionStore {
     const before = this.list.length;
     this.list = this.list.filter((c) => c.id !== id);
     if (this.list.length === before) return false;
+    this.credentials.delete(`password:${id}`);
+    this.credentials.delete(`sshPassword:${id}`);
+    this.credentials.delete(`passphrase:${id}`);
     this.writeToDisk();
     return true;
   }
 
-  /** 取明文密码用于建连。promptEveryTime 的连接返回 null（由 UI 弹窗索取） */
-  async passwordFor(id: string): Promise<string | null> {
-    const cfg = this.get(id);
-    if (!cfg || usesNoDatabaseAuth(cfg)) return null;
-    const { password } = await openSecrets(this.secrets, {
-      passwordEnc: cfg.passwordEnc,
-      passphraseEnc: null,
-      promptEveryTime: cfg.promptEveryTime,
-    });
-    return password;
+  clearCredentials(): void {
+    this.credentials.clear();
   }
 
-  /**
-   * 取 SSH 凭据（明文，仅在内存里存在一次）。
-   *
-   * SSH 用的是**另一套**凭据：SSH 密码与私钥 passphrase，跟数据库密码无关。
-   * 这里刻意不复用 passwordFor —— 两个东西混在一起最容易出现的 bug 是
-   * "拿数据库密码去登 SSH"，报错还是含糊的认证失败。
-   */
+  private async readCredential(id: string, field: keyof ConnectionCredentials, cipher: string): Promise<string> {
+    const key = `${field}:${id}`;
+    let entry = this.credentials.get(key);
+    if (!entry || entry.cipher !== cipher) {
+      // 先登记 Promise。并发开表、重连和传输共用同一次钥匙串访问。
+      const value = this.secrets.init().then(state => {
+        if (!state.available) throw new Error('系统加密不可用');
+        return this.secrets.decrypt(cipher);
+      });
+      entry = { cipher, value };
+      this.credentials.set(key, entry);
+    }
+    let plain: string;
+    try {
+      plain = await entry.value;
+    } catch {
+      if (this.credentials.get(key) === entry) this.credentials.delete(key);
+      const code = { password: 'CREDENTIAL_UNAVAILABLE', sshPassword: 'SSH_PASSWORD_UNAVAILABLE', passphrase: 'PASSPHRASE_UNAVAILABLE' }[field];
+      throw Object.assign(new Error('无法解密已保存的凭据。请解锁钥匙串后重试，或仅为本次连接输入凭据。'), { code });
+    }
+    if (this.credentials.get(key) !== entry) throw this.sourceChanged();
+    return plain;
+  }
+
+  private sourceChanged() {
+    return Object.assign(new Error('连接或凭据已变化，请重新连接'), { code: 'SOURCE_CHANGED' });
+  }
+
+  async passwordFor(id: string): Promise<string | null> {
+    const cfg = this.get(id);
+    if (!cfg || usesNoDatabaseAuth(cfg) || cfg.promptEveryTime || !cfg.passwordEnc) return null;
+    return this.readCredential(id, 'password', cfg.passwordEnc);
+  }
+
   async sshCredentialsFor(
     cfg: ConnectionConfig,
     input: ConnectionCredentials = {},
   ): Promise<{ password: string | null; passphrase: string | null }> {
     if (!cfg.ssh?.enabled) return { password: null, passphrase: null };
     const isPassword = cfg.ssh.authType === 'password';
-    const stored = await openSecrets(this.secrets, {
-      passwordEnc: isPassword && input.sshPassword === undefined ? cfg.ssh.passwordEnc : null,
-      passphraseEnc: !isPassword && input.passphrase === undefined ? cfg.ssh.passphraseEnc : null,
-      promptEveryTime: false,
-    });
-    return {
-      password: isPassword ? input.sshPassword === undefined ? stored.password : input.sshPassword : null,
-      passphrase: !isPassword ? input.passphrase === undefined ? stored.passphrase : input.passphrase : null,
-    };
+    const field = isPassword ? 'sshPassword' : 'passphrase';
+    const encrypted = isPassword ? 'passwordEnc' : 'passphraseEnc';
+    let value = input[field];
+    const cipher = cfg.ssh[encrypted];
+    if (value === undefined && cipher && !cfg.ssh.promptEveryTime) {
+      const current = this.get(cfg.id);
+      if (!current || sshAuthTargetChanged(current, cfg) || current.ssh[encrypted] !== cipher) throw this.sourceChanged();
+      value = await this.readCredential(cfg.id, field, cipher);
+    }
+    return { password: isPassword ? value ?? null : null, passphrase: !isPassword ? value ?? null : null };
   }
 
   /**
@@ -375,7 +408,12 @@ export class ConnectionStore {
       }
     }
 
-    if (changed) this.writeToDisk();
+    if (changed) {
+      this.writeToDisk();
+      for (const entry of this.credentials.values()) {
+        if (entry.cipher === oldCipherBase64) entry.cipher = newCipherBase64;
+      }
+    }
     return hits;
   }
 
@@ -392,8 +430,9 @@ export class ConnectionStore {
 export function normalizeConfig(c: Partial<ConnectionConfig>): ConnectionConfig {
   const type = (Object.prototype.hasOwnProperty.call(c, 'type') ? c.type : 'mysql') as DbType;
   const base = defaultConnectionConfig({ type });
-  // MongoDB 的配置仅保留结构化字段，原始 URI 和其他请求字段不会随表单落盘。
-  const values = type === 'mongodb' ? Object.fromEntries(Object.entries(c).filter(([field]) => Object.hasOwn(base, field))) : c;
+  // 发现的 Redis 目录只属于本次会话。MongoDB 仅保留结构化字段，不保存原始 URI。
+  const values = Object.fromEntries(Object.entries(c).filter(([field]) =>
+    field !== 'redisCatalog' && (type !== 'mongodb' || Object.hasOwn(base, field))));
   const mongoSsl = type === 'mongodb' && c.ssl ? {
     enabled: c.ssl.enabled ?? base.ssl.enabled,
     rejectUnauthorized: c.ssl.rejectUnauthorized ?? base.ssl.rejectUnauthorized,
@@ -410,6 +449,7 @@ export function normalizeConfig(c: Partial<ConnectionConfig>): ConnectionConfig 
     postgres: type === 'postgresql' ? { ...base.postgres, ...c.postgres } : undefined,
     redisAuth: type === 'redis' ? c.redisAuth : undefined,
     redisDb: type !== 'redis' ? undefined : c.redisDb === undefined ? base.redisDb : c.redisDb,
+    redisDbCount: type === 'redis' ? c.redisDbCount : undefined,
     mongoAuth: type === 'mongodb' ? c.mongoAuth : undefined,
     mongoAuthSource: type === 'mongodb' ? c.mongoAuthSource : undefined,
     ...(type === 'postgresql' || type === 'redis' || type === 'mongodb' ? { readOnly: c.readOnly !== false } : {}),

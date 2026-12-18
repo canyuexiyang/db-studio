@@ -8,6 +8,7 @@
 
 | 版本 | 日期 | 主题 | 门禁 | 分发 |
 |---|---|---|---|---|
+| **0.20.0** | 2026-12-18 | 凭据复用、PostgreSQL 切库、慢连接诊断、Redis 目录与引擎图标 | 开发回归 29/29，安装验收 22/22。发布阶段跳过单测，UniVPN 登录待验 | [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.20.0) |
 | **0.19.2** | 2026-12-15 | 四引擎的数据编辑、连接可靠性与键盘操作，包含 0.19.1 连接表单改进 | 开发阶段源码 29/29，隔离候选包通过专项验收。正式分发跳过测试与验证 | [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.19.2) |
 | **0.19.1** | 2026-12-15 | 四引擎连接表单、连接分组和认证排障 | 源码离线验收通过，无独立安装包验收 | 未单独分发，连接表单改进随 v0.19.2 首次分发 |
 | **0.19.0** | 2026-12-15 | MongoDB 文档浏览器、受限查询与单文档修改预演 | 开发阶段源码 29/29，隔离候选包 MongoDB 真库 11/11。正式发版跳过测试与验证 | [GitHub Release](https://github.com/canyuexiyang/db-studio/releases/tag/v0.19.0) |
@@ -38,6 +39,35 @@
 
 > 0.1.0~0.3.0 只在本地打了 dmg、未发 GitHub Release，也没有留下门禁数字；
 > 主题按同期 `devlog/` 与 dmg 产物时间对应，未做追溯补录。
+
+---
+
+## v0.20.0 连接体验与多引擎优化
+
+创建连接时输入一次密码，保存后即可在退出重开、重连和 PostgreSQL 切库时复用。升级保留原有连接和加密凭据。
+
+### 主要变更
+
+- **凭据复用**　数据库密码、SSH 密码和私钥口令分别加密保存。保留每次手输选项。钥匙串暂时不可用时，可解锁重试或仅为本次连接补录。
+- **PostgreSQL**　同一连接内切库无需重复输入已保存的密码。切换 schema 沿用当前会话。认证目标发生变化时重新核对凭据。
+- **MySQL 与 VPN**　业务连接和管理连接默认各等待 20 秒，可在「常规 → 组织与超时」调整。建连时打开表会等待实际结果。失败提示包含已知阶段、耗时、错误码和排查建议。
+- **Redis**　连接树按编号列出逻辑库，包括空库。无权读取总数时可手填。目录上限为 1024 个，超过后仍可输入 DB 编号切换。
+- **连接树**　MySQL、PostgreSQL、Redis 与 MongoDB 各有独立图标，连接状态另行显示。
+
+### 安装与升级
+
+适用于 Apple Silicon 和 macOS 26 及以上版本。应用采用 ad-hoc 签名，未经 Apple 公证。下载 DMG 和校验清单，核对 SHA-256 后，保存查询和待提交的改动、结束后台任务并退出旧版。保留旧应用副本，再将新版拖入「应用程序」。
+
+- [下载 DB-Studio-0.20.0-arm64.dmg](https://github.com/canyuexiyang/db-studio/releases/download/v0.20.0/DB-Studio-0.20.0-arm64.dmg)
+- [SHA256SUMS-0.20.0.txt](https://github.com/canyuexiyang/db-studio/releases/download/v0.20.0/SHA256SUMS-0.20.0.txt)
+- [latest-mac.yml](https://github.com/canyuexiyang/db-studio/releases/download/v0.20.0/latest-mac.yml)
+- [DB-Studio-0.20.0-arm64.dmg.blockmap](https://github.com/canyuexiyang/db-studio/releases/download/v0.20.0/DB-Studio-0.20.0-arm64.dmg.blockmap)
+
+### 验收范围
+
+开发阶段自动回归 29/29，本机隔离安装验收 22/22。本次发布跳过单元测试。电脑重启、钥匙串异常恢复与断线恢复已人工通过。首次保存时 macOS 可能要求授权。
+
+**UniVPN 现场登录仍待验证。** 已观察到接通后收到 MySQL 握手包，尚未确认完整登录和只读查询。应用不会更改系统路由。[查看逐项验收记录](https://github.com/canyuexiyang/db-studio/blob/v0.20.0/docs/product/plan-0.20.0-iteration.md)
 
 ---
 

@@ -17,6 +17,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { mysqlFixturePassword, submitFixturePassword, useManualPassword } from './e2e-credentials.mjs';
 import { e2eFixtureSuffix } from './e2e-fixture-suffix.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -45,7 +46,7 @@ try {
 
 // ---------- 准备 fixture 库（真库，跑完好删） ----------
 const { MySqlDriver } = await import('../packages/core-driver-mysql/src/index.ts');
-const FIXTURE = { host: '127.0.0.1', port: 13306, user: 'root', password: 'dbstudio_local_2026' };
+const FIXTURE = { host: '127.0.0.1', port: 13306, user: 'root', password: mysqlFixturePassword() };
 
 const admin = new MySqlDriver(FIXTURE, {});
 let ownsDatabase = false;
@@ -102,6 +103,8 @@ writeFileSync(sentinelScript, "UPDATE `items` SET price = 987.65 WHERE name = '�
 const userData = mkdtempSync(join(tmpdir(), 'dbstudio-script-user-'));
 const childEnv = { ...process.env };
 delete childEnv.ELECTRON_RUN_AS_NODE;
+delete childEnv.DB_STUDIO_E2E_PWD;
+delete childEnv.DB_STUDIO_DEV_URL;
 childEnv.DB_STUDIO_E2E_USER_DATA = userData;
 childEnv.DB_STUDIO_E2E_SCRIPT_FILES = [goodScript, badScript, readScript, sentinelScript].join('\n');
 childEnv.DB_STUDIO_NO_SINGLE_LOCK = '1';
@@ -133,6 +136,7 @@ async function scanScriptViaDbNode() {
   await page.locator('.ctx-item', { hasText: '运行 SQL 脚本…' }).click();
   await page.waitForSelector('[data-testid="script-modal"]', { timeout: 10_000 });
   await page.locator('[data-testid="script-pick-file"]').click();
+  await submitFixturePassword(page, CONN_NAME, FIXTURE.password);
   await page.waitForSelector('[data-testid="script-confirm"]', { timeout: 30_000 });
 }
 
@@ -231,14 +235,13 @@ try {
   await page.locator('.ce-field', { hasText: /^主机/ }).first().locator('input').fill(FIXTURE.host);
   await page.locator('.ce-field', { hasText: '端口' }).locator('input').fill(String(FIXTURE.port));
   await page.locator('.ce-field', { hasText: '用户名' }).locator('input').fill(FIXTURE.user);
-  await page.locator('.ce-secret input').first().fill(FIXTURE.password);
+  await useManualPassword(page);
   // 「保存并连接」：保存后立即握手（TablePlus 式保存即连）
   const btnTexts = await page.locator('.connection-editor footer button').allInnerTexts();
   ok('footer 含「保存并连接」', /保存并连接/.test(btnTexts.join()), btnTexts.join('/'));
   await page.locator('.connection-editor footer button.primary').click();
   await page.waitForSelector('.connection-editor', { state: 'detached', timeout: 10_000 });
-  const connRow = page.locator('.tree-row', { hasText: CONN_NAME }).first();
-  await connRow.click();
+  await submitFixturePassword(page, CONN_NAME, FIXTURE.password);
   let live = false;
   for (let i = 0; i < 30; i++) {
     await page.waitForTimeout(300);
@@ -281,6 +284,7 @@ try {
   await page.locator('.ctx-item', { hasText: '运行 SQL 脚本…' }).click();
   await page.waitForSelector('[data-testid="script-modal"]', { timeout: 10_000 });
   await page.locator('[data-testid="script-pick-file"]').click();
+  await submitFixturePassword(page, CONN_NAME, FIXTURE.password);
   await page.waitForSelector('[data-testid="script-confirm"]', { timeout: 30_000 });
   await page.locator('[data-testid="script-confirm-run"]').click();
   await page.waitForSelector('[data-testid="script-done"]', { timeout: 60_000 });

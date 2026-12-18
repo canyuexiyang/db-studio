@@ -102,7 +102,11 @@ export class SecretStore {
    * 注意：不要为了等它而阻塞窗口创建（PRD §7.2 明确要求）。
    */
   init(): Promise<SecretStoreState> {
-    return this.initialization ??= this.checkAvailability();
+    return this.initialization ??= this.checkAvailability().then(state => {
+      // 授权可能稍后恢复。合并并发探测，但不记住暂时拒绝的结果。
+      if (!state.available) this.initialization = null;
+      return state;
+    });
   }
 
   private async checkAvailability(): Promise<SecretStoreState> {
@@ -279,7 +283,7 @@ export async function openSecrets(
  */
 export function scanForPlaintextSecrets(config: unknown): string[] {
   const found: string[] = [];
-  const badKeys = /^(password|passwd|pwd|passphrase|secret|token|privatekey)$/i;
+  const badKeys = /^(password|sshPassword|passwd|pwd|passphrase|secret|token|privatekey)$/i;
 
   const walk = (node: unknown, path: string): void => {
     if (node === null || node === undefined) return;

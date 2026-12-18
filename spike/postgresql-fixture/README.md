@@ -24,12 +24,13 @@ docker compose -f spike/postgresql-fixture/compose.yml -p dbstudio-pg-fixture \
 
 ## 运行与清理
 
-写库前核对实际主机、端口、容器归属、管理账号与权限范围，并列明下面三个对象的全名和清理范围。创建和清理须获得本轮单独授权。用本轮获准的 10 位小写十六进制值设置 `DB_STUDIO_E2E_SUFFIX`。发现任何一个同名对象时，脚本会在写入前停止。
+写库前核对实际主机、端口、容器归属、管理账号与权限范围，并按本次模式列明下表中涉及的对象全名和清理范围。创建和清理须获得本轮单独授权。用本轮获准的 10 位小写十六进制值设置 `DB_STUDIO_E2E_SUFFIX`。发现任何一个同名对象时，脚本会在写入前停止。
 
 | 用途 | 名称 |
 |---|---|
 | 主验证库 | `dbs_pg_${DB_STUDIO_E2E_SUFFIX}` |
 | 跨库隔离对照 | `dbs_pg_${DB_STUDIO_E2E_SUFFIX}_b` |
+| 仅限真实钥匙串专项的第三库 | `dbs_pg_${DB_STUDIO_E2E_SUFFIX}_c` |
 | 临时受限角色 | `dbs_pg_${DB_STUDIO_E2E_SUFFIX}_role` |
 
 用当次核对的后缀启动校验。完整验收需要可读的 `DB_STUDIO_PG_CA`，用于实际 `verify-full` 握手和错误主机名反例。验证候选包时可另设 `DB_STUDIO_PG_INSTALLED_APP` 为候选 `.app` 的绝对路径。
@@ -41,4 +42,6 @@ npm run build
 npm run e2e:pg
 ```
 
-脚本关闭隔离窗口和测试连接后，从管理库清理本次成功创建的两个库和角色。清理失败会报告错误，需先核对对象归属，再按本轮授权处理残留。脚本不会操作 Docker 容器。测试结束需要回收容器时，先确认当前 Compose 项目属本轮且无待核对的残留，随后手动执行对应项目的 `docker compose down`，这会清除容器内的临时数据。
+常规验证使用两个库和一个角色。独立运行 `DB_STUDIO_E2E_KEYCHAIN=1 npm run e2e:pg` 前，另行核对第三库和系统钥匙串授权。专项覆盖加密保存后在三个库之间往返，可能触发 macOS 授权。
+
+脚本关闭隔离窗口和测试连接后，从管理库清理本次成功创建的库和角色。清理失败会报告错误，需先核对对象归属，再按本轮授权处理残留。脚本不会操作 Docker 容器。测试结束需要回收容器时，先确认当前 Compose 项目属本轮且无待核对的残留，随后手动执行对应项目的 `docker compose down`，这会清除容器内的临时数据。

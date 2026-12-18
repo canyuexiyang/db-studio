@@ -88,6 +88,20 @@ export function isRedisDb(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
+/** 仅限制目录展开规模，手动选择的 DB 编号由服务端判定。 */
+export const MAX_REDIS_DB_COUNT = 1024;
+
+export function isRedisDbCount(value: unknown): value is number {
+  return isRedisDb(value) && value > 0 && value <= MAX_REDIS_DB_COUNT;
+}
+
+export const DEFAULT_MYSQL_CONNECT_TIMEOUT_MS = 20_000;
+
+/** Node 计时器超过有符号 32 位上限会退回 1 ms。 */
+export function isMysqlConnectTimeoutMs(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 && value <= 2_147_483_647;
+}
+
 export interface PgConnectionOptions {
   schema?: string;
   sslMode?: PgSslMode;
@@ -114,8 +128,12 @@ export interface ConnectionConfig {
   readOnly: boolean;
   ssh: SshConfig;
   ssl: SslConfig;
+  /** MySQL 每条物理连接的握手超时，单位毫秒。 */
+  mysqlConnectTimeoutMs?: number;
   postgres?: PgConnectionOptions;
   redisDb?: number;
+  /** 无法自动发现时用于显示目录的手填总数。 */
+  redisDbCount?: number;
   redisAuth?: RedisAuthMode;
   mongoAuth?: MongoAuthMode;
   mongoAuthSource?: string;
@@ -246,6 +264,9 @@ export function validateConnectionConfig(
   if (!Number.isFinite(cfg.idleTimeoutMs) || cfg.idleTimeoutMs < 0) {
     err('idleTimeoutMs', '空闲超时必须是非负数值');
   }
+  if (cfg.type === 'mysql' && cfg.mysqlConnectTimeoutMs !== undefined && !isMysqlConnectTimeoutMs(cfg.mysqlConnectTimeoutMs)) {
+    err('mysqlConnectTimeoutMs', 'MySQL 建连超时须为 1 至 2147483647 毫秒的整数');
+  }
 
   if (cfg.type === 'redis') {
     if (/[\u0000-\u0020\u007f,/@?#\\]/u.test(cfg.host)) err('host', 'Redis 仅支持单主机地址');
@@ -253,6 +274,9 @@ export function validateConnectionConfig(
     if (cfg.redisAuth !== 'acl' && cfg.user) err('user', '仅 ACL 认证使用用户名');
     if (cfg.user.includes('\0')) err('user', '用户名不能包含 NUL');
     if (!isRedisDb(cfg.redisDb === undefined ? 0 : cfg.redisDb)) err('redisDb', 'Redis DB 编号必须是非负整数');
+    if (cfg.redisDbCount !== undefined && !isRedisDbCount(cfg.redisDbCount)) {
+      err('redisDbCount', `Redis 逻辑库总数必须是 1 至 ${MAX_REDIS_DB_COUNT} 的整数`);
+    }
     if (cfg.defaultDatabase !== null) err('defaultDatabase', 'Redis 请填写逻辑 DB 编号');
     if (cfg.ssh.enabled) err('ssh.enabled', 'Redis 首版仅支持直连');
     if (cfg.ssl.enabled && !cfg.ssl.rejectUnauthorized) err('ssl.rejectUnauthorized', 'Redis TLS 必须校验证书和主机名');
@@ -894,4 +918,4 @@ function parseRedisUrl(text: string): Extract<ParsedConnectionUrl, { type: 'redi
   }
 }
 
-export type { DriverHandshake, SessionDriver, TunnelHandle } from './driver.js';
+export type { DriverHandshake, RedisCatalog, SessionDriver, TunnelHandle } from './driver.js';

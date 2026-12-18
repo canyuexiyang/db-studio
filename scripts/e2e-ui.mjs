@@ -163,6 +163,114 @@ async function toggleActiveConnectionReadOnly(page, readOnly) {
   return { id, name, targetShown };
 }
 
+/** 独立窗口先准备演示数据，避免改变其他回归用例的连接、展开状态和主题。 */
+async function checkConnectionIcons(browser) {
+  const window = await browser.newPage({ viewport: { width: 1100, height: 700 }, deviceScaleFactor: 2 });
+  window.setDefaultTimeout(5000);
+  const engines = [
+    ['c1', 'mysql', 'MySQL', '订单中心华东区生产主数据库长名称'],
+    ['c2', 'postgresql', 'PostgreSQL', '数据仓库'],
+    ['cache', 'redis', 'Redis', '会话缓存'],
+    ['events', 'mongodb', 'MongoDB', '事件归档'],
+  ];
+  const row = id => window.locator(`.tree-row[data-node-key="conn:${id}"]`);
+  try {
+    // 用正式入口挂载 App。预先替换演示后端的空状态订阅，按主进程事件格式驱动连接行。
+    await window.route('**/src/main.tsx', route => route.fulfill({ contentType: 'text/javascript', body: '' }));
+    await window.goto(`http://localhost:${PORT}/`);
+    await window.evaluate(async engines => {
+      localStorage.setItem('dbstudio.layout.v1', JSON.stringify({ sidebarW: 180 }));
+      const backend = (await import('/src/backend.ts')).pickBackend();
+      const base = (await backend.connList()).connections[0];
+      for (const [id, type, , name] of engines) {
+        await backend.connSave({ config: { ...base, id, type, name, group: '应用服务', colorTag: id === 'c1' ? 'red' : null } });
+      }
+      backend.onConnState = callback => {
+        const receive = event => callback(event.detail);
+        addEventListener('fixture-state', receive);
+        return () => removeEventListener('fixture-state', receive);
+      };
+      await import('/src/main.tsx?icons');
+    }, engines);
+    for (const [id] of engines) {
+      await row(id).waitFor();
+      const caret = row(id).locator('.tree-caret');
+      if (await caret.getAttribute('title') === '收起') await caret.click();
+    }
+    const shapes = () => Promise.all(engines.map(([id]) => row(id).locator(':scope > svg').evaluate(svg =>
+      [...svg.querySelectorAll('path')].map(path => path.getAttribute('d')).join(' '))));
+    const initial = await shapes();
+    ok('R3 同组四种引擎 SVG 轮廓不同', initial.every(Boolean) && new Set(initial).size === engines.length);
+    const states = [['idle', '未连接'], ['connecting', '连接中'], ['failed', '连接失败'], ['connected', '已连接']];
+    for (const [state, status] of states) {
+      await window.evaluate(({ ids, state }) => {
+        for (const id of ids) dispatchEvent(new CustomEvent('fixture-state', { detail: { id, state } }));
+      }, { ids: engines.map(([id]) => id), state });
+      const names = await Promise.all(engines.map(async ([id, type, label, name]) => {
+        const node = row(id);
+        const dot = node.locator(`.tree-state.state-${state}`);
+        await dot.waitFor();
+        const title = await node.locator('.tree-label').getAttribute('title');
+        return await dot.getAttribute('title') === status && title.includes(name) && title.includes(label) &&
+          await node.getByRole('button', { name: state === 'connected' || state === 'connecting' ? '断开连接' : '连接', exact: true }).count() === 1 &&
+          await node.and(window.getByRole('group', { name: new RegExp(`${name}.*${label}.*${status}`) })).count() === 1 &&
+          await node.locator(':scope > svg').getAttribute('data-engine') === type;
+      }));
+      ok(`R3 ${status}时引擎图形不变，状态、提示和可访问名称正确`,
+        names.every(Boolean) && JSON.stringify(await shapes()) === JSON.stringify(initial));
+    }
+    const order = row('c1');
+    await order.hover();
+    const fits = await order.evaluate(node => {
+      const parts = [...node.querySelectorAll('.tree-caret, :scope > svg, .tree-label, .tree-act, .tree-state')];
+      const boxes = parts.map(part => part.getBoundingClientRect());
+      const danger = node.querySelector('.danger-dot').getBoundingClientRect();
+      const row = node.getBoundingClientRect();
+      return node.closest('.sidebar').offsetWidth === 180 && row.height === 30 && boxes.length === 7 &&
+        boxes[1].width === 12 && boxes[1].height === 12 && danger.width > 0 && danger.right + 18 < boxes[2].right &&
+        boxes.every((box, i) => box.width > 0 && box.left >= (i ? boxes[i - 1].right : row.left) && box.right <= row.right);
+    });
+    ok('R3 180px 侧栏长名下保留生产标记、名称、状态和三个独立操作', fits);
+    for (const theme of ['light', 'dark']) {
+      await window.emulateMedia({ colorScheme: theme });
+      await window.waitForFunction(theme => document.documentElement.dataset.theme === theme, theme);
+      if (process.env.DB_STUDIO_SCREENSHOT_DIR) await window.locator('.sidebar').screenshot({
+        path: join(process.env.DB_STUDIO_SCREENSHOT_DIR, `connection-icons-${theme}.png`), animations: 'disabled',
+      });
+      ok(`R3 ${theme} 主题下四种引擎轮廓稳定`, JSON.stringify(await shapes()) === JSON.stringify(initial));
+    }
+    await order.locator('.tree-label').dblclick();
+    const db = window.locator('[data-node-key="db:c1:order_db"]');
+    await db.waitFor();
+    await window.locator('.tree').press('Enter');
+    await db.waitFor({ state: 'hidden' });
+    await order.locator('.tree-acts button[title="断开连接"]').click();
+    await order.locator('.tree-state.state-closed').waitFor();
+    await order.locator('.tree-acts button[title="连接"]').click();
+    await order.locator('.tree-state.state-connected').waitFor();
+    ok('R3 双击展开、Enter 收起、断开与重连仅作用于指定连接', await row('c2').locator('.tree-state.state-connected').count() === 1);
+    await window.mouse.move(300, 400);
+    const deleteButton = row('events').getByRole('button', { name: '删除连接', exact: true });
+    await deleteButton.focus();
+    const focused = await deleteButton.evaluate(btn => btn === document.activeElement &&
+      getComputedStyle(btn.closest('.tree-acts')).opacity === '1');
+    await deleteButton.press('Enter');
+    const dialog = window.getByTestId('confirm-dialog');
+    await dialog.waitFor();
+    ok('R3 行内按钮获得键盘焦点后可见，Enter 删除只弹出对应连接的确认框',
+      focused && (await dialog.innerText()).includes('「事件归档」'));
+    await window.getByTestId('confirm-cancel-btn').click();
+    await window.locator('.tree-search').fill('会话缓存');
+    await row('cache').locator('.tree-label').click({ button: 'right' });
+    await window.locator('.ctx-menu').getByRole('menuitem', { name: '编辑连接…', exact: true }).click();
+    ok('R3 搜索后右键编辑仍指向目标引擎及连接', await order.count() === 0 &&
+      await window.locator('.connection-editor [data-field="type"] select').inputValue() === 'redis' &&
+      await window.locator('.connection-editor [data-field="name"] input').inputValue() === '会话缓存');
+  } finally {
+    await window.close();
+  }
+}
+
 const browser = await chromium.launch({ executablePath, headless: HEADLESS });
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
 const errors = [];
@@ -170,6 +278,7 @@ page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
 page.on('pageerror', (e) => errors.push(String(e)));
 
 try {
+  await checkConnectionIcons(browser);
   await page.goto(`http://localhost:${PORT}/`, { waitUntil: 'networkidle' });
 
   /**
@@ -1134,6 +1243,20 @@ try {
     await promptPassword.uncheck();
     ok('MySQL 每次询问开关同步密码必填与保存状态', promptAllowsSave && await required('password') && await save.isDisabled());
     await promptPassword.check();
+
+    const timeout = connectionField('mysqlConnectTimeoutMs');
+    const section = connectionForm.locator('summary').filter({ hasText: '组织与超时' });
+    await section.click();
+    ok('建连超时默认 20 秒，留空不覆盖默认值', await timeout.getAttribute('placeholder') === '20' && await timeout.inputValue() === '');
+    for (const invalid of ['0', '-1', '0.0001', '2147484']) {
+      await timeout.fill(invalid);
+      ok(`MySQL 建连超时 ${invalid} 秒拦截测试和保存`, await save.isDisabled() && await connectionButton('测试连接').isDisabled());
+    }
+    await timeout.fill('31');
+    ok('MySQL 单独设置 31 秒不影响空闲超时', await save.isEnabled() && await connectionField('idleTimeoutMs').inputValue() !== '31');
+    await timeout.fill('');
+    ok('清空建连超时恢复默认', await save.isEnabled());
+    await section.click();
 
     await connectionGroups.selectOption('开发环境');
     ok('已有分组直接选择且不展示新分组输入', await connectionGroups.inputValue() === '开发环境' && await newGroup.count() === 0);

@@ -13,6 +13,7 @@ async function connectWorker(config) {
     connection = await mysql.createConnection({
       host: config.host,
       port: config.port,
+      connectTimeout: config.connectTimeout,
       user: config.user,
       password: config.password ?? '',
       database: config.database || undefined,

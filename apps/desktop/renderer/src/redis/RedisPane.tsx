@@ -21,6 +21,8 @@ export interface RedisPaneHandle {
 type RedisPaneProps = Parameters<typeof useRedisBrowser>[0] & {
   paneRef?: Ref<RedisPaneHandle>;
   onOpenDb: (db: number) => void;
+  catalogNotice: string;
+  onEditCount: () => void;
   connectionName: string;
   environment: string;
 };
@@ -141,7 +143,7 @@ function RedisReply({ value }: { value: RedisCommandValue }) {
 }
 
 
-export function RedisPane({ paneRef, onOpenDb, connectionName, environment, ...props }: RedisPaneProps) {
+export function RedisPane({ paneRef, onOpenDb, catalogNotice, onEditCount, connectionName, environment, ...props }: RedisPaneProps) {
   const browser = useRedisBrowser(props);
   const { active, db, id, readOnly, targetValid } = props;
   const [dbInput, setDbInput] = useState(String(db));
@@ -174,6 +176,11 @@ export function RedisPane({ paneRef, onOpenDb, connectionName, environment, ...p
           <button type="submit" data-testid="btn-redis-open-db" disabled={!validDb || unavailable}>打开</button>
         </form>
       </div>
+      {targetValid && props.available && catalogNotice && <div className="native-data-message native-data-actions"
+        role="status" data-testid="status-redis-catalog">
+        <span>{catalogNotice}</span>
+        <button type="button" data-testid="btn-redis-edit-count" onClick={onEditCount}>设置逻辑库总数</button>
+      </div>}
       <form className="redis-filters" onSubmit={(event) => { event.preventDefault(); search(); }}>
         <input ref={searchRef} data-testid="input-redis-search" aria-label="查找键" placeholder={searchHex ? '以十六进制字节查找' : '输入前缀或模式'}
           value={browser.search} onChange={(event) => browser.setSearch(event.target.value)} />
