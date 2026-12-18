@@ -1,4 +1,4 @@
-import { sqlLiteral, type CellValue } from '@dbstudio/core-clipboard';
+import { conditionLiteral, rowsFromSelection, serializeCopy, type SelectionRowsInput } from '@dbstudio/core-clipboard';
 import { quoteIdentifier } from '@dbstudio/core-sql-ident';
 import type { GridColumn } from './DataGrid';
 import type { GridDataSource } from './useGridData';
@@ -63,8 +63,56 @@ export function buildVisibleRowCondition(
   return predicates.join(' AND ');
 }
 
-function conditionLiteral(dataType: string, value: CellValue): string {
-  // 用经过校验的数值字面量保留 BIGINT / DECIMAL 精度，文本列沿用原类型和转义。
-  const exactNumeric = /^(?:tinyint|smallint|mediumint|int|integer|bigint|decimal|numeric)\b/i.test(dataType);
-  return exactNumeric && typeof value === 'string' && /^[+-]?\d+(?:\.\d+)?$/.test(value) ? value : sqlLiteral(value);
+export type UpdateSelection = Omit<SelectionRowsInput, 'rowCount' | 'colCount' | 'valueAt'>;
+
+export function buildUpdateCopy(
+  source: GridDataSource,
+  columns: readonly GridColumn[],
+  locateColumns: string[],
+  selection: UpdateSelection,
+  database: string | undefined,
+  table: string | undefined,
+  limit?: number,
+) {
+  const reject = (reason: string) => ({ text: '', reason: `无法复制 UPDATE：${reason}` });
+  const keys = new Set(locateColumns);
+  if (!table || !keys.size) return reject('缺少表名或定位键');
+  if (columns.length !== source.columnCount ||
+      columns.some((c, i) => c.name !== source.columnName(i)) ||
+      new Set(columns.map(c => c.name)).size !== columns.length) {
+    return reject('列定义与加载的数据不匹配，请刷新表');
+  }
+  const primary = columns.filter(c => c.isPrimaryKey);
+  if (primary.length && (keys.size !== primary.length || primary.some(c => !keys.has(c.name)))) {
+    return reject('主键列不完整');
+  }
+  // 普通复制会钳制过期选区并截断超限部分。UPDATE 不允许静默遗漏任何一行。
+  const invalidRow = (r: number) => !Number.isInteger(r) || r < 0 || r >= source.totalRows;
+  const range = selection.ranges.at(-1);
+  if (selection.selectedColumns?.length) {
+    if (selection.selectedColumns.some(i => !selection.columnIndexes.includes(i))) return reject('选区包含隐藏列');
+  } else if (selection.selectedRows?.length ? selection.selectedRows.some(invalidRow)
+    : range ? invalidRow(range.r0) || invalidRow(range.r1) : invalidRow(selection.focusRow)) {
+    return reject('选中的行已失效，请重新选择');
+  }
+  if (selection.columnIndexes.some(i => !columns[i])) return reject('选中的列已失效，请重新选择');
+  let hasNewRow = false;
+  const res = rowsFromSelection({
+    ...selection, rowCount: source.totalRows, colCount: columns.length,
+    valueAt: (row, col) => {
+      if (row >= source.rowCount) hasNewRow = true;
+      // 定位列始终从载荷读取原值，其它列仍取当前值，保留未保存的修改。
+      return keys.has(columns[col].name) ? source.raw(row, col) : source.value(row, col);
+    },
+  }, limit);
+  if (res.truncated) return reject('选区超过复制上限，请缩小范围');
+  if (hasNewRow) return reject('选区包含尚未保存的新增行');
+  const names = res.columnIndexes.map(i => columns[i].name);
+  if (locateColumns.some(key => !names.includes(key))) return reject('请显示并选中所有定位键列');
+  if (!names.some(name => !keys.has(name))) return reject('请至少选择一个非定位键列');
+  const text = serializeCopy({
+    format: 'update', columns: names, rows: res.rows, database, table, locateColumns,
+    columnTypes: res.columnIndexes.map(i => columns[i].dataType),
+  });
+  return text ? { text, reason: '' } : reject('原始定位键含 NULL、缺失或无法精确表示');
 }

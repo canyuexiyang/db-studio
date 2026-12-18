@@ -73,6 +73,12 @@ export function sqlLiteral(v: CellValue): string {
   return `'${escaped}'`;
 }
 
+export function conditionLiteral(dataType: string, value: CellValue): string {
+  // 用经过校验的数值字面量保留 BIGINT / DECIMAL 精度，文本列沿用原类型和转义。
+  const exactNumeric = /^(?:tinyint|smallint|mediumint|int|integer|bigint|decimal|numeric)\b/i.test(dataType);
+  return exactNumeric && typeof value === 'string' && /^[+-]?\d+(?:\.\d+)?$/.test(value) ? value : sqlLiteral(value);
+}
+
 export type CopyFormat = 'tsv' | 'csv' | 'json' | 'markdown' | 'insert' | 'update';
 
 /**
@@ -206,8 +212,10 @@ export interface CopyOptions {
   /** INSERT/UPDATE 需要 */
   database?: string;
   table?: string;
-  /** UPDATE 的定位列（主键/唯一键） */
+  /** UPDATE 的定位列（主键/唯一键）。对应的 rows 单元格必须为原始值。 */
   locateColumns?: string[];
+  /** 与 columns 同序，供 UPDATE 定位条件精确输出数值型列。 */
+  columnTypes?: readonly string[];
   /**
    * TSV/CSV 是否在首行输出列名表头。**默认 false**（2026-09-29 用户反馈）。
    *
@@ -310,17 +318,25 @@ export function serializeCopy(o: CopyOptions): string {
       const locate = o.locateColumns ?? [];
       const locateSet = new Set(locate);
       const setCols = cols.filter((c) => !locateSet.has(c));
-      if (locate.length === 0 || setCols.length === 0) return '';
+      if (locate.length === 0 || setCols.length === 0 || locateSet.size !== locate.length ||
+          new Set(cols).size !== cols.length || rows.some(row => row.length !== cols.length)) return '';
       // 定位列必须出现在本次复制范围内，否则该行构造不出 WHERE —— 整批拒绝
       //（宁可不产出，也不产出「WHERE 少一半」的半截 UPDATE 误导用户）
       const locateIdx = locate.map((c) => cols.indexOf(c));
       if (locateIdx.some((i) => i < 0)) return '';
+      // 可空唯一键的 NULL 可能命中多行。空串、空二进制和 0 仍是可比较的原值。
+      if (rows.some(row => locateIdx.some(i => {
+        const value = row[i];
+        return value == null ||
+          (typeof value === 'number' && (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)))) ||
+          (value instanceof Date && !Number.isFinite(value.getTime()));
+      }))) return '';
       const stmts = norm.map((r) => {
         const set = setCols
           .map((c) => `${quoteIdentifier(c)} = ${sqlLiteral(r[cols.indexOf(c)])}`)
           .join(', ');
         const where = locateIdx
-          .map((i, k) => `${quoteIdentifier(locate[k])} = ${sqlLiteral(r[i])}`)
+          .map((i, k) => `${quoteIdentifier(locate[k])} = ${conditionLiteral(o.columnTypes?.[i] ?? '', r[i])}`)
           .join(' AND ');
         return `UPDATE ${qualified} SET ${set} WHERE ${where};`;
       });

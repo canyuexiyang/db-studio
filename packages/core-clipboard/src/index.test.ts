@@ -841,3 +841,31 @@ describe('整列复制（rowsFromSelection + selectedColumns）', () => {
     expect(res.rows.length).toBe(2);
   });
 });
+
+describe('UPDATE 文本的整批定位校验', () => {
+  const options = {
+    format: 'update' as const, table: 't', columns: ['id', 'name'], locateColumns: ['id'],
+  };
+
+  it.each([null, undefined, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1])(
+    '只要一行的定位值 %s 无法可靠匹配，整批不输出', (key) => {
+      expect(serializeCopy({ ...options, rows: [[1, 'a'], [key, 'b']] })).toBe('');
+    },
+  );
+
+  it('拒绝定位列重复、拷贝列歧义及不完整行', () => {
+    const rows = [[1, 'a']];
+    expect(serializeCopy({ ...options, rows, locateColumns: ['id', 'id'] })).toBe('');
+    expect(serializeCopy({ ...options, rows: [[1, 2, 'a']], columns: ['id', 'id', 'name'] })).toBe('');
+    expect(serializeCopy({ ...options, rows: [[1]] })).toBe('');
+  });
+
+  it('原始空文本、空二进制和 0 都不等同于 NULL', () => {
+    const rows = [['', 'x'], [new Uint8Array(0), 'y'], [0, 'z']];
+    expect(serializeCopy({ ...options, rows })).toBe(
+      "UPDATE `t` SET `name` = 'x' WHERE `id` = '';\n" +
+      "UPDATE `t` SET `name` = 'y' WHERE `id` = _binary'';\n" +
+      "UPDATE `t` SET `name` = 'z' WHERE `id` = 0;",
+    );
+  });
+});

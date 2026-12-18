@@ -89,7 +89,7 @@ import { ColumnQuickFinder } from './ColumnQuickFinder';
 import { aggregateGridRanges, createGridSearch } from './gridAnalysis';
 import { ColumnVisibilityPicker } from './ColumnVisibilityPicker';
 import { HeaderContextMenu, type HeaderContextMenuState } from './HeaderContextMenu';
-import { buildRowKeyCopy, buildVisibleRowCondition } from './rowKeyCopy';
+import { buildRowKeyCopy, buildUpdateCopy, buildVisibleRowCondition, type UpdateSelection } from './rowKeyCopy';
 import { loadGridViewProfiles, saveGridViewProfiles, type GridViewProfile } from './gridViewProfiles';
 import { TransposedView } from './TransposedView';
 import { ForeignKeyPicker } from './ForeignKeyPicker';
@@ -1435,6 +1435,24 @@ export function DataGrid(props: DataGridProps) {
     onDeleteRows(rows);
   }, [selection, rowCount, onDeleteRows]);
 
+  // 选区和右键整行共享同一个 UPDATE 校验入口。整批通过后才写剪贴板。
+  const copyUpdate = useCallback((input: Omit<UpdateSelection, 'columnIndexes'>) => {
+    const { text, reason } = buildUpdateCopy(source, columns, locateColumns ?? [],
+      { ...input, columnIndexes: visibleColumnIndexes }, database, tableName,
+      input.selectedColumns?.length ? COPY_COLUMN_CELL_LIMIT : COPY_CELL_LIMIT);
+    if (!text) {
+      onNotice?.(reason);
+      return false;
+    }
+    const writer = navigator.clipboard?.writeText(text);
+    if (!writer) {
+      onNotice?.('复制失败，无法访问剪贴板');
+      return false;
+    }
+    void writer.catch(() => onNotice?.('复制失败，无法访问剪贴板'));
+    return true;
+  }, [source, columns, locateColumns, visibleColumnIndexes, database, tableName, onNotice]);
+
   /**
    * A17/A19：复制选中区（用户触发，允许逐格解码）。优先级：
    * **行号列勾选的行 > 矩形选区（取最近一块）> 聚焦行** —— 用户点了行号
@@ -1450,12 +1468,16 @@ export function DataGrid(props: DataGridProps) {
       // 0.11.0 CS-03/CS-05：有列选区时走「整列」语义 —— 上限换成 COPY_COLUMN_CELL_LIMIT。
       // 🔴 不能沿用 2 万格：SQL 结果集可达 20 万行，2 万格只给 10%，等于静默丢 90%。
       const hasCols = selection.hasColumnSelection;
+      const input = {
+        ranges: selection.ranges,
+        focusRow: selection.focus.row,
+        selectedRows: selection.selectedRows,
+        selectedColumns: selection.selectedColumns,
+      };
+      if (format === 'update') return copyUpdate(input);
       const res = rowsFromSelection(
         {
-          ranges: selection.ranges,
-          focusRow: selection.focus.row,
-          selectedRows: selection.selectedRows,
-          selectedColumns: selection.selectedColumns,
+          ...input,
           rowCount,
           colCount: columns.length,
           columnIndexes: visibleColumns.map((v) => v.originalIndex),
@@ -1475,16 +1497,13 @@ export function DataGrid(props: DataGridProps) {
         rows: res.rows,
         database,
         table: tableName,
-        locateColumns,
         includeHeader,
       });
       if (!text) {
         onNotice?.(
-          format === 'update'
-            ? '复制为 UPDATE 需要主键/唯一键（当前表没有定位列）'
-            : format === 'json'
-              ? 'JSON 列名重复，请为同名列指定别名，或复制为 CSV'
-              : '当前选择无法生成该格式的文本',
+          format === 'json'
+            ? 'JSON 列名重复，请为同名列指定别名，或复制为 CSV'
+            : '当前选择无法生成该格式的文本',
         );
         return false;
       }
@@ -1516,7 +1535,7 @@ export function DataGrid(props: DataGridProps) {
       }
       return true;
     },
-    [selection, source, columns, visibleColumns, rowCount, database, tableName, locateColumns, onNotice],
+    [selection, source, columns, visibleColumns, rowCount, database, tableName, copyUpdate, onNotice],
   );
 
   // ---- A5：列选择器下拉（点面板外关闭） ----
@@ -2535,6 +2554,7 @@ export function DataGrid(props: DataGridProps) {
   const copyRowsAs = useCallback(
     (row: number, format: 'insert' | 'update'): boolean => {
       const rows = selection.selectedRows.length > 0 ? selection.selectedRows : [row];
+      if (format === 'update') return copyUpdate({ ranges: [], focusRow: row, selectedRows: rows });
       const res = rowsFromSelection({
         ranges: [],
         focusRow: rows[0],
@@ -2552,13 +2572,12 @@ export function DataGrid(props: DataGridProps) {
         rows: res.rows,
         database,
         table: tableName,
-        locateColumns,
       });
       if (!text) return false;
       void navigator.clipboard?.writeText(text).catch(() => undefined);
       return true;
     },
-    [selection, source, columns, visibleColumns, rowCount, database, tableName, locateColumns],
+    [selection, source, columns, visibleColumns, rowCount, database, tableName, copyUpdate],
   );
 
   const sortMark = useCallback(

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { encodeColumnar } from '@dbstudio/core-ipc-codec';
-import { buildRowKeyCopy, buildVisibleRowCondition } from './rowKeyCopy';
+import { buildRowKeyCopy, buildUpdateCopy, buildVisibleRowCondition } from './rowKeyCopy';
 import { GridDataSource } from './useGridData';
 import type { GridColumn } from './DataGrid';
 
@@ -79,5 +79,75 @@ describe('buildVisibleRowCondition', () => {
     const visible = [{ col: columns[1], originalIndex: 1 }, { col: columns[0], originalIndex: 0 }];
     expect(buildVisibleRowCondition(source, visible, 0)).toBe("`empty` = '' AND `a``b` IS NULL");
     expect(buildVisibleRowCondition(source, visible, 1)).toBeNull();
+  });
+});
+
+describe('复制 UPDATE 的定位键原值与非键草稿', () => {
+  const fields = [
+    { name: 'id', dataType: 'bigint', isPrimaryKey: true, width: 120 },
+    { name: 'name', dataType: 'text', width: 120 },
+  ];
+  const selection = { ranges: [], focusRow: 0, columnIndexes: [0, 1] };
+  const fresh = () => new GridDataSource(encodeColumnar([[1, 'A'], [2, 'B'], [3, 'C']], ['id', 'name']));
+
+  it('主键改成另一个已有键后，只用原始值定位，非键字段保留当前内容', () => {
+    const source = fresh();
+    source.setDirty(0, 0, '2');
+    source.setDirty(0, 1, "O'Reilly");
+    source.setDirty(2, 0, '1');
+    source.setDirty(2, 1, null);
+    const result = buildUpdateCopy(source, fields, ['id'], { ...selection, selectedRows: [2, 0] }, 'db', 't');
+    expect(result.text).toBe(
+      "UPDATE `db`.`t` SET `name` = 'O\\'Reilly' WHERE `id` = 1;\n" +
+      'UPDATE `db`.`t` SET `name` = NULL WHERE `id` = 3;',
+    );
+    expect(source.value(0, 0)).toBe('2');
+  });
+
+  it('选中列重排后仍按复合键定义顺序定位，保留 BIGINT、DECIMAL 和时间微秒', () => {
+    const cols = [...columns, { name: 'fee', dataType: 'decimal(28,8)', width: 120, isPrimaryKey: true }, fields[1]];
+    const source = new GridDataSource(encodeColumnar([['18446744073709551615', timestamp, '11111111111111111.12345678', 'A']],
+      cols.map(c => c.name)));
+    source.setDirty(0, 0, '0');
+    source.setDirty(0, 2, '5');
+    const result = buildUpdateCopy(source, cols, ['fee', ...keys], { ...selection, columnIndexes: [3, 2, 0, 1] }, 'db', 't');
+    expect(result.text).toBe("UPDATE `db`.`t` SET `name` = 'A' WHERE `fee` = 11111111111111111.12345678" +
+      " AND `key``part` = 18446744073709551615 AND `stamp` = '2026-12-14 11:22:33.123456';");
+  });
+
+  it('未保存新行即使手填了键，也不能和已加载行混合输出', () => {
+    const source = fresh();
+    source.setExtraRows(1);
+    source.setDirty(3, 0, '4');
+    const result = buildUpdateCopy(source, fields, ['id'], { ...selection, selectedRows: [0, 3] }, 'db', 't');
+    expect(result.text).toBe('');
+    expect(result.reason).toContain('新增行');
+  });
+
+  it('可空唯一键原值为 NULL 时拒绝整批，非 NULL 空串可复制', () => {
+    const fields = [{ name: 'code', dataType: 'varchar(12)', width: 80 }, { name: 'v', dataType: 'int', width: 80 }];
+    const source = new GridDataSource(encodeColumnar([['', 1], [null, 2]], ['code', 'v']));
+    source.setDirty(1, 0, 'saved');
+    expect(buildUpdateCopy(source, fields, ['code'], selection, 'db', 't').text).toContain("WHERE `code` = '';");
+    const result = buildUpdateCopy(source, fields, ['code'], { ...selection, selectedRows: [0, 1] }, 'db', 't');
+    expect(result.text).toBe('');
+    expect(result.reason).toContain('NULL');
+  });
+
+  it('拒绝隐藏或漏选键、缺少非键列、复合键残缺、列错配和截断，给出原因', () => {
+    const source = fresh();
+    const partial = fields.map(c => ({ ...c, isPrimaryKey: true }));
+    for (const result of [
+      buildUpdateCopy(source, fields, ['id'], { ...selection, columnIndexes: [1] }, 'db', 't'),
+      buildUpdateCopy(source, fields, ['id'], { ...selection, selectedColumns: [1] }, 'db', 't'),
+      buildUpdateCopy(source, fields, ['id'], { ...selection, columnIndexes: [0] }, 'db', 't'),
+      buildUpdateCopy(source, partial, ['id'], selection, 'db', 't'),
+      buildUpdateCopy(source, [...fields].reverse(), ['id'], selection, 'db', 't'),
+      buildUpdateCopy(source, fields, ['id'], { ...selection, selectedRows: [0, 2] }, 'db', 't', 3),
+      buildUpdateCopy(source, fields, ['id'], { ...selection, selectedRows: [0, 8] }, 'db', 't'),
+    ]) {
+      expect(result.text).toBe('');
+      expect(result.reason).not.toBe('');
+    }
   });
 });
