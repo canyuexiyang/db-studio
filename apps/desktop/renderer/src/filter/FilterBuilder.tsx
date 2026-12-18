@@ -341,6 +341,7 @@ export function FilterBuilder({ model, onChange, columns, connId, database, tabl
                 <ConditionRow
                   key={c.id}
                   cond={c}
+                  postgres={schema !== undefined}
                   groupLogic={g.logic}
                   index={ci}
                   columns={columns}
@@ -707,8 +708,30 @@ export function listInputValue(cond: FilterCondition, draft?: ListEdit): string 
   return (cond.values ?? []).join(',');
 }
 
+/** 与 core-filter 的绑定规则一致。范围和列表始终按各自的操作符解释。 */
+function inputHint(cond: FilterCondition, postgres: boolean, textColumn: boolean) {
+  const { operator, exactValue } = cond;
+  const equality = operator === 'eq' || operator === 'ne';
+  if (equality && exactValue === 'hex') {
+    return { placeholder: '十六进制，如 00ff', note: '每两个十六进制数字表示一个字节，NULL 不是有效的十六进制值。' };
+  }
+  if (postgres && !textColumn) {
+    return { placeholder: '按字段类型输入', note: 'NULL 也会作为输入值传入，必须符合字段类型。' };
+  }
+  if (postgres || (equality && exactValue === 'literal') ||
+      ['contains', 'notContains', 'startsWith', 'endsWith', 'regexp'].includes(operator)) {
+    return { placeholder: '输入值，NULL 按文本处理', note: 'NULL 按文本传入。' };
+  }
+  return {
+    placeholder: '查空值请选择「为空」',
+    note: 'NULL 或 \\N 会转为 SQL NULL。= NULL 和 != NULL 都不会匹配任何行。' +
+      (operator === 'notIn' ? 'NOT IN 列表含 NULL 时也不会匹配任何行。' : ''),
+  };
+}
+
 function ConditionRow(props: {
   cond: FilterCondition;
+  postgres: boolean;
   groupLogic: LogicOp;
   index: number;
   columns: ColumnMeta[];
@@ -727,6 +750,9 @@ function ConditionRow(props: {
   const enabled = cond.enabled !== false;
   const multi = col ? suggestMultiSelect(col) : false;
   const options = col ? enumOptions(col) : [];
+  const hint = inputHint(cond, props.postgres, ops.includes('contains'));
+  const title = hint.note + '查询或排除空值请选择「为空」或「不为空」。' +
+    (col?.comment ? '\n' + col.comment : '');
 
   return (
     <div
@@ -796,7 +822,7 @@ function ConditionRow(props: {
               className="fb-select fb-multi"
               multiple
               value={cond.values ?? []}
-              title="多选：按住 ⌘ 逐个点选"
+              title={`按住 ⌘ 逐个点选。${title}`}
               onChange={(e) => onChange({ values: Array.from(e.target.selectedOptions).map((o) => o.value) })}
             >
               {options.map((o) => (
@@ -808,7 +834,8 @@ function ConditionRow(props: {
           ) : (
             <input
               className="fb-input"
-              placeholder="逗号分隔，如 a,b,c"
+              placeholder="多个值用逗号分隔"
+              title={title}
               value={listInputValue(cond, listEdit)}
               onChange={(e) => {
                 const text = e.target.value;
@@ -824,7 +851,7 @@ function ConditionRow(props: {
             <input
               className="fb-input"
               placeholder="起始值"
-              title="区间起始（填 NULL 表示真 NULL）"
+              title={`区间起始值。${title}`}
               value={cond.value ?? ''}
               onChange={(e) => onChange({ value: e.target.value })}
             />
@@ -832,7 +859,7 @@ function ConditionRow(props: {
             <input
               className="fb-input"
               placeholder="结束值"
-              title="区间结束"
+              title={`区间结束值。${title}`}
               value={cond.value2 ?? ''}
               onChange={(e) => onChange({ value2: e.target.value })}
             />
@@ -840,11 +867,8 @@ function ConditionRow(props: {
         ) : (
           <input
             className="fb-input"
-            placeholder={
-              col?.comment
-                ? `${OPERATOR_LABELS[cond.operator]}：${col.comment}`
-                : '输入值（NULL 表示真 NULL）'
-            }
+            placeholder={hint.placeholder}
+            title={title}
             value={cond.value ?? ''}
             onChange={(e) => onChange({ value: e.target.value })}
           />

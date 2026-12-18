@@ -62,12 +62,13 @@ describe('完整筛选器的组内连接方式', () => {
   });
 });
 
+const pgColumn: ColumnMeta = {
+  name: 'note', dataType: 'text', nullable: true, defaultValue: null, comment: null, isPrimaryKey: false,
+  isUnique: false, autoIncrement: false, charset: null, collation: null,
+  postgres: { oid: 25, typeKind: 'b', attributeNumber: 1, generated: false, insertable: true, updatable: true },
+};
+
 describe('完整筛选器自由输入 IN 清单', () => {
-  const pgColumn: ColumnMeta = {
-    name: 'note', dataType: 'text', nullable: true, defaultValue: null, comment: null, isPrimaryKey: false,
-    isUnique: false, autoIncrement: false, charset: null, collation: null,
-    postgres: { oid: 25, typeKind: 'b', attributeNumber: 1, generated: false, insertable: true, updatable: true },
-  };
   const condition: FilterCondition = { id: 'c1', column: 'note', operator: 'in' };
 
   function edit(text: string, initial = condition) {
@@ -123,5 +124,71 @@ describe('完整筛选器自由输入 IN 清单', () => {
     expect(html).toContain('fb-multi');
     expect(html).toContain('<option value="b" selected="">b</option>');
     expect(html).not.toContain('逗号分隔');
+  });
+});
+
+describe('完整筛选器输入提示与参数绑定一致', () => {
+  const mysql = { ...pgColumn, postgres: undefined };
+  function hints(column: ColumnMeta, operator: FilterCondition['operator'], exactValue?: FilterCondition['exactValue']) {
+    const value = exactValue === 'hex' ? '00ff' : 'NULL';
+    const condition = { id: 'c', column: column.name, operator, value, value2: value, values: [value], exactValue };
+    const model: FilterModel = { groups: [{ id: 'g', logic: 'AND', conditions: [condition] }] };
+    const columns = [{ ...column, comment: '买家备注' }];
+    const html = renderToStaticMarkup(createElement(FilterBuilder, {
+      model, columns, onChange: () => {}, schema: column.postgres ? 'public' : undefined,
+    }));
+    const inputs = html.match(/<input class="fb-input"[^>]*>/g) ?? [];
+    expect(inputs).toHaveLength(operator === 'between' ? 2 : 1);
+    for (const input of inputs) {
+      expect(input).toContain('买家备注');
+      expect(input).toContain('为空');
+      expect(input).toContain('不为空');
+      expect(input).not.toContain('表示真 NULL');
+    }
+    const { params } = buildWhere(model, column.postgres ? { dialect: 'postgresql', columns } : undefined);
+    return { inputs, params };
+  }
+
+  it.each(['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'between', 'in', 'notIn'] as const)(
+    '%s 在 MySQL 普通输入与 PostgreSQL 文本上的 NULL 语义不同', (operator) => {
+      const my = hints(mysql, operator);
+      const pg = hints(pgColumn, operator);
+      expect(my.params).toEqual(operator === 'between' ? [null, null] : [null]);
+      expect(pg.params).toEqual(operator === 'between' ? ['NULL', 'NULL'] : ['NULL']);
+      for (const text of my.inputs) {
+        expect(text).toContain('SQL NULL');
+        expect(text).toContain('= NULL');
+        expect(text).toContain('不会匹配');
+      }
+      for (const text of pg.inputs) expect(text).toContain('NULL 按文本');
+      if (operator === 'between') {
+        expect(pg.inputs[0]).toContain('起始值');
+        expect(pg.inputs[1]).toContain('结束值');
+      }
+    },
+  );
+
+  it.each(['contains', 'notContains', 'startsWith', 'endsWith', 'regexp', 'eq', 'ne'] as const)(
+    'MySQL %s 模式匹配和精确字面量把 NULL 当输入值', (operator) => {
+      const { inputs, params } = hints(mysql, operator, operator === 'eq' || operator === 'ne' ? 'literal' : undefined);
+      expect(params[0]).toContain('NULL');
+      expect(inputs[0]).toContain('NULL 按文本');
+      expect(inputs[0]).not.toContain('SQL NULL');
+    },
+  );
+
+  it('PostgreSQL 非文本输入要求符合字段类型，十六进制与普通参数分开提示', () => {
+    const pg = (oid: number) => ({ ...pgColumn, postgres: { ...pgColumn.postgres!, oid } });
+    const numeric = hints(pg(23), 'in');
+    expect(numeric.params).toEqual(['NULL']);
+    expect(numeric.inputs[0]).toContain('字段类型');
+    expect(numeric.inputs[0]).toContain('NULL');
+    expect(numeric.inputs[0]).not.toContain('NULL 按文本');
+    for (const col of [pg(17), mysql]) {
+      const hex = hints(col, 'eq', 'hex');
+      expect(hex.inputs[0]).toContain('十六进制');
+      expect(hex.inputs[0]).not.toContain('NULL 按文本');
+      expect(hex.params).toEqual([col.postgres ? '\\x00ff' : '00ff']);
+    }
   });
 });
