@@ -280,20 +280,10 @@ const SaveConflictModal = lazy(() =>
   import('./grid/SaveConflictModal').then((m) => ({ default: m.SaveConflictModal })),
 );
 
-/**
- * V5 偏好设置面板同样 lazy：macOS ⌘, 是低频动作，绝大多数会话用不到。
- * 外壳样式（.prefs-*）已在 styles.css 首屏就位（红线 9）。
- */
-const PreferencesPanel = lazy(() =>
-  import('./prefs/PreferencesPanel').then((m) => ({ default: m.PreferencesPanel })),
-);
-/**
- * 0.11.0 UX-01：快捷键一览（⇧⌘/）。走 lazy() —— 它是「查一下就关」的面板，
- * 不该占首屏字节（E2 红线：首屏 ≤ 1.5MB 未压缩）。
- */
-const ShortcutPanel = lazy(() =>
-  import('./ui/ShortcutPanel').then((m) => ({ default: m.ShortcutPanel })),
-);
+// 偏好设置与快捷键一览共用说明和面板外壳，首次打开任一面板时一次加载。
+const loadSettingsPanels = () => import('./prefs/settingsPanels');
+const PreferencesPanel = lazy(() => loadSettingsPanels().then((m) => ({ default: m.PreferencesPanel })));
+const ShortcutPanel = lazy(() => loadSettingsPanels().then((m) => ({ default: m.ShortcutPanel })));
 import {
   loadPreferences,
   patchPreferences,

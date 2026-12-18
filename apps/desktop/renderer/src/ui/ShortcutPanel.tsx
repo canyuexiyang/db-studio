@@ -16,25 +16,26 @@
  * HINT_SEEDS 同源同口径。
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 /**
  * 相对路径而不是 alias：目录源文件在 `apps/desktop/src/shared/`，渲染层 alias 表里
  * 没有它（与 `prefs/preferences.ts` 同口径，见该文件 import 处的说明）。
  */
-import { ACTIONS, type ActionEntry, type ActionScope } from '../../../src/shared/action-catalog.js';
+import { ACTIONS, type ActionScope } from '../../../src/shared/action-catalog.js';
+import { UNDO_HINT, CLIPBOARD_HINT, TAB_SWITCH_HINT, CHECK_ROW_HINT, EDIT_CELL_HINT } from '../prefs/preferences';
 import { IconSearch, IconX } from './icons';
 import { useEscapeClose } from './useEscapeClose';
 
 /** 不属动作目录、但用户会问的键（原生 role 与页面 keydown 专有） */
 const EXTRA_HINTS: readonly { keys: string; label: string; scope: ActionScope }[] = [
-  { keys: '⌘Z / ⌘⇧Z', label: '撤销 / 重做编辑', scope: 'global' },
-  { keys: '⌘C / ⌘V', label: '复制 / 粘贴单元格', scope: 'grid' },
+  { ...UNDO_HINT, scope: 'global' },
+  { ...CLIPBOARD_HINT, scope: 'grid' },
   { keys: '⌘A', label: '全选（清空列选区与行勾选）', scope: 'grid' },
   { keys: '⌥↑ / ⌥↓', label: '递进选区：列 → 行 → 全表', scope: 'grid' },
   { keys: '⌘⌥↑', label: '把当前列加入/移出列选区', scope: 'grid' },
-  { keys: '⌘⇧[ / ⌘⇧]', label: '上一个 / 下一个标签', scope: 'global' },
-  { keys: '空格', label: '勾选当前行', scope: 'grid' },
-  { keys: 'Enter', label: '编辑当前单元格', scope: 'grid' },
+  { ...TAB_SWITCH_HINT, scope: 'global' },
+  { ...CHECK_ROW_HINT, scope: 'grid' },
+  { ...EDIT_CELL_HINT, scope: 'grid' },
   { keys: 'Esc', label: '取消编辑 / 清空列选区 / 关闭面板', scope: 'global' },
 ];
 
@@ -49,7 +50,7 @@ const SCOPE_LABELS: Record<ActionScope, string> = {
   dialog: '对话框',
 };
 
-const SCOPE_ORDER: readonly ActionScope[] = ['global', 'table', 'grid', 'sql', 'redis', 'mongo', 'tree', 'dialog'];
+const SCOPE_ORDER = Object.keys(SCOPE_LABELS) as ActionScope[];
 
 interface Row {
   keys: string;
@@ -60,33 +61,21 @@ interface Row {
   aliasKeys: string[];
 }
 
-function toRows(actions: readonly ActionEntry[]): Row[] {
-  const rows: Row[] = [];
-  for (const a of actions) {
-    const keys = a.display ?? '—';
-    rows.push({
-      keys,
-      label: a.label,
-      when: a.availableWhen,
-      scope: a.scope,
-      aliasKeys: a.displayAliases ?? [],
-    });
-  }
-  for (const h of EXTRA_HINTS) {
-    rows.push({ keys: h.keys, label: h.label, when: '', scope: h.scope, aliasKeys: [] });
-  }
-  return rows;
-}
-
-const SHORTCUT_ROWS = toRows(ACTIONS);
+const SHORTCUT_ROWS: Row[] = [
+  ...ACTIONS.map((a) => ({
+    keys: a.display ?? '—',
+    label: a.label,
+    when: a.availableWhen,
+    scope: a.scope,
+    aliasKeys: a.displayAliases,
+  })),
+  ...EXTRA_HINTS.map((h) => ({ ...h, when: '', aliasKeys: [] })),
+];
 
 export function shortcutGroups(query: string, currentScope?: ActionScope | null) {
   const q = query.trim().toLowerCase();
   const hit = q ? SHORTCUT_ROWS.filter((row) =>
-    row.label.toLowerCase().includes(q) ||
-    row.keys.toLowerCase().includes(q) ||
-    row.aliasKeys.some((key) => key.toLowerCase().includes(q)) ||
-    row.when.toLowerCase().includes(q)) : SHORTCUT_ROWS;
+    [row.label, row.keys, row.when, ...row.aliasKeys].some((value) => value.toLowerCase().includes(q))) : SHORTCUT_ROWS;
   return SCOPE_ORDER.map((scope) => ({
     scope,
     title: SCOPE_LABELS[scope],
@@ -102,11 +91,6 @@ export interface ShortcutPanelProps {
 export function ShortcutPanel({ onClose, focusScope }: ShortcutPanelProps) {
   const [query, setQuery] = useState('');
   const [currentOnly, setCurrentOnly] = useState(Boolean(focusScope));
-  const inputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    inputRef.current?.focus();
-  }, []);
   useEscapeClose(onClose, true, '[data-testid="shortcut-panel"]');
 
   const grouped = useMemo(() => shortcutGroups(query, currentOnly ? focusScope : null), [query, currentOnly, focusScope]);
@@ -129,7 +113,7 @@ export function ShortcutPanel({ onClose, focusScope }: ShortcutPanelProps) {
         <div className="shortcut-search">
           <IconSearch size={12} />
           <input
-            ref={inputRef}
+            autoFocus
             value={query}
             placeholder="搜索动作名、键位或可用条件…"
             onChange={(e) => setQuery(e.target.value)}
