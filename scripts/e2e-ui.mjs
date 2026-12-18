@@ -1248,14 +1248,26 @@ try {
     const section = connectionForm.locator('summary').filter({ hasText: '组织与超时' });
     await section.click();
     ok('建连超时默认 20 秒，留空不覆盖默认值', await timeout.getAttribute('placeholder') === '20' && await timeout.inputValue() === '');
-    for (const invalid of ['0', '-1', '0.0001', '2147484']) {
+    for (const invalid of ['0', '-1', '0.0001', '1.0001', '2147483.648', '2147484']) {
       await timeout.fill(invalid);
       ok(`MySQL 建连超时 ${invalid} 秒拦截测试和保存`, await save.isDisabled() && await connectionButton('测试连接').isDisabled());
+    }
+    for (const valid of ['0.001', '1.001', '2.002', '2147483.647']) {
+      await timeout.fill(valid);
+      ok(`MySQL 建连超时 ${valid} 秒精确到毫秒`, await save.isEnabled() && await timeout.inputValue() === valid);
     }
     await timeout.fill('31');
     ok('MySQL 单独设置 31 秒不影响空闲超时', await save.isEnabled() && await connectionField('idleTimeoutMs').inputValue() !== '31');
     await timeout.fill('');
     ok('清空建连超时恢复默认', await save.isEnabled());
+    const idle = connectionField('idleTimeoutMs');
+    await idle.fill('-0.25');
+    ok('负空闲时长阻止测试和保存', await save.isDisabled() && await connectionButton('测试连接').isDisabled());
+    for (const valid of ['1.5', '0.25', '0']) {
+      await idle.fill(valid);
+      ok(`空闲超时保留 ${valid} 分钟`, await save.isEnabled() && await idle.inputValue() === valid);
+    }
+    await idle.fill('120');
     await section.click();
 
     await connectionGroups.selectOption('开发环境');
