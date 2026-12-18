@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { encodeColumnar } from '@dbstudio/core-ipc-codec';
-import { COPY_CELL_LIMIT, IN_LIST_LIMIT } from '@dbstudio/core-clipboard';
+import { COPY_CELL_LIMIT, IN_LIST_LIMIT, rowsFromSelection, serializeCopy } from '@dbstudio/core-clipboard';
 import { FilteredResultRows } from '../editor/resultGridFilter';
-import { buildRowKeyCopy, buildUpdateCopy, buildVisibleRowCondition, planGridInList } from './rowKeyCopy';
+import { buildQueryInsertCopy, buildRowKeyCopy, buildUpdateCopy, buildVisibleRowCondition, planGridInList } from './rowKeyCopy';
 import { GridDataSource } from './useGridData';
 import type { GridColumn } from './DataGrid';
 
@@ -267,5 +267,78 @@ describe('单列 IN 清单只读取右键所在的原列', () => {
     expect(planGridInList(source, stale, [1], menu)).toBeNull();
     expect(planGridInList(source, stale, [1], { ...menu, column: 'other' })).toBeNull();
     expect(source.reader.stats.cellsDecoded).toBe(0);
+  });
+});
+
+describe('MySQL 查询结果复制 INSERT 只使用物理列', () => {
+  const descriptor = (name: string, sourceColumn: string) => ({
+    name, sourceColumn, sourceTable: 'orders', sourceDatabase: 'shop', typeCode: 3,
+  });
+  const create = () => new GridDataSource(encodeColumnar([[1, 2], [3, 4]], [
+    descriptor('user_id', 'id'), descriptor('id', 'user_id'),
+  ]));
+  function select(source: GridDataSource, columnIndexes = [0, 1]) {
+    const fields = source.reader.payload.columns.map(({ name }) => ({ name, dataType: 'int', width: 100 }));
+    const rows = rowsFromSelection({
+      ranges: [], focusRow: 0, selectedRows: Array.from({ length: source.rowCount }, (_, i) => i),
+      rowCount: source.rowCount, colCount: fields.length, columnIndexes, valueAt: (r, c) => source.value(r, c),
+    });
+    return { fields, rows };
+  }
+
+  it('别名互换时逐行按来源列写出，普通复制表头保留别名', () => {
+    const source = create();
+    const { fields, rows } = select(source);
+    const result = buildQueryInsertCopy(source, fields, rows, 'shop', 'orders');
+    expect(result.text).toBe('INSERT INTO `shop`.`orders` (`id`, `user_id`) VALUES (1, 2);\n' +
+      'INSERT INTO `shop`.`orders` (`id`, `user_id`) VALUES (3, 4);');
+    expect(serializeCopy({ format: 'tsv', columns: fields.map(c => c.name), rows: rows.rows, includeHeader: true }))
+      .toBe('user_id\tid\n1\t2\n3\t4');
+  });
+
+  it('同名显示列按原索引映射，局部筛选和隐藏后仍取可见行列', () => {
+    const source = new FilteredResultRows(create(), [1]);
+    const [a, b] = source.reader.payload.columns;
+    b.name = a.name;
+    b.sourceColumn = 'c.d`e';
+    const { fields, rows } = select(source, [1, 0]);
+    expect(buildQueryInsertCopy(source, fields, rows, 'shop', 'orders').text)
+      .toBe('INSERT INTO `shop`.`orders` (`c.d``e`, `id`) VALUES (4, 3);');
+    a.sourceColumn = null;
+    expect(buildQueryInsertCopy(source, fields, select(source, [1]).rows, 'shop', 'orders').text)
+      .toBe('INSERT INTO `shop`.`orders` (`c.d``e`) VALUES (4);');
+  });
+
+  it.each([
+    { sourceColumn: null }, { sourceColumn: '' }, { sourceColumn: ' ' }, { sourceTable: null },
+    { sourceDatabase: null }, { sourceDatabase: 'Shop' }, { sourceTable: 'other' },
+    { sourceColumn: 'id' }, { sourceColumn: 'ID' }, { sourceColumn: 'a\0b' },
+  ])('缺少来源、跨库表、重复或非法物理列均整批拒绝 %j', (changes) => {
+    const source = create();
+    Object.assign(source.reader.payload.columns[1], changes);
+    const { fields, rows } = select(source);
+    expect(buildQueryInsertCopy(source, fields, rows, 'shop', 'orders'))
+      .toEqual({ text: '', reason: expect.stringContaining('无法复制 INSERT') });
+  });
+
+  it('缺目标库、列错位、过期索引、截断与不完整载荷均不能输出部分语句', () => {
+    const source = create();
+    const { fields, rows } = select(source);
+    expect(buildQueryInsertCopy(source, fields, rows, undefined, 'orders').text).toBe('');
+    expect(buildQueryInsertCopy(source, [...fields].reverse(), rows, 'shop', 'orders').text).toBe('');
+    expect(buildQueryInsertCopy(source, fields, { ...rows, columnIndexes: [0, 2] }, 'shop', 'orders').text).toBe('');
+    expect(buildQueryInsertCopy(source, fields, { ...rows, truncated: true }, 'shop', 'orders').text).toBe('');
+    rows.rows[1].pop();
+    expect(buildQueryInsertCopy(source, fields, rows, 'shop', 'orders').text).toBe('');
+  });
+
+  it('同名原始列仍正常复制，保留 NULL、二进制和精确大整数', () => {
+    const source = new GridDataSource(encodeColumnar([['9007199254740993', null], ['2', Uint8Array.of(255)]], [
+      descriptor('id', 'id'), descriptor('raw', 'raw'),
+    ]));
+    const { fields, rows } = select(source);
+    expect(buildQueryInsertCopy(source, fields, rows, 'shop', 'orders').text)
+      .toBe("INSERT INTO `shop`.`orders` (`id`, `raw`) VALUES ('9007199254740993', NULL);\n" +
+        "INSERT INTO `shop`.`orders` (`id`, `raw`) VALUES ('2', X'ff');");
   });
 });

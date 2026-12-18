@@ -1,6 +1,6 @@
 import {
   conditionLiteral, pgConditionLiteral, planInList, rowsFromSelection, serializeCopy,
-  type CellValue, type SelectionRowsInput,
+  type CellValue, type SelectionRowsInput, type SelectionRowsResult,
 } from '@dbstudio/core-clipboard';
 import { IdentifierError, quoteIdentifier, quotePgIdentifier } from '@dbstudio/core-sql-ident';
 import type { CellContextMenuState } from './CellContextMenu';
@@ -158,4 +158,43 @@ export function buildUpdateCopy(
     columnTypes: res.columnIndexes.map(i => columns[i].dataType),
   });
   return text ? { text, reason: '' } : reject('原始定位键含 NULL、缺失或无法精确表示');
+}
+
+/** 查询结果允许别名甚至同名列。必须按本次取值的原始下标核对物理来源。 */
+export function buildQueryInsertCopy(
+  source: GridDataSource,
+  columns: readonly GridColumn[],
+  selection: SelectionRowsResult,
+  database: string | undefined,
+  table: string | undefined,
+) {
+  const reject = (reason: string) => ({ text: '', reason: `无法复制 INSERT：${reason}` });
+  if (!database?.trim() || !table?.trim()) return reject('无法确认目标库表');
+  if (selection.truncated) return reject('选区超过复制上限，请缩小范围');
+  const { columnIndexes, rows } = selection;
+  if (!rows.length || !columnIndexes.length || source.columnCount !== columns.length ||
+      rows.some(row => row.length !== columnIndexes.length)) return reject('选区不完整，请重新选择');
+
+  const names: string[] = [];
+  const seen = new Set<string>();
+  for (const i of columnIndexes) {
+    const field = source.reader.payload.columns[i];
+    if (!Number.isInteger(i) || !field || !columns[i] || field.name !== columns[i].name) return reject('列与查询结果不匹配');
+    if (field.sourceDatabase !== database || field.sourceTable !== table ||
+        typeof field.sourceColumn !== 'string' || !field.sourceColumn.trim()) {
+      return reject('无法确认所有选中列均来自目标库表，请隐藏表达式或来源不明的列');
+    }
+    // MySQL 列名不区分大小写。只在去重时折叠，序列化保留原名。
+    const key = field.sourceColumn.toLowerCase();
+    if (seen.has(key)) return reject('同一来源列被重复选中，请只保留一列');
+    seen.add(key);
+    names.push(field.sourceColumn);
+  }
+  try {
+    const text = serializeCopy({ format: 'insert', columns: names, rows, database, table });
+    return { text, reason: '' };
+  } catch (error) {
+    if (error instanceof IdentifierError) return reject('目标库表或来源列名无效');
+    throw error;
+  }
 }

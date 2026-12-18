@@ -2350,6 +2350,7 @@ function ResultGrid({
       editable={false}
       postgres={postgres}
       onNotice={postgres ? onToast : undefined}
+      queryInsert={postgres ? undefined : { onError: onToast }}
       database={database}
       tableName={tableName}
       sortable={sortable}

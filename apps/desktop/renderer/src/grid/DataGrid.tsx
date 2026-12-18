@@ -78,6 +78,7 @@ import {
   COPY_CELL_LIMIT,
   COPY_COLUMN_CELL_LIMIT,
   type CopyFormat,
+  type SelectionRowsResult,
 } from '@dbstudio/core-clipboard';
 import { IconSearch, IconColumns, IconWrap, IconJumpDown, IconX, IconCopy, IconFreeze, IconTranspose, IconFn, IconLink, IconBatchEdit, IconPlus, IconClock, IconUndo, IconRedo, IconRowHeight } from '../ui/icons';
 // T11/T50：键位展示串的唯一来源（本文件的 ⇧⌘E / ⌘0 副本已按裁定改掉）
@@ -89,7 +90,7 @@ import { ColumnQuickFinder } from './ColumnQuickFinder';
 import { aggregateGridRanges, createGridSearch } from './gridAnalysis';
 import { ColumnVisibilityPicker } from './ColumnVisibilityPicker';
 import { HeaderContextMenu, type HeaderContextMenuState } from './HeaderContextMenu';
-import { buildRowKeyCopy, buildUpdateCopy, buildVisibleRowCondition, planGridInList, type UpdateSelection } from './rowKeyCopy';
+import { buildQueryInsertCopy, buildRowKeyCopy, buildUpdateCopy, buildVisibleRowCondition, planGridInList, type UpdateSelection } from './rowKeyCopy';
 import { loadGridViewProfiles, saveGridViewProfiles, type GridViewProfile } from './gridViewProfiles';
 import { TransposedView } from './TransposedView';
 import { ForeignKeyPicker } from './ForeignKeyPicker';
@@ -282,6 +283,8 @@ export interface DataGridProps {
   /** A17：INSERT/UPDATE 复制格式的限定名上下文（TablePane 透传 tab.database/tableName） */
   database?: string;
   tableName?: string;
+  /** MySQL 查询结果复制 INSERT 时核对物理来源，即使宿主没有通知回调也必须检查。 */
+  queryInsert?: { onError?: (message: string) => void };
   /**
    * A20：UPDATE 复制的定位列（主键/唯一键，宿主用 core-mutation 的 locateColumns
    * 算出 —— 判定只有一处，网格不自判）。缺省 = UPDATE 格式禁用。
@@ -463,6 +466,7 @@ export function DataGrid(props: DataGridProps) {
     canRedo = false,
     database,
     tableName,
+    queryInsert,
     locateColumns,
     onQuickFilter,
     onBatchEdit,
@@ -1453,6 +1457,17 @@ export function DataGrid(props: DataGridProps) {
     return true;
   }, [source, columns, locateColumns, visibleColumnIndexes, database, tableName, onNotice]);
 
+  // 右键整行和选区复制共用列映射。普通复制继续使用网格显示名。
+  const serializeSelection = useCallback((format: CopyFormat, res: SelectionRowsResult, includeHeader = false) => {
+    if (format === 'insert' && queryInsert) {
+      const { text, reason } = buildQueryInsertCopy(source, columns, res, database, tableName);
+      if (!text) queryInsert.onError?.(reason);
+      return text;
+    }
+    const names = res.columnIndexes.map((i) => columns[i]?.name ?? `列${i + 1}`);
+    return serializeCopy({ format, columns: names, rows: res.rows, database, table: tableName, includeHeader });
+  }, [source, columns, database, tableName, queryInsert]);
+
   /**
    * A17/A19：复制选中区（用户触发，允许逐格解码）。优先级：
    * **行号列勾选的行 > 矩形选区（取最近一块）> 聚焦行** —— 用户点了行号
@@ -1485,21 +1500,14 @@ export function DataGrid(props: DataGridProps) {
         },
         hasCols ? COPY_COLUMN_CELL_LIMIT : COPY_CELL_LIMIT,
       );
-      if (res.rows.length === 0) {
+      if (res.rows.length === 0 && !(format === 'insert' && queryInsert)) {
         // P2-18b：复制"没反应"是最难自查的一类问题 —— 说清是哪一步为空
         onNotice?.('没有可复制的内容（先选中单元格或勾选行）');
         return false;
       }
-      const names = res.columnIndexes.map((i) => columns[i]?.name ?? `列${i + 1}`);
-      const text = serializeCopy({
-        format,
-        columns: names,
-        rows: res.rows,
-        database,
-        table: tableName,
-        includeHeader,
-      });
+      const text = serializeSelection(format, res, includeHeader);
       if (!text) {
+        if (format === 'insert' && queryInsert) return false;
         onNotice?.(
           format === 'json'
             ? 'JSON 列名重复，请为同名列指定别名，或复制为 CSV'
@@ -1535,7 +1543,7 @@ export function DataGrid(props: DataGridProps) {
       }
       return true;
     },
-    [selection, source, columns, visibleColumns, rowCount, database, tableName, copyUpdate, onNotice],
+    [selection, source, columns, visibleColumns, rowCount, queryInsert, serializeSelection, copyUpdate, onNotice],
   );
 
   // ---- A5：列选择器下拉（点面板外关闭） ----
@@ -2550,20 +2558,13 @@ export function DataGrid(props: DataGridProps) {
         columnIndexes: visibleColumns.map((v) => v.originalIndex),
         valueAt: (r, c) => source.value(r, c),
       });
-      if (res.rows.length === 0) return false;
-      const names = res.columnIndexes.map((i) => columns[i]?.name ?? `列${i + 1}`);
-      const text = serializeCopy({
-        format,
-        columns: names,
-        rows: res.rows,
-        database,
-        table: tableName,
-      });
+      if (res.rows.length === 0 && !queryInsert) return false;
+      const text = serializeSelection(format, res);
       if (!text) return false;
       void navigator.clipboard?.writeText(text).catch(() => undefined);
       return true;
     },
-    [selection, source, columns, visibleColumns, rowCount, database, tableName, copyUpdate],
+    [selection, source, columns, visibleColumns, rowCount, queryInsert, serializeSelection, copyUpdate],
   );
 
   const sortMark = useCallback(
