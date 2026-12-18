@@ -52,6 +52,7 @@ import {
   conditionCount,
   effectiveConditionCount,
   type FilterModel,
+  type FilterGroup,
   type FilterCondition,
   type FilterOperator,
   type LogicOp,
@@ -108,7 +109,7 @@ function LogicChips({
   onChange,
   titlePrefix,
 }: {
-  value: LogicOp;
+  value: LogicOp | null;
   onChange: (v: LogicOp) => void;
   titlePrefix: string;
 }) {
@@ -133,6 +134,30 @@ function LogicChips({
         OR
       </button>
     </span>
+  );
+}
+
+export function setGroupLogic(model: FilterModel, id: string, logic: LogicOp): FilterModel {
+  // 点击组内按钮时同步所有行，包含暂时停用或未填完的条件。
+  return {
+    groups: model.groups.map((g) => g.id !== id ? g : {
+      ...g,
+      logic,
+      conditions: g.conditions.map((c) => c.logic === undefined ? c : { ...c, logic: undefined }),
+    }),
+  };
+}
+
+function GroupLogic({ group, onChange }: { group: FilterGroup; onChange: (v: LogicOp) => void }) {
+  // 首行没有连接符。组头反馈其余各行的实际选择，混合时不高亮任何一侧。
+  const inherited = group.logic ?? 'AND';
+  const links = group.conditions.slice(1).map((c) => c.logic ?? inherited);
+  const mixed = links.some((logic) => logic !== links[0]);
+  return (
+    <div className="fb-group-head">
+      <span className="fb-group-label">组内条件的连接方式{mixed ? '（混合）' : ''}</span>
+      <LogicChips value={mixed ? null : links[0]} titlePrefix="组内条件" onChange={onChange} />
+    </div>
   );
 }
 
@@ -294,18 +319,7 @@ export function FilterBuilder({ model, onChange, columns, connId, database, tabl
 
           {/* 组内逻辑：只在有多于一条条件时才需要（单条时 AND/OR 无意义，藏起来降噪） */}
           {g.conditions.length > 1 ? (
-            <div className="fb-group-head">
-              <span className="fb-group-label">组内条件的连接方式</span>
-              <LogicChips
-                value={g.logic}
-                titlePrefix="组内条件"
-                onChange={(v) =>
-                  onChange({
-                    groups: model.groups.map((x) => (x.id === g.id ? { ...x, logic: v } : x)),
-                  })
-                }
-              />
-            </div>
+            <GroupLogic group={g} onChange={(v) => onChange(setGroupLogic(model, g.id, v))} />
           ) : null}
 
           {g.conditions.length > 0 ? (
@@ -327,6 +341,7 @@ export function FilterBuilder({ model, onChange, columns, connId, database, tabl
                 <ConditionRow
                   key={c.id}
                   cond={c}
+                  groupLogic={g.logic}
                   index={ci}
                   columns={columns}
                   onChange={(patch) => patchCondition(g.id, c.id, patch)}
@@ -679,6 +694,7 @@ function SavedFilterBlock(props: {
 
 function ConditionRow(props: {
   cond: FilterCondition;
+  groupLogic: LogicOp;
   index: number;
   columns: ColumnMeta[];
   onChange: (patch: Partial<FilterCondition>) => void;
@@ -717,7 +733,7 @@ function ConditionRow(props: {
       {/* 逻辑连接符：第一条前面没有东西可连，但要占位以保持网格对齐 */}
       {index > 0 ? (
         <LogicChips
-          value={cond.logic ?? 'AND'}
+          value={cond.logic ?? props.groupLogic ?? 'AND'}
           titlePrefix="与上一条的连接方式"
           onChange={(v) => onChange({ logic: v })}
         />

@@ -1012,6 +1012,19 @@ try {
       await page.waitForTimeout(200);
       const orOn = await page.locator('.filter-cond .fb-logic button.on', { hasText: 'OR' }).count();
       ok('缺陷 4：点击 OR chip 一次即生效（无需展开下拉）', orOn >= 1, `OR 选中态=${orOn}`);
+      const group = page.locator('.filter-group').first();
+      const header = group.locator('.fb-group-head');
+      const rowChips = group.locator('.filter-cond .fb-logic');
+      await header.getByRole('button', { name: 'AND', exact: true }).click();
+      ok('组内 AND 覆盖行内 OR', await rowChips.first().locator('button.on').innerText() === 'AND');
+      await header.getByRole('button', { name: 'OR', exact: true }).click();
+      await group.locator('.fb-add').click();
+      ok('新条件继承组内 OR', await rowChips.last().locator('button.on').innerText() === 'OR');
+      await rowChips.last().getByRole('button', { name: 'AND', exact: true }).click();
+      ok('单行切换不影响其他行，组头显示混合',
+        await rowChips.first().locator('button.on').innerText() === 'OR' &&
+        (await header.innerText()).includes('混合') && await header.locator('[aria-pressed="true"]').count() === 0);
+      await group.locator('.filter-cond .fb-del').last().click();
     }
 
     /**
