@@ -19,9 +19,10 @@
  */
 
 import {
-  MONGO_AUTH_MODES, PG_SSL_MODES, REDIS_AUTH_MODES, SUPPORTED_TYPES, emptySsh, emptySsl, isMysqlConnectTimeoutMs, isMongoDatabaseName,
-  isRedisDb, isRedisDbCount, type ConnectionConfig, type SshConfig, type SslConfig,
+  COLOR_TAGS, SUPPORTED_TYPES, defaultConnectionConfig, emptySsh, emptySsl, validateConnectionConfig,
+  type ColorTag, type ConnectionConfig, type SshConfig, type SslConfig,
 } from '@dbstudio/core-connection';
+import { normalizeGroupPath } from '../workspace/connectionGroups';
 
 /** 文件格式标识（导入时先认它，防止把别家的 JSON 当成本产品配置） */
 export const CONNECTION_BUNDLE_FORMAT = 'dbstudio.connections';
@@ -129,9 +130,69 @@ export type ParseBundleResult =
   | { ok: true; bundle: ConnectionBundle }
   | { ok: false; reason: string };
 
-/** 字符串字段的最小校验（缺字段就当文件损坏，宁可拒绝也不导入半条） */
-function isStr(v: unknown): v is string {
-  return typeof v === 'string';
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** JSON 没有类型保证。先检查字段形态和会被默认值覆盖的非法值，再交给连接校验器。 */
+function invalidField(c: Record<string, unknown>): string | null {
+  for (const key of ['name', 'host', 'user']) if (typeof c[key] !== 'string') return key;
+  if (typeof c.port !== 'number') return 'port';
+  if (c.type !== undefined && !SUPPORTED_TYPES.has(c.type as ConnectionConfig['type'])) return 'type';
+  if (c.defaultDatabase != null && typeof c.defaultDatabase !== 'string') return 'defaultDatabase';
+  if (c.note != null && typeof c.note !== 'string') return 'note';
+  if (c.group != null && (typeof c.group !== 'string' || !normalizeGroupPath(c.group))) return 'group';
+  if (c.colorTag != null && !COLOR_TAGS.includes(c.colorTag as ColorTag)) return 'colorTag';
+  for (const key of ['readOnly', 'promptEveryTime']) {
+    if (c[key] !== undefined && typeof c[key] !== 'boolean') return key;
+  }
+
+  const { ssh, ssl, postgres } = c;
+  if (ssh !== undefined) {
+    if (!isObject(ssh)) return 'ssh';
+    if (typeof ssh.enabled !== 'boolean') return 'ssh.enabled';
+    for (const key of ['host', 'user']) {
+      if ((ssh.enabled || ssh[key] !== undefined) && typeof ssh[key] !== 'string') return `ssh.${key}`;
+    }
+    // 关闭 SSH 时允许保留编辑器清空后的 0，启用时由共享校验器检查整数范围。
+    if ((ssh.enabled || ssh.port !== undefined) && !Number.isFinite(ssh.port)) return 'ssh.port';
+    if ((ssh.enabled || ssh.authType !== undefined) && ssh.authType !== 'privateKey' && ssh.authType !== 'password') return 'ssh.authType';
+    if (ssh.promptEveryTime !== undefined && typeof ssh.promptEveryTime !== 'boolean') return 'ssh.promptEveryTime';
+  }
+  if (ssl !== undefined) {
+    if (!isObject(ssl)) return 'ssl';
+    if (typeof ssl.enabled !== 'boolean') return 'ssl.enabled';
+    if (ssl.rejectUnauthorized !== undefined && typeof ssl.rejectUnauthorized !== 'boolean') return 'ssl.rejectUnauthorized';
+    if ((c.type === 'redis' || c.type === 'mongodb') && ssl.enabled && ssl.rejectUnauthorized !== true) return 'ssl.rejectUnauthorized';
+  }
+  if (postgres !== undefined) {
+    if (!isObject(postgres)) return 'postgres';
+    if (postgres.schema !== undefined && typeof postgres.schema !== 'string') return 'postgres.schema';
+    if (postgres.sslMode !== undefined && typeof postgres.sslMode !== 'string') return 'postgres.sslMode';
+  }
+  if (c.mysqlConnectTimeoutMs !== undefined && (c.type ?? 'mysql') !== 'mysql') return 'mysqlConnectTimeoutMs';
+  if (c.redisDbCount !== undefined && c.type !== 'redis') return 'redisDbCount';
+  if (c.type === 'redis' && c.redisDb === null) return 'redisDb';
+  if (c.type === 'mongodb' && c.mongoAuthSource === '') return 'mongoAuthSource';
+  if (c.type === 'mongodb' && c.defaultDatabase === '') return 'defaultDatabase';
+  return null;
+}
+
+/** 预检和新建使用同一份默认值、字段白名单及凭据重输规则。 */
+function importedConfig(src: ExportedConnection): ConnectionConfig {
+  const defaults = defaultConnectionConfig({ type: src.type ?? 'mysql', postgres: src.postgres });
+  const config = exportConnection({
+    ...defaults, ...src, type: defaults.type,
+    ssh: { ...defaults.ssh, ...src.ssh },
+    ssl: { ...defaults.ssl, ...src.ssl },
+  });
+  return {
+    ...config,
+    id: '',
+    passwordEnc: null,
+    readOnly: config.type !== 'mysql' || config.readOnly,
+    ssh: config.ssh.enabled ? { ...config.ssh, promptEveryTime: true } : config.ssh,
+  };
 }
 
 /**
@@ -147,66 +208,44 @@ export function parseConnectionBundle(text: string): ParseBundleResult {
   } catch {
     return { ok: false, reason: '不是合法的 JSON 文件（可能选错了文件）' };
   }
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+  if (!isObject(raw)) {
     return { ok: false, reason: '文件内容不是连接配置（顶层应为对象）' };
   }
-  const o = raw as Record<string, unknown>;
+  const o = raw;
   if (o.format !== CONNECTION_BUNDLE_FORMAT) {
     return { ok: false, reason: `不是 DB Studio 的连接配置文件（缺少 format=${CONNECTION_BUNDLE_FORMAT}）` };
   }
-  if (typeof o.version !== 'number' || o.version > CONNECTION_BUNDLE_VERSION) {
-    return {
-      ok: false,
-      reason: `文件版本 ${String(o.version)} 高于当前支持的 v${CONNECTION_BUNDLE_VERSION}，请升级应用后再导入`,
-    };
+  if (typeof o.version !== 'number' || !Number.isInteger(o.version) || o.version < 1) {
+    return { ok: false, reason: '文件版本无效' };
+  }
+  if (o.version > CONNECTION_BUNDLE_VERSION) {
+    return { ok: false, reason: `文件版本高于当前支持的 v${CONNECTION_BUNDLE_VERSION}，请升级应用后再导入` };
   }
   if (!Array.isArray(o.connections)) {
     return { ok: false, reason: '文件里没有 connections 数组' };
   }
-  const list = o.connections as unknown[];
+  if (o.count !== undefined && o.count !== o.connections.length) {
+    return { ok: false, reason: '文件中的 count 与连接条数不一致' };
+  }
+  const connections: ExportedConnection[] = [];
   const bad: string[] = [];
-  list.forEach((item, i) => {
-    if (!item || typeof item !== 'object') {
+  o.connections.forEach((item: unknown, i) => {
+    if (!isObject(item)) {
       bad.push(`第 ${i + 1} 条不是对象`);
       return;
     }
-    const c = item as Record<string, unknown>;
-    if (!isStr(c.name) || !c.name.trim()) bad.push(`第 ${i + 1} 条缺少连接名`);
-    else if (!isStr(c.host)) bad.push(`第 ${i + 1} 条（${c.name}）缺少 host`);
-    else if (!isStr(c.user)) bad.push(`第 ${i + 1} 条（${c.name}）缺少 user`);
-    else if (typeof c.port !== 'number') bad.push(`第 ${i + 1} 条（${c.name}）缺少 port`);
-    else if (c.type !== undefined && !SUPPORTED_TYPES.has(c.type as ConnectionConfig['type'])) {
-      bad.push(`第 ${i + 1} 条使用当前不支持的数据库类型`);
-    } else if (c.mysqlConnectTimeoutMs !== undefined && (c.type !== 'mysql' || !isMysqlConnectTimeoutMs(c.mysqlConnectTimeoutMs))) {
-      bad.push(`第 ${i + 1} 条的 MySQL 建连超时不合法`);
-    } else if (c.redisDbCount !== undefined && (c.type !== 'redis' || !isRedisDbCount(c.redisDbCount))) {
-      bad.push(`第 ${i + 1} 条的 Redis 逻辑库总数不合法`);
-    } else if (c.type === 'postgresql' && c.postgres !== undefined) {
-      const { postgres } = c as unknown as ConnectionConfig;
-      if (!postgres || typeof postgres !== 'object' || Array.isArray(postgres) ||
-        (postgres.schema !== undefined && typeof postgres.schema !== 'string') ||
-        (postgres.sslMode !== undefined && !PG_SSL_MODES.includes(postgres.sslMode))) {
-        bad.push(`第 ${i + 1} 条的 PostgreSQL 选项不合法`);
-      }
-    } else if (c.type === 'mongodb') {
-      const { mongoAuth, mongoAuthSource, user, ssh, ssl, defaultDatabase } = c as unknown as ConnectionConfig;
-      if ((mongoAuth === undefined || !MONGO_AUTH_MODES.includes(mongoAuth)) || Boolean(ssh?.enabled) ||
-          (ssl !== undefined && (!ssl || typeof ssl.enabled !== 'boolean' || (ssl.enabled && ssl.rejectUnauthorized !== true))) ||
-          (mongoAuth === 'none' ? user !== '' || mongoAuthSource !== undefined : !user.trim()) ||
-          (mongoAuthSource !== undefined && !isMongoDatabaseName(mongoAuthSource)) ||
-          (defaultDatabase != null && !isMongoDatabaseName(defaultDatabase))) {
-        bad.push(`第 ${i + 1} 条的 MongoDB 选项不合法`);
-      }
-    } else if (c.type === 'redis') {
-      const { redisAuth, redisDb, user, ssh, ssl, defaultDatabase } = c as unknown as ConnectionConfig;
-      if (redisAuth === undefined || !REDIS_AUTH_MODES.includes(redisAuth) ||
-          (redisDb !== undefined && !isRedisDb(redisDb)) || Boolean(ssh?.enabled) ||
-          (ssl !== undefined && (!ssl || typeof ssl.enabled !== 'boolean' || (ssl.enabled && ssl.rejectUnauthorized !== true))) ||
-          defaultDatabase != null ||
-          (redisAuth === 'acl' ? !user.trim() : user !== '')) {
-        bad.push(`第 ${i + 1} 条的 Redis 选项不合法`);
-      }
+    const field = invalidField(item);
+    if (field) {
+      bad.push(`第 ${i + 1} 条的 ${field} 字段无效`);
+      return;
     }
+    const config = importedConfig(item as unknown as ExportedConnection);
+    // 私钥路径不能随包迁移，界面在第一次保存前统一让用户重选。
+    const needsKey = config.ssh.enabled && config.ssh.authType === 'privateKey';
+    const issue = validateConnectionConfig(config).find((issue) =>
+      issue.level === 'error' && !(needsKey && issue.field === 'ssh.privateKeyPath'));
+    if (issue) bad.push(`第 ${i + 1} 条的 ${issue.field} 字段无效`);
+    else connections.push(exportConnection(config));
   });
   if (bad.length > 0) {
     return { ok: false, reason: `文件有 ${bad.length} 处不合法：${bad.slice(0, 3).join('；')}` };
@@ -217,8 +256,8 @@ export function parseConnectionBundle(text: string): ParseBundleResult {
       format: CONNECTION_BUNDLE_FORMAT,
       version: o.version,
       exportedAt: typeof o.exportedAt === 'number' ? o.exportedAt : 0,
-      count: typeof o.count === 'number' ? o.count : list.length,
-      connections: list as ExportedConnection[],
+      count: connections.length,
+      connections,
     },
   };
 }
@@ -257,19 +296,7 @@ export function planConnectionImport(
     const name = uniqueConnectionName(src.name, taken);
     taken.push(name); // 同一文件里的重名也要递增，否则导入后两条同名
     if (name !== src.name) renamed.push({ from: src.name, to: name });
-    const config = exportConnection(src);
-    toCreate.push({
-      ...config,
-      // 旧版备份也没有凭据。SSH 密码必须手输，私钥口令允许留空。
-      ssh: config.ssh.enabled ? { ...config.ssh, promptEveryTime: true } : config.ssh,
-      // 空 id = 新建（主进程按 config.id 有无决定 create/update）
-      id: '',
-      name,
-      type: src.type ?? 'mysql',
-      readOnly: src.type === 'postgresql' || src.type === 'redis' || src.type === 'mongodb' || src.readOnly,
-      // 密文不可能随文件过来：一律要求重输
-      passwordEnc: null,
-    });
+    toCreate.push({ ...importedConfig(src), name });
   }
   return { toCreate, renamed };
 }
