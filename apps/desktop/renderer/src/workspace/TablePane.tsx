@@ -400,6 +400,7 @@ export function TablePane({
         const meta = table.columns.find((c) => c.name === column);
         const cap = columnFilterCapability(meta);
         return {
+          operators: cap.operators,
           canSingle: cap.operators.length > 0,
           canIn: cap.canIn,
           reason: cap.operators.length === 0 ? `列「${column}」不在这张表的元数据里，无法筛选` : cap.inReason,
