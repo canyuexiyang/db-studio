@@ -30,6 +30,7 @@ import {
   planFilterChips,
   planInValues,
   planQuickFilterAppend,
+  planColumnQuickFilter,
   removeConditionFromModel,
   resolveSingleValue,
   splitInInput,
@@ -716,5 +717,74 @@ describe('单元格和列头快筛只在现有结果上追加 AND 条件组', ()
     const quick = planQuickFilterAppend(base);
     if (!quick.ok) throw new Error(quick.reason);
     expect(buildWhere(quick.append(explicit)).sql).toContain(') AND ');
+  });
+});
+
+describe('列头快筛转入完整筛选草稿', () => {
+  const columns = ['id', 'note'].map((name, index) => ({
+    ...col(name, 'text'),
+    postgres: { oid: 25, attributeNumber: index + 1, typeKind: 'b', generated: false, insertable: true, updatable: true },
+  }));
+  const pg = { dialect: 'postgresql' as const, columns };
+  const base = model(cond({ id: 'c1', column: 'id', value: '42' }), cond({ id: 'c2', column: 'note', enabled: false }));
+
+  it.each(['eq', 'contains', 'in', 'notIn'] as const)('%s 空输入预选列但不生效，原条件不被修改', operator => {
+    const before = structuredClone(base);
+    const plan = planColumnQuickFilter(base, 'note', operator, '');
+    expect(plan.build('apply')).toBeNull();
+    const draft = plan.build('draft')!;
+    expect(draft.groups[1].conditions[0]).toMatchObject({ column: 'note', operator });
+    expect(isConditionComplete(draft.groups[1].conditions[0])).toBe(false);
+    expect(buildWhere(draft)).toEqual(buildWhere(base));
+    expect(buildWhere(draft, pg)).toEqual(buildWhere(base, pg));
+    expect(base).toEqual(before);
+  });
+
+  it.each([
+    ['eq', 'NULL', 'isNull'], ['ne', '\\N', 'isNotNull'], ['eq', "''", 'eq'], ['ne', "''", 'ne'],
+    ['contains', " O'Reilly% ", 'contains'], ['isNull', '', 'isNull'],
+  ] as const)('%s 输入 %s 与直接应用使用同一条件', (operator, raw, resolved) => {
+    const plan = planColumnQuickFilter(base, 'note', operator, raw);
+    const draft = plan.build('draft')!;
+    expect(draft).toEqual(plan.build('apply'));
+    expect(draft.groups[1].conditions[0].operator).toBe(resolved);
+    if (raw === "''") expect(buildWhere(draft, pg).params).toEqual(['42', '']);
+    if (operator === 'contains') {
+      expect(buildWhere(draft, pg).params).toEqual(['42', "% O'Reilly\\% %"]);
+      expect(buildWhere(draft).params).toEqual(['42', "% O'Reilly% %"]);
+    }
+    const restored = removeConditionFromModel(draft, draft.groups[1].conditions[0].id);
+    expect(restored.model).toEqual(base);
+  });
+
+  it.each(['in', 'notIn'] as const)('%s 保留混合 NULL、空串、去重和排除语义', operator => {
+    const plan = planColumnQuickFilter(base, 'note', operator, "a, '', a, NULL");
+    const draft = plan.build('draft')!;
+    expect(draft).toEqual(plan.build('apply'));
+    const negative = operator === 'notIn';
+    const sql = negative ? 'NOT IN ($2, $3) AND "note" IS NOT NULL' : 'IN ($2, $3) OR "note" IS NULL';
+    expect(buildWhere(draft, pg)).toMatchObject({ sql: '"id" = $1 AND ("note" ' + sql + ')', params: ['42', 'a', ''] });
+    expect(buildWhere(draft).params).toEqual(['42', 'a', '']);
+    expect(draft.groups[0]).toEqual(base.groups[0]);
+  });
+
+  it('非法输入或组间 OR 不得生成草稿，超限只允许明确告知后的原快筛', () => {
+    for (const [op, raw] of [['contains', 'NULL'], ['gt', "''"], ['in', ' , , ']] as const) {
+      const invalid = planColumnQuickFilter(base, 'note', op, raw);
+      expect(invalid.draftReason).not.toBe('');
+      expect(invalid.build('draft')).toBeNull();
+      expect(invalid.build('apply')).toBeNull();
+    }
+    const or = appendFilterGroups(base, [{ join: 'OR', conditions: [{ column: 'note', operator: 'isNull' }] }]);
+    const blocked = planColumnQuickFilter(or, 'note', 'eq', '');
+    expect(blocked.draftReason).toMatch(/OR.*顶部.*完整筛选器/);
+    expect(blocked.build('draft')).toBeNull();
+    const values = Array.from({ length: QUICK_IN_LIMIT }, (_, i) => String(i)).join(',');
+    expect(planColumnQuickFilter(null, 'id', 'in', values).build('draft')).not.toBeNull();
+    const tooMany = planColumnQuickFilter(null, 'id', 'in', values + ',other');
+    expect(tooMany.draftReason).toContain(String(QUICK_IN_LIMIT));
+    expect(tooMany.build('draft')).toBeNull();
+    expect(buildWhere(tooMany.build('apply')!).params).toHaveLength(QUICK_IN_LIMIT);
+    expect(tooMany.summary).toContain('上限');
   });
 });

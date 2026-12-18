@@ -23,7 +23,7 @@ import { gridColumnsMatchTable, type GridDataSource } from '../grid/useGridData'
 import { FilterBar } from '../grid/FilterBar';
 import { HeaderFilterContext, type HeaderFilterBridge, type ColumnFilterMode } from '../grid/headerFilterBridge';
 import { columnFilterCapability, removeConditionFromModel, type CellFilterInput } from '../grid/filterBarModel';
-import { blankFilter, effectiveConditionCount, type FilterModel } from '@dbstudio/core-filter';
+import { blankFilter, effectiveConditionCount, filterableColumns, type FilterModel } from '@dbstudio/core-filter';
 import { openTableSqlPreview } from '../filter/preview';
 import {
   locateColumns as mutationLocateColumns,
@@ -91,7 +91,7 @@ export interface TablePaneHandlers {
    * T24：「在完整筛选器中编辑」—— 宿主打开既有筛选构建器并预选该列。
    * 未接 = 该入口在浮层里禁用并写明原因（不许出现点了没反应的按钮）。
    */
-  onOpenFilterBuilder?: (tabId: string, column: string) => void;
+  onOpenFilterBuilder?: (tab: TableTabState, draft: FilterModel) => boolean;
   /**
    * V1：⌘V 粘贴多行。anchor = 网格焦点单元格（从这格按列对齐）。App 侧读剪贴板 →
    * planPasteFromText → 脏单元格；不可编辑表在此给明确提示（不允许静默失效）。
@@ -436,8 +436,8 @@ export function TablePane({
   );
 
   const handleOpenBuilder = useCallback(
-    (column: string) => handlers.onOpenFilterBuilder?.(tab.id, column),
-    [handlers, tab.id],
+    (draft: FilterModel) => handlers.onOpenFilterBuilder?.(tab, draft),
+    [handlers, tab],
   );
 
   // A21：列头左键三态 / 右键菜单显式方向（direction 由 DataGrid 透传，null = 清空）
@@ -689,6 +689,8 @@ export function TablePane({
           onApplyModel={handleApplyQuickModel}
           // 未接线的宿主 → 浮层里该按钮禁用并说明
           onOpenBuilder={handlers.onOpenFilterBuilder ? handleOpenBuilder : null}
+          builderColumns={quickFilter ? filterableColumns(table) : undefined}
+          builderBlocked={!active || schemaMismatch || !tab.payload ? '表已切换或列定义已变化，请刷新后再编辑' : undefined}
           quick={quickFilter}
           onCloseQuick={() => setQuickFilter(null)}
         />

@@ -1041,7 +1041,20 @@ export function App() {
    *       草稿只在弹窗生命周期内存在，取消即丢弃。
    */
   const [filterDraft, setFilterDraft] = useState<FilterModel | null>(null);
-  const [filterOpen, setFilterOpen] = useState(false);
+  const [filterTabId, setFilterTabId] = useState<string | null>(null);
+  const beginFilterDraft = useCallback((tabId: string, draft: FilterModel) => {
+    setFilterTabId(tabId);
+    setFilterDraft(draft);
+  }, []);
+
+  /** 取消、遮罩、Esc 或切换表标签都丢弃当前草稿。 */
+  const closeFilter = useCallback(() => {
+    setFilterTabId(null);
+    setFilterDraft(null);
+  }, []);
+  useEffect(() => {
+    if (filterTabId && filterTabId !== openTab?.id) closeFilter();
+  }, [filterTabId, openTab?.id, closeFilter]);
 
   /** 编辑器用的连接上下文：当前打开的 tab 所属连接，否则第一个连接 */
   const sqlConnId = (documentTab ? null : activeTab?.connId) ?? connections.find(supportsSql)?.id ?? null;
@@ -3353,6 +3366,17 @@ export function App() {
           { keepSort: true, sorts: t.sorts, filter: next },
         );
       },
+      onOpenFilterBuilder: (tab, draft) => {
+        const current = ws.getTable(tab.id);
+        if (!current || activeTableIdRef.current !== tab.id || current.loading || current.staleSchema ||
+            current.filter !== tab.filter || current.table !== tab.table || current.payload !== tab.payload ||
+            (current.pg && pgCatalogRef.current[current.connId]?.activeDatabase !== current.database)) {
+          setToast('当前表或筛选条件已变化，请重新打开列头快筛');
+          return false;
+        }
+        beginFilterDraft(tab.id, draft);
+        return true;
+      },
       // V1：⌘V 粘贴（从网格焦点格落点对齐）
       onPaste: (tabId, s, anchor) => void onPasteRows(tabId, anchor, s),
       // V2：⌘⌫ 删除选中行（走 buildMutationPlan 的 deletes + 保存预演）
@@ -3376,7 +3400,7 @@ export function App() {
       },
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [onSortChange, onRequestSave, openTab, sources, ws, onDuplicateRow, onAddBlankRow, onQuickFilter, onPasteRows, onDeleteRows, onBatchEdit, onBatchDiscard, onFindReferencingRows, onFollowForeignKey, onLookupForeignKeyValues, readOnlyConns, registerExportSnapshot],
+    [beginFilterDraft, pgCatalogRef, setToast, onSortChange, onRequestSave, openTab, sources, ws, onDuplicateRow, onAddBlankRow, onQuickFilter, onPasteRows, onDeleteRows, onBatchEdit, onBatchDiscard, onFindReferencingRows, onFollowForeignKey, onLookupForeignKeyValues, readOnlyConns, registerExportSnapshot],
   );
 
   const onCellModalCommitDraft = useCallback((text: string | null) => {
@@ -5117,15 +5141,8 @@ if (table.kind === 'table') {
 
   /** 打开弹窗：把草稿种子设为当前已应用的筛选（没有就空） */
   const openFilter = useCallback(() => {
-    setFilterDraft(openTab?.filter ?? emptyFilter());
-    setFilterOpen(true);
-  }, [openTab]);
-
-  /** 关闭弹窗（取消 / 点遮罩 / Esc）：草稿直接丢弃 */
-  const closeFilter = useCallback(() => {
-    setFilterOpen(false);
-    setFilterDraft(null);
-  }, []);
+    if (openTab) beginFilterDraft(openTab.id, openTab.filter ?? emptyFilter());
+  }, [openTab, beginFilterDraft]);
 
   const applyFilter = useCallback(() => {
     if (!openTab || !filterDraft) return;
@@ -6923,7 +6940,7 @@ if (table.kind === 'table') {
         </div>
       )}
 
-      {filterOpen && openTab && filterDraft ? (
+      {openTab && filterTabId === openTab.id && filterDraft ? (
         <div className="modal-mask" onClick={closeFilter}>
           <div className="modal filter-modal" role="dialog" aria-modal="true" aria-label="筛选"
             onClick={e => e.stopPropagation()} onKeyDown={e => {

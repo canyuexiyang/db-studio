@@ -284,3 +284,23 @@ describe('列头快筛遇到组间 OR', () => {
     expect(tag(html, mode === 'in' ? 'fb-qf-values' : 'fb-qf-value', mode === 'in' ? 'textarea' : 'input')).not.toContain('disabled');
   });
 });
+
+it('有宿主时，组间 OR、列缺失或正在加载不能转入失效草稿', () => {
+  const quick = { column: 'id', mode: 'single' } as const;
+  const onOpenBuilder = () => undefined;
+  const applied = model(cond({ id: 'c1', column: 'id' }));
+  applied.groups.push({ id: 'g2', join: 'OR', logic: 'AND', conditions: [cond({ id: 'c2', column: 'status' })] });
+  for (const [patch, reason] of [
+    [{ applied }, /OR.*顶部.*完整筛选器/],
+    [{ columns: [] }, /列/],
+    [{ builderColumns: [] }, /完整筛选器中没有这一列/],
+    [{ loading: true }, /加载/],
+  ] as const) {
+    const button = tag(render({ ...patch, quick, onOpenBuilder }), 'fb-qf-builder');
+    expect(button).toContain('disabled');
+    expect(button).toMatch(reason);
+  }
+  const ready = tag(render({ quick: { column: 'status', mode: 'in' }, onOpenBuilder }), 'fb-qf-builder');
+  expect(ready).not.toContain('disabled');
+  expect(ready).toContain('草稿');
+});

@@ -32,16 +32,10 @@ import { IconFilter, IconPlus, IconX } from '../ui/icons';
 import { isImeComposing } from '../ui/imeGuard';
 import type { ColumnFilterMode } from './headerFilterBridge';
 import {
-  QUICK_IN_LIMIT,
-  planQuickFilterAppend,
-  buildInGroups,
+  planColumnQuickFilter,
   columnFilterCapability,
-  describeInPlan,
   planBarStatus,
   planFilterChips,
-  planInValues,
-  resolveSingleValue,
-  splitInInput,
   type FilterChip,
 } from './filterBarModel';
 
@@ -63,8 +57,10 @@ export interface FilterBarProps {
   onClearAll: () => void;
   /** 快筛浮层的应用：把追加后的完整模型交给宿主（追加 AND、去重/NULL/上限规则都在 model 里） */
   onApplyModel: (next: FilterModel, note: string) => void;
-  /** 「在完整筛选器里继续」：预选该列打开既有筛选构建器。没接 → 该按钮禁用并说明 */
-  onOpenBuilder?: ((column: string) => void) | null;
+  /** 仅打开完整模型草稿，不触发查询。宿主发现表已变化时可返回 false。 */
+  onOpenBuilder?: ((draft: FilterModel) => void | boolean) | null;
+  builderColumns?: readonly ColumnMeta[];
+  builderBlocked?: string;
   /** 快筛浮层的受控开关（列头菜单传入列名 + 模式）；null = 关闭 */
   quick?: { column: string; mode: ColumnFilterMode } | null;
   /** 关闭快筛浮层 */
@@ -91,6 +87,8 @@ export function FilterBar({
   onClearAll,
   onApplyModel,
   onOpenBuilder,
+  builderColumns = columns,
+  builderBlocked,
   quick = null,
   onCloseQuick,
 }: FilterBarProps) {
@@ -187,6 +185,8 @@ export function FilterBar({
           onClose={() => onCloseQuick?.()}
           onApplyModel={onApplyModel}
           onOpenBuilder={onOpenBuilder}
+          builderColumns={builderColumns}
+          builderBlocked={loading ? '正在加载表数据，请稍后再编辑' : builderBlocked}
         />
       ) : null}
     </div>
@@ -203,7 +203,9 @@ function QuickFilter(props: {
   initialMode: ColumnFilterMode;
   onClose: () => void;
   onApplyModel: (next: FilterModel, note: string) => void;
-  onOpenBuilder?: ((column: string) => void) | null;
+  onOpenBuilder: FilterBarProps['onOpenBuilder'];
+  builderColumns: readonly ColumnMeta[];
+  builderBlocked?: string;
 }) {
   const { base, columns, initialColumn, initialMode, onClose, onApplyModel, onOpenBuilder } = props;
 
@@ -221,42 +223,15 @@ function QuickFilter(props: {
   const operators = cap.operators.length > 0 ? cap.operators : (['eq'] as FilterOperator[]);
   const effectiveOp = operators.includes(operator) ? operator : operators[0];
 
-  const single = resolveSingleValue(effectiveOp, value);
-  const plan = planInValues(splitInInput(valuesText), QUICK_IN_LIMIT);
-  const summary = describeInPlan(plan, QUICK_IN_LIMIT, negate);
   const equality = effectiveOp === 'eq' || effectiveOp === 'ne';
-
-  /** 当前输入能不能应用（不能应用时按钮禁用并说明，绝不静默什么都不做） */
-  const inputGate: { ok: boolean; reason: string } = !column
-    ? { ok: false, reason: '请先选择一列' }
-    : inMode
-      ? plan
-      : needsValue(effectiveOp) && value.trim() === ''
-        ? { ok: false, reason: equality ? "请输入值，查 NULL 写 NULL，查空串写 ''" : '请输入要匹配的值' }
-        : single;
-  const quick = planQuickFilterAppend(base);
-  const gate = quick.ok ? inputGate : quick;
+  const plan = planColumnQuickFilter(base, column, inMode ? negate ? 'notIn' : 'in' : effectiveOp, inMode ? valuesText : value);
+  const builderReason = !onOpenBuilder ? '宿主未接入筛选构建器'
+    : props.builderBlocked || plan.draftReason ||
+      (props.builderColumns.some(c => c.name === column) ? '' : '完整筛选器中没有这一列，请使用快筛');
 
   function apply(): void {
-    if (!quick.ok || !inputGate.ok) return;
-    if (inMode) {
-      const r = buildInGroups(column, plan, negate);
-      if (!r.ok) return;
-      onApplyModel(quick.append(r.groups), summary);
-      return;
-    }
-    const next = quick.append([
-      {
-        conditions: [
-          {
-            column,
-            operator: single.operator,
-            value: single.value === null ? undefined : single.value,
-          },
-        ],
-      },
-    ]);
-    onApplyModel(next, `${column} ${OPERATOR_LABELS[single.operator]}`);
+    const next = plan.build('apply');
+    if (next) onApplyModel(next, plan.summary);
   }
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>): void => {
@@ -339,7 +314,7 @@ function QuickFilter(props: {
             排除这些值（NOT IN）
           </label>
           <div className="fbbar-summary" data-testid="fb-qf-summary">
-            {summary}
+            {plan.summary}
           </div>
         </>
       ) : (
@@ -368,9 +343,9 @@ function QuickFilter(props: {
         </div>
       )}
 
-      {gate.reason ? (
+      {plan.applyReason || (onOpenBuilder && builderReason) ? (
         <div className="fbbar-reason" data-testid="fb-qf-reason">
-          {gate.reason}
+          {plan.applyReason || builderReason}
         </div>
       ) : null}
 
@@ -378,24 +353,19 @@ function QuickFilter(props: {
         <button
           type="button"
           data-testid="fb-qf-builder"
-          disabled={!onOpenBuilder || !column}
-          title={
-            onOpenBuilder && column
-              ? '在完整筛选构建器里继续编辑（已预选这一列）'
-              : onOpenBuilder
-                ? '请先选择一列'
-                : '宿主未接入筛选构建器'
-          }
+          disabled={!!builderReason}
+          title={builderReason || '带入当前条件和输入，继续编辑筛选草稿'}
           onClick={() => {
-            if (column) onOpenBuilder?.(column);
-            onClose();
+            if (!onOpenBuilder || builderReason) return;
+            const draft = plan.build('draft');
+            if (draft && onOpenBuilder(draft) !== false) onClose();
           }}
         >
           <IconPlus size={10} />
           在完整筛选器中编辑
         </button>
         <span className="spacer" />
-        <button type="button" className="primary" data-testid="fb-qf-apply" disabled={!gate.ok} title={gate.ok ? '加入条件并立即重新查询' : gate.reason} onClick={apply}>
+        <button type="button" className="primary" data-testid="fb-qf-apply" disabled={!!plan.applyReason} title={plan.applyReason || '加入条件并立即重新查询'} onClick={apply}>
           应用
         </button>
       </div>

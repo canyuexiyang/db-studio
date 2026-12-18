@@ -19,6 +19,7 @@
 
 import { cellToDisplay, IN_LIST_LIMIT } from '@dbstudio/core-clipboard';
 import {
+  OPERATOR_LABELS,
   effectiveConditionCount,
   isConditionComplete,
   isListOperator,
@@ -386,6 +387,34 @@ export function buildInGroups(
     conditions.push({ column, operator: negated ? 'isNotNull' : 'isNull' });
   }
   return { ok: true, groups: [{ logic: negated && plan.hasNull ? 'AND' : 'OR', conditions }], reason: '' };
+}
+
+/** 直接应用和转入完整筛选器共用同一份计划，仅在点击时追加条件。 */
+export function planColumnQuickFilter(base: FilterModel | null, column: string, operator: FilterOperator, raw: string) {
+  const quick = planQuickFilterAppend(base);
+  const list = isListOperator(operator) ? planInValues(splitInInput(raw)) : null;
+  const negate = operator === 'notIn';
+  const single = resolveSingleValue(operator, raw);
+  const summary = list ? describeInPlan(list, QUICK_IN_LIMIT, negate) : `${column} ${OPERATOR_LABELS[single.operator]}`;
+  const blank = needsValue(operator) && raw.trim() === '';
+  const missing = operator === 'eq' || operator === 'ne' ? "请输入值，查 NULL 写 NULL，查空串写 ''" : '请输入要匹配的值';
+  const blocked = !quick.ok ? quick.reason : !column ? '请先选择一列' : '';
+  const applyReason = blocked || (list ? list.reason : blank ? missing : single.reason);
+  const draftReason = blocked || (list?.truncated
+    ? `清单超过 ${QUICK_IN_LIMIT} 个值，无法完整转入草稿，请缩小范围`
+    : blank ? '' : applyReason);
+
+  function build(action: 'apply' | 'draft'): FilterModel | null {
+    if (!quick.ok || (action === 'apply' ? applyReason : draftReason)) return null;
+    // 未输入时只预选字段与运算符。省略值才能与明确输入的空串区分。
+    if (blank) return quick.append([{ conditions: [{ column, operator }] }]);
+    if (list) {
+      const result = buildInGroups(column, list, negate);
+      return result.ok ? quick.append(result.groups) : null;
+    }
+    return quick.append([{ conditions: [{ column, operator: single.operator, value: single.value ?? undefined }] }]);
+  }
+  return { applyReason, draftReason, summary, build };
 }
 
 // ---------- 条件条（T26）----------
