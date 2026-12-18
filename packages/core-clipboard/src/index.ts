@@ -131,8 +131,8 @@ export const IN_LIST_LIMIT = 1_000;
 export interface InListInput {
   /** 列名（已转义前的原始名；空串 = 无法确定单列 → 直接判不可用） */
   column: string;
-  /** 该列的原始值，按行序 */
-  values: readonly CellValue[];
+  /** 该列的原始值，按行序。网格提供迭代器，只解码当前列。 */
+  values: Iterable<CellValue>;
   /** 上限，默认 IN_LIST_LIMIT */
   limit?: number;
   /** PostgreSQL 提供协议 OID 或表结构类型，缺省沿用 MySQL。 */
@@ -179,7 +179,6 @@ export function planInList(input: InListInput) {
 
   if (!column || (!postgres && !column.trim())) return fail('只支持单列：请在某一个数据列上右键（行号列上没有「哪一列」可言）');
   if (!Number.isSafeInteger(limit) || limit <= 0) return fail('上限设置无效');
-  if (input.values.length === 0) return fail('没有可用来生成 IN 清单的值');
 
   let colRef: string;
   try {
@@ -204,7 +203,10 @@ export function planInList(input: InListInput) {
     } else {
       seen.add(value);
     }
+    // 已确定截断且已包含 NULL，余下行不再影响清单。数组调用仍保留完整的去重统计。
+    if (truncated && nullCount && !Array.isArray(input.values)) break;
   }
+  if (!seen.size && !nullCount) return fail('没有可用来生成 IN 清单的值');
 
   const stats = { ok: true as const, used: seen.size, deduped, nullCount, truncated };
   return {

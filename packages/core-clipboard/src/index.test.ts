@@ -978,3 +978,8 @@ describe('PostgreSQL 单列 IN 清单', () => {
     }
   });
 });
+
+it('单列 IN 迭代器没有提供值时拒绝生成 IS NULL', () => {
+  const empty = new Set<string>().values();
+  expect(planInList({ column: 'id', values: empty })).toMatchObject({ ok: false, condition: '' });
+});

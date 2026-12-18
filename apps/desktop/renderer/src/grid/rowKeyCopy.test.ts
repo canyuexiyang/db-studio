@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { encodeColumnar } from '@dbstudio/core-ipc-codec';
-import { buildRowKeyCopy, buildUpdateCopy, buildVisibleRowCondition } from './rowKeyCopy';
+import { COPY_CELL_LIMIT, IN_LIST_LIMIT } from '@dbstudio/core-clipboard';
+import { FilteredResultRows } from '../editor/resultGridFilter';
+import { buildRowKeyCopy, buildUpdateCopy, buildVisibleRowCondition, planGridInList } from './rowKeyCopy';
 import { GridDataSource } from './useGridData';
 import type { GridColumn } from './DataGrid';
 
@@ -204,5 +206,66 @@ describe('PostgreSQL 复制 WHERE 定位条件与当前行条件', () => {
       expect(buildVisibleRowCondition(bad, cols.map((col, originalIndex) => ({ col, originalIndex })), 0, true)).toBeNull();
       expect(buildRowKeyCopy(bad, cols, ['id', name], 0, true)).toBeNull();
     }
+  });
+});
+
+describe('单列 IN 清单只读取右键所在的原列', () => {
+  const fields = [0, 1].map(() => ({ name: 'same', dataType: 'STR', width: 100 }));
+  const menu = { column: 'same', col: 1, row: 0, rows: [] as number[] };
+  const fresh = () => new GridDataSource(encodeColumnar([[1, 2], [3, 4], [5, null]], ['same', 'same']));
+
+  it('同名列单选、隐藏首列后多选和草稿均按原列序取值', () => {
+    const source = fresh();
+    expect(planGridInList(source, fields, [0, 1], menu)?.plan.build().condition).toBe('`same` IN (2)');
+    expect(planGridInList(source, fields, [1], { ...menu, rows: [0, 1] })?.plan.build().condition)
+      .toBe('`same` IN (2, 4)');
+    source.setDirty(1, 1, 'new');
+    expect(planGridInList(source, fields, [1], { ...menu, rows: [0, 1] })?.plan.build().condition)
+      .toBe("`same` IN (2, 'new')");
+    expect(source.reader.stats.cellsDecoded).toBe(4);
+  });
+
+  it('本地筛选结果按可见行读取，列的 PostgreSQL OID 也取自同一索引', () => {
+    const source = new GridDataSource(encodeColumnar([['{}', '1.01'], ['{}', '9007199254740993.01'], ['{}', null]],
+      fields.map(({ name }, i) => ({ name, typeCode: 0, postgres: { oid: i === 0 ? 114 : 1700, tableOid: 1, attributeNumber: i + 1 } }))));
+    const filtered = new FilteredResultRows(source, [1, 2]);
+    const result = planGridInList(filtered, fields, [1], { ...menu, rows: [0, 1] }, true);
+    expect(result?.plan.build().condition).toBe('("same" IN (9007199254740993.01) OR "same" IS NULL)');
+    expect(source.reader.stats.cellsDecoded).toBe(2);
+  });
+
+  it('前两万行重复时仍能发现末尾新值和 NULL，统计不再受普通复制格数限制', () => {
+    expect(COPY_CELL_LIMIT).toBe(20_000);
+    const rows = Array.from({ length: 20_002 }, (_, i) => i);
+    const source = new GridDataSource(encodeColumnar(rows.map(i => [i, i === 20_001 ? null : i === 20_000 ? 3 : 2]),
+      ['same', 'same']));
+    const result = planGridInList(source, fields, [0, 1], { ...menu, rows });
+    expect(result?.plan).toMatchObject({ used: 2, deduped: 19_999, nullCount: 1, truncated: false });
+    expect(result?.plan.build().condition).toBe('(`same` IN (2, 3) OR `same` IS NULL)');
+    expect(source.reader.stats.cellsDecoded).toBe(20_002);
+  });
+
+  it('计入上限后的 NULL，一旦明确截断且有 NULL 就不再解码余行', () => {
+    const rows = Array.from({ length: 20_002 }, (_, i) => i);
+    const source = new GridDataSource(encodeColumnar(rows.map(i => [i, i === IN_LIST_LIMIT + 1 ? null : i]), ['same', 'same']));
+    const result = planGridInList(source, fields, [1], { ...menu, rows });
+    expect(result?.plan).toMatchObject({ used: IN_LIST_LIMIT, truncated: true, nullCount: 1 });
+    expect(result?.plan.build().condition).toContain('999) OR `same` IS NULL)');
+    expect(source.reader.stats.cellsDecoded).toBe(IN_LIST_LIMIT + 2);
+  });
+
+  it('拒绝过期行、行号、隐藏或无效列及名称不匹配的快照，不读取部分数据', () => {
+    const source = fresh();
+    for (const invalid of [
+      { row: -1 }, { row: 3 }, { row: 0.5 }, { rows: [0, 3] }, { rows: [1, 1.2] },
+      { col: -1 }, { col: 2 }, { col: 0.5 }, { column: '' }, { column: 'other' },
+    ]) {
+      expect(planGridInList(source, fields, [0, 1], { ...menu, ...invalid })).toBeNull();
+    }
+    expect(planGridInList(source, fields, [0], menu)).toBeNull();
+    const stale = [fields[0], { ...fields[1], name: 'other' }];
+    expect(planGridInList(source, stale, [1], menu)).toBeNull();
+    expect(planGridInList(source, stale, [1], { ...menu, column: 'other' })).toBeNull();
+    expect(source.reader.stats.cellsDecoded).toBe(0);
   });
 });

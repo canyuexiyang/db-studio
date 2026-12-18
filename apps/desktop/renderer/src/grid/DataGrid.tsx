@@ -74,7 +74,6 @@ import {
   rowsFromSelection,
   serializeCopy,
   cellToDisplay,
-  planInList,
   IN_LIST_LIMIT,
   COPY_CELL_LIMIT,
   COPY_COLUMN_CELL_LIMIT,
@@ -90,7 +89,7 @@ import { ColumnQuickFinder } from './ColumnQuickFinder';
 import { aggregateGridRanges, createGridSearch } from './gridAnalysis';
 import { ColumnVisibilityPicker } from './ColumnVisibilityPicker';
 import { HeaderContextMenu, type HeaderContextMenuState } from './HeaderContextMenu';
-import { buildRowKeyCopy, buildUpdateCopy, buildVisibleRowCondition, type UpdateSelection } from './rowKeyCopy';
+import { buildRowKeyCopy, buildUpdateCopy, buildVisibleRowCondition, planGridInList, type UpdateSelection } from './rowKeyCopy';
 import { loadGridViewProfiles, saveGridViewProfiles, type GridViewProfile } from './gridViewProfiles';
 import { TransposedView } from './TransposedView';
 import { ForeignKeyPicker } from './ForeignKeyPicker';
@@ -2305,7 +2304,7 @@ export function DataGrid(props: DataGridProps) {
   );
 
   // ---- A3：单元格右键菜单 ----
-  const [ctxMenu, setCtxMenu] = useState<CellContextMenuState | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<(CellContextMenuState & { inListSource?: GridDataSource }) | null>(null);
 
   // ---- T25/T36/T37：单元格值编辑浮层 ----
   /**
@@ -2429,27 +2428,9 @@ export function DataGrid(props: DataGridProps) {
    *  2. 单列语义必须在菜单层锁死：行号右键（`column === ''`）没有「哪一列」可言，
    *     一律不给这一项 —— 这是报告 §5 D20「明确选区与整行」的直接落实。
    */
-  const inListForMenu = useMemo(() => {
-    if (!ctxMenu || !ctxMenu.column) return null;
-    const i = columns.findIndex((c) => c.name === ctxMenu.column);
-    if (i < 0) return null;
-    const rows = ctxMenu.rows.length > 0 ? ctxMenu.rows : [ctxMenu.row];
-    const res = rowsFromSelection({
-      ranges: [],
-      focusRow: rows[0],
-      selectedRows: rows,
-      rowCount,
-      colCount: columns.length,
-      columnIndexes: [i],
-      valueAt: (r, c) => source.value(r, c),
-    });
-    const values = res.rows.map((r) => r[0]);
-    const plan = planInList({
-      column: ctxMenu.column, values,
-      postgres: postgres ? { oid: source.reader.payload.columns[i]?.postgres?.oid, dataType: columns[i].dataType } : undefined,
-    });
-    return plan.ok ? { col: ctxMenu.column, plan } : null;
-  }, [ctxMenu, columns, rowCount, source, postgres]);
+  const inListForMenu = useMemo(() => ctxMenu?.inListSource === source
+    ? planGridInList(source, columns, visibleColumnIndexes, ctxMenu, postgres)
+    : null, [ctxMenu, source, columns, visibleColumnIndexes, rowCount, revision, postgres]);
 
   const rowKeyForMenu = useMemo(() => ctxMenu && locateColumns?.length
     ? buildRowKeyCopy(source, columns, locateColumns, ctxMenu.row, postgres)
@@ -2509,11 +2490,12 @@ export function DataGrid(props: DataGridProps) {
         col,
         column: columns[col]?.name ?? '',
         cellValue: displayValueOf(row, col),
+        inListSource: source,
         rows: selection.selectedRows,
       });
       viewportRef.current?.focus();
     },
-    [selection, bumpSelection, columns, displayValueOf],
+    [selection, bumpSelection, columns, displayValueOf, source],
   );
 
   // 从事件目标取原始行列，滚动挂载单元格时无需为每格创建三份回调。

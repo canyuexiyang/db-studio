@@ -1,5 +1,9 @@
-import { conditionLiteral, pgConditionLiteral, rowsFromSelection, serializeCopy, type CellValue, type SelectionRowsInput } from '@dbstudio/core-clipboard';
+import {
+  conditionLiteral, pgConditionLiteral, planInList, rowsFromSelection, serializeCopy,
+  type CellValue, type SelectionRowsInput,
+} from '@dbstudio/core-clipboard';
 import { IdentifierError, quoteIdentifier, quotePgIdentifier } from '@dbstudio/core-sql-ident';
+import type { CellContextMenuState } from './CellContextMenu';
 import type { GridColumn } from './DataGrid';
 import type { GridDataSource } from './useGridData';
 
@@ -73,6 +77,33 @@ export function buildVisibleRowCondition(
     predicates.push(cell.predicate);
   }
   return predicates.join(' AND ');
+}
+
+/** 单列 IN 以菜单的原列下标取值。同名查询结果列不能通过名称反查下标。 */
+export function planGridInList(
+  source: GridDataSource,
+  columns: readonly GridColumn[],
+  visibleColumnIndexes: readonly number[],
+  menu: Pick<CellContextMenuState, 'column' | 'col' | 'row' | 'rows'>,
+  postgres = false,
+) {
+  const { column, col, row, rows } = menu;
+  if (!column || !Number.isInteger(col) || !visibleColumnIndexes.includes(col) ||
+      columns[col]?.name !== column || source.columnName(col) !== column) return null;
+  const rowCount = source.totalRows;
+  const invalid = (index: number) => !Number.isInteger(index) || index < 0 || index >= rowCount;
+  if (invalid(row) || rows.some(invalid)) return null;
+
+  // 行号勾选快照本身已升序且不重复。普通复制的格数限制不适用于去重后的 IN 条目数。
+  function* values() {
+    if (!rows.length) yield source.value(row, col);
+    else for (const index of rows) yield source.value(index, col);
+  }
+  const plan = planInList({
+    column, values: values(),
+    postgres: postgres ? { oid: source.reader.payload.columns[col]?.postgres?.oid, dataType: columns[col].dataType } : undefined,
+  });
+  return plan.ok ? { col: column, plan } : null;
 }
 
 export type UpdateSelection = Omit<SelectionRowsInput, 'rowCount' | 'colCount' | 'valueAt'>;
