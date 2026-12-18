@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { defaultConnectionConfig } from '@dbstudio/core-connection';
 import { ColumnarReader } from '@dbstudio/core-ipc-codec';
+import { buildWhere, type FilterCondition, type FilterModel } from '@dbstudio/core-filter';
 import { postgresDemo } from './demoPostgres';
+import { DataNavigation } from './workspace/dataNavigation';
+import { planCellFilterValue } from './grid/filterBarModel';
+import { HEX_PREVIEW_BYTES } from './detail/hex';
 
 describe('PostgreSQL 浏览器演示', () => {
   it('目录每次独立返回，同名表不会串 schema，数值与空二进制保真', () => {
@@ -77,5 +81,76 @@ describe('PostgreSQL 浏览器演示', () => {
     expect(current.decodeCell(0, 1)).toBe('库中现值');
     expect(probe(2).decodeCell(0, 1)).toBe('');
     expect(probe(42).rowCount).toBe(0);
+  });
+});
+
+describe('PostgreSQL 单元格二进制快筛', () => {
+  const target = { database: 'demo', schema: 'public', table: 'orders' };
+  const config = defaultConnectionConfig({ type: 'postgresql', id: 'pg', user: 'demo' });
+  const demo = postgresDemo(() => config);
+  demo.connect(config.id);
+  const open = (filter?: FilterModel) => demo.openTable({ connId: config.id, target, filter });
+  const { payload, table: { columns } } = open();
+  const reader = new ColumnarReader(payload);
+  const model = (criterion: Omit<FilterCondition, 'id' | 'column'>): FilterModel => ({
+    groups: [{ id: 'g', logic: 'AND', conditions: [{ id: 'c', column: 'bytes', ...criterion }] }],
+  });
+  const ids = (filter: FilterModel) => {
+    const view = new ColumnarReader(open(filter).payload);
+    return Array.from({ length: view.rowCount }, (_, i) => view.decodeCell(i, 0));
+  };
+
+  it.each([[0, '\\x00ff', 1, 2], [1, '\\x', 2, 1]] as const)(
+    '第 %i 行的字节绑定、重开改为不等于及浏览历史恢复完全一致',
+    (row, expected, equal, unequal) => {
+      const bytes = reader.decodeCell(row, 5);
+      if (!(bytes instanceof Uint8Array)) throw new Error('演示数据缺少二进制值');
+      const plan = planCellFilterValue(bytes);
+      if (!plan.ok || plan.value === null) throw new Error('未生成条件');
+      expect(plan.value).toBe(expected);
+      expect(plan.label).toBe('(二进制 ' + bytes.length + ' B)');
+      const filter = model({ operator: 'eq', value: plan.value, exactValue: 'literal' });
+      expect(buildWhere(filter, { dialect: 'postgresql', columns })).toMatchObject({
+        sql: '"bytes" = $1', params: [expected], preview: 'WHERE "bytes" = \'' + expected + '\'',
+      });
+      expect(ids(filter)).toEqual([equal]);
+      const history = new DataNavigation();
+      history.record({ id: 'pg', sorts: [], filter }, columns);
+      // 完整筛选器切换运算符会移除 exactValue，保留输入框里的文字。
+      const edited = model({ operator: 'ne', value: plan.value });
+      history.record({ id: 'pg', sorts: [], filter: edited }, columns);
+      expect(buildWhere(edited, { dialect: 'postgresql', columns })).toMatchObject({
+        sql: '"bytes" <> $1', params: [expected],
+      });
+      expect(ids(edited)).toEqual([unequal]);
+      expect(history.restore(history.target(-1)!)).toBe(true);
+      expect(ids(history.current.filter!)).toEqual([equal]);
+      expect(ids(history.filters('pg')[0].model)).toEqual([unequal]);
+    },
+  );
+
+  it('普通输入不猜测十六进制，保留显式十六进制与 NULL 的语义', () => {
+    expect(ids(model({ operator: 'eq', value: '00ff' }))).toEqual([]);
+    expect(ids(model({ operator: 'eq', value: '0,255' }))).toEqual([]);
+    expect(ids(model({ operator: 'eq', value: '\\x00FF' }))).toEqual([1]);
+    expect(ids(model({ operator: 'eq', value: '00ff', exactValue: 'hex' }))).toEqual([1]);
+    expect(ids(model({ operator: 'isNull' }))).toEqual([3]);
+    expect(planCellFilterValue(null)).toEqual({ ok: true, value: null, label: null });
+    expect(planCellFilterValue('00ff')).toEqual({ ok: true, value: '00ff', label: '00ff' });
+  });
+
+  it('二进制列的文字或 NULL 草稿按当前值处理，提示不暴露输入', () => {
+    expect(planCellFilterValue('\\x00ff', true)).toEqual({ ok: true, value: '\\x00ff', label: '(二进制)' });
+    expect(planCellFilterValue(null, true)).toEqual({ ok: true, value: null, label: null });
+  });
+
+  it('快筛只编码当前视图范围，超过预览上限拒绝整值且不泄露内容', () => {
+    const part = new Uint8Array([1, 0, 255, 2]).subarray(1, 3);
+    expect(planCellFilterValue(part)).toMatchObject({ ok: true, value: '\\x00ff' });
+    const atLimit = planCellFilterValue(new Uint8Array(HEX_PREVIEW_BYTES));
+    expect(atLimit).toMatchObject({ ok: true, value: '\\x' + '00'.repeat(HEX_PREVIEW_BYTES) });
+    const tooBig = planCellFilterValue(new Uint8Array(HEX_PREVIEW_BYTES + 1).fill(255));
+    expect(tooBig).toEqual({ ok: false, reason: expect.stringMatching(/2049 字节.*上限 2048 字节.*无法完整筛选/) });
+    expect(JSON.stringify(tooBig)).not.toContain('ff');
   });
 });

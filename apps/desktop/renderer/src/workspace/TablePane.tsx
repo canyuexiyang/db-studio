@@ -22,7 +22,7 @@ import { StructureTab } from './StructureTab';
 import { gridColumnsMatchTable, type GridDataSource } from '../grid/useGridData';
 import { FilterBar } from '../grid/FilterBar';
 import { HeaderFilterContext, type HeaderFilterBridge, type ColumnFilterMode } from '../grid/headerFilterBridge';
-import { columnFilterCapability, removeConditionFromModel } from '../grid/filterBarModel';
+import { columnFilterCapability, removeConditionFromModel, type CellFilterInput } from '../grid/filterBarModel';
 import { blankFilter, effectiveConditionCount, type FilterModel } from '@dbstudio/core-filter';
 import { openTableSqlPreview } from '../filter/preview';
 import {
@@ -75,7 +75,7 @@ export interface TablePaneHandlers {
    * loadTable({ filter }) 链路重拉（WHERE 值仍走 ? 占位参数）。
    * value = null 表示本格是 NULL（映射为 isNull 条件）。
    */
-  onQuickFilter: (tabId: string, column: string, value: string | null, op: 'eq' | 'ne' | 'contains') => void;
+  onQuickFilter: (tabId: string, column: string, value: CellFilterInput, op: 'eq' | 'ne' | 'contains') => void;
   /**
    * T24/T26：条件条与列头快筛**共用**的写入通道（删单条件 / 清空 / 快筛应用都走它）。
    *
@@ -581,7 +581,7 @@ export function TablePane({
 
   // A22：右键快速筛选（App 并进 FilterModel 后走既有重拉）
   const handleQuickFilter = useCallback(
-    (column: string, value: string | null, op: 'eq' | 'ne' | 'contains') => {
+    (column: string, value: CellFilterInput, op: 'eq' | 'ne' | 'contains') => {
       handlers.onQuickFilter(tab.id, column, value, op);
     },
     [handlers, tab.id],

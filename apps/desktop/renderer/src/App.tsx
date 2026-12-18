@@ -106,6 +106,7 @@ import {
   type FilterCondition,
   type FilterModel,
 } from '@dbstudio/core-filter';
+import { planCellFilterValue, type CellFilterInput } from './grid/filterBarModel';
 import {
   buildMutationPlan,
   buildBlankRowPlan,
@@ -2255,9 +2256,16 @@ export function App() {
 
   // ---- A22：单元格右键快速筛选 —— 并进该 tab 的 FilterModel 后走既有重拉 ----
   const onQuickFilter = useCallback(
-    (tabId: string, column: string, value: string | null, op: 'eq' | 'ne' | 'contains') => {
+    (tabId: string, column: string, input: CellFilterInput, op: 'eq' | 'ne' | 'contains') => {
       const tab = ws.getTable(tabId);
       if (!tab) return;
+      const bytea = !!tab.table.postgres && tab.table.columns.some(c => c.name === column && c.postgres?.oid === 17);
+      const plan = planCellFilterValue(input, bytea);
+      if (!plan.ok) {
+        setToast(plan.reason);
+        return;
+      }
+      const { value, label } = plan;
       // 基于当前已生效的筛选追加（不是基于 FilterBuilder 里未应用的编辑态）。
       // 🔴 base 必须是 blankFilter() 而不是 emptyFilter()：后者带一条占位条件
       //    （column 为空），追加后会让条件条上永久挂一条「未填完」——
@@ -2280,7 +2288,7 @@ export function App() {
         { connId: tab.connId, database: tab.database, tableName: tab.tableName, table: tab.table },
         { keepSort: true, sorts: tab.sorts, filter: next },
       );
-      setToast(value === null ? `筛选：${column} 为 NULL` : `筛选：${column} ${op === 'eq' ? '=' : op === 'ne' ? '≠' : '包含'} ${value}`);
+      setToast(value === null ? `筛选：${column} 为 NULL` : `筛选：${column} ${op === 'eq' ? '=' : op === 'ne' ? '≠' : '包含'} ${label}`);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [ws, loadTable],

@@ -85,6 +85,7 @@ import { IconSearch, IconColumns, IconWrap, IconJumpDown, IconX, IconCopy, IconF
 import { displayOf } from '../../../src/shared/action-catalog.js';
 import { quotePgQualified } from '@dbstudio/core-sql-ident';
 import { CellContextMenu, type CellContextMenuState } from './CellContextMenu';
+import type { CellFilterInput } from './filterBarModel';
 import { ColumnQuickFinder } from './ColumnQuickFinder';
 import { aggregateGridRanges, createGridSearch } from './gridAnalysis';
 import { ColumnVisibilityPicker } from './ColumnVisibilityPicker';
@@ -291,7 +292,7 @@ export interface DataGridProps {
    * A22：单元格右键快速筛选（TablePane → App → 既有 FilterModel/重拉链路）。
    * value = null 表示本格是 NULL（App 映射为 isNull 条件）。未接线时菜单不出现该组。
    */
-  onQuickFilter?: (column: string, value: string | null, op: 'eq' | 'ne' | 'contains') => void;
+  onQuickFilter?: (column: string, value: CellFilterInput, op: 'eq' | 'ne' | 'contains') => void;
   /**
    * V13：批量编辑条的 Apply。宿主用它把「一列 × 多行」一次性标脏 ——
    * 🔴 不引入新写路径：标脏后仍走既有 core-mutation + SavePreviewModal 逐条预演。
@@ -2219,7 +2220,7 @@ export function DataGrid(props: DataGridProps) {
     [selection, visibleColumns],
   );
 
-  /** 右键菜单「快速筛选」的值口径：NULL → null（App 映射 isNull），其余展示文本 */
+  /** 右键菜单的展示值。PostgreSQL 二进制快筛在点击时单独读取原值。 */
   const displayValueOf = useCallback(
     (row: number, col: number): string | null => {
       const v = source.value(row, col);
@@ -3537,7 +3538,10 @@ export function DataGrid(props: DataGridProps) {
             closeCtxAndFocus();
           }}
           onQuickFilter={(op) => {
-            onQuickFilter?.(ctxMenu.column, ctxMenu.cellValue, op);
+            // 已编辑单元格保留菜单里的草稿值（包括 NULL），由既有重载守卫处理。
+            const raw = postgres && !source.isDirty(ctxMenu.row, ctxMenu.col)
+              ? source.raw(ctxMenu.row, ctxMenu.col) : null;
+            onQuickFilter?.(ctxMenu.column, raw instanceof Uint8Array ? raw : ctxMenu.cellValue, op);
             closeCtxAndFocus();
           }}
           onFollowForeignKey={() => {

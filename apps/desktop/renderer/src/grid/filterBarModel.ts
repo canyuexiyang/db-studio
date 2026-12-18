@@ -17,7 +17,7 @@
  *     字面量 NULL 映射成参数 null，其余原样绑定。
  */
 
-import { IN_LIST_LIMIT } from '@dbstudio/core-clipboard';
+import { cellToDisplay, IN_LIST_LIMIT } from '@dbstudio/core-clipboard';
 import {
   effectiveConditionCount,
   isConditionComplete,
@@ -33,12 +33,30 @@ import {
   type LogicOp,
 } from '@dbstudio/core-filter';
 import type { ColumnMeta } from '@dbstudio/core-schema-cache';
+import { HEX_PREVIEW_BYTES, isHexTruncated, toHexText } from '../detail/hex';
 import { openTableSqlPreview } from '../filter/preview';
 
 /** 多值 IN 的上限：直接复用 core-clipboard 的口径（T23），不另立一套 */
 export const QUICK_IN_LIMIT = IN_LIST_LIMIT;
 
 // ---------- 值解析 ----------
+
+export type CellFilterInput = string | null | Uint8Array;
+
+/** 只有点击 PostgreSQL 二进制快筛时才展开字节。提示仍用长度摘要。 */
+export function planCellFilterValue(input: CellFilterInput, bytea = false) {
+  if (!(input instanceof Uint8Array)) {
+    const label = bytea && input !== null ? '(二进制)' : input;
+    return { ok: true as const, value: input, label };
+  }
+  // 输入框和历史都必须能完整回读，截断后的值会错误匹配另一行。
+  if (isHexTruncated(input)) return {
+    ok: false as const,
+    reason: '二进制值有 ' + input.byteLength + ' 字节，超过快筛上限 ' + HEX_PREVIEW_BYTES + ' 字节，无法完整筛选',
+  };
+  // PostgreSQL 的 bytea 输入格式中，空二进制也保留前缀。切换运算符移除 exactValue 后仍可原样绑定。
+  return { ok: true as const, value: '\\x' + toHexText(input).replace(/\s/g, ''), label: cellToDisplay(input) };
+}
 
 /** 字面量 NULL 的两种写法（与 core-filter 的 textToParam / 剪贴板口径一致） */
 export function isNullToken(raw: string): boolean {

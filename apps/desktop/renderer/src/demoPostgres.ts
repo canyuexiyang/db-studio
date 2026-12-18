@@ -40,6 +40,16 @@ function seed(schema: string): CellValue[][] {
 }
 
 function matches(cell: CellValue, criterion: FilterCondition): boolean {
+  if (cell instanceof Uint8Array && (criterion.operator === 'eq' || criterion.operator === 'ne')) {
+    // 只把显式 hex 或 PostgreSQL 的 \x 前缀视为十六进制，普通文本按 UTF-8 比较。
+    const value = criterion.value ?? '';
+    const hex = criterion.exactValue === 'hex' ? value : value.startsWith('\\x') ? value.slice(2) : null;
+    const equal = hex === null
+      ? sameValue(cell, new TextEncoder().encode(value))
+      : hex.length === cell.length * 2 && cell.every((byte, i) =>
+        byte.toString(16).padStart(2, '0') === hex.slice(2 * i, 2 * i + 2).toLowerCase());
+    return criterion.operator === 'eq' ? equal : !equal;
+  }
   const text = String(cell);
   switch (criterion.operator) {
     case 'isNull': return cell === null;
