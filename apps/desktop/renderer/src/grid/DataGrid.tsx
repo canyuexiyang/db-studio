@@ -74,7 +74,7 @@ import {
   rowsFromSelection,
   serializeCopy,
   cellToDisplay,
-  buildInList,
+  planInList,
   IN_LIST_LIMIT,
   COPY_CELL_LIMIT,
   COPY_COLUMN_CELL_LIMIT,
@@ -2421,7 +2421,7 @@ export function DataGrid(props: DataGridProps) {
   }, [ctxMenu, source, selVersion]);
 
   /**
-   * T23：单列 IN 清单 —— 在**菜单打开时**就把它算出来，不是等用户点了再算。
+   * T23：单列 IN 清单在菜单打开时统计数量，实际复制时才展开字面量。
    *
    * 两个理由：
    *  1. 菜单项文案要如实报「几个值 / 有没有截断」—— 用户得在**动手前**知道
@@ -2444,9 +2444,12 @@ export function DataGrid(props: DataGridProps) {
       valueAt: (r, c) => source.value(r, c),
     });
     const values = res.rows.map((r) => r[0]);
-    const built = buildInList({ column: ctxMenu.column, values });
-    return built.ok ? { col: ctxMenu.column, built } : null;
-  }, [ctxMenu, columns, rowCount, source]);
+    const plan = planInList({
+      column: ctxMenu.column, values,
+      postgres: postgres ? { oid: source.reader.payload.columns[i]?.postgres?.oid, dataType: columns[i].dataType } : undefined,
+    });
+    return plan.ok ? { col: ctxMenu.column, plan } : null;
+  }, [ctxMenu, columns, rowCount, source, postgres]);
 
   const rowKeyForMenu = useMemo(() => ctxMenu && locateColumns?.length
     ? buildRowKeyCopy(source, columns, locateColumns, ctxMenu.row, postgres)
@@ -3527,15 +3530,18 @@ export function DataGrid(props: DataGridProps) {
            */
           singleColumnInLabel={
             inListForMenu
-              ? `${inListForMenu.col} → IN 清单（${inListForMenu.built.used} 个值` +
-                `${inListForMenu.built.nullCount > 0 ? ' + NULL' : ''}` +
-                `${inListForMenu.built.truncated ? `，已截断到 ${IN_LIST_LIMIT}` : ''}）`
+              ? `${inListForMenu.col} → IN 清单（${inListForMenu.plan.used} 个值` +
+                `${inListForMenu.plan.nullCount > 0 ? ' + NULL' : ''}` +
+                `${inListForMenu.plan.truncated ? `，已截断到 ${IN_LIST_LIMIT}` : ''}）`
               : null
           }
           onCopyInList={() => {
-            const plan = inListForMenu;
-            if (plan) void navigator.clipboard?.writeText(plan.built.condition).catch(() => undefined);
-            closeCtxAndFocus();
+            const built = inListForMenu?.plan.build();
+            if (built?.ok) copyRowKey(built.condition, ' IN 清单');
+            else {
+              onNotice?.(built?.reason ?? '无法复制 IN 清单');
+              closeCtxAndFocus();
+            }
           }}
           onQuickFilter={(op) => {
             // 已编辑单元格保留菜单里的草稿值（包括 NULL），由既有重载守卫处理。

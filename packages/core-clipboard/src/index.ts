@@ -19,7 +19,7 @@
  */
 
 import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
-import { quoteIdentifier, quoteQualified } from '@dbstudio/core-sql-ident';
+import { IdentifierError, quoteIdentifier, quotePgIdentifier, quoteQualified } from '@dbstudio/core-sql-ident';
 
 // ---------- 值 → 文本（复制侧） ----------
 
@@ -79,8 +79,13 @@ export function conditionLiteral(dataType: string, value: CellValue): string {
   return exactNumeric && typeof value === 'string' && /^[+-]?\d+(?:\.\d+)?$/.test(value) ? value : sqlLiteral(value);
 }
 
+export interface PgConditionColumn {
+  oid?: number;
+  dataType?: string;
+}
+
 /** 仅用于复制条件文本。JS null 表示无法无损比较，SQL 空值为字符串 NULL。 */
-export function pgConditionLiteral(value: CellValue, column: { oid?: number; dataType?: string } = {}): string | null {
+export function pgConditionLiteral(value: CellValue, column: PgConditionColumn = {}): string | null {
   if (value === null) return 'NULL';
   const { oid, dataType = '' } = column;
   // json、xml 及其数组缺少等值运算符。jsonb 可比较，不能把它和 json 一起拦截。
@@ -130,7 +135,9 @@ export interface InListInput {
   values: readonly CellValue[];
   /** 上限，默认 IN_LIST_LIMIT */
   limit?: number;
-  /** 是否把列名用反引号包起来（默认 true；列名含特殊字符时必需） */
+  /** PostgreSQL 提供协议 OID 或表结构类型，缺省沿用 MySQL。 */
+  postgres?: PgConditionColumn;
+  /** MySQL 是否引用列名，默认 true。PostgreSQL 始终引用原名。 */
   quoteColumn?: boolean;
 }
 
@@ -162,61 +169,66 @@ export interface InListResult {
  *  - **去重**：IN 里重复值只影响可读性，但用户复制 100 行 ID 时重复很常见；
  *    去重按 SameValueZero（BIGINT 以字符串形态到达，按字符串比较，不会退化成数字）。
  *  - **上限**：到顶截断，`truncated=true` + 文案提示，绝不静默少给。
- *  - **转义**：一律走既有的 `sqlLiteral`（NULL/空串/引号/反斜杠/BIGINT/二进制同一个口径），
- *    这里不另写一套 —— 两套字面量规则迟早分叉，而分叉的那一侧就是注入面。
+ *  - **延迟转义**：菜单只统计，点击复制时再生成文本，避免普通右键展开大段二进制。
  */
-export function buildInList(input: InListInput): InListResult {
-  const limit = input.limit ?? IN_LIST_LIMIT;
-  const col = input.column.trim();
-  const quoteColumn = input.quoteColumn !== false;
-  const fail = (reason: string): InListResult => ({
-    ok: false,
-    condition: '',
-    used: 0,
-    deduped: 0,
-    nullCount: 0,
-    truncated: false,
-    reason,
+export function planInList(input: InListInput) {
+  const { column, postgres, limit = IN_LIST_LIMIT } = input;
+  const fail = (reason: string) => ({
+    ok: false as const, condition: '', used: 0, deduped: 0, nullCount: 0, truncated: false, reason,
   });
 
-  if (!col) return fail('只支持单列：请在某一个数据列上右键（行号列上没有「哪一列」可言）');
-  if (limit <= 0) return fail('上限设置无效');
+  if (!column || (!postgres && !column.trim())) return fail('只支持单列：请在某一个数据列上右键（行号列上没有「哪一列」可言）');
+  if (!Number.isSafeInteger(limit) || limit <= 0) return fail('上限设置无效');
   if (input.values.length === 0) return fail('没有可用来生成 IN 清单的值');
 
-  const colRef = quoteColumn ? `\`${col.replace(/`/g, '``')}\`` : col;
-  const seen = new Set<unknown>();
-  const literals: string[] = [];
+  let colRef: string;
+  try {
+    colRef = postgres ? quotePgIdentifier(column) : input.quoteColumn === false ? column : quoteIdentifier(column);
+  } catch (error) {
+    if (error instanceof IdentifierError) return fail('列名无法无损引用');
+    throw error;
+  }
+  const seen = new Set<CellValue>();
   let nullCount = 0;
   let deduped = 0;
   let truncated = false;
-
-  for (const v of input.values) {
-    if (v === null || v === undefined) {
-      // 同一个 NULL 只计一次 —— 「有几个 NULL」对调用方没有意义，有没有才是关键
-      if (nullCount === 0) nullCount = 1;
-      continue;
-    }
-    if (seen.has(v)) {
+  for (const value of input.values) {
+    if (value === undefined && postgres) return fail('缺少可复制的值');
+    if (value == null) {
+      nullCount = 1;
+    } else if (seen.has(value)) {
       deduped++;
-      continue;
-    }
-    if (literals.length >= limit) {
+    } else if (seen.size === limit) {
+      // 上限只限制非 NULL 列表，仍须检查剩余行是否有 NULL。
       truncated = true;
-      break;
+    } else {
+      seen.add(value);
     }
-    seen.add(v);
-    literals.push(sqlLiteral(v));
   }
 
-  if (literals.length === 0 && nullCount === 0) return fail('选中的值都是重复项，没有可用内容');
-  if (literals.length === 0) {
-    return { ok: true, condition: `${colRef} IS NULL`, used: 0, deduped, nullCount, truncated: false };
-  }
-
-  const inPart = `${colRef} IN (${literals.join(', ')})`;
-  const condition = nullCount > 0 ? `(${inPart} OR ${colRef} IS NULL)` : inPart;
-  return { ok: true, condition, used: literals.length, deduped, nullCount, truncated };
+  const stats = { ok: true as const, used: seen.size, deduped, nullCount, truncated };
+  return {
+    ...stats,
+    build(): InListResult {
+      if (!seen.size) return { ...stats, condition: colRef + ' IS NULL' };
+      const literals: string[] = [];
+      for (const value of seen) {
+        const literal = postgres ? pgConditionLiteral(value, postgres) : sqlLiteral(value);
+        if (literal === null) return fail('选中值无法完整比较，未复制 IN 清单');
+        literals.push(literal);
+      }
+      const inPart = colRef + ' IN (' + literals.join(', ') + ')';
+      const condition = nullCount ? '(' + inPart + ' OR ' + colRef + ' IS NULL)' : inPart;
+      return { ...stats, condition };
+    },
+  };
 }
+
+export function buildInList(input: InListInput): InListResult {
+  const plan = planInList(input);
+  return plan.ok ? plan.build() : plan;
+}
+
 export const COPY_FORMATS: readonly CopyFormat[] = ['tsv', 'csv', 'json', 'markdown', 'insert', 'update'];
 
 export const COPY_FORMAT_LABELS: Record<CopyFormat, string> = {

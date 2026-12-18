@@ -20,6 +20,7 @@ import {
   sqlLiteral,
   pgConditionLiteral,
   buildInList,
+  planInList,
 } from './index.js';
 import type { ColumnMeta } from '@dbstudio/core-schema-cache';
 
@@ -905,5 +906,75 @@ describe('PostgreSQL 剪贴板条件字面量', () => {
     expect(pgConditionLiteral('{}', { dataType: 'json' })).toBeNull();
     expect(pgConditionLiteral('{}', { oid: 3802 })).toBe("'{}'");
     expect(pgConditionLiteral(null, { oid: 114 })).toBe('NULL');
+  });
+});
+
+describe('PostgreSQL 单列 IN 清单', () => {
+  const column = ' a.b"c ';
+  const postgres = { oid: 25 };
+
+  it('逐字引用标识符，保留空白、单引号、反斜杠、空串和文本 NULL', () => {
+    const result = buildInList({ column, postgres, values: ["O'Brien", 'a\\b', '', 'NULL', null, 'NULL'] });
+    expect(result).toMatchObject({
+      ok: true, used: 4, deduped: 1, nullCount: 1, truncated: false,
+      condition: '(" a.b""c " IN (\'O\'\'Brien\', E\'a\\\\b\', \'\', \'NULL\') OR " a.b""c " IS NULL)',
+    });
+    expect(buildInList({ column: '  ', postgres, values: [null] }).condition).toBe('"  " IS NULL');
+    expect(buildInList({ column: ' a.b ', values: ['x'] }).condition).toBe("` a.b ` IN ('x')");
+  });
+
+  it('读取原始二进制和零字节，NULL 独立分组', () => {
+    const data = Uint8Array.of(0, 255);
+    const result = buildInList({ column: 'bytes', postgres: { oid: 17 }, values: [data, new Uint8Array(), data, null] });
+    expect(result).toMatchObject({
+      ok: true, used: 2, deduped: 1, nullCount: 1,
+      condition: '("bytes" IN (pg_catalog.decode(\'00ff\', \'hex\'), pg_catalog.decode(\'\', \'hex\')) OR "bytes" IS NULL)',
+    });
+    expect(buildInList({ column: 'bytes', postgres: { oid: 17 }, values: [null, null] }).condition).toBe('"bytes" IS NULL');
+  });
+
+  it('按 OID 或表结构保留精确数值，布尔和 jsonb 沿用行条件口径', () => {
+    const values = ['9007199254740993.01', '0.12345678901234567890'];
+    for (const type of [{ oid: 1700 }, { dataType: 'numeric(48,20)' }]) {
+      expect(buildInList({ column: 'n', postgres: type, values }).condition)
+        .toBe('"n" IN (9007199254740993.01, 0.12345678901234567890)');
+    }
+    expect(buildInList({ column: 'b', postgres: { oid: 16 }, values: [true, false] }).condition).toBe('"b" IN (TRUE, FALSE)');
+    expect(buildInList({ column: 'd', postgres: { oid: 3802 }, values: ['{}'] }).condition).toBe('"d" IN (\'{}\')');
+  });
+
+  it('无法完整表达的一个值使整条失败，不能静默省略或降级到 NULL', () => {
+    for (const value of [undefined, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1, 'NUL\0']) {
+      expect(buildInList({ column, postgres, values: ['a', value, null] })).toMatchObject({ ok: false, condition: '' });
+    }
+    expect(buildInList({ column, postgres: { oid: 114 }, values: [null, '{}'] })).toMatchObject({ ok: false, condition: '' });
+    for (const name of ['a\0b', '超'.repeat(22)]) {
+      expect(buildInList({ column: name, postgres, values: ['x'] })).toMatchObject({ ok: false, condition: '' });
+    }
+    expect(buildInList({ column: 'x\0y', values: [1] })).toMatchObject({ ok: false, condition: '' });
+  });
+
+  it('达到上限后仍计入 SQL NULL，菜单预告与实际清单一致', () => {
+    const plan = planInList({ column: 'id', postgres: { oid: 23 }, values: [2, 2, 3, 4, null], limit: 2 });
+    if (!plan.ok) throw new Error(plan.reason);
+    const stats = { used: 2, deduped: 1, nullCount: 1, truncated: true };
+    expect(plan).toMatchObject(stats);
+    expect(plan.build()).toMatchObject({ ...stats, condition: '("id" IN (2, 3) OR "id" IS NULL)' });
+  });
+
+  it('菜单统计不展开二进制，点击复制时才调用字面量构造', () => {
+    let reads = 0;
+    const bytes = Uint8Array.of(255);
+    const iterator = bytes[Symbol.iterator].bind(bytes);
+    bytes[Symbol.iterator] = () => { reads++; return iterator(); };
+    for (const pg of [undefined, { oid: 17 }]) {
+      reads = 0;
+      const plan = planInList({ column: 'b', postgres: pg, values: [bytes] });
+      if (!plan.ok) throw new Error(plan.reason);
+      expect(plan.used).toBe(1);
+      expect(reads).toBe(0);
+      expect(plan.build().condition).toContain("'ff'");
+      expect(reads).toBe(1);
+    }
   });
 });
