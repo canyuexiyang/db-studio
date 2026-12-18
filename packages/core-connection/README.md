@@ -21,7 +21,7 @@ PRD §6.1。纯逻辑，不依赖 Electron、不依赖任何驱动。
 ### 2. 时钟与定时器注入
 
 `ConnectionRuntime` 构造接受 `Clock`。生产传 `systemClock`，
-测试传可控时钟，这样 1s/2s/4s 退避与 10 分钟空闲断开**不需要真的 sleep**。
+测试传可控时钟，直接推进时间验证重连退避和空闲断开。
 
 ```ts
 const { clock, advance } = fakeClock();
@@ -47,7 +47,8 @@ idle ──connect()──> connecting ──onConnected()──> connected ⇄ 
 
 - 重连间隔固定 `[1000, 2000, 4000]`，`onConnected()` 重置计数
 - `disconnect()` 后回 `idle`，可再次 `connect()`
-- `idleTimeoutMs` 默认 10 分钟，仅 `connected` 态计时；`beginQuery/endQuery` 会刷新
+- `idleTimeoutMs` 默认 120 分钟，设为 0 可关闭自动断开。仅在 `connected` 时因空闲断开，查询结束和 `touchActive()` 会重新计时。
+- 超过 2,147,483,647 毫秒的空闲时长分段计时，配置值保持不变。负数和非有限值禁止保存，旧配置中的这些值在运行时按默认时长处理。
 
 ## 用法
 

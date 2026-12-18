@@ -395,6 +395,68 @@ describe('0.7.1 心跳保活：shouldKeepAlive', () => {
   });
 });
 
+describe('超长空闲计时', () => {
+  const maxDelay = 2_147_483_647;
+
+  function connected(timeout: number) {
+    const { clock, advance, pending } = fakeClock();
+    const delays: number[] = [];
+    const rt = new ConnectionRuntime('c1', {
+      ...clock,
+      setTimeout(fn, ms) {
+        delays.push(ms);
+        // Node 遇到溢出或非法延迟会将实际等待缩短到 1 毫秒。
+        return clock.setTimeout(fn, ms > 0 && ms <= maxDelay ? Math.trunc(ms) || 1 : 1);
+      },
+    }, timeout);
+    rt.connect();
+    rt.onConnected();
+    return { rt, advance, pending, delays };
+  }
+
+  it.each([maxDelay, maxDelay + 1, maxDelay * 2 + 500, 1.5])('%s ms 不提前断开，到期只关闭一次', (timeout) => {
+    const { rt, advance, pending, delays } = connected(timeout);
+    advance(Math.ceil(timeout) - 1);
+    expect(rt.state).toBe('connected');
+    expect(pending()).toBe(1);
+    expect(delays.every(ms => Number.isInteger(ms) && ms > 0 && ms <= maxDelay)).toBe(true);
+    expect(delays.reduce((sum, delay) => sum + delay, 0)).toBe(Math.ceil(timeout));
+    advance(1);
+    expect(rt.state).toBe('closed');
+    expect(rt.changes.filter(event => event.to === 'closed')).toHaveLength(1);
+    expect(pending()).toBe(0);
+  });
+
+  it('跨段时刷新活跃时间，忙碌和断开不会留下续段任务', () => {
+    const { rt, advance, pending, delays } = connected(maxDelay + 10);
+    advance(maxDelay);
+    expect(delays).toEqual([maxDelay, 10]);
+    rt.touchActive();
+    expect(pending()).toBe(1);
+    advance(maxDelay);
+    expect(rt.beginQuery()).toBe(true);
+    advance(maxDelay + 10);
+    expect(rt.state).toBe('busy');
+    expect(pending()).toBe(0);
+    rt.endQuery();
+    advance(maxDelay + 9);
+    expect(rt.state).toBe('connected');
+    rt.disconnect();
+    expect(pending()).toBe(0);
+    advance(1);
+    expect(rt.state).toBe('idle');
+  });
+
+  it.each([NaN, Infinity, -Infinity, -1])('非法旧值 %s 仍禁止保存，运行时使用默认空闲时长', (timeout) => {
+    const issues = validateConnectionConfig(validCfg({ idleTimeoutMs: timeout }));
+    expect(issues.some(i => i.field === 'idleTimeoutMs' && i.level === 'error')).toBe(true);
+    const { rt, advance, delays } = connected(timeout);
+    expect(delays).toEqual([DEFAULT_IDLE_TIMEOUT_MS]);
+    advance(DEFAULT_IDLE_TIMEOUT_MS);
+    expect(rt.state).toBe('closed');
+  });
+});
+
 describe('0.7.1 心跳保活：touchActive 与默认值', () => {
   it('touchActive 刷新空闲计时（心跳成功不该让用户被 idle 断开）', () => {
     const { clock, advance } = fakeClock();

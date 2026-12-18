@@ -478,6 +478,9 @@ export interface Clock {
   clearTimeout(handle: unknown): void;
 }
 
+// Node 将超过有符号 32 位上限的延时重置为 1 ms。这个限制只适用于单次调度。
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
 export const systemClock: Clock = {
   now: () => Date.now(),
   setTimeout: (fn, ms) => setTimeout(fn, ms),
@@ -560,13 +563,23 @@ export class ConnectionRuntime {
 
   private armIdleTimer(): void {
     if (this._idleTimer != null) this.clock.clearTimeout(this._idleTimer);
-    if (this.idleTimeoutMs <= 0) return;
-    this._idleTimer = this.clock.setTimeout(() => {
-      // 只有空闲（非 busy）才自动断开释放资源
-      if (this._state === 'connected') {
-        this.transition('closed', '空闲超时，自动断开释放资源');
-      }
-    }, this.idleTimeoutMs);
+    this._idleTimer = null;
+    if (this.idleTimeoutMs === 0) return;
+    // 保存时校验数值，旧文件读入时仍可能带着非法值。
+    const timeout = Number.isFinite(this.idleTimeoutMs) && this.idleTimeoutMs > 0
+      ? this.idleTimeoutMs : DEFAULT_IDLE_TIMEOUT_MS;
+    const schedule = (remaining: number) => {
+      const delay = Math.min(MAX_TIMER_DELAY_MS, Math.ceil(remaining));
+      this._idleTimer = this.clock.setTimeout(() => {
+        this._idleTimer = null;
+        if (this._state !== 'connected') return;
+        // 按实际空闲时间续排，避免延迟回调把后续各段的误差累加起来。
+        const left = timeout - this.idleFor();
+        if (left > 0) schedule(left);
+        else this.transition('closed', '空闲超时，自动断开释放资源');
+      }, delay);
+    };
+    schedule(timeout);
   }
 
   // ---- 事件 ----
