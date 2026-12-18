@@ -578,3 +578,48 @@ describe('条件条区分已生效、停用与未填完', () => {
     ]);
   });
 });
+
+describe('PostgreSQL 条件条的方言与状态', () => {
+  const columns = [{
+    ...col('note', 'text'),
+    postgres: { oid: 25, attributeNumber: 1, typeKind: 'b', generated: false, insertable: true, updatable: true },
+  }];
+  const applied = model(cond({ id: 'a', column: 'note', operator: 'ne', value: 'NULL' }));
+
+  it('NULL 文字、空串与手输的单引号按 PostgreSQL 处理，MySQL 继续识别 NULL 标记', () => {
+    const input = {
+      applied, postgresColumns: columns,
+      draft: model(
+        cond({ id: 'a', column: 'note', operator: 'ne', value: '' }),
+        cond({ id: 'b', column: 'note', operator: 'contains', value: "O'Reilly_%" }),
+      ),
+    };
+    expect(planFilterChips(input)).toMatchObject([
+      { text: "\"note\" <> 'NULL'", draft: { kind: 'changed', text: "\"note\" <> ''" } },
+      { text: null, draft: { kind: 'new', text: "\"note\" LIKE '%O''Reilly\\_\\%%'" } },
+    ]);
+    expect(planBarStatus(input)).toMatchObject({ effective: 1, draftDiff: 2, total: 2, tone: 'draft' });
+    expect(planFilterChips({ applied })[0].text).toBe('`note` != NULL');
+  });
+
+  it('停用条件不校验已失效的列，草稿重新启用时使用 PostgreSQL 预览', () => {
+    const paused = model(cond({ id: 'a', column: 'note', enabled: false, value: 'NULL', operator: 'ne' }));
+    const input = { applied: paused, draft: applied, postgresColumns: columns };
+    expect(planFilterChips(input)[0].draft?.text).toBe("重新启用 \"note\" <> 'NULL'");
+    expect(planBarStatus({ ...input, draft: null, postgresColumns: [] })).toMatchObject({
+      label: '1 条已停用', effective: 0, draftDiff: 0, tone: 'ok',
+    });
+  });
+
+  it('列已失效时不生成其他方言的条件，不标为生效', () => {
+    const input = { applied, postgresColumns: [] };
+    expect(planFilterChips(input)[0]).toMatchObject({ invalid: true, text: '筛选条件无效' });
+    expect(planBarStatus(input)).toMatchObject({ label: '筛选条件无效', effective: 0, tone: 'error' });
+  });
+
+  it('草稿不支持的运算符不影响原条件和生效计数', () => {
+    const input = { applied, postgresColumns: columns, draft: model(cond({ id: 'a', column: 'note', operator: 'regexp' })) };
+    expect(planFilterChips(input)[0].draft).toEqual({ kind: 'changed', text: '筛选条件无效' });
+    expect(planBarStatus(input)).toMatchObject({ effective: 1, draftDiff: 1, tone: 'draft' });
+  });
+});

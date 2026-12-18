@@ -16,7 +16,7 @@ export interface OpenTablePreview {
   error?: string;
 }
 
-export function openTableSqlPreview(model: FilterModel | null, postgresColumns?: ColumnMeta[]): OpenTablePreview {
+export function openTableSqlPreview(model: FilterModel | null, postgresColumns?: readonly ColumnMeta[]): OpenTablePreview {
   if (!model) return { where: null, params: [], label: '' };
   try {
     const built = buildWhere(model, postgresColumns ? { dialect: 'postgresql', columns: postgresColumns } : undefined);

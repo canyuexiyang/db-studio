@@ -53,3 +53,42 @@ it('浏览菜单可跨多条记录恢复，带筛选摘要和当前项', () => {
   expect(history.current).toBe(first.visit);
   expect(history.entries()[2].current).toBe(true);
 });
+
+describe('PostgreSQL 浏览历史与最近筛选', () => {
+  const column = {
+    name: 'name', dataType: 'text', nullable: true, defaultValue: null, comment: null,
+    isPrimaryKey: false, isUnique: false, autoIncrement: false, charset: null, collation: null,
+    postgres: { oid: 25, attributeNumber: 1, typeKind: 'b', generated: false, insertable: true, updatable: true },
+  };
+
+  it('记录时生成 PostgreSQL 标签，不保留列信息、结果和标签对象，仍能恢复原模型', () => {
+    const history = new DataNavigation();
+    const columns = [{ ...column, comment: '不应保留的元数据' }];
+    const tab = {
+      ...view('A'), table: { columns }, payload: { rows: ['不应保留的结果'] },
+      sorts: [{ column: 'name', direction: 'DESC' as const }],
+      filter: { groups: [{ id: 'g', logic: 'AND' as const, conditions: [
+        { id: 'a', column: 'name', operator: 'ne' as const, value: 'NULL' },
+        { id: 'b', column: 'name', operator: 'contains' as const, value: "a'b_%" },
+      ] }] },
+    };
+    history.record(tab, columns);
+    columns[0].name = 'changed';
+    history.record(view('B', 'NULL'));
+    const label = "WHERE (\"name\" <> 'NULL' AND \"name\" LIKE '%a''b\\_\\%%')";
+    const [mysql, pg] = history.entries();
+    expect(mysql.summary).toBe('WHERE `name` = NULL');
+    expect(pg.summary).toBe(label + ' · name ↓');
+    expect(history.filters('A')).toEqual([{ label, model: tab.filter }]);
+    expect(JSON.stringify(pg.visit)).not.toContain('不应保留');
+    expect(history.restore(pg.visit)).toBe(true);
+    expect(history.current.filter).toEqual(tab.filter);
+  });
+
+  it('旧条件缺列时给出明确摘要，不加入最近使用或误降级为 MySQL', () => {
+    const history = new DataNavigation();
+    history.record(view('A', 'NULL'), []);
+    expect(history.entries()[0].summary).toBe('筛选条件无效');
+    expect(history.filters('A')).toEqual([]);
+  });
+});

@@ -46,6 +46,7 @@ import {
 } from './filterBarModel';
 
 export interface FilterBarProps {
+  postgres?: boolean;
   /** 🔴 真值：tab.filter */
   applied: FilterModel | null;
   /** 筛选弹窗里的草稿（弹窗没开时为 null） */
@@ -72,6 +73,7 @@ export interface FilterBarProps {
 
 /** 徽标的状态标签（e2e 按 data-state 断言，别改字面量） */
 function chipState(c: FilterChip): string {
+  if (c.invalid) return 'invalid';
   if (c.draft) return `draft-${c.draft.kind}`;
   if (c.incomplete) return 'incomplete';
   if (c.pending) return 'pending';
@@ -79,6 +81,7 @@ function chipState(c: FilterChip): string {
 }
 
 export function FilterBar({
+  postgres = false,
   applied,
   draft = null,
   loading = false,
@@ -91,8 +94,11 @@ export function FilterBar({
   quick = null,
   onCloseQuick,
 }: FilterBarProps) {
-  const chips = useMemo(() => planFilterChips({ applied, draft, loading }), [applied, draft, loading]);
-  const status = useMemo(() => planBarStatus({ applied, draft, loading }), [applied, draft, loading]);
+  const { chips, status } = useMemo(() => {
+    const input = { applied, draft, loading, postgresColumns: postgres ? columns : undefined };
+    const chips = planFilterChips(input);
+    return { chips, status: planBarStatus(input, chips) };
+  }, [applied, draft, loading, postgres, columns]);
 
   return (
     <div className="filter-bar" data-testid="fb-bar" data-tone={status.tone}>

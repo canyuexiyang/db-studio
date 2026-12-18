@@ -681,6 +681,7 @@ export function TablePane({
           draft={filterDraft}
           loading={tab.loading}
           previewLabel={filterPreview.label}
+          postgres={!!pg}
           columns={table.columns}
           onRemoveCondition={handleRemoveCondition}
           onClearAll={handleClearFilter}

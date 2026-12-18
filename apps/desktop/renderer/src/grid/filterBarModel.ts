@@ -19,7 +19,6 @@
 
 import { IN_LIST_LIMIT } from '@dbstudio/core-clipboard';
 import {
-  buildWhere,
   effectiveConditionCount,
   isConditionComplete,
   isListOperator,
@@ -34,6 +33,7 @@ import {
   type LogicOp,
 } from '@dbstudio/core-filter';
 import type { ColumnMeta } from '@dbstudio/core-schema-cache';
+import { openTableSqlPreview } from '../filter/preview';
 
 /** 多值 IN 的上限：直接复用 core-clipboard 的口径（T23），不另立一套 */
 export const QUICK_IN_LIMIT = IN_LIST_LIMIT;
@@ -362,9 +362,14 @@ export function buildInGroups(
  * WHERE 是同一口径 —— 两套拼法迟早分叉，而分叉的那一侧就是「徽标说删了、SQL 没变」。
  * 未填完的条件 buildWhere 会静默跳过 → 返回 ''，正好用来标「未生效」。
  */
-export function conditionText(c: FilterCondition): string {
-  const built = buildWhere({ groups: [{ id: '__probe', logic: 'AND', conditions: [c] }] });
-  return built.preview.replace(/^WHERE /, '');
+function previewCondition(c: FilterCondition, postgresColumns?: readonly ColumnMeta[]) {
+  const model: FilterModel = { groups: [{ id: '__probe', logic: 'AND', conditions: [c] }] };
+  const { label, error } = openTableSqlPreview(model, postgresColumns);
+  return { text: error ? '筛选条件无效' : label.replace(/^WHERE /, ''), invalid: !!error };
+}
+
+export function conditionText(c: FilterCondition, postgresColumns?: readonly ColumnMeta[]): string {
+  return previewCondition(c, postgresColumns).text;
 }
 
 export type DraftKind = 'changed' | 'new' | 'removed';
@@ -376,6 +381,8 @@ export interface FilterChip {
   text: string | null;
   /** 未填完（在筛选器里存在，但被 buildWhere 跳过） */
   incomplete: boolean;
+  /** 已填写但无法按当前列定义编译。 */
+  invalid?: boolean;
   /** 已写入 tab.filter，但这次查询还在路上 —— 不能显示成「已生效」 */
   pending: boolean;
   /** 与草稿的差异；草稿未打开或完全一致时为 null */
@@ -385,6 +392,8 @@ export interface FilterChip {
 }
 
 export interface ChipPlanInput {
+  /** PostgreSQL 用当前表的列定义，空数组也按 PostgreSQL 校验。 */
+  postgresColumns?: readonly ColumnMeta[];
   /** 真值：tab.filter */
   applied: FilterModel | null;
   /** 筛选弹窗里的草稿（未打开时为 null） */
@@ -407,7 +416,7 @@ function flatten(model: FilterModel | null): { groupId: string; cond: FilterCond
  *  · 已生效里有、草稿里没了 → 「草稿中已删除」。
  * 用「草稿里有没有」而不是「值等不等于」判，是为了让**改回原值**也能正确收敛成已生效。
  */
-export function planFilterChips({ applied, draft, loading = false }: ChipPlanInput): FilterChip[] {
+export function planFilterChips({ applied, draft, loading = false, postgresColumns }: ChipPlanInput): FilterChip[] {
   const appliedRows = flatten(applied);
   const draftRows = draft ? flatten(draft) : null;
   const draftById = new Map(draftRows?.map((r) => [r.cond.id, r.cond]) ?? []);
@@ -419,7 +428,8 @@ export function planFilterChips({ applied, draft, loading = false }: ChipPlanInp
     // 停用条件不进入 WHERE。仅当草稿重新启用或删除时才显示其变更。
     if (disabled && (!draftRows || dc?.enabled === false)) continue;
     const complete = isConditionComplete(cond);
-    const text = disabled ? '已停用' : complete ? conditionText(cond) : null;
+    const preview = !disabled && complete ? previewCondition(cond, postgresColumns) : null;
+    const text = disabled ? '已停用' : preview?.text ?? null;
     let d: FilterChip['draft'] = null;
     if (draftRows) {
       if (!dc) {
@@ -427,7 +437,7 @@ export function planFilterChips({ applied, draft, loading = false }: ChipPlanInp
       } else if (dc.enabled === false) {
         d = { text: '已停用', kind: 'changed' };
       } else {
-        const dt = isConditionComplete(dc) ? conditionText(dc) : null;
+        const dt = isConditionComplete(dc) ? conditionText(dc, postgresColumns) : null;
         if (disabled) d = { text: `重新启用 ${dt ?? '未填完'}`, kind: 'changed' };
         else if (dt !== text) d = { text: dt, kind: 'changed' };
       }
@@ -437,6 +447,7 @@ export function planFilterChips({ applied, draft, loading = false }: ChipPlanInp
       groupId,
       text,
       incomplete: !disabled && !complete,
+      invalid: preview?.invalid,
       pending: loading,
       draft: d,
       isList: isListOperator(cond.operator),
@@ -454,7 +465,7 @@ export function planFilterChips({ applied, draft, loading = false }: ChipPlanInp
         text: null,
         incomplete: !isConditionComplete(cond),
         pending: false,
-        draft: { text: isConditionComplete(cond) ? conditionText(cond) : null, kind: 'new' },
+        draft: { text: isConditionComplete(cond) ? conditionText(cond, postgresColumns) : null, kind: 'new' },
         isList: isListOperator(cond.operator),
       });
     }
@@ -465,8 +476,8 @@ export function planFilterChips({ applied, draft, loading = false }: ChipPlanInp
 export interface BarStatus {
   /** 给用户看的整条状态文案 */
   label: string;
-  /** 'ok' 已生效 / 'pending' 重查在途 / 'draft' 有未应用的草稿 */
-  tone: 'ok' | 'pending' | 'draft';
+  /** 'ok' 已生效 / 'pending' 重查在途 / 'draft' 有未应用的草稿 / 'error' 条件无效 */
+  tone: 'ok' | 'pending' | 'draft' | 'error';
   /** 生效条件数（与 buildWhere 同口径，唯一的计数真值） */
   effective: number;
   /** 界面上的条件行总数（含未填完的） */
@@ -484,13 +495,15 @@ export interface BarStatus {
  *    不是靠「显示一个失败标签」，而是**让真值本身不发生漂移**。
  *    在途（loading）期间则一律标 pending：条件已写进去，但数据还没回来。
  */
-export function planBarStatus(input: ChipPlanInput): BarStatus {
-  const chips = planFilterChips(input);
+export function planBarStatus(input: ChipPlanInput, chips = planFilterChips(input)): BarStatus {
   const appliedRows = flatten(input.applied);
   const effective = input.applied ? effectiveConditionCount(input.applied) : 0;
   const disabled = appliedRows.filter((r) => r.cond.enabled === false).length;
   const draftDiff = chips.filter((c) => c.draft != null).length;
   const total = appliedRows.length + chips.filter((c) => c.draft?.kind === 'new').length;
+  if (chips.some((c) => c.invalid)) {
+    return { label: '筛选条件无效', tone: 'error', effective: 0, total, draftDiff };
+  }
   const label = input.loading
     ? '正在应用筛选…'
     : draftDiff > 0

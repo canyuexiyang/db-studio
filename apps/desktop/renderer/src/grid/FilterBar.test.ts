@@ -253,3 +253,20 @@ it('已停用条件只计数，不留下空白的删除按钮，重新启用时�
   expect(disabled).toContain('草稿：已停用');
   expect(disabled).not.toContain('草稿中已移除');
 });
+
+it('PostgreSQL 表的已应用条件与草稿都使用原方言，列失效时不渲染为已应用', () => {
+  const columns = [{
+    ...col('note', 'text'),
+    postgres: { oid: 25, attributeNumber: 1, typeKind: 'b', generated: false, insertable: true, updatable: true },
+  }];
+  const applied = model(cond({ id: 'a', column: 'note', operator: 'ne', value: 'NULL' }));
+  const draft = model(cond({ id: 'a', column: 'note', operator: 'contains', value: "a'b%" }));
+  const html = render({ postgres: true, columns, applied, draft, previewLabel: '' });
+  expect(html).toContain("\"note\" <> 'NULL'");
+  expect(html).toContain("草稿：\"note\" LIKE '%a''b\\%%'");
+  expect(html).not.toContain('`note`');
+  const stale = render({ postgres: true, columns: [], applied, previewLabel: '' });
+  expect(stale).toContain('筛选条件无效');
+  expect(stale).not.toContain('data-state="applied"');
+  expect(stale).not.toContain('条条件已生效');
+});
