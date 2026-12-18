@@ -692,6 +692,21 @@ function SavedFilterBlock(props: {
   );
 }
 
+interface ListEdit {
+  text: string;
+  values: string[];
+  column: string;
+  operator: FilterOperator;
+}
+
+export function listInputValue(cond: FilterCondition, draft?: ListEdit): string {
+  // 仅回显本次编辑产生的数组。最近记录和保存方案可能复用同一个条件 ID。
+  if (draft && draft.values === cond.values && draft.column === cond.column && draft.operator === cond.operator) {
+    return draft.text;
+  }
+  return (cond.values ?? []).join(',');
+}
+
 function ConditionRow(props: {
   cond: FilterCondition;
   groupLogic: LogicOp;
@@ -701,6 +716,7 @@ function ConditionRow(props: {
   onRemove: () => void;
 }) {
   const { cond, index, columns, onChange, onRemove } = props;
+  const [listEdit, setListEdit] = useState<ListEdit>();
   const col = columns.find((c) => c.name === cond.column);
   // 🔴 操作符列表来自 core-filter，UI 不自己造 —— 数值列天然没有"包含"
   const ops = col ? operatorsForColumn(col) : (['eq', 'ne'] as FilterOperator[]);
@@ -793,8 +809,14 @@ function ConditionRow(props: {
             <input
               className="fb-input"
               placeholder="逗号分隔，如 a,b,c"
-              value={(cond.values ?? []).join(',')}
-              onChange={(e) => onChange({ values: parseListInput(e.target.value) })}
+              value={listInputValue(cond, listEdit)}
+              onChange={(e) => {
+                const text = e.target.value;
+                const values = parseListInput(text);
+                setListEdit({ text, values, column: cond.column, operator: cond.operator });
+                onChange({ values });
+              }}
+              onBlur={() => setListEdit(undefined)}
             />
           )
         ) : isRange ? (
