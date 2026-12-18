@@ -18,6 +18,7 @@ import {
   COPY_COLUMN_CELL_LIMIT,
   formatNeedsTableContext,
   sqlLiteral,
+  pgConditionLiteral,
   buildInList,
 } from './index.js';
 import type { ColumnMeta } from '@dbstudio/core-schema-cache';
@@ -867,5 +868,42 @@ describe('UPDATE 文本的整批定位校验', () => {
       "UPDATE `t` SET `name` = 'y' WHERE `id` = _binary'';\n" +
       "UPDATE `t` SET `name` = 'z' WHERE `id` = 0;",
     );
+  });
+});
+
+describe('PostgreSQL 剪贴板条件字面量', () => {
+  it('普通文本加倍单引号，反斜杠和控制符使用 E 字符串，保留时间微秒', () => {
+    expect(pgConditionLiteral("O'Reilly")).toBe("'O''Reilly'");
+    expect(pgConditionLiteral("a\\n\\'b\n\t\r")).toBe("E'a\\\\n\\\\''b\\u000a\\u0009\\u000d'");
+    expect(pgConditionLiteral('2026-12-14 01:02:03.123456+00')).toBe("'2026-12-14 01:02:03.123456+00'");
+    expect(pgConditionLiteral('')).toBe("''");
+    expect(pgConditionLiteral('NULL')).toBe("'NULL'");
+    expect(pgConditionLiteral(null)).toBe('NULL');
+    expect(pgConditionLiteral(true)).toBe('TRUE');
+    expect(pgConditionLiteral(false)).toBe('FALSE');
+  });
+
+  it('精确数字按类型与格式双重判定，文本保持引号', () => {
+    expect(pgConditionLiteral('9007199254740993.01', { oid: 1700 })).toBe('9007199254740993.01');
+    expect(pgConditionLiteral('-9007199254740993', { dataType: 'bigint' })).toBe('-9007199254740993');
+    expect(pgConditionLiteral('0012', { dataType: 'text' })).toBe("'0012'");
+    expect(pgConditionLiteral('0012', { oid: 25, dataType: 'integer' })).toBe("'0012'");
+    expect(pgConditionLiteral("12' OR '1", { oid: 20 })).toBe("'12'' OR ''1'");
+  });
+
+  it('原始字节按视图范围无损转换，空字节不同于 NULL', () => {
+    expect(pgConditionLiteral(new Uint8Array([1, 0, 255, 2]).subarray(1, 3))).toBe("pg_catalog.decode('00ff', 'hex')");
+    expect(pgConditionLiteral(new Uint8Array())).toBe("pg_catalog.decode('', 'hex')");
+  });
+
+  it.each([undefined, '\0', 'bad\ud800', NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1, new Date(NaN)])(
+    '拒绝不可无损表示的值 %s', value => expect(pgConditionLiteral(value)).toBeNull(),
+  );
+
+  it('json 不支持等值比较，jsonb 和 IS NULL 可用', () => {
+    expect(pgConditionLiteral('{}', { oid: 114 })).toBeNull();
+    expect(pgConditionLiteral('{}', { dataType: 'json' })).toBeNull();
+    expect(pgConditionLiteral('{}', { oid: 3802 })).toBe("'{}'");
+    expect(pgConditionLiteral(null, { oid: 114 })).toBe('NULL');
   });
 });

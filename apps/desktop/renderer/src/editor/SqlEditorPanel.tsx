@@ -1809,7 +1809,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
             <strong>正在读取第 {partial.index} 条语句</strong>
             <span>预览前 {partial.loadedRows.toLocaleString()} 行，完成后可导出或对比</span>
           </div>
-          <ResultGrid key="preview" payload={partial.payload} sortable={false} onToast={onToast} />
+          <ResultGrid key="preview" postgres={!!props.postgres} payload={partial.payload} sortable={false} onToast={onToast} />
         </div>
       )}
       <div className="sql-results" hidden={!!partial} data-workspace-focus={active ? 'grid' : undefined} tabIndex={-1}>
@@ -2053,6 +2053,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
                   gridRef={setResultGrid}
                   showCopyFormats
                   payload={active.payload}
+                  postgres={!!props.postgres}
                   database={props.postgres ? undefined : sourceDatabase ?? undefined}
                   tableName={props.postgres ? undefined : active.source?.table}
                   sortable={false}
@@ -2254,6 +2255,7 @@ function ResultTabMenu({
 // ---------- 结果网格（复用 §6.3 网格能力） ----------
 
 function ResultGrid({
+  postgres,
   gridRef,
   payload,
   database,
@@ -2266,6 +2268,7 @@ function ResultGrid({
   onFilterState,
   showCopyFormats,
 }: {
+  postgres: boolean;
   gridRef?: Ref<DataGridHandle>;
   payload: ColumnarPayload;
   database?: string;
@@ -2345,6 +2348,8 @@ function ResultGrid({
       selectionResetKey={view}
       columns={columns}
       editable={false}
+      postgres={postgres}
+      onNotice={postgres ? onToast : undefined}
       database={database}
       tableName={tableName}
       sortable={sortable}

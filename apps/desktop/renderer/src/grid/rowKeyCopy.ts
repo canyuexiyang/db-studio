@@ -1,15 +1,31 @@
-import { conditionLiteral, rowsFromSelection, serializeCopy, type SelectionRowsInput } from '@dbstudio/core-clipboard';
-import { quoteIdentifier } from '@dbstudio/core-sql-ident';
+import { conditionLiteral, pgConditionLiteral, rowsFromSelection, serializeCopy, type CellValue, type SelectionRowsInput } from '@dbstudio/core-clipboard';
+import { IdentifierError, quoteIdentifier, quotePgIdentifier } from '@dbstudio/core-sql-ident';
 import type { GridColumn } from './DataGrid';
 import type { GridDataSource } from './useGridData';
 
 export type RowKeyCopy = { primaryKey: string | null; where: string };
+
+function copyConditionCell(source: GridDataSource, col: GridColumn, index: number, value: CellValue, postgres: boolean) {
+  if (value === undefined || (typeof value === 'number' && !Number.isFinite(value))) return null;
+  const literal = postgres
+    ? pgConditionLiteral(value, { oid: source.reader.payload.columns[index]?.postgres?.oid, dataType: col.dataType })
+    : conditionLiteral(col.dataType, value);
+  if (literal === null) return null;
+  try {
+    const name = postgres ? quotePgIdentifier(col.name) : quoteIdentifier(col.name);
+    return { literal, predicate: value === null ? name + ' IS NULL' : name + ' = ' + literal };
+  } catch (error) {
+    if (error instanceof IdentifierError) return null;
+    throw error;
+  }
+}
 
 export function buildRowKeyCopy(
   source: GridDataSource,
   columns: readonly GridColumn[],
   locateColumns: readonly string[],
   row: number,
+  postgres = false,
 ): RowKeyCopy | null {
   if (!Number.isInteger(row) || row < 0 || row >= source.rowCount || locateColumns.length === 0) return null;
   if (columns.some((column) => column.isPrimaryKey && !locateColumns.includes(column.name))) return null;
@@ -22,11 +38,10 @@ export function buildRowKeyCopy(
     if (!col || index < 0 || payloadColumns.findLastIndex((candidate) => candidate.name === name) !== index) return null;
     // 定位始终使用数据库返回的原值，包含在视图中隐藏的键列。
     const value = source.raw(row, index);
-    if (value === undefined || (col.isPrimaryKey && value === null)) return null;
-
-    if (typeof value === 'number' && !Number.isFinite(value)) return null;
-    const literal = conditionLiteral(col.dataType, value);
-    entries.push({ col, literal, value });
+    if (col.isPrimaryKey && value === null) return null;
+    const cell = copyConditionCell(source, col, index, value, postgres);
+    if (!cell) return null;
+    entries.push({ col, value, ...cell });
   }
 
   const primary = entries.every(({ col }) => col.isPrimaryKey);
@@ -37,10 +52,7 @@ export function buildRowKeyCopy(
   } else if (primary) {
     primaryKey = `(${entries.map(({ literal }) => literal).join(', ')})`;
   }
-  const where = entries.map(({ col, value, literal }) => {
-    const name = quoteIdentifier(col.name);
-    return value === null ? `${name} IS NULL` : `${name} = ${literal}`;
-  });
+  const where = entries.map(entry => entry.predicate);
   return { primaryKey, where: `WHERE ${where.join(' AND ')}` };
 }
 
@@ -48,6 +60,7 @@ export function buildVisibleRowCondition(
   source: GridDataSource,
   columns: readonly { col: GridColumn; originalIndex: number }[],
   row: number,
+  postgres = false,
 ): string | null {
   if (!Number.isInteger(row) || row < 0 || row >= source.rowCount || columns.length === 0) return null;
   const predicates: string[] = [];
@@ -55,10 +68,9 @@ export function buildVisibleRowCondition(
   for (const { col, originalIndex } of columns) {
     if (seen.has(col.name) || source.columnName(originalIndex) !== col.name) return null;
     seen.add(col.name);
-    const value = source.raw(row, originalIndex);
-    if (value === undefined || (typeof value === 'number' && !Number.isFinite(value))) return null;
-    const name = quoteIdentifier(col.name);
-    predicates.push(value === null ? `${name} IS NULL` : `${name} = ${conditionLiteral(col.dataType, value)}`);
+    const cell = copyConditionCell(source, col, originalIndex, source.raw(row, originalIndex), postgres);
+    if (!cell) return null;
+    predicates.push(cell.predicate);
   }
   return predicates.join(' AND ');
 }

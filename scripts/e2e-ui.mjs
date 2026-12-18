@@ -1188,17 +1188,36 @@ try {
   // ⚠️ 用 data-testid 定位，不用可见文案：hasText:'执行' 会同时命中「执行选中」「执行计划」，
   //    而按精确文案匹配等于把测试绑死在 UI 文案上（T29 改文案时就会被门禁拦住）
   await page.locator('.sql-toolbar [data-testid="sql-run-all"]').click();
-  await page.waitForTimeout(1500);
+  // 首条 SELECT 返回时已有消息和一个页签。等批次完成且两个关闭按钮均可用，再采样。
+  const resultTabSelector = '.ws-tab-pane:not(.hidden) [data-testid="sql-result-tabs"] .sql-tab';
+  await page.waitForFunction((selector) => {
+    const tabs = [...document.querySelectorAll(selector)];
+    const progress = document.querySelector('.ws-tab-pane:not(.hidden) [data-testid="sql-batch-log"] summary');
+    return /2\s*\/\s*2\s*$/.test(progress?.textContent ?? '') && tabs.length === 2 &&
+      tabs.every(tab => tab.getClientRects().length && tab.querySelector('button.sql-tab-close:enabled'));
+  }, resultTabSelector, { timeout: 15_000 });
   const msgText = await page.locator('.sql-message').innerText().catch(() => '');
   ok('执行后出现结果消息', /行|失败|取消/.test(msgText), msgText.replace(/\n/g, ' ').slice(0, 60));
 
-  // 结果页签可关闭（2026-09-26 三轮反馈）：关掉一个少一个，全关回到空态提示
+  // 按采样到的稳定 ID 点击末项，避免动态 last() 在等待按钮可用期间换了目标。
   {
-    const resBefore = await page.locator('[data-testid="sql-result-tabs"] .sql-tab').count();
-    await page.locator('[data-testid^="sql-result-close-"]').last().click();
-    await page.waitForTimeout(250);
-    const resAfter = await page.locator('[data-testid="sql-result-tabs"] .sql-tab').count();
-    ok('结果页签可关闭', resBefore >= 1 && resAfter === resBefore - 1, `${resBefore} → ${resAfter}`);
+    const resultTabs = page.locator(resultTabSelector);
+    const resBefore = await resultTabs.count();
+    const ids = await resultTabs.evaluateAll(tabs => tabs.map(tab => tab.dataset.testid));
+    const [firstId, lastId] = ids;
+    ok('两条 SELECT 均返回成功，结果页签 ID 独立',
+      resBefore === 2 && firstId !== lastId && ids.every(id => /^sql-result-tab-.+$/.test(id)) &&
+      (await resultTabs.locator('.sql-tab-close:enabled').count()) === 2 &&
+      (await page.locator(resultTabSelector + '.errored').count()) === 0 &&
+      /第\s*1\/2\s*条/.test(msgText), ids.join(' / '));
+    const lastTab = page.getByTestId(lastId);
+    await lastTab.getByTestId(lastId.replace('sql-result-tab-', 'sql-result-close-')).click({ timeout: 5000 });
+    await lastTab.waitFor({ state: 'detached', timeout: 5000 });
+    const resAfter = await resultTabs.count();
+    ok('结果页签可关闭', resBefore === 2 && resAfter === resBefore - 1 &&
+      (await resultTabs.first().getAttribute('data-testid')) === firstId &&
+      (await page.getByTestId(firstId).isVisible()) && (await lastTab.count()) === 0,
+      `${resBefore} → ${resAfter}，关闭 ${lastId}，保留 ${firstId}`);
   }
 
   // P0-4 多标签核心断言：切回表 tab，网格仍在且状态保留

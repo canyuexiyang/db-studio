@@ -151,3 +151,58 @@ describe('复制 UPDATE 的定位键原值与非键草稿', () => {
     }
   });
 });
+
+describe('PostgreSQL 复制 WHERE 定位条件与当前行条件', () => {
+  const fields: GridColumn[] = [
+    { name: 'a.b"c', dataType: 'bigint', width: 90, isPrimaryKey: true },
+    { name: 'token', dataType: 'bytea', width: 90, isPrimaryKey: true },
+    { name: 'note', dataType: 'text', width: 100 },
+    { name: 'ready', dataType: 'boolean', width: 90 },
+  ];
+  const visible = fields.map((col, originalIndex) => ({ col, originalIndex }));
+  const source = new GridDataSource(encodeColumnar([
+    ['9007199254740993', Uint8Array.of(0, 255), "O'Brien\\", false],
+    ['2', new Uint8Array(), '', true],
+    ['3', new Uint8Array(), null, null],
+  ], fields.map(c => c.name)));
+
+  it('复合键按定义顺序定位，使用原值和逐列引用，忽略草稿', () => {
+    source.setDirty(0, 0, '2');
+    source.setDirty(0, 1, '草稿');
+    expect(buildRowKeyCopy(source, fields, ['token', 'a.b"c'], 0, true)).toEqual({
+      primaryKey: "(pg_catalog.decode('00ff', 'hex'), 9007199254740993)",
+      where: 'WHERE "token" = pg_catalog.decode(\'00ff\', \'hex\') AND "a.b""c" = 9007199254740993',
+    });
+    expect(buildRowKeyCopy(source, fields, ['token'], 0, true)).toBeNull();
+  });
+
+  it('可见列顺序不变，转义、空二进制、布尔、空串和 NULL 可区分', () => {
+    expect(buildVisibleRowCondition(source, visible.slice(1), 0, true)).toBe(
+      '"token" = pg_catalog.decode(\'00ff\', \'hex\') AND "note" = E\'O\'\'Brien\\\\\' AND "ready" = FALSE',
+    );
+    expect(buildVisibleRowCondition(source, visible.slice(1), 1, true)).toBe(
+      '"token" = pg_catalog.decode(\'\', \'hex\') AND "note" = \'\' AND "ready" = TRUE',
+    );
+    expect(buildVisibleRowCondition(source, visible.slice(2), 2, true)).toBe('"note" IS NULL AND "ready" IS NULL');
+  });
+
+  it('查询结果按载荷 OID 识别 json 与 jsonb，任一列无法比较就整行拒绝', () => {
+    const cols = ['id', 'doc'].map((name) => ({ name, width: 100, dataType: 'STR' }));
+    const make = (oid: number) => new GridDataSource(encodeColumnar([['9007199254740993', '{}']], cols.map(({ name }, i) => ({
+      name, typeCode: 0, postgres: { oid: i === 0 ? 20 : oid, tableOid: 1, attributeNumber: i + 1 },
+    }))));
+    const selected = cols.map((col, originalIndex) => ({ col, originalIndex }));
+    expect(buildVisibleRowCondition(make(114), selected, 0, true)).toBeNull();
+    expect(buildVisibleRowCondition(make(3802), selected, 0, true)).toBe('"id" = 9007199254740993 AND "doc" = \'{}\'');
+    expect(buildVisibleRowCondition(make(114), [selected[0]], 0, true)).toBe('"id" = 9007199254740993');
+  });
+
+  it('非法标识符与不可复制的原值均安全拒绝，不生成半截条件', () => {
+    for (const [name, value] of [['invalid\0name', 'a'], ['ok', 'a\0b'], ['ok', Infinity]] as const) {
+      const bad = new GridDataSource(encodeColumnar([[1, value]], ['id', name]));
+      const cols = ['id', name].map(n => ({ name: n, dataType: 'text', width: 100 }));
+      expect(buildVisibleRowCondition(bad, cols.map((col, originalIndex) => ({ col, originalIndex })), 0, true)).toBeNull();
+      expect(buildRowKeyCopy(bad, cols, ['id', name], 0, true)).toBeNull();
+    }
+  });
+});

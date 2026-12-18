@@ -79,6 +79,39 @@ export function conditionLiteral(dataType: string, value: CellValue): string {
   return exactNumeric && typeof value === 'string' && /^[+-]?\d+(?:\.\d+)?$/.test(value) ? value : sqlLiteral(value);
 }
 
+/** 仅用于复制条件文本。JS null 表示无法无损比较，SQL 空值为字符串 NULL。 */
+export function pgConditionLiteral(value: CellValue, column: { oid?: number; dataType?: string } = {}): string | null {
+  if (value === null) return 'NULL';
+  const { oid, dataType = '' } = column;
+  // json、xml 及其数组缺少等值运算符。jsonb 可比较，不能把它和 json 一起拦截。
+  if (oid === undefined ? /^(?:json|xml)(?:\[\])*$/i.test(dataType) : [114, 142, 143, 199].includes(oid)) return null;
+  if (typeof value === 'boolean') return value ? 'TRUE' : 'FALSE';
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value)) ? String(value) : null;
+  }
+  if (value instanceof Uint8Array) {
+    let hex = '';
+    for (const byte of value) hex += byte.toString(16).padStart(2, '0');
+    return "pg_catalog.decode('" + hex + "', 'hex')";
+  }
+  if (value instanceof Date) {
+    if (!Number.isFinite(value.getTime()) || value.getUTCFullYear() < 1 || value.getUTCFullYear() > 9999) return null;
+    return "'" + value.toISOString() + "'";
+  }
+  if (typeof value !== 'string' || /[\0\uD800-\uDFFF]/u.test(value)) return null;
+  // 驱动以原文返回 bigint、numeric 与时间。只对确认类型且格式合法的数字省去引号。
+  const numeric = oid === undefined
+    ? /^(?:smallint|integer|bigint|int[248]|numeric|decimal)(?:\([\d, ]+\))?$/i.test(dataType)
+    : [20, 21, 23, 1700].includes(oid);
+  if (numeric && /^[+-]?\d+(?:\.\d+)?$/.test(value)) return value;
+  const escaped = value.replaceAll("'", "''");
+  if (!/[\\\p{Cc}\u2028\u2029]/u.test(escaped)) return "'" + escaped + "'";
+  // 显式 E 字符串不依赖 standard_conforming_strings。反斜杠先双写，避免用户文本变为转义序列。
+  const text = escaped.replaceAll('\\', '\\\\').replace(/[\p{Cc}\u2028\u2029]/gu,
+    char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
+  return "E'" + text + "'";
+}
+
 export type CopyFormat = 'tsv' | 'csv' | 'json' | 'markdown' | 'insert' | 'update';
 
 /**

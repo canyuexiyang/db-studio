@@ -2449,8 +2449,8 @@ export function DataGrid(props: DataGridProps) {
   }, [ctxMenu, columns, rowCount, source]);
 
   const rowKeyForMenu = useMemo(() => ctxMenu && locateColumns?.length
-    ? buildRowKeyCopy(source, columns, locateColumns, ctxMenu.row)
-    : null, [ctxMenu, columns, locateColumns, source]);
+    ? buildRowKeyCopy(source, columns, locateColumns, ctxMenu.row, postgres)
+    : null, [ctxMenu, columns, locateColumns, source, postgres]);
   const primaryKeyForMenu = rowKeyForMenu?.primaryKey;
 
   /** 菜单动作统一收尾：关菜单 + 焦点回视口（规格：动作执行后焦点回视口） */
@@ -3513,10 +3513,10 @@ export function DataGrid(props: DataGridProps) {
             : undefined}
           onCopyWhere={rowKeyForMenu ? () => copyRowKey(rowKeyForMenu.where, ' WHERE 定位条件') : undefined}
           onCopyCondition={ctxMenu.row < source.rowCount ? () => {
-            const condition = buildVisibleRowCondition(source, visibleColumns, ctxMenu.row);
+            const condition = buildVisibleRowCondition(source, visibleColumns, ctxMenu.row, postgres);
             if (condition) copyRowKey(condition, '当前行条件');
             else {
-              onNotice?.('无法用当前可见列生成条件');
+              onNotice?.(postgres ? '可见列中有重名、无法比较或无法无损表示的数据，未复制条件' : '无法用当前可见列生成条件');
               closeCtxAndFocus();
             }
           } : undefined}
