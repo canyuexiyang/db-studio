@@ -1565,11 +1565,11 @@ export function DataGrid(props: DataGridProps) {
    *
    * 数据源会把「粘贴/复制行留下的必填格」标成 invalid；此前只有 hover title
    * 能看到原因，滚走就再也找不到。这里汇总成一条可点击的清单。
-   * 依赖 selVersion：编辑/标脏都会 bump 它，清单随之刷新（用户主动操作，允许分配）。
+   * 撤销和重做可能只改变校验原因，选区和脏格总数都未变，按数据源版本刷新。
    */
   const invalidCells = useMemo(
     () => source.dirtyCells().filter((c): c is typeof c & { invalid: string } => !!c.invalid),
-    [source, selVersion],
+    [source, revision],
   );
 
   /** 点非法值条目 → 滚到那一格并选中（同时把原因说出来） */

@@ -3,6 +3,7 @@ import { encodeColumnar } from '@dbstudio/core-ipc-codec';
 import { applyEditEntry, EditHistory } from '../grid/editHistory';
 import { GridDataSource } from '../grid/useGridData';
 import {
+  applyBlankRowDraft,
   applyDraftBatch,
   adjacentPendingChange,
   collectPendingChanges,
@@ -206,4 +207,59 @@ it('修改行按原定位键标记身份，编辑主键也不能把新值当成�
   const result = changes.connections[0].databases[0].tables[0].rows[0];
   expect(result.identity).toContain('id');
   expect(result.identity).toContain('9007199254740993');
+});
+
+describe('回放草稿保留校验信息', () => {
+  it('重做新增空白行，恢复必填原因和显式 NULL，默认值与自增列仍干净', () => {
+    const source = new GridDataSource(encodeColumnar([], ['id', '名称', '备注', '状态']));
+    const history = new EditHistory();
+    history.push(applyBlankRowDraft(source, [
+      { col: 0, column: 'id', kind: 'auto-skip' },
+      { col: 1, column: '名称', kind: 'needs-input', reason: '必须填写名称' },
+      { col: 2, column: '备注', kind: 'set-null' },
+      { col: 3, column: '状态', kind: 'use-default' },
+    ]));
+    const initial = source.dirtyCells();
+    expect(initial).toEqual([
+      { row: 0, col: 1, column: '名称', value: null, invalid: '必须填写名称' },
+      { row: 0, col: 2, column: '备注', value: null },
+    ]);
+    applyEditEntry(history.undo()!, 'undo', source);
+    expect(source.totalRows).toBe(0);
+    expect(source.dirtyCount).toBe(0);
+    expect(source.blankRowList()).toEqual([]);
+    applyEditEntry(history.redo()!, 'redo', source);
+    expect(source.totalRows).toBe(1);
+    expect(source.blankRowList()).toEqual([0]);
+    expect(source.dirtyCells()).toEqual(initial);
+  });
+
+  it.each([1, 4])('编辑 %i 格再撤销，即使脏格数不变也按快照恢复原有错误和表达式', (count) => {
+    const source = new GridDataSource(encodeColumnar([['甲'], ['乙'], ['丙'], ['丁']], ['备注']));
+    source.setDirty(0, 0, null, '此列不可为空');
+    source.setDirty(1, 0, null);
+    source.setDirty(2, 0, 'NOW()', '表达式待确认', 'sql-expr');
+    const history = new EditHistory();
+    const original = source.dirtyCells();
+    const changes = Array.from({ length: count }, (_, row) => {
+      const before = source.snapshotCell(row, 0);
+      return {
+        row, col: 0, before: before ? { row, col: 0, ...before } : null,
+        after: { row, col: 0, value: '已填写', valueKind: 'literal' as const },
+      };
+    });
+    const entry = { label: '编辑', changes };
+    history.push(entry);
+    applyEditEntry(entry, 'redo', source);
+    const edited = source.dirtyCells();
+    const revision = source.revision;
+    expect(source.invalidReason(0, 0)).toBeUndefined();
+    applyEditEntry(history.undo()!, 'undo', source);
+    expect(source.revision).toBeGreaterThan(revision);
+    expect(source.dirtyCells()).toEqual(original);
+    expect(source.snapshotCell(3, 0)).toBeNull();
+    expect(source.snapshotCell(1, 0)).toEqual({ value: null, valueKind: 'literal' });
+    applyEditEntry(history.redo()!, 'redo', source);
+    expect(source.dirtyCells()).toEqual(edited);
+  });
 });

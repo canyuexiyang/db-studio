@@ -20,6 +20,7 @@ import {
 } from '@dbstudio/core-ipc-codec';
 import { loadState, shouldWarnLargeTable, LARGE_TABLE_THRESHOLD } from '@dbstudio/core-grid-view';
 import type { TableMeta } from '@dbstudio/core-schema-cache';
+import type { CellState } from './editHistory';
 
 /** 表编辑按位置读写，列名和顺序都必须与本次载荷一致。 */
 export function gridColumnsMatchTable(table: Pick<TableMeta, 'columns'>, payload: Pick<ColumnarPayload, 'columns'>): boolean {
@@ -157,10 +158,10 @@ export class GridDataSource {
    * 撤销栈靠它拿到 before —— 这是「撤销后回到干净」与「撤销后留下一个 NULL 草稿」
    * 的唯一区别，两者在预览里是两条不同的 SQL。
    */
-  snapshotCell(row: number, col: number): { value: string | null; valueKind: 'literal' | 'sql-expr' } | null {
+  snapshotCell(row: number, col: number): Omit<CellState, 'row' | 'col'> | null {
     const d = this.dirty.get(cellKey(row, col));
     if (!d) return null;
-    return { value: d.value, valueKind: d.valueKind === 'sql-expr' ? 'sql-expr' : 'literal' };
+    return { ...d, valueKind: d.valueKind ?? 'literal' };
   }
 
   clearAll(): void {

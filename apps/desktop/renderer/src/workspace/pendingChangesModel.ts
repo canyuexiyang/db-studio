@@ -1,4 +1,4 @@
-import { locateColumns } from '@dbstudio/core-mutation';
+import { locateColumns, type BlankRowEdit } from '@dbstudio/core-mutation';
 import type { CellValue } from '@dbstudio/core-ipc-codec';
 import { displayValue } from '../grid/conflictProbe';
 import { applyEditEntry, type CellChange, type CellState, type CellValueKind, type EditEntry } from '../grid/editHistory';
@@ -220,6 +220,27 @@ export function revertPendingChange(source: GridDataSource, target: PendingChang
     if (marked && col === undefined) entry.blankMarks = [{ row, before: true, after: false }];
   }
 
+  applyEditEntry(entry, 'redo', source);
+  return entry;
+}
+
+/** 初次新增与重做共用同一份记录，必填原因随显式 NULL 一起回放。 */
+export function applyBlankRowDraft(source: GridDataSource, edits: readonly BlankRowEdit[]): EditEntry {
+  const row = source.totalRows;
+  const entry: EditEntry = {
+    label: '新增空白行',
+    changes: [],
+    rowDelta: { before: source.extraRows, after: source.extraRows + 1 },
+    // 即使所有列都使用默认值，新增行也要独立记账。
+    blankMarks: [{ row, before: false, after: true }],
+  };
+  for (const { kind, col, reason } of edits) {
+    if (kind === 'auto-skip' || kind === 'use-default') continue;
+    entry.changes.push({
+      row, col, before: null,
+      after: { row, col, value: null, valueKind: 'literal', invalid: reason },
+    });
+  }
   applyEditEntry(entry, 'redo', source);
   return entry;
 }

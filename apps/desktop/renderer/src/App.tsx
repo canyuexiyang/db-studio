@@ -77,7 +77,7 @@ import type { SqlFileActionsHandle } from './editor/SqlEditorPanel';
 import { resolveResultLocation } from './editor/resultCell';
 import { PendingChangesModal } from './workspace/PendingChangesModal';
 import {
-  applyDraftBatch, adjacentPendingChange, collectPendingChanges, revertPendingChange, type PendingChangeTarget,
+  applyBlankRowDraft, applyDraftBatch, adjacentPendingChange, collectPendingChanges, revertPendingChange, type PendingChangeTarget,
 } from './workspace/pendingChangesModel';
 // V7 目标库选择：组件很小，静态引入（避免弹窗加载间隙布局塌陷，不进 lazy）
 import { useTransferTasks, TransferTaskButton, TransferTaskCenter } from './transfer/TransferTaskCenter';
@@ -2730,30 +2730,7 @@ export function App() {
         return;
       }
       const { plan } = result;
-      const newRow = source.totalRows; // 追加到**当前总行数**末尾
-      source.setExtraRows(source.extraRows + 1);
-      // 「这一行要被插入」独立记账 —— 全部列都交给服务端/默认值时脏集合是空的
-      source.markBlankRow(newRow);
-      // T38：撤销新增行 = 行数退出 + 空白行标记撤掉 + 该行脏格清干净
-      const blankChanges: CellChange[] = [];
-      for (const e of plan.edits) {
-        // auto-skip / use-default 故意**不写**：不写进 INSERT 才能让服务端生成 / 让 DEFAULT 生效
-        if (e.kind === 'auto-skip' || e.kind === 'use-default') continue;
-        // set-null 写显式 NULL；needs-input 留空并带原因（格子标红）
-        source.setDirty(newRow, e.col, null, e.reason);
-        blankChanges.push({
-          row: newRow,
-          col: e.col,
-          before: null,
-          after: { row: newRow, col: e.col, value: null, valueKind: 'literal' },
-        });
-      }
-      historyFor(tabId).push({
-        label: '新增空白行',
-        changes: blankChanges,
-        rowDelta: { before: source.extraRows - 1, after: source.extraRows },
-        blankMarks: [{ row: newRow, before: false, after: true }],
-      });
+      historyFor(tabId).push(applyBlankRowDraft(source, plan.edits));
       ws.patchTable(tabId, { dirtyCount: source.dirtyCount });
       rerender();
       setToast(plan.summary);
