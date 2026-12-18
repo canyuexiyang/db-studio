@@ -33,7 +33,7 @@ import { isImeComposing } from '../ui/imeGuard';
 import type { ColumnFilterMode } from './headerFilterBridge';
 import {
   QUICK_IN_LIMIT,
-  appendFilterGroups,
+  planQuickFilterAppend,
   buildInGroups,
   columnFilterCapability,
   describeInPlan,
@@ -227,23 +227,25 @@ function QuickFilter(props: {
   const equality = effectiveOp === 'eq' || effectiveOp === 'ne';
 
   /** 当前输入能不能应用（不能应用时按钮禁用并说明，绝不静默什么都不做） */
-  const gate: { ok: boolean; reason: string } = !column
+  const inputGate: { ok: boolean; reason: string } = !column
     ? { ok: false, reason: '请先选择一列' }
     : inMode
       ? plan
       : needsValue(effectiveOp) && value.trim() === ''
         ? { ok: false, reason: equality ? "请输入值，查 NULL 写 NULL，查空串写 ''" : '请输入要匹配的值' }
         : single;
+  const quick = planQuickFilterAppend(base);
+  const gate = quick.ok ? inputGate : quick;
 
   function apply(): void {
-    if (!gate.ok) return;
+    if (!quick.ok || !inputGate.ok) return;
     if (inMode) {
       const r = buildInGroups(column, plan, negate);
       if (!r.ok) return;
-      onApplyModel(appendFilterGroups(base, r.groups), summary);
+      onApplyModel(quick.append(r.groups), summary);
       return;
     }
-    const next = appendFilterGroups(base, [
+    const next = quick.append([
       {
         conditions: [
           {

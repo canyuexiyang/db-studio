@@ -96,17 +96,15 @@ import {
 import { buildTree, buildColumnIndex, expandAncestors, emptyMemory, saveExpansion, restoreExpansion, parsePgTreeKey, pgTreeKey, redisTreeKey, mongoTreeKey, PG_OBJECT_LABELS, type TreeNode } from '@dbstudio/core-tree-view';
 import {
   emptyFilter,
-  blankFilter,
   stripPlaceholderConditions,
   filterableColumns,
   toOpenTableFilter,
   effectiveConditionCount,
   filterByCellValue,
-  nextId,
   type FilterCondition,
   type FilterModel,
 } from '@dbstudio/core-filter';
-import { planCellFilterValue, type CellFilterInput } from './grid/filterBarModel';
+import { planCellFilterValue, planQuickFilterAppend, type CellFilterInput } from './grid/filterBarModel';
 import {
   buildMutationPlan,
   buildBlankRowPlan,
@@ -2259,6 +2257,11 @@ export function App() {
     (tabId: string, column: string, input: CellFilterInput, op: 'eq' | 'ne' | 'contains') => {
       const tab = ws.getTable(tabId);
       if (!tab) return;
+      const quick = planQuickFilterAppend(tab.filter);
+      if (!quick.ok) {
+        setToast(quick.reason);
+        return;
+      }
       const bytea = !!tab.table.postgres && tab.table.columns.some(c => c.name === column && c.postgres?.oid === 17);
       const plan = planCellFilterValue(input, bytea);
       if (!plan.ok) {
@@ -2266,20 +2269,10 @@ export function App() {
         return;
       }
       const { value, label } = plan;
-      // 基于当前已生效的筛选追加（不是基于 FilterBuilder 里未应用的编辑态）。
-      // 🔴 base 必须是 blankFilter() 而不是 emptyFilter()：后者带一条占位条件
-      //    （column 为空），追加后会让条件条上永久挂一条「未填完」——
-      //    它不进 WHERE，用户会以为筛选没生效。
-      const base: FilterModel = tab.filter ?? blankFilter();
-      const groups = base.groups.length > 0 ? base.groups : [{ id: 'g1', logic: 'AND' as const, conditions: [] as FilterCondition[] }];
-      const ids = groups.flatMap((g) => g.conditions.map((c) => c.id));
-      const cond: FilterCondition =
-        value === null
-          ? { id: nextId('c', ids), column, operator: op === 'ne' ? 'isNotNull' : 'isNull' }
-          : { id: nextId('c', ids), column, operator: op, value, exactValue: op === 'contains' ? undefined : 'literal' };
-      const next: FilterModel = {
-        groups: groups.map((g, i) => (i === 0 ? { ...g, conditions: [...g.conditions, cond] } : g)),
-      };
+      const condition: Omit<FilterCondition, 'id'> = value === null
+        ? { column, operator: op === 'ne' ? 'isNotNull' : 'isNull' }
+        : { column, operator: op, value, exactValue: op === 'contains' ? undefined : 'literal' };
+      const next = quick.append([{ conditions: [condition] }]);
       // 🔴 这里**不需要**再同步任何全局编辑态：`loadTable` 会把 filter 写回
       //    `tab.filter`，而筛选弹窗打开时是从 `openTab.filter` 取种子的 ——
       //    真值只有一处，弹开面板自然看到刚加的这条。

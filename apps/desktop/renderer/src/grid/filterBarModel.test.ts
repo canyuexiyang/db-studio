@@ -29,6 +29,7 @@ import {
   planBarStatus,
   planFilterChips,
   planInValues,
+  planQuickFilterAppend,
   removeConditionFromModel,
   resolveSingleValue,
   splitInInput,
@@ -621,5 +622,99 @@ describe('PostgreSQL 条件条的方言与状态', () => {
     const input = { applied, postgresColumns: columns, draft: model(cond({ id: 'a', column: 'note', operator: 'regexp' })) };
     expect(planFilterChips(input)[0].draft).toEqual({ kind: 'changed', text: '筛选条件无效' });
     expect(planBarStatus(input)).toMatchObject({ effective: 1, draftDiff: 1, tone: 'draft' });
+  });
+});
+
+describe('单元格和列头快筛只在现有结果上追加 AND 条件组', () => {
+  const pg = {
+    dialect: 'postgresql' as const,
+    columns: ['id', 'note'].map((name, i) => ({
+      ...col(name, i ? 'text' : 'integer'),
+      postgres: { oid: i ? 25 : 23, attributeNumber: i + 1, typeKind: 'b', generated: false, insertable: true, updatable: true },
+    })),
+  };
+  const base: FilterModel = { groups: [{ id: 'g1', logic: 'OR', conditions: [
+    cond({ id: 'c1', column: 'id' }), cond({ id: 'c2', column: 'id', value: '2' }),
+  ] }] };
+  const pending = [{ conditions: [{ column: 'note', operator: 'eq' as const, value: 'NULL', exactValue: 'literal' as const }] }];
+
+  it('保留组内 OR，将单元格值作为独立组，删除后恢复原条件', () => {
+    const before = structuredClone(base);
+    const plan = planQuickFilterAppend(base);
+    if (!plan.ok) throw new Error(plan.reason);
+    const next = plan.append(pending);
+    expect(next.groups[0]).toEqual(before.groups[0]);
+    expect(next.groups[1]).toMatchObject({ id: 'g2', logic: 'AND', conditions: [{ id: 'c3', ...pending[0].conditions[0] }] });
+    expect(buildWhere(next)).toMatchObject({
+      sql: '(`id` = ? OR `id` = ?) AND `note` = ?', params: ['1', '2', 'NULL'],
+    });
+    expect(buildWhere(next, pg)).toMatchObject({
+      sql: '("id" = $1 OR "id" = $2) AND "note" = $3', params: ['1', '2', 'NULL'],
+    });
+    expect(removeConditionFromModel(next, 'c3').model).toEqual(before);
+    expect(base).toEqual(before);
+  });
+
+  it.each([false, true])('原筛选和新 IN/NULL 组合都保留括号，排除模式 %s', negated => {
+    const original = appendFilterGroups(null, buildInGroups('note', planInValues(splitInInput('paid,NULL')), false).groups);
+    const plan = planQuickFilterAppend(original);
+    if (!plan.ok) throw new Error(plan.reason);
+    const next = plan.append(buildInGroups('id', planInValues(splitInInput('1,2,NULL')), negated).groups);
+    const expected = negated ? 'NOT IN (?, ?) AND "id" IS NOT NULL' : 'IN (?, ?) OR "id" IS NULL';
+    const text = '("note" IN (?) OR "note" IS NULL) AND ("id" ' + expected + ')';
+    expect(buildWhere(next).sql).toBe(text.replaceAll('"', '`'));
+    let position = 0;
+    expect(buildWhere(next, pg)).toMatchObject({
+      sql: text.replace(/\?/g, () => '$' + ++position), params: ['paid', '1', '2'],
+    });
+  });
+
+  it.each([
+    cond({ id: 'c3', column: 'note', operator: 'ne', value: 'NULL', exactValue: 'literal' }),
+    cond({ id: 'c3', column: 'note', enabled: false }),
+    cond({ id: 'c3', column: 'note', operator: 'between', value2: '' }),
+  ])('两组间有 OR 时拒绝追加，覆盖启用、停用和未完成条件 %j', criterion => {
+    const or: FilterModel = { groups: [
+      ...base.groups,
+      { id: 'g2', logic: 'AND', join: 'OR', conditions: [criterion] },
+    ] };
+    const before = structuredClone(or);
+    expect(planQuickFilterAppend(or)).toMatchObject({ ok: false, reason: expect.stringMatching(/OR.*顶部.*完整筛选器/) });
+    expect(or).toEqual(before);
+    expect(planQuickFilterAppend(removeConditionFromModel(or, 'c3').model).ok).toBe(true);
+    expect(planQuickFilterAppend(before).ok).toBe(false);
+  });
+
+  it('忽略空组和首个组的 join，保留已选列停用值与行内连接方式', () => {
+    const group = {
+      id: 'g5', logic: 'AND' as const, join: 'OR' as const, conditions: [
+        cond({ id: 'c5', column: 'note', value: '00ff', exactValue: 'hex', enabled: false }),
+        cond({ id: 'c6', column: 'id', logic: 'OR', operator: 'between', value2: '' }),
+      ],
+    };
+    const input: FilterModel = { groups: [
+      { id: 'g0', logic: 'AND', conditions: [] },
+      { id: 'g1', logic: 'AND', conditions: [cond({ id: 'c1', column: '' })] },
+      group,
+      { id: 'g2', logic: 'OR', join: 'OR', conditions: [] },
+    ] };
+    const plan = planQuickFilterAppend(input);
+    if (!plan.ok) throw new Error(plan.reason);
+    const next = plan.append(pending);
+    expect(next.groups).toHaveLength(2);
+    expect(next.groups[0]).toEqual(group);
+    expect(buildWhere(next).params).toEqual(['NULL']);
+    expect(planQuickFilterAppend({ groups: [group, { ...base.groups[0], join: 'OR' }] }).ok).toBe(false);
+  });
+
+  it('首个快筛不带空占位，通用追加函数仍允许显式组间 OR', () => {
+    const plan = planQuickFilterAppend(null);
+    if (!plan.ok) throw new Error(plan.reason);
+    expect(plan.append(pending).groups).toHaveLength(1);
+    const explicit = [{ ...pending[0], join: 'OR' as const }];
+    expect(buildWhere(appendFilterGroups(base, explicit)).sql).toContain(') OR ');
+    const quick = planQuickFilterAppend(base);
+    if (!quick.ok) throw new Error(quick.reason);
+    expect(buildWhere(quick.append(explicit)).sql).toContain(') AND ');
   });
 });

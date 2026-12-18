@@ -270,3 +270,17 @@ it('PostgreSQL 表的已应用条件与草稿都使用原方言，列失效时�
   expect(stale).not.toContain('data-state="applied"');
   expect(stale).not.toContain('条条件已生效');
 });
+
+describe('列头快筛遇到组间 OR', () => {
+  it.each(['single', 'in'] as const)('%s 模式立即提示完整筛选入口并禁用应用', mode => {
+    const applied: FilterModel = { groups: [
+      { id: 'g1', logic: 'AND', conditions: [cond({ id: 'c1', column: 'id' })] },
+      { id: 'g2', logic: 'AND', join: 'OR', conditions: [cond({ id: 'c2', column: 'id', value: '2' })] },
+    ] };
+    const html = render({ applied, quick: { column: 'status', mode } });
+    expect(tag(html, 'fb-qf-apply')).toContain('disabled');
+    expect(tag(html, 'fb-qf-apply')).toMatch(/OR.*顶部.*完整筛选器/);
+    expect(block(html, 'fb-qf-reason', 'div')).toMatch(/OR.*顶部.*完整筛选器/);
+    expect(tag(html, mode === 'in' ? 'fb-qf-values' : 'fb-qf-value', mode === 'in' ? 'textarea' : 'input')).not.toContain('disabled');
+  });
+});

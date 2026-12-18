@@ -26,6 +26,7 @@ import {
   needsValue,
   nextId,
   operatorsForColumn,
+  stripPlaceholderConditions,
   type FilterCondition,
   type FilterGroup,
   type FilterModel,
@@ -314,6 +315,22 @@ export function appendFilterGroups(base: FilterModel | null, pending: PendingFil
     built.push({ id, logic: p.logic ?? 'AND', join: p.join, conditions });
   }
   return { groups: [...kept, ...built] };
+}
+
+/** 快筛只能缩小当前结果。一层分组无法在组间 OR 外再套括号，不能只约束最后一组。 */
+export function planQuickFilterAppend(base: FilterModel | null) {
+  // 仅移除未选列的占位行。停用或未填完的条件仍可能启用，须按原组保留。
+  const current = stripPlaceholderConditions(base);
+  if (current?.groups.some((group, index) => index > 0 && group.join === 'OR')) {
+    return { ok: false as const, reason: '条件组之间使用了 OR，快筛无法同时约束所有组。请从顶部的完整筛选器调整条件。' };
+  }
+  return {
+    ok: true as const,
+    append(groups: PendingFilterGroup[]) {
+      // 保留每组内部的连接方式。新增组与已有条件一律使用默认的 AND 连接。
+      return appendFilterGroups(current, groups.map(({ logic, conditions }) => ({ logic, conditions })));
+    },
+  };
 }
 
 /** 删除一条条件（跨组按 id 找）。返回是否被真的删掉了 —— UI 不能自己假设成功 */
