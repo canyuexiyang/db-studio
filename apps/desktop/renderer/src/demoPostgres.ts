@@ -1,5 +1,5 @@
 import type { ConnectionConfig } from '@dbstudio/core-connection';
-import { isConditionComplete, type FilterCondition } from '@dbstudio/core-filter';
+import { isConditionActive, type FilterCondition, type FilterGroup, type LogicOp } from '@dbstudio/core-filter';
 import { encodeColumnar, TypeCode, type CellValue } from '@dbstudio/core-ipc-codec';
 import { buildMutationPlan, type EditWithLocate, type SqlStatement } from '@dbstudio/core-mutation';
 import type { PgColumn, PgRelation } from '@dbstudio/core-schema-cache';
@@ -59,6 +59,36 @@ function matches(cell: CellValue, criterion: FilterCondition): boolean {
     case 'contains': return cell !== null && text.includes(criterion.value ?? '');
     default: throw new Error('演示数据支持等于、不等于、包含和 NULL 筛选');
   }
+}
+
+// SQL 中 AND 优先于 OR。先合并连续的 AND 条件，再将各段按 OR 连接。
+// undefined 表示无生效条件，跳过该项及其连接符。每项仍需检查，不能短路掩盖错误。
+function combine<T>(
+  items: readonly T[],
+  join: (item: T) => LogicOp | undefined,
+  evaluate: (item: T) => boolean | undefined,
+): boolean | undefined {
+  let previous = false;
+  let current: boolean | undefined;
+  for (const item of items) {
+    const hit = evaluate(item);
+    if (hit === undefined) continue;
+    if (current === undefined) current = hit;
+    else if (join(item) === 'OR') {
+      previous ||= current;
+      current = hit;
+    } else current &&= hit;
+  }
+  return previous || current;
+}
+
+function matchesGroup(row: CellValue[], group: FilterGroup): boolean | undefined {
+  return combine(group.conditions, item => item.logic ?? group.logic, item => {
+    if (!isConditionActive(item)) return undefined;
+    const index = columns.findIndex(col => col.name === item.column);
+    if (index < 0) throw new Error('演示表中找不到筛选列');
+    return matches(row[index], item);
+  });
 }
 
 function sameValue(a: unknown, b: unknown): boolean {
@@ -132,21 +162,8 @@ export function postgresDemo(connection: (id: string) => ConnectionConfig | unde
       }
       view = view.filter((row) => String(row[0]) === String(values[0]));
     } else if (req.filter) {
-      view = view.filter((row) => {
-        let combined: boolean | undefined;
-        for (const group of req.filter!.groups) {
-          let hit: boolean | undefined;
-          for (const item of group.conditions) {
-            if (item.enabled === false || !isConditionComplete(item)) continue;
-            const index = columns.findIndex((col) => col.name === item.column);
-            if (index < 0) throw new Error('演示表中找不到筛选列');
-            const matched = matches(row[index], item);
-            hit = hit === undefined ? matched : (item.logic ?? group.logic) === 'OR' ? hit || matched : hit && matched;
-          }
-          if (hit !== undefined) combined = combined === undefined ? hit : group.join === 'OR' ? combined || hit : combined && hit;
-        }
-        return combined ?? true;
-      });
+      const { groups } = req.filter;
+      view = view.filter(row => combine(groups, group => group.join, group => matchesGroup(row, group)) ?? true);
     }
     if (!req.probe && req.orderBy?.length) view.sort((left, right) => {
       for (const sort of req.orderBy!) {

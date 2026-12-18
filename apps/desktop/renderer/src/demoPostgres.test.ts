@@ -154,3 +154,62 @@ describe('PostgreSQL 单元格二进制快筛', () => {
     expect(JSON.stringify(tooBig)).not.toContain('ff');
   });
 });
+
+describe('PostgreSQL 演示筛选遵守 AND、OR 优先级与括号', () => {
+  const config = defaultConnectionConfig({ type: 'postgresql', id: 'pg', user: 'demo' });
+  const demo = postgresDemo(() => config);
+  demo.connect(config.id);
+  const target = { database: 'demo', schema: 'public', table: 'orders' };
+  const eq = (value: number, logic?: 'AND' | 'OR'): FilterCondition => ({
+    id: 'c' + value, column: 'id', operator: 'eq', value: String(value), logic,
+  });
+  const evaluate = (groups: FilterModel['groups']) => {
+    const filter = { groups };
+    const { payload, table } = demo.openTable({ connId: config.id, target, filter });
+    const view = new ColumnarReader(payload);
+    return {
+      sql: buildWhere(filter, { dialect: 'postgresql', columns: table.columns }).sql,
+      ids: Array.from({ length: view.rowCount }, (_, i) => view.decodeCell(i, 0)),
+    };
+  };
+
+  it('组内继承 OR，行内 AND 优先', () => {
+    expect(evaluate([{ id: 'g', logic: 'OR', conditions: [eq(1), eq(2), eq(3, 'AND')] }]))
+      .toEqual({ sql: '("id" = $1 OR "id" = $2 AND "id" = $3)', ids: [1] });
+  });
+
+  it('组间 OR 后的默认 AND 先计算', () => {
+    expect(evaluate([
+      { id: 'a', logic: 'AND', conditions: [eq(1)] },
+      { id: 'b', logic: 'AND', join: 'OR', conditions: [eq(2)] },
+      { id: 'c', logic: 'AND', conditions: [eq(3)] },
+    ])).toEqual({ sql: '"id" = $1 OR "id" = $2 AND "id" = $3', ids: [1] });
+  });
+
+  it('多个交错 AND 与 OR 保留每个 OR 分支，SQL NULL 只被 IS NULL 命中', () => {
+    expect(evaluate([{ id: 'g', logic: 'AND', conditions: [
+      eq(1), { id: 'a', column: 'note', operator: 'isNotNull' },
+      eq(2, 'OR'), { id: 'b', column: 'note', operator: 'ne', value: '' },
+      eq(3, 'OR'), { id: 'c', column: 'note', operator: 'isNull' },
+    ] }])).toEqual({
+      sql: '("id" = $1 AND "note" IS NOT NULL OR "id" = $2 AND "note" <> $3 OR "id" = $4 AND "note" IS NULL)',
+      ids: [1, 3],
+    });
+  });
+
+  it('组内括号先于组间 AND，空组、停用条件与未完成条件不改变连接符', () => {
+    expect(evaluate([
+      { id: 'a', logic: 'OR', conditions: [eq(1), eq(2)] },
+      { id: 'b', logic: 'OR', join: 'OR', conditions: [{ ...eq(3), enabled: false }] },
+      { id: 'c', logic: 'AND', join: 'OR', conditions: [] },
+      { id: 'd', logic: 'AND', conditions: [{ ...eq(3, 'OR'), column: '' }, eq(2, 'OR')] },
+    ])).toEqual({ sql: '("id" = $1 OR "id" = $2) AND "id" = $3', ids: [2] });
+    expect(evaluate([{ id: 'g', logic: 'OR', conditions: [{ ...eq(1), enabled: false }] }]))
+      .toEqual({ sql: '', ids: [1, 2, 3] });
+  });
+
+  it('命中前面的 OR 分支后，后续无效列仍须报错', () => {
+    expect(() => evaluate([{ id: 'g', logic: 'OR', conditions: [eq(1), eq(2), { ...eq(3), column: 'missing' }] }]))
+      .toThrow('演示表中找不到筛选列');
+  });
+});
