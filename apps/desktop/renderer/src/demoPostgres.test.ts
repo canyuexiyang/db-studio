@@ -4,7 +4,7 @@ import { ColumnarReader } from '@dbstudio/core-ipc-codec';
 import { buildWhere, type FilterCondition, type FilterModel } from '@dbstudio/core-filter';
 import { postgresDemo } from './demoPostgres';
 import { DataNavigation } from './workspace/dataNavigation';
-import { planCellFilterValue } from './grid/filterBarModel';
+import { appendFilterGroups, buildInGroups, planCellFilterValue, planInValues, splitInInput } from './grid/filterBarModel';
 import { HEX_PREVIEW_BYTES } from './detail/hex';
 
 describe('PostgreSQL 浏览器演示', () => {
@@ -211,5 +211,86 @@ describe('PostgreSQL 演示筛选遵守 AND、OR 优先级与括号', () => {
   it('命中前面的 OR 分支后，后续无效列仍须报错', () => {
     expect(() => evaluate([{ id: 'g', logic: 'OR', conditions: [eq(1), eq(2), { ...eq(3), column: 'missing' }] }]))
       .toThrow('演示表中找不到筛选列');
+  });
+});
+
+describe('PostgreSQL 演示多值与文本筛选', () => {
+  const target = { database: 'demo', schema: 'public', table: 'orders' };
+  function setup() {
+    const config = defaultConnectionConfig({ type: 'postgresql', id: 'pg', user: 'demo', readOnly: false });
+    const demo = postgresDemo(() => config);
+    const connId = config.id;
+    demo.connect(connId);
+    function evaluate(filter: FilterModel) {
+      const { payload, table } = demo.openTable({ connId, target, filter });
+      const view = new ColumnarReader(payload);
+      return {
+        ...buildWhere(filter, { dialect: 'postgresql', columns: table.columns }),
+        ids: Array.from({ length: view.rowCount }, (_, i) => view.decodeCell(i, 0)),
+      };
+    }
+    return {
+      evaluate,
+      match: (condition: Omit<FilterCondition, 'id' | 'column'>, column = 'note') =>
+        evaluate(appendFilterGroups(null, [{ conditions: [{ column, ...condition }] }])),
+      replaceNote(newValue: string) {
+        const plan = demo.prepare({
+          mode: 'grid', connId, target, inserts: [], deletes: [],
+          edits: [{ rowId: '0', column: 'note', oldValue: 'public 示例', newValue, locate: 'pk', locateValues: [1] }],
+        });
+        expect(demo.confirm(plan.planId!).committed).toBe(true);
+      },
+    };
+  }
+
+  it('列头多值快筛拆出 NULL，正向取并集，反向取交集', () => {
+    const { evaluate } = setup();
+    const plan = planInValues(splitInInput('public 示例,NULL'));
+    const quick = (negative: boolean) => evaluate(appendFilterGroups(null, buildInGroups('note', plan, negative).groups));
+    expect(quick(false)).toMatchObject({ sql: '("note" IN ($1) OR "note" IS NULL)', params: ['public 示例'], ids: [1, 3] });
+    expect(quick(true)).toMatchObject({ sql: '("note" NOT IN ($1) AND "note" IS NOT NULL)', params: ['public 示例'], ids: [2] });
+  });
+
+  it('完整筛选器区分空串、文本 NULL 与数据库 NULL，排除也不误选空值', () => {
+    const { match, replaceNote } = setup();
+    replaceNote('NULL');
+    expect(match({ operator: 'in', values: ['NULL'] }).ids).toEqual([1]);
+    expect(match({ operator: 'notIn', values: ['NULL'] }).ids).toEqual([2]);
+    expect(match({ operator: 'in', values: ['NULL', ''] }).ids).toEqual([1, 2]);
+    expect(match({ operator: 'in', values: [] }).ids).toEqual([1, 2, 3]);
+    expect(match({ operator: 'notIn', values: [''], enabled: false }).ids).toEqual([1, 2, 3]);
+  });
+
+  it('bytea 多值逐项沿用等值语义，分开普通文本、十六进制、零字节和 NULL', () => {
+    const { match } = setup();
+    expect(match({ operator: 'in', values: ['00ff', '0,255'] }, 'bytes').ids).toEqual([]);
+    expect(match({ operator: 'in', values: ['00ff', '\\x00FF'] }, 'bytes').ids).toEqual([1]);
+    expect(match({ operator: 'in', values: ['\\x00ff', '\\x'] }, 'bytes').ids).toEqual([1, 2]);
+    expect(match({ operator: 'notIn', values: ['\\x'] }, 'bytes').ids).toEqual([1]);
+    expect(match({ operator: 'notIn', values: ['\\x00ff'] }, 'bytes').ids).toEqual([2]);
+  });
+
+  it('前后缀和排除包含区分大小写，空模式只接受非 NULL 文本', () => {
+    const { match } = setup();
+    expect(match({ operator: 'startsWith', value: 'pub' }).ids).toEqual([1]);
+    expect(match({ operator: 'startsWith', value: 'Pub' }).ids).toEqual([]);
+    expect(match({ operator: 'endsWith', value: '示例' }).ids).toEqual([1]);
+    expect(match({ operator: 'notContains', value: '示例' }).ids).toEqual([2]);
+    expect(match({ operator: 'startsWith', value: '' }).ids).toEqual([1, 2]);
+    expect(match({ operator: 'endsWith', value: '' }).ids).toEqual([1, 2]);
+    expect(match({ operator: 'notContains', value: '' }).ids).toEqual([]);
+  });
+
+  it('真实编译转义的百分号、下划线与反斜杠在演示中逐字匹配', () => {
+    const { match, replaceNote } = setup();
+    const token = '%_\\';
+    expect(match({ operator: 'notContains', value: '%' }).ids).toEqual([1, 2]);
+    expect(match({ operator: 'endsWith', value: '_' }).ids).toEqual([]);
+    replaceNote(token + "O'Reilly" + token);
+    const escaped = '\\%\\_\\\\';
+    expect(match({ operator: 'startsWith', value: token })).toMatchObject({ params: [escaped + '%'], ids: [1] });
+    expect(match({ operator: 'endsWith', value: token })).toMatchObject({ params: ['%' + escaped], ids: [1] });
+    expect(match({ operator: 'notContains', value: token })).toMatchObject({ params: ['%' + escaped + '%'], ids: [2] });
+    expect(match({ operator: 'contains', value: "O'Reilly" }).ids).toEqual([1]);
   });
 });

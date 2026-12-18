@@ -39,25 +39,39 @@ function seed(schema: string): CellValue[][] {
   ];
 }
 
+function equalsInput(cell: CellValue, value: string, explicitHex = false): boolean {
+  if (!(cell instanceof Uint8Array)) return String(cell) === value;
+  // 只把显式 hex 或 PostgreSQL 的 \x 前缀视为十六进制，普通文本按 UTF-8 比较。
+  const hex = explicitHex ? value : value.startsWith('\\x') ? value.slice(2) : null;
+  return hex === null
+    ? sameValue(cell, new TextEncoder().encode(value))
+    : hex.length === cell.length * 2 && cell.every((byte, i) =>
+      byte.toString(16).padStart(2, '0') === hex.slice(2 * i, 2 * i + 2).toLowerCase());
+}
+
 function matches(cell: CellValue, criterion: FilterCondition): boolean {
-  if (cell instanceof Uint8Array && (criterion.operator === 'eq' || criterion.operator === 'ne')) {
-    // 只把显式 hex 或 PostgreSQL 的 \x 前缀视为十六进制，普通文本按 UTF-8 比较。
-    const value = criterion.value ?? '';
-    const hex = criterion.exactValue === 'hex' ? value : value.startsWith('\\x') ? value.slice(2) : null;
-    const equal = hex === null
-      ? sameValue(cell, new TextEncoder().encode(value))
-      : hex.length === cell.length * 2 && cell.every((byte, i) =>
-        byte.toString(16).padStart(2, '0') === hex.slice(2 * i, 2 * i + 2).toLowerCase());
-    return criterion.operator === 'eq' ? equal : !equal;
-  }
-  const text = String(cell);
-  switch (criterion.operator) {
+  const { operator, value = '' } = criterion;
+  switch (operator) {
     case 'isNull': return cell === null;
     case 'isNotNull': return cell !== null;
-    case 'eq': return cell !== null && text === criterion.value;
-    case 'ne': return cell !== null && text !== criterion.value;
-    case 'contains': return cell !== null && text.includes(criterion.value ?? '');
-    default: throw new Error('演示数据支持等于、不等于、包含和 NULL 筛选');
+    case 'eq':
+    case 'ne': {
+      if (cell === null) return false;
+      const equal = equalsInput(cell, value, criterion.exactValue === 'hex');
+      return operator === 'eq' ? equal : !equal;
+    }
+    case 'in':
+    case 'notIn': {
+      if (cell === null) return false;
+      const found = (criterion.values ?? []).some(item => equalsInput(cell, item));
+      return operator === 'in' ? found : !found;
+    }
+    // 真实 PostgreSQL 查询已转义 LIKE 通配符，演示直接比较输入原文。
+    case 'contains': return cell !== null && String(cell).includes(value);
+    case 'notContains': return cell !== null && !String(cell).includes(value);
+    case 'startsWith': return cell !== null && String(cell).startsWith(value);
+    case 'endsWith': return cell !== null && String(cell).endsWith(value);
+    default: throw new Error('演示数据支持等值、清单、文本匹配和 NULL 筛选');
   }
 }
 
