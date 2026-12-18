@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DataNavigation } from './dataNavigation';
+import { DataNavigation, visitTargetLabel } from './dataNavigation';
 
 const view = (id: string, value?: string) => ({
   id, sorts: [], filter: value === undefined ? null : { groups: [
@@ -90,5 +90,22 @@ describe('PostgreSQL 浏览历史与最近筛选', () => {
     history.record(view('A', 'NULL'), []);
     expect(history.entries()[0].summary).toBe('筛选条件无效');
     expect(history.filters('A')).toEqual([]);
+  });
+});
+
+describe('浏览历史中的表名', () => {
+  it('同库同名表按 PostgreSQL 模式区分', () => {
+    expect(visitTargetLabel('测试', 'demo', 'orders', 'public')).toBe('测试 / "demo"."public"."orders"');
+    expect(visitTargetLabel('测试', 'demo', 'orders', 'audit')).toBe('测试 / "demo"."audit"."orders"');
+  });
+
+  it('逐段转义点号和双引号，展示目录返回的完整名称', () => {
+    const schema = '月报'.repeat(12);
+    expect(visitTargetLabel('测试', 'a.b', 't."x"', schema)).toBe(`测试 / "a.b"."${schema}"."t.""x"""`);
+    expect(visitTargetLabel('测试', 'a.b', 't', 'c')).not.toBe(visitTargetLabel('测试', 'a', 't', 'b.c'));
+  });
+
+  it('MySQL 保持连接名和库表格式', () => {
+    expect(visitTargetLabel('测试', 'order_db', 'order')).toBe('测试 / order_db.order');
   });
 });

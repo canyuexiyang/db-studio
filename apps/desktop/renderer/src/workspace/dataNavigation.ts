@@ -1,8 +1,17 @@
 import { stripPlaceholderConditions, type FilterModel } from '@dbstudio/core-filter';
+import { quotePgQualified } from '@dbstudio/core-sql-ident';
 import type { ColumnMeta } from '@dbstudio/core-schema-cache';
 import type { TableTabState } from './useWorkspaceTabs';
 import type { GridViewportSnapshot } from '../grid/DataGrid';
 import { openTableSqlPreview } from '../filter/preview';
+
+export function visitTargetLabel(connection: string, database: string, tableName: string, schema?: string | null): string {
+  // 只展示目录中已有的名称，按段引用，避免误拆名称里的点号或套用默认长度上限。
+  const target = schema
+    ? quotePgQualified([database, schema, tableName], Number.MAX_SAFE_INTEGER)
+    : `${database}.${tableName}`;
+  return `${connection} / ${target}`;
+}
 
 export interface Visit {
   id: string;

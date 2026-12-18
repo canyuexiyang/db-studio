@@ -25,7 +25,7 @@ import { ReferencingRowsModal } from './workspace/ReferencingRowsModal';
 import { referencingRowOptions, type ReferencingRowOption } from './workspace/referencingRowsModel';
 import { ResultMemory } from './workspace/resultMemory';
 import { ResultMemoryUsage } from './workspace/ResultMemoryUsage';
-import { DataNavigation } from './workspace/dataNavigation';
+import { DataNavigation, visitTargetLabel } from './workspace/dataNavigation';
 import { usePgCatalogs } from './workspace/usePgCatalogs';
 import { matchesWorkspaceTarget, pgWorkspaceRelation, pgWorkspaceTableKey, pgWorkspaceTarget, type PgWorkspaceTarget } from './workspace/postgresWorkspace';
 import type { RestoredTab } from './workspace/sessionSnapshot';
@@ -6923,11 +6923,13 @@ if (table.kind === 'table') {
                 const table = ws.getTable(visit.id);
                 if (!table) return null;
                 const name = connections.find(c => c.id === table.connId)?.name ?? table.connId;
+                const schema = table.table.postgres?.schema ?? table.pg?.schema;
+                const title = (current ? '当前 · ' : '') + visitTargetLabel(name, table.database, table.tableName, schema);
                 return <button key={i} type="button" disabled={current} onClick={() => {
                   setVisitMenu(false);
                   void navigation.go(visit);
                 }}>
-                  <strong>{current && '当前 · '}{name} / {table.database}.{table.tableName}</strong>
+                  <strong title={title}>{title}</strong>
                   <span title={summary}>{summary}</span>
                 </button>;
               })}
