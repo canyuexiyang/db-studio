@@ -78,6 +78,7 @@ import { resolveResultLocation } from './editor/resultCell';
 import { PendingChangesModal } from './workspace/PendingChangesModal';
 import {
   applyBlankRowDraft, applyDraftBatch, adjacentPendingChange, collectPendingChanges, revertPendingChange, type PendingChangeTarget,
+  blankRowFocusColumn, type BlankRowFocus,
 } from './workspace/pendingChangesModel';
 // V7 目标库选择：组件很小，静态引入（避免弹窗加载间隙布局塌陷，不进 lazy）
 import { useTransferTasks, TransferTaskButton, TransferTaskCenter } from './transfer/TransferTaskCenter';
@@ -2719,6 +2720,18 @@ export function App() {
   );
 
   // ---- T19：新增空白行 —— buildBlankRowPlan 构造一列值都没有的追加行 ----
+  const pendingBlankFocus = useRef<BlankRowFocus | null>(null);
+  // 等子网格提交新行数（空表还需首次挂载），同一次渲染只消费最后一次新增。
+  useLayoutEffect(() => {
+    const target = pendingBlankFocus.current;
+    if (!target) return;
+    pendingBlankFocus.current = null;
+    const grid = gridRef.current;
+    if (!grid || !openTab || openTab.staleSchema || openTab.loading || browseMode) return;
+    const col = blankRowFocusColumn(target, openTab.id, sources.get(openTab.id), grid.visibleColumnIndexes());
+    if (col !== undefined) grid.focusCellByIndex(target.row, col);
+  });
+
   /**
    * 与「复制行」的关键差别：空白行**没有任何源值可抄**，每一列都得按
    * 「自增 / 有默认值 / 可空 / 必须填」决定怎么处理，并把 DEFAULT 与 NULL 分开
@@ -2744,9 +2757,10 @@ export function App() {
       }
       const { plan } = result;
       historyFor(tabId).push(applyBlankRowDraft(source, plan.edits));
+      pendingBlankFocus.current = { tabId, source, row: source.totalRows - 1, edits: plan.edits };
       ws.patchTable(tabId, { dirtyCount: source.dirtyCount });
       rerender();
-      setToast(plan.summary);
+      setToast(plan.summary, result.successTone);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [ws, pgCatalogRef, rerender, setToast],

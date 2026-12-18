@@ -4,6 +4,7 @@ import { applyEditEntry, EditHistory } from '../grid/editHistory';
 import { GridDataSource } from '../grid/useGridData';
 import {
   applyBlankRowDraft,
+  blankRowFocusColumn,
   applyDraftBatch,
   adjacentPendingChange,
   collectPendingChanges,
@@ -261,5 +262,47 @@ describe('回放草稿保留校验信息', () => {
     expect(source.snapshotCell(1, 0)).toEqual({ value: null, valueKind: 'literal' });
     applyEditEntry(history.redo()!, 'redo', source);
     expect(source.dirtyCells()).toEqual(edited);
+  });
+});
+
+describe('新增行只定位最新可见草稿', () => {
+  const edits = [
+    { col: 0, column: 'id', kind: 'auto-skip' },
+    { col: 1, column: '名称', kind: 'needs-input' },
+    { col: 2, column: '备注', kind: 'set-null' },
+    { col: 3, column: '状态', kind: 'use-default' },
+    { col: 5, column: '地址', kind: 'needs-input' },
+  ] as const;
+  const payload = encodeColumnar([], ['id', '名称', '备注', '状态', '生成列', '地址']);
+
+  it('以可见顺序选择必填列，隐藏后回退可填列、可见列，不改隐藏配置', () => {
+    const source = new GridDataSource(payload);
+    applyBlankRowDraft(source, edits);
+    const target = { tabId: 'a', source, row: 0, edits };
+    const column = (...visible: number[]) => blankRowFocusColumn(target, 'a', source, Object.freeze(visible));
+    expect(column(0, 1, 2, 3, 4, 5)).toBe(1);
+    expect(column(0, 5, 1, 2)).toBe(5);
+    expect(column(0, 2, 3, 4, 5)).toBe(5);
+    expect(column(0, 4, 2, 3)).toBe(2);
+    expect(column(0, 4, 3)).toBe(3);
+    expect(column(4, 0)).toBe(4);
+    expect(column(0)).toBe(0);
+    expect(column()).toBeUndefined();
+  });
+
+  it('连续新增只定位末行，切换表、替换载荷或撤销不抢焦点', () => {
+    const source = new GridDataSource(payload);
+    const first = { tabId: 'a', source, row: 0, edits };
+    const last = { ...first, row: 1 };
+    applyBlankRowDraft(source, edits);
+    const entry = applyBlankRowDraft(source, edits);
+    expect(blankRowFocusColumn(first, 'a', source, [1])).toBeUndefined();
+    expect(blankRowFocusColumn(last, 'a', source, [1])).toBe(1);
+    expect(blankRowFocusColumn(last, 'b', source, [1])).toBeUndefined();
+    expect(blankRowFocusColumn(last, 'a', new GridDataSource(payload), [1])).toBeUndefined();
+    applyEditEntry(entry, 'undo', source);
+    expect(blankRowFocusColumn(last, 'a', source, [1])).toBeUndefined();
+    source.setExtraRows(2);
+    expect(blankRowFocusColumn(last, 'a', source, [1])).toBeUndefined();
   });
 });

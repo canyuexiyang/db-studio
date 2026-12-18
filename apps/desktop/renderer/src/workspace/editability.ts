@@ -135,5 +135,5 @@ export function planBlankRowDraft(
   }
   // 定位键与 PostgreSQL INSERT 权限由核心计划统一检查。
   const plan = buildBlankRowPlan(tab.table);
-  return plan.rejected ? reject(plan.rejected) : { ok: true as const, plan };
+  return plan.rejected ? reject(plan.rejected) : { ok: true as const, plan, successTone: 'ok' as const };
 }

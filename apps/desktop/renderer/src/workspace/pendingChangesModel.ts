@@ -224,6 +224,35 @@ export function revertPendingChange(source: GridDataSource, target: PendingChang
   return entry;
 }
 
+export interface BlankRowFocus {
+  tabId: string;
+  source: GridDataSource;
+  row: number;
+  edits: readonly BlankRowEdit[];
+}
+
+/** 网格定位会显示隐藏列，因此只在渲染后的可见列中选取原始下标。 */
+export function blankRowFocusColumn(
+  target: BlankRowFocus,
+  activeTabId: string,
+  currentSource: GridDataSource | undefined,
+  visible: readonly number[],
+): number | undefined {
+  const { tabId, source, row, edits } = target;
+  if (tabId !== activeTabId || source !== currentSource || row !== source.totalRows - 1 || !source.isBlankRow(row)) {
+    return undefined;
+  }
+  // PostgreSQL 生成列等可能完全没有动作，不能用列下标直接索引 edits。
+  const kinds = new Map(edits.map(({ col, kind }) => [col, kind]));
+  let writable: number | undefined;
+  for (const col of visible) {
+    const kind = kinds.get(col);
+    if (kind === 'needs-input') return col;
+    if (kind === 'set-null' || kind === 'use-default') writable ??= col;
+  }
+  return writable ?? visible[0];
+}
+
 /** 初次新增与重做共用同一份记录，必填原因随显式 NULL 一起回放。 */
 export function applyBlankRowDraft(source: GridDataSource, edits: readonly BlankRowEdit[]): EditEntry {
   const row = source.totalRows;

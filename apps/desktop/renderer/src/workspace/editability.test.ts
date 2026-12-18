@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { encodeColumnar } from '@dbstudio/core-ipc-codec';
 import { GridDataSource } from '../grid/useGridData';
+import { inferToastTone, toastAutoDismissMs } from '../ui/toastTone';
+import { applyBlankRowDraft } from './pendingChangesModel';
 import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
 import {
   canWritePgCell,
@@ -155,6 +157,22 @@ describe('新增空白行在写入草稿前重新核验', () => {
     expect(source.value(0, 1)).toBe('现有草稿');
     current.connection.readOnly = false;
     expect(draft().ok).toBe(true);
+  });
+
+  it('成功新增后完整必填说明自动消失，拒绝时保留原警告', () => {
+    const { source, tab, current } = fixture();
+    const result = planBlankRowDraft(tab, source, current);
+    if (!result.ok) throw new Error(result.reason);
+    applyBlankRowDraft(source, result.plan.edits);
+    expect(source.isBlankRow(1)).toBe(true);
+    expect(result.plan.summary).toContain('id、note 必须填写');
+    expect(result.successTone ?? inferToastTone(result.plan.summary)).toBe('ok');
+    expect(toastAutoDismissMs(result.successTone)).toBe(3200);
+    current.connection.readOnly = true;
+    const denied = planBlankRowDraft(tab, source, current);
+    if (denied.ok) throw new Error('只读连接不能新增');
+    expect(denied).not.toHaveProperty('successTone');
+    expect(toastAutoDismissMs(inferToastTone(denied.reason))).toBeNull();
   });
 
   it('只允许在当前 PostgreSQL 库新增，要求可用定位键和 INSERT 权限', () => {
