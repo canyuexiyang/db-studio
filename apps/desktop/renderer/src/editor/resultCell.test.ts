@@ -9,6 +9,9 @@
 
 import { describe, it, expect } from 'vitest';
 import { encodeColumnar } from '@dbstudio/core-ipc-codec';
+import { SelectionModel } from '@dbstudio/core-grid-view';
+import { GridDataSource, selectedGridRow, type GridRowIntent } from '../grid/useGridData';
+import { FilteredResultRows } from './resultGridFilter';
 import {
   readResultCell,
   readResultRow,
@@ -184,5 +187,91 @@ describe('T33 值查看器的来源上下文', () => {
     expect(resultDisplayDatabase(null, 'other')).toBe('other');
     expect(resultDisplayDatabase(null, null)).toBeNull();
     expect(resultDisplayDatabase({ database: '', table: 'order' }, '')).toBeNull();
+  });
+});
+
+describe('打开源表仅定位当前明确选择的一行', () => {
+  const target = { database: 'demo', schema: 'public', table: 'orders' };
+  function grid() {
+    const field = { typeCode: 3, sourceDatabase: 'demo', sourceSchema: 'public', sourceTable: 'orders' };
+    const payload = encodeColumnar([[1, 'A'], [2, 'B'], [3, 'C']], [
+      { ...field, name: 'alias', sourceColumn: 'id' },
+      { ...field, name: 'id', sourceColumn: 'id', sourceSchema: 'other', sourceTable: 'other' },
+    ]);
+    const view = new GridDataSource(payload);
+    const selection = new SelectionModel(view.rowCount, view.columnCount);
+    const locate = (intent: GridRowIntent, source = view, expected = payload) => {
+      const selected = selectedGridRow(source, expected, selection, intent);
+      if (!selected) return null;
+      const row = readResultRow(selected.source, selected.row)!;
+      return resultSourceValues(row, expected.columns, target);
+    };
+    return { payload, view, selection, locate };
+  }
+
+  it('初始首格不代表选中，点击首格后可定位，键盘下移时读取当前行', () => {
+    const { view, selection, locate } = grid();
+    expect(locate('clear')).toBeNull();
+    selection.selectCell({ row: 0, col: 0 });
+    expect(locate('cell')).toEqual([{ column: 'id', value: '1' }]);
+    const decoded = view.reader.stats.cellsDecoded;
+    selection.navigate('down');
+    expect(view.reader.stats.cellsDecoded).toBe(decoded);
+    expect(locate('cell')).toEqual([{ column: 'id', value: '2' }]);
+    selection.setFocus({ row: 2, col: 0 });
+    expect(locate('focus')).toEqual([{ column: 'id', value: '3' }]);
+  });
+
+  it('从首格改选第二行行号后使用第二行，多选和取消选择后不退回首格', () => {
+    const { selection, locate } = grid();
+    selection.selectCell({ row: 0, col: 0 });
+    selection.clearRanges();
+    selection.selectRowOnly(1);
+    selection.setFocus({ row: 1, col: 0 });
+    expect(locate('row')).toEqual([{ column: 'id', value: '2' }]);
+    selection.selectRowRange(1, 2);
+    expect(locate('row')).toBeNull();
+    selection.clearRows();
+    expect(locate('row')).toBeNull();
+  });
+
+  it('多行矩形、整列、多块与行列混选不能猜测目标行', () => {
+    const { selection, locate } = grid();
+    selection.selectCell({ row: 1, col: 0 });
+    selection.navigate('down', { shift: true });
+    expect(locate('cell')).toBeNull();
+    selection.selectCell({ row: 0, col: 0 }, { additive: true });
+    expect(locate('cell')).toBeNull();
+    selection.selectCell({ row: 0, col: 0 });
+    selection.selectColumn(1);
+    expect(locate('cell')).toBeNull();
+    selection.clearColumns();
+    selection.toggleRow(2);
+    expect(locate('cell')).toBeNull();
+    expect(locate('row')).toBeNull();
+  });
+
+  it('过滤后从可见行读取原始值，重置或载荷替换后旧选择失效', () => {
+    const { selection, locate, view } = grid();
+    const filtered = new FilteredResultRows(view, [2]);
+    selection.resize(1, 2);
+    selection.clearRanges();
+    expect(locate('clear', filtered)).toBeNull();
+    selection.selectCell({ row: 0, col: 1 });
+    expect(locate('cell', filtered)).toEqual([{ column: 'id', value: '3' }]);
+    expect(locate('cell', filtered, grid().payload)).toBeNull();
+    expect(locate('clear', view)).toBeNull();
+    selection.resize(3, 2);
+    selection.selectCell({ row: 2, col: 0 });
+    expect(locate('cell', filtered)).toBeNull();
+  });
+
+  it('MySQL 仍按来源库表映射别名，不把同名的其他表列当主键', () => {
+    const { selection, view, payload } = grid();
+    selection.selectCell({ row: 1, col: 1 });
+    const selected = selectedGridRow(view, payload, selection, 'cell')!;
+    const values = resultSourceValues(readResultRow(selected.source, selected.row)!, payload.columns,
+      { database: 'demo', table: 'orders' });
+    expect(resolveResultLocation(['id'], values)).toEqual({ kind: 'ready', values: [{ column: 'id', value: '2' }] });
   });
 });

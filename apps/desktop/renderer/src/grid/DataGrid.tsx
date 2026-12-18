@@ -69,6 +69,7 @@ import {
   type CellPos,
   type GridViewState,
 } from '@dbstudio/core-grid-view';
+import type { ColumnarPayload } from '@dbstudio/core-ipc-codec';
 import { validateSqlExpression } from '@dbstudio/core-mutation';
 import {
   rowsFromSelection,
@@ -106,6 +107,8 @@ import {
   matchColumnDescriptor,
   saveShowColumnTypes,
   sourceTableOf,
+  selectedGridRow,
+  type GridRowIntent,
   type GridDataSource,
 } from './useGridData';
 import { ValueEditorPopover } from './editors/ValueEditorPopover';
@@ -199,6 +202,8 @@ export interface DataGridHandle {
   captureViewport(): GridViewportSnapshot | null;
   restoreViewport(snapshot: GridViewportSnapshot): boolean;
   visibleColumnIndexes(): readonly number[];
+  /** 查询网格按需读取与当前结果绑定的单行选区，表格宿主无需转发。 */
+  selectedRow?(expected: ColumnarPayload): { source: GridDataSource; row: number } | null;
 }
 
 export interface DataGridProps {
@@ -521,7 +526,11 @@ export function DataGrid(props: DataGridProps) {
   /** Shift/拖选的行号锚点，与矩形选区分开。 */
   const rowAnchorRef = useRef<number | null>(null);
   const [selVersion, setSelVersion] = useState(0);
-  const bumpSelection = useCallback(() => setSelVersion((v) => v + 1), []);
+  const rowIntent = useRef<GridRowIntent>('clear');
+  const bumpSelection = useCallback((intent?: GridRowIntent) => {
+    if (intent) rowIntent.current = intent;
+    setSelVersion((v) => v + 1);
+  }, []);
 
   useEffect(() => {
     selection.resize(rowCount, colCount);
@@ -949,7 +958,10 @@ export function DataGrid(props: DataGridProps) {
     visibleColumnIndexes() {
       return visibleColumnIndexes;
     },
-  }), [columns, openColumnFinder, requestLocation, rowCount, selection, transposed, visibleColumnIndexes]);
+    selectedRow(expected) {
+      return transposed ? null : selectedGridRow(source, expected, selection, rowIntent.current);
+    },
+  }), [columns, openColumnFinder, requestLocation, rowCount, selection, source, transposed, visibleColumnIndexes]);
 
   // ---- V19：分组行条纹（预计算一次，行渲染 O(1) 查表）----
   const stripeColIndex = useMemo(() => {
@@ -1159,7 +1171,7 @@ export function DataGrid(props: DataGridProps) {
       onCellActivated?.(row, col);
     }
     updateColumnWindow(viewport);
-    bumpSelection();
+    bumpSelection(row === null ? 'clear' : 'cell');
     viewport.focus({ preventScroll: true });
   }, [location, rowCount, colCount, transposed, selection, revealCell, revealColumn,
     onCellActivated, updateColumnWindow, bumpSelection]);
@@ -1195,7 +1207,7 @@ export function DataGrid(props: DataGridProps) {
     const viewport = viewportRef.current;
     if (viewport) viewport.scrollTop = 0;
     setScrollTop(0);
-    bumpSelection();
+    bumpSelection('clear');
   }, [selectionResetKey, selection, rowCount, colCount, visibleColumns, bumpSelection]);
 
   useLayoutEffect(() => {
@@ -1375,7 +1387,7 @@ export function DataGrid(props: DataGridProps) {
     // 焦点单元格设到该行首列（首列 = 第一个可见列的原始索引）
     const firstCol = visibleColumns[0]?.originalIndex ?? 0;
     selection.selectCell({ row, col: firstCol });
-    bumpSelection();
+    bumpSelection('cell');
     viewportRef.current?.focus();
   }, [jumpValue, rowCount, rowHeight, selection, bumpSelection, visibleColumns, onNotice]);
 
@@ -1822,7 +1834,7 @@ export function DataGrid(props: DataGridProps) {
        */
       if (e.altKey && !meta && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
         selection.expandSelection(e.key === 'ArrowUp');
-        bumpSelection();
+        bumpSelection('clear');
         e.preventDefault();
         return;
       }
@@ -1836,7 +1848,7 @@ export function DataGrid(props: DataGridProps) {
        */
       if (e.altKey && meta && !e.shiftKey && e.key === 'ArrowUp') {
         const on = selection.toggleColumn(selection.focus.col);
-        bumpSelection();
+        bumpSelection('clear');
         onNotice?.(on ? `已选中列（共 ${selection.selectedColumns.length} 列）` : '已取消该列');
         e.preventDefault();
         return;
@@ -1850,7 +1862,7 @@ export function DataGrid(props: DataGridProps) {
       if (moveDirection) {
         const next = selection.navigate(moveDirection, { cmd: meta && !e.shiftKey, shift: !!dir && e.shiftKey }, visibleColumnIndexes);
         revealCell(next.row, next.col);
-        bumpSelection();
+        bumpSelection('cell');
         e.preventDefault();
         return;
       }
@@ -1870,7 +1882,7 @@ export function DataGrid(props: DataGridProps) {
         const col = e.key === 'Home' ? first : last;
         selection.setFocus({ row, col });
         revealCell(row, col);
-        bumpSelection();
+        bumpSelection('focus');
         e.preventDefault();
         return;
       }
@@ -1878,7 +1890,7 @@ export function DataGrid(props: DataGridProps) {
         const row = e.key === 'Home' ? 0 : Math.max(0, rowCount - 1);
         selection.setFocus({ row, col: selection.focus.col });
         revealRow(row);
-        bumpSelection();
+        bumpSelection('focus');
         e.preventDefault();
         return;
       }
@@ -1890,7 +1902,7 @@ export function DataGrid(props: DataGridProps) {
         );
         selection.setFocus({ row, col: selection.focus.col });
         revealRow(row);
-        bumpSelection();
+        bumpSelection('focus');
         e.preventDefault();
         return;
       }
@@ -1905,6 +1917,7 @@ export function DataGrid(props: DataGridProps) {
        * （编辑态的 Esc 已在上面处理；这里处理"已退出编辑、草稿还留着"的第二下）
        */
       if (e.key === 'Escape') {
+        rowIntent.current = 'clear';
         if (draftRef.current.delete(draftKeyOf(selection.focus))) {
           setDraftVersion((v) => v + 1);
           bumpSelection();
@@ -1965,7 +1978,7 @@ export function DataGrid(props: DataGridProps) {
       }
       if (meta && e.key.toLowerCase() === 'a') {
         selection.selectAll();
-        bumpSelection();
+        bumpSelection('clear');
         e.preventDefault();
         return;
       }
@@ -2049,7 +2062,7 @@ export function DataGrid(props: DataGridProps) {
         selection.toggleRow(selection.focus.row);
         selection.navigate('down', {});
         revealRow(selection.focus.row);
-        bumpSelection();
+        bumpSelection('row');
         e.preventDefault();
       }
     },
@@ -2102,7 +2115,7 @@ export function DataGrid(props: DataGridProps) {
       // 沿用旧的行选择把整行复制出去；Cmd+点击追加块时不掀桌子。
       if (!e.metaKey && !e.ctrlKey) selection.clearRows();
       selection.selectCell({ row, col }, { additive: e.metaKey });
-      bumpSelection();
+      bumpSelection('cell');
       onCellActivated?.(row, col);
       viewportRef.current?.focus();
 
@@ -2255,7 +2268,7 @@ export function DataGrid(props: DataGridProps) {
         rowAnchorRef.current = row;
       }
       focusRowStart(row);
-      bumpSelection();
+      bumpSelection('row');
       viewportRef.current?.focus();
 
       // 拖选：按住行号纵向滑动 = 范围选（与列宽拖拽同款 window 监听模式）
@@ -2296,7 +2309,7 @@ export function DataGrid(props: DataGridProps) {
         rowAnchorRef.current = row;
         focusRowStart(row);
       }
-      bumpSelection();
+      bumpSelection('row');
       setCtxMenu({
         x: e.clientX,
         y: e.clientY,
@@ -2490,7 +2503,7 @@ export function DataGrid(props: DataGridProps) {
       // 注意这里不清行号勾选：右键落在行选区内复制整行 INSERT 是高频路径。
       e.preventDefault();
       selection.selectCell({ row, col });
-      bumpSelection();
+      bumpSelection('cell');
       setCtxMenu({
         x: e.clientX,
         y: e.clientY,
@@ -2785,7 +2798,7 @@ export function DataGrid(props: DataGridProps) {
           data-testid="btn-transpose"
           title={transposeGate.ok ? '转置视图：一行 = 一个字段（只读查看）' : transposeGate.reason ?? '转置不可用'}
           disabled={!transposeGate.ok}
-          onClick={() => setTransposed(true)}
+          onClick={() => { rowIntent.current = 'clear'; setTransposed(true); }}
         >
           <IconTranspose size={13} />
         </button>
@@ -3087,7 +3100,7 @@ export function DataGrid(props: DataGridProps) {
                         additive: e.metaKey || e.ctrlKey,
                         range: e.shiftKey,
                       });
-                      bumpSelection();
+                      bumpSelection('clear');
                     }}
                   />
                   {/* A7：右边缘 4px 热区 —— 拖拽调宽，双击自适应 */}

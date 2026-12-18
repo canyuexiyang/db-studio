@@ -18,7 +18,7 @@ import {
   type ColumnDescriptor,
   type CellValue,
 } from '@dbstudio/core-ipc-codec';
-import { loadState, shouldWarnLargeTable, LARGE_TABLE_THRESHOLD } from '@dbstudio/core-grid-view';
+import { loadState, shouldWarnLargeTable, LARGE_TABLE_THRESHOLD, type SelectionModel } from '@dbstudio/core-grid-view';
 import type { TableMeta } from '@dbstudio/core-schema-cache';
 import type { CellState } from './editHistory';
 
@@ -214,6 +214,31 @@ export class GridDataSource {
     if (to <= start) return [];
     return this.reader.decodeRowRange(start, to);
   }
+}
+
+/** 默认焦点和构造时的 1×1 选区不代表用户选中了第一行。 */
+export type GridRowIntent = 'clear' | 'row' | 'cell' | 'focus';
+
+/** 点击打开源表时才读取选区，保留当前视图以便局部筛选映射到原始行。 */
+export function selectedGridRow(
+  source: GridDataSource,
+  expected: ColumnarPayload,
+  selection: SelectionModel,
+  intent: GridRowIntent,
+) {
+  if (intent === 'clear' || source.reader.payload !== expected || selection.hasColumnSelection) return null;
+  const rows = selection.selectedRows;
+  const ranges = selection.ranges;
+  if (rows.length > 1 || ranges.length > 1) return null;
+  const range = ranges[0];
+  if (range && range.r0 !== range.r1) return null;
+  // 翻页和 Home/End 只移动焦点，矩形选区可能还留在上一行。
+  const row = intent === 'row' ? rows[0] : selection.focus.row;
+  if (!Number.isInteger(row) || row < 0 || row >= source.rowCount) return null;
+  if (rows.length && rows[0] !== row) return null;
+  if (intent === 'cell' && !range) return null;
+  if (intent !== 'focus' && range && range.r0 !== row) return null;
+  return { source, row };
 }
 
 /** 创建一次，payload 变化时重建 */

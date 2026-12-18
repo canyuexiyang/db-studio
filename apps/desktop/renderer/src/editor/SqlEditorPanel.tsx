@@ -237,7 +237,7 @@ export interface SqlEditorPanelProps {
    * 宿主侧复用既有开表链路（schemaGetTable 拿 PK 定位元数据 → 表格 tab），
    * 写回仍走逐条 SQL 预演红线。
    *
-   * `locate` = 用户**在结果里点过的那一行**的原始值（列名 → 原文字符串）。
+   * `locate` = 当前明确选中行的原始值（列名 → 原文字符串）。
    * 宿主用 `locateColumns()` 检查该行是否具备完整主键或唯一键。
    */
   onOpenEditableResult?: (req: {
@@ -456,13 +456,6 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
   const [tabMenu, setTabMenu] = useState<{ x: number; y: number; id: string } | null>(null);
   /** T33：结果网格「查看完整值」弹窗（与表网格共用同一个值查看器） */
   const [cellModal, setCellModal] = useState<ResultCellRef | null>(null);
-  /**
-   * T39：每个结果标签**最后一次点过的行**（tabId → 该行原始值）。
-   *
-   * 用 ref 而不是 state：它只在点「打开源表」的那一刻被读一次，
-   * 进 state 会让每次点单元格都重渲染整个结果区。
-   */
-  const lastRowRef = useRef<Record<string, ResultRowValue[]>>({});
   /** V17：最近一次执行的结果（耗时/行数/是否取消），渲染在编辑器区域内联 */
   const [lastRun, setLastRun] = useState<{
     elapsedMs: number;
@@ -1449,8 +1442,6 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
   useLayoutEffect(() => {
     if (!memory || !memoryOwner) return;
     const owner = 'results/' + memoryOwner;
-    const retained = new Set(tabs.filter(tab => !!tab.payload).map(tab => tab.id));
-    for (const id of Object.keys(lastRowRef.current)) if (!retained.has(id)) delete lastRowRef.current[id];
     memory.report(owner, tabs.flatMap(tab => tab.payload ? [{
       payload: tab.payload,
       protected: tab.pinned || (props.panelActive && tab.id === active?.id) || false,
@@ -1996,7 +1987,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
                   className="sql-mini-btn"
                   title={
                     `只打开源表 ${active.source.table} 本身 —— 不继承这条查询的 WHERE / ORDER BY / LIMIT。` +
-                    '先在结果里点一行，再点这里可定位到那一行（按主键/唯一键等值筛选）。'
+                    '明确选中一行时，按主键或唯一键定位该行。'
                   }
                   data-testid="sql-open-editable"
                   onClick={() => {
@@ -2004,12 +1995,15 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
                       onToast?.('找不到打开源表所需的原连接或数据库');
                       return;
                     }
-                    const row = lastRowRef.current[active.id];
+                    // 仅在点击时解码当前视图里的单行，重筛中或选区不明确时只打开表。
+                    const selected = active.payload && !resultFiltering
+                      ? resultGridRef.current?.selectedRow?.(active.payload) : null;
+                    const row = selected && readResultRow(selected.source, selected.row);
                     const table = { database: sourceDatabase, table: active.source.table, schema: active.source.schema };
                     props.onOpenEditableResult?.({
                       connId: active.connId,
                       ...table,
-                      locate: row && resultSourceValues(row, active.payload?.columns ?? [], table),
+                      locate: row ? resultSourceValues(row, active.payload?.columns ?? [], table) : undefined,
                     });
                   }}
                 >
@@ -2061,12 +2055,6 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
                   // T33：值查看 —— ResultGrid 内部用 source.raw 读原值（与原字节一致），
                   // 面板只收已经解好的 ResultCellRef（见 ResultGrid 的 onInspectCell 装配）
                   onInspectCell={(cell) => setCellModal(cell)}
-                  // T39：记住用户点过的那一行（点「打开源表」时用它做行定位）。
-                  // 取值在 ResultGrid 内部完成 —— 它手里才有 GridDataSource（raw 读原值）。
-                  onRowActivated={(values) => {
-                    if (values) lastRowRef.current[active.id] = values;
-                    else delete lastRowRef.current[active.id];
-                  }}
                   // P0-1：快照取数口（导出弹窗的「选区 / 当前已加载」靠它）
                   onSnapshotReady={(get) => {
                     resultSnapshotRef.current = get ? { id: active.id, get } : null;
@@ -2263,7 +2251,6 @@ function ResultGrid({
   sortable,
   onToast,
   onInspectCell,
-  onRowActivated,
   onSnapshotReady,
   onFilterState,
   showCopyFormats,
@@ -2278,8 +2265,6 @@ function ResultGrid({
   onToast?: (msg: string) => void;
   /** T33：值查看回调（面板传入；读值走 buildResultInspectHandler → source.raw） */
   onInspectCell?: (cell: ResultCellRef) => void;
-  /** T39：用户点了一行 → 回传该行原始值（面板存起来做「打开源表」的行定位） */
-  onRowActivated?: (values: ResultRowValue[] | null) => void;
   /** P0-1：导出快照取数口（查询结果的「选区 / 当前已加载」范围靠它） */
   onSnapshotReady?: (get: (() => GridSnapshotSource) | null) => void;
   onFilterState?: (scanning: boolean, filtered: FilteredResultRows | null) => void;
@@ -2292,7 +2277,6 @@ function ResultGrid({
   const filteredView = query && filtered?.source === source && filtered.query === query ? filtered.rows : null;
   const view = filteredView ?? source;
   const scanning = query !== '' && (filtered?.source !== source || filtered.query !== query);
-  const lastView = useRef(view);
   useLayoutEffect(() => onFilterState?.(scanning, filteredView), [onFilterState, scanning, filteredView]);
   useEffect(() => {
     if (!query) {
@@ -2301,11 +2285,6 @@ function ResultGrid({
     }
     return scanResultRows(source, query, (indexes) => setFiltered({ source, query, rows: new FilteredResultRows(source, indexes) }));
   }, [source, query]);
-  useEffect(() => {
-    if (lastView.current === view) return;
-    lastView.current = view;
-    onRowActivated?.(null);
-  }, [view, onRowActivated]);
   const columns = useMemo<GridColumn[]>(
     () =>
       payload.columns.map((c) => ({
@@ -2365,16 +2344,6 @@ function ResultGrid({
         const original = filteredView ? filteredView.originalRow(row) : row;
         if (original !== undefined) inspect.onInspectCell(original, col);
       } : undefined}
-      // T39：点击即记住这一行（只在面板接了 onRowActivated 时才取值）
-      onCellActivated={
-        onRowActivated
-          ? (row) => {
-              const original = filteredView ? filteredView.originalRow(row) : row;
-              const values = original === undefined ? null : readResultRow(source, original);
-              if (values) onRowActivated(values);
-            }
-          : undefined
-      }
       // P0-1：把快照取数口交给面板（面板在用户点「导出结果」时调用）
       onExportSnapshot={onSnapshotReady}
       />
