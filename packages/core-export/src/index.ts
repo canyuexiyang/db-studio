@@ -220,6 +220,9 @@ export function pgTextLiteral(value: string): string {
   return "E'" + text + "'";
 }
 
+/** 每张工作表的上限只计数据行，另加一行表头（PRD §6.6.1）。 */
+export const XLSX_DATA_ROWS_PER_SHEET = 1_000_000;
+
 /** xlsx 单元格上限（PRD Q6） */
 export const XLSX_MAX_CELL_CHARS = 32_767;
 

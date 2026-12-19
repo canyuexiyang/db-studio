@@ -46,13 +46,13 @@ describe('导出 worker', () => {
     rmSync(directory, { recursive: true, force: true });
   });
 
-  async function writeWorkerFile(job: object, chunks?: readonly unknown[][][]): Promise<void> {
+  async function writeWorkerFile(job: object, chunks?: readonly unknown[][][], core: object = exportCore): Promise<unknown> {
     const parentPort = new EventEmitter();
     const run = runInThisContext(`(function(require, process) {\n${source}\n})`);
     const modules = new Map<string, unknown>([
       ['node:fs', fs],
       ['exceljs', ExcelJS],
-      ['./export-core.cjs', exportCore],
+      ['./export-core.cjs', core],
       ['./ipc-codec-core.cjs', codec],
       ['./sql-ident-core.cjs', sqlIdent],
       ['./worker-connection.cjs', { connectWorker: async () => ({
@@ -80,13 +80,60 @@ describe('导出 worker', () => {
         expect(await ack).toMatchObject({ type: 'snapshot-ack', offset });
       }
     }
-    expect(await done).toMatchObject({ type: 'done' });
+    const terminal = await done;
+    expect(terminal).toMatchObject({ type: 'done' });
+    return terminal;
   }
 
   async function runWorker(job: object, chunks?: readonly unknown[][][]): Promise<string> {
     await writeWorkerFile(job, chunks);
     return readFileSync(outputPath, 'utf8');
   }
+
+  it('XLSX 每张工作表默认容纳 100 万条数据，另保留表头', () => {
+    expect(exportCore.XLSX_DATA_ROWS_PER_SHEET).toBe(1_000_000);
+  });
+
+  it.each([
+    ['snapshot', 0], ['snapshot', 2], ['snapshot', 3], ['snapshot', 4],
+    ['chunks', 5], ['table', 3], ['query', 0], ['query', 5],
+  ] as const)('XLSX %s 导出 %i 行，逐表回读表头、顺序和原始日期', async (path, count) => {
+    // 只在测试的模块替身中缩小容量，worker 本身没有配置入口。仍使用真实 ExcelJS 流写入。
+    const core = { ...exportCore, XLSX_DATA_ROWS_PER_SHEET: 2 };
+    const columns = [{ name: '编号', type: 3 }, { name: '日期', type: 12 }];
+    const rows = Array.from({ length: count }, (_, i) => [i + 1, new Date(Date.UTC(2026, 11, 19 + i))]);
+    const job = { format: 'xlsx', columns, options: { includeHeader: false } };
+    let terminal: unknown;
+    if (path === 'chunks') {
+      terminal = await writeWorkerFile({ ...job, snapshotRowCount: count },
+        [rows.slice(0, 1), rows.slice(1, 4), rows.slice(4)], core);
+    } else if (path === 'snapshot') {
+      terminal = await writeWorkerFile({ ...job, rows }, undefined, core);
+    } else if (path === 'query') {
+      execute.mockImplementationOnce(() => rowsStream(rows, columns));
+      terminal = await writeWorkerFile({ format: 'xlsx', sql: 'SELECT id, dt FROM base WHERE id > ?', params: ['0'] },
+        undefined, core);
+    } else {
+      nativeQuery.mockImplementationOnce(() => rowsStream(rows, columns));
+      terminal = await writeWorkerFile(job, undefined, core);
+    }
+    expect(terminal).toMatchObject({ rowsWritten: count });
+    expect(nativeQuery).toHaveBeenCalledTimes(path === 'table' ? 1 : 0);
+    expect(execute).toHaveBeenCalledTimes(path === 'query' ? 1 : 0);
+    const book = new ExcelJS.Workbook();
+    await book.xlsx.readFile(outputPath);
+    expect(book.worksheets.length).toBe(Math.max(1, Math.ceil(count / 2)));
+    for (const [i, sheet] of book.worksheets.entries()) {
+      const data = rows.slice(i * 2, i * 2 + 2);
+      expect(sheet.name).toBe('Sheet' + (i + 1));
+      expect(sheet.rowCount).toBe(data.length + 1);
+      expect(sheet.getRow(1).values).toEqual([, '编号', '日期']);
+      data.forEach(([id, date], index) => {
+        expect(sheet.getRow(index + 2).values).toEqual([, id, date]);
+        expect(sheet.getCell(index + 2, 2).value).toBeInstanceOf(Date);
+      });
+    }
+  });
 
   it.each(['csv', 'markdown'])('%s 普通快照、分批快照和流式重查询中的 NULL 标记只占一格', async format => {
     const options = { delimiter: ';', nullText: '未|填;"空"\r\n下一行' };

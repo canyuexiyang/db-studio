@@ -21,7 +21,9 @@
 
 const { quoteIdentifier, quoteQualified, joinIdentifiers } = require('./sql-ident-core.cjs');
 const { connectWorker } = require('./worker-connection.cjs');
-const { makeCsvCellWriter, makePgCsvCellWriter, makeMarkdownCellWriter, excelWriterOptions, mysqlTextLiteral } = require('./export-core.cjs');
+const {
+  makeCsvCellWriter, makePgCsvCellWriter, makeMarkdownCellWriter, excelWriterOptions, XLSX_DATA_ROWS_PER_SHEET, mysqlTextLiteral,
+} = require('./export-core.cjs');
 const parentPort = process.parentPort;
 
 function send(msg) {
@@ -243,14 +245,26 @@ async function main() {
       let handle = null;
 
       if (format === 'xlsx') {
-        // xlsx：忽略 options —— 列名行是 Excel 结构的一部分（不是可选"表头"），
-        // 且 exceljs 红线：这条路径一行都不动（日期保真）
+        // XLSX 单独计算每张表的数据行数，重复表头不影响全局进度和快照批次确认。
         const ExcelJS = require('exceljs');
         const wb = new ExcelJS.stream.xlsx.WorkbookWriter(excelWriterOptions(outputPath));
-        const ws = wb.addWorksheet('Sheet1');
+        let sheetIndex = 1;
+        let sheetRows = 0;
+        let ws = wb.addWorksheet('Sheet1');
+        const header = () => ws.addRow(outCols.map((c) => c.name)).commit();
         handle = {
-          header: () => ws.addRow(outCols.map((c) => c.name)).commit(),
-          row: (vals) => ws.addRow(vals).commit(),
+          header,
+          row: (vals) => {
+            // 下一条数据到达才换表，恰好满页时不额外创建空表。
+            if (sheetRows === XLSX_DATA_ROWS_PER_SHEET) {
+              ws.commit();
+              ws = wb.addWorksheet('Sheet' + ++sheetIndex);
+              sheetRows = 0;
+              header();
+            }
+            ws.addRow(vals).commit();
+            sheetRows++;
+          },
           finish: async () => {
             await ws.commit();
             await wb.commit();
