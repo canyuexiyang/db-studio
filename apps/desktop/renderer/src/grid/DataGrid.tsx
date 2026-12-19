@@ -95,7 +95,7 @@ import { HeaderContextMenu, type HeaderContextMenuState } from './HeaderContextM
 import { buildQueryInsertCopy, buildRowKeyCopy, buildUpdateCopy, buildVisibleRowCondition, planGridInList, type UpdateSelection } from './rowKeyCopy';
 import { loadGridViewProfiles, saveGridViewProfiles, type GridViewProfile } from './gridViewProfiles';
 import { TransposedView } from './TransposedView';
-import { ForeignKeyPicker } from './ForeignKeyPicker';
+import { ForeignKeyPicker, type ForeignKeyPickerProps } from './ForeignKeyPicker';
 import { buildGroupStripes, stripeClassAt, type GroupStripeClass } from './groupStripe';
 // P0-1：导出快照（选区/已加载/可见列）的口径是纯函数，见 exportSnapshot.ts
 import { buildGridSnapshotSource, type GridSnapshotSource } from './exportSnapshot';
@@ -614,7 +614,7 @@ export function DataGrid(props: DataGridProps) {
    * 只在**编辑态**出现 —— 浏览时画链接图标，编辑时才给候选值，
    * 否则每次滚动都要为「可能有外键」的列准备浮层，是纯浪费。
    */
-  const [fkPicker, setFkPicker] = useState<{ x: number; y: number; width: number } | null>(null);
+  const [fkPicker, setFkPicker] = useState<ForeignKeyPickerProps['anchor'] | null>(null);
   /** V9：编辑框引用 —— 选完候选值后把焦点还回输入框（否则后续按键落空） */
   const editorInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -1751,10 +1751,12 @@ export function DataGrid(props: DataGridProps) {
       const colName = columns[editing.col]?.name;
       const fk = colName ? fkByColumn.get(colName) : undefined;
       if (!fk || !onLookupForeignKeyValues) return;
-      const r = anchorEl?.getBoundingClientRect();
+      const element = anchorEl?.closest('.grid-cell') ?? anchorEl;
+      const r = element?.getBoundingClientRect();
       setFkPicker({
+        element,
         x: r ? r.left : 40,
-        y: r ? r.bottom + 2 : 80,
+        y: r ? r.bottom : 80,
         width: r ? r.width : 180,
       });
     },

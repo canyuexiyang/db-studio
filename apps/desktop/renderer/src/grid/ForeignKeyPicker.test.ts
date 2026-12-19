@@ -56,7 +56,11 @@ function pending() {
   const promise = new Promise<Result>((ok, fail) => { resolve = ok; reject = fail; });
   return { promise, resolve, reject };
 }
-type Control = { children?: unknown; 'data-testid'?: string; onClick: () => void; onChange: (e: { target: { value: string } }) => void };
+type Control = {
+  children?: unknown; 'data-testid'?: string; ref?: { current: unknown };
+  onClick: () => void; onChange: (e: { target: { value: string } }) => void;
+  onMouseEnter?: () => void; onMouseMove?: (event: { clientX: number; clientY: number }) => void;
+};
 function find(node: unknown, id: string): Control | undefined {
   if (Array.isArray(node)) return node.map(child => find(child, id)).find(Boolean);
   if (!isValidElement<Control>(node)) return;
@@ -86,6 +90,72 @@ async function picker() {
 }
 
 describe('外键候选值只接受当前可见结果', () => {
+  it.each([0.85, 1, 1.15, 1.3])('缩放 %s 时弹层限于锚点一侧，缩窗后仍保留完整的列表操作区', async zoom => {
+    const { props, render, lookup } = await picker();
+    const resize = vi.mocked(window.addEventListener).mock.calls.find(([name]) => name === 'resize')?.[1];
+    Object.assign(window, { document: { body: { currentCSSZoom: zoom } } });
+    for (const [width, height] of [[1440, 900], [900, 600], [1150, 704]]) {
+      Object.assign(window, { innerWidth: width, innerHeight: height });
+      for (const y of [4, 266, 298, 330, height - 31]) {
+        props.anchor = { x: width - 7, y, width: 100 };
+        if (typeof resize === 'function') resize(new Event('resize'));
+        render();
+        const style = render().props.style;
+        const top = style.top ?? style.bottom;
+        expect(style.left * zoom).toBeGreaterThanOrEqual(0);
+        expect((style.left + 280) * zoom).toBeLessThanOrEqual(width);
+        expect(top).toBeGreaterThanOrEqual(0);
+        expect(style.maxHeight).toBeGreaterThanOrEqual(140);
+        expect((top + style.maxHeight) * zoom).toBeLessThanOrEqual(height);
+      }
+    }
+    expect(resize).toBeTypeOf('function');
+    expect(lookup).toHaveBeenCalledOnce();
+  });
+
+  it('上下键只滚候选列表，露出完整行；静止鼠标不夺回高亮，移动、点击和手动滚动仍有效', async () => {
+    const { props, render, press, input } = await picker();
+    const root = render();
+    const first = find(root, 'fk-item')!;
+    const list = {
+      scrollTop: 0,
+      getBoundingClientRect: () => ({ top: 50, bottom: 80 }),
+      children: [0, 1].map(i => ({
+        getBoundingClientRect: () => {
+          const top = 50 + i * 24 - list.scrollTop;
+          return { top, bottom: top + 24 };
+        },
+      })),
+    };
+    const ref = find(root, 'fk-list')?.ref;
+    if (ref) ref.current = list;
+    const pointer = { clientX: 20, clientY: 55 };
+    first.onMouseMove?.(pointer);
+    press('ArrowDown');
+    render();
+    expect(list.children[1].getBoundingClientRect().bottom).toBeLessThanOrEqual(80);
+    first.onMouseEnter?.();
+    first.onMouseMove?.(pointer);
+    press('Enter');
+    expect(props.onPick).toHaveBeenLastCalledWith('1001');
+    press('ArrowUp');
+    render();
+    expect(list.children[0].getBoundingClientRect().top).toBeGreaterThanOrEqual(50);
+    press('ArrowDown');
+    render();
+    list.scrollTop = 9;
+    find(render(), 'fk-item')!.onMouseMove?.({ clientX: 21, clientY: 55 });
+    press('Enter');
+    expect(props.onPick).toHaveBeenLastCalledWith('1000');
+    expect(list.scrollTop).toBe(9);
+    input('1001');
+    await wait(200);
+    render();
+    expect(list.scrollTop).toBe(0);
+    find(render(), 'fk-item')!.onClick();
+    expect(props.onPick).toHaveBeenLastCalledWith('1001');
+  });
+
   it('防抖开始即撤下旧选项、截断提示和键盘光标，过期点击无效，清空恢复默认', async () => {
     const { props, lookup, render, input, view, press } = await picker();
     const oldItem = find(render(), 'fk-item')!;

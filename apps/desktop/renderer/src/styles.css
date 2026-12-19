@@ -5364,6 +5364,7 @@ button.es-card:hover {
   position: fixed;
   z-index: 62;
   width: 280px;
+  max-width: calc(100% - 8px);
   display: flex;
   flex-direction: column;
   background: var(--bg-panel);
@@ -5373,6 +5374,7 @@ button.es-card:hover {
   overflow: hidden;
 }
 
+.gd-fk-picker > :not(.gd-fk-list) { flex-shrink: 0; }
 .gd-fk-head {
   display: flex;
   align-items: center;
@@ -5403,8 +5405,10 @@ button.es-card:hover {
 .gd-fk-filter::placeholder { color: var(--text-dim); }
 
 .gd-fk-list {
+  min-height: 0;
   max-height: 240px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 0 4px 4px;
 }
 
@@ -5443,7 +5447,7 @@ button.es-card:hover {
   color: var(--text-dim);
 }
 /* 拿不到候选值必须显式说原因（V1-V7 的教训：静默失效比没有更伤） */
-.gd-fk-error { color: var(--error-bar); }
+.gd-fk-error { color: var(--error-bar); overflow-wrap: anywhere; }
 
 .gd-fk-foot {
   padding: 4px 8px;

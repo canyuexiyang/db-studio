@@ -26,15 +26,44 @@ type Candidates = { items: Candidate[]; truncated: boolean };
 export interface ForeignKeyPickerProps {
   fk: GridForeignKey;
   /** 单元格视口坐标（浮层定位基准） */
-  anchor: { x: number; y: number; width: number };
+  anchor: { x: number; y: number; width: number; element?: Element | null };
   lookup: (fk: GridForeignKey, keyword: string | null) => Promise<Candidates | null>;
   /** 选中一个候选值（value 已转成网格文本口径） */
   onPick: (value: string | null) => void;
   onClose: () => void;
 }
 
+function pickerPlacement(anchor: ForeignKeyPickerProps['anchor']): React.CSSProperties {
+  // DOMRect 是视口坐标，fixed 的 inset 和宽高则受 body 缩放影响。
+  const zoom = window.document?.body.currentCSSZoom || 1;
+  const height = window.innerHeight / zoom;
+  const width = window.innerWidth / zoom;
+  const rect = anchor.element?.getBoundingClientRect();
+  const left = Math.max(4, Math.min((rect?.left ?? anchor.x) / zoom, width - 280 - 4));
+  const top = (rect?.bottom ?? anchor.y) / zoom + 2;
+  const bottom = height - (rect?.top ?? anchor.y) / zoom + 2;
+  // 选空间较大的一侧；即使缩窗后原单元格离开视口，浮层也要留在窗口内。
+  const inset = Math.max(4, Math.min(top, bottom));
+  return { left, ...(top <= bottom ? { top: inset } : { bottom: inset }), maxHeight: Math.floor(height - inset - 4) };
+}
+
+function revealCandidate(list: HTMLDivElement | null, index: number) {
+  const item = list?.children[index];
+  if (!list || !item) return;
+  const outer = list.getBoundingClientRect();
+  const inner = item.getBoundingClientRect();
+  const zoom = list.currentCSSZoom || 1;
+  // 只改列表自身，给缩放后的亚像素取整留出余量。scrollIntoView 还会滚动祖先。
+  if (inner.top < outer.top) list.scrollTop -= Math.ceil((outer.top - inner.top) / zoom) + 1;
+  else if (inner.bottom > outer.bottom) list.scrollTop += Math.ceil((inner.bottom - outer.bottom) / zoom) + 1;
+}
+
 export function ForeignKeyPicker({ fk, anchor, lookup, onPick, onClose }: ForeignKeyPickerProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const follow = useRef(true);
+  const pointer = useRef<{ x: number; y: number } | null>(null);
+  const [style, setStyle] = useState<React.CSSProperties | null>(null);
   const [keyword, setKeyword] = useState('');
   const [result, setResult] = useState<(Candidates & { seq: number; error?: string }) | null>(null);
   const loading = result === null;
@@ -44,6 +73,22 @@ export function ForeignKeyPicker({ fk, anchor, lookup, onPick, onClose }: Foreig
   /** 竞态守卫：只认最后一次请求的结果 */
   const reqSeq = useRef(0);
 
+  useLayoutEffect(() => {
+    const position = () => setStyle(pickerPlacement(anchor));
+    position();
+    window.addEventListener('resize', position);
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(position);
+    observer?.observe(document.body);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', position);
+    };
+  }, [anchor]);
+
+  useLayoutEffect(() => {
+    if (follow.current) revealCandidate(listRef.current, cursor);
+  }, [cursor, style]);
+
   // 宿主重渲染可能重建回调，只有实际外键或输入变化才重新查。
   const lookupRef = useRef(lookup);
   useLayoutEffect(() => { lookupRef.current = lookup; }, [lookup]);
@@ -51,6 +96,8 @@ export function ForeignKeyPicker({ fk, anchor, lookup, onPick, onClose }: Foreig
   useLayoutEffect(() => {
     const seq = ++reqSeq.current;
     const kw = keyword.trim() || null;
+    follow.current = true;
+    if (listRef.current) listRef.current.scrollTop = 0;
     setResult(null);
     setCursor(0);
     const timer = window.setTimeout(async () => {
@@ -94,23 +141,21 @@ export function ForeignKeyPicker({ fk, anchor, lookup, onPick, onClose }: Foreig
     e.stopPropagation();
     if (e.key === 'Escape') return onClose();
     if (result?.seq !== reqSeq.current || !items.length) return;
-    if (e.key === 'ArrowDown') setCursor(c => Math.min(items.length - 1, c + 1));
-    else if (e.key === 'ArrowUp') setCursor(c => Math.max(0, c - 1));
-    else if (items[cursor]) pick(items[cursor]);
+    if (e.key === 'Enter') {
+      if (items[cursor]) pick(items[cursor]);
+      return;
+    }
+    follow.current = true;
+    const next = Math.max(0, Math.min(items.length - 1, cursor + (e.key === 'ArrowDown' ? 1 : -1)));
+    if (next === cursor) revealCandidate(listRef.current, next);
+    else setCursor(next);
   }
 
-  // 浮层定位：贴单元格下方，超出视口则翻到上方
-  const placeBelow = anchor.y + 320 < window.innerHeight;
-  const style: React.CSSProperties = {
-    left: Math.max(4, Math.min(anchor.x, window.innerWidth - 280)),
-    ...(placeBelow ? { top: anchor.y } : { bottom: window.innerHeight - anchor.y }),
-  };
-
   return (
-    <div className="gd-fk-picker" ref={rootRef} style={style} data-testid="fk-picker" onKeyDown={onKeyDown}>
+    <div className="gd-fk-picker" ref={rootRef} style={style ?? pickerPlacement(anchor)} data-testid="fk-picker" onKeyDown={onKeyDown}>
       <div className="gd-fk-head">
         <IconLink size={11} />
-        <span className="gd-fk-title">
+        <span className="gd-fk-title" title={`${fk.referencedTable}.${fk.referencedColumn}`}>
           {fk.referencedTable}.{fk.referencedColumn}
         </span>
         <span className="gd-tool-spacer" />
@@ -134,9 +179,10 @@ export function ForeignKeyPicker({ fk, anchor, lookup, onPick, onClose }: Foreig
         }}
       />
 
-      {error ? <div className="gd-fk-error">{error}</div> : null}
-
-      <div className="gd-fk-list" data-testid="fk-list">
+      <div className="gd-fk-list" data-testid="fk-list" ref={listRef}
+        onWheel={() => { follow.current = false; }}
+        onPointerDown={() => { follow.current = false; }}>
+        {error ? <div className="gd-fk-error">{error}</div> : null}
         {loading ? <div className="gd-fk-empty">加载中…</div> : null}
         {!loading && items.length === 0 && !error ? (
           <div className="gd-fk-empty">没有候选值（可继续手输）</div>
@@ -148,7 +194,14 @@ export function ForeignKeyPicker({ fk, anchor, lookup, onPick, onClose }: Foreig
               key={`${String(it.value)}-${i}`}
               className={`gd-fk-item${i === cursor ? ' gd-on' : ''}`}
               data-testid="fk-item"
-              onMouseEnter={() => { if (result?.seq === reqSeq.current) setCursor(i); }}
+              onMouseEnter={() => { if (!follow.current && result?.seq === reqSeq.current) setCursor(i); }}
+              onMouseMove={e => {
+                // 键盘滚动会让静止鼠标下方的元素更换。真正移动后才交还指针。
+                if (result?.seq !== reqSeq.current || (pointer.current?.x === e.clientX && pointer.current.y === e.clientY)) return;
+                pointer.current = { x: e.clientX, y: e.clientY };
+                follow.current = false;
+                if (cursor !== i) setCursor(i);
+              }}
               onClick={() => pick(it)}
             >
               <span className="gd-fk-value">{it.value === null || it.value === undefined ? 'NULL' : String(it.value)}</span>
