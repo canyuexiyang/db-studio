@@ -457,13 +457,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
   /** T33：结果网格「查看完整值」弹窗（与表网格共用同一个值查看器） */
   const [cellModal, setCellModal] = useState<ResultCellRef | null>(null);
   /** V17：最近一次执行的结果（耗时/行数/是否取消），渲染在编辑器区域内联 */
-  const [lastRun, setLastRun] = useState<{
-    elapsedMs: number;
-    rowCount: number;
-    cancelled: boolean;
-    count: number;
-    single: RunResultText | null;
-  } | null>(null);
+  const [lastRun, setLastRun] = useState<SqlEditorPanelProps['lastRun']>(null);
   /**
    * P2-18h：多语句执行**中途失败后待续跑的那一批**。
    *
@@ -922,6 +916,8 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
             text: { title: '执行失败', detail: null, headline: '执行失败', inline: '执行失败' },
             info: null, warnings: 0, truncated: false, error: message, cancelled: false, explain: false, message: '执行未完成',
           };
+          // 校验失败没有执行条数，角标与本次失败回执使用同一份耗时和文案。
+          setLastRun({ elapsedMs, rowCount: failed.rowCount, cancelled: failed.cancelled, single: failed.text });
           setTabs((current) => mergeResults(current, [failed]));
           setActiveTab(id);
           const statements: StatementExecution[] = [];
