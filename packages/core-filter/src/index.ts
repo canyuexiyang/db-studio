@@ -422,7 +422,8 @@ function mysqlPreviewLiteral(value: string | null): string {
   if (value === null || !/[\\\p{Cc}\u2028\u2029]/u.test(value)) return valueLiteral(value);
   let hex = '';
   for (const byte of new TextEncoder().encode(value)) hex += byte.toString(16).padStart(2, '0');
-  return `CONVERT(X'${hex}' USING utf8mb4)`;
+  // 字符集引介符保留字面量的排序规则优先级，避免 CONVERT 与列同级时触发错误 1267。
+  return `_utf8mb4 X'${hex}'`;
 }
 
 function mysqlCondition(c: FilterCondition, params: unknown[]) {

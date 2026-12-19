@@ -558,7 +558,21 @@ describe('快捷筛选', () => {
 });
 
 describe('MySQL 预览按完整绑定值生成，不依赖会话的反斜杠转义规则', () => {
-  const hexText = (s: string) => `CONVERT(X'${Buffer.from(s).toString('hex')}' USING utf8mb4)`;
+  const hexText = (s: string) => `_utf8mb4 X'${Buffer.from(s).toString('hex')}'`;
+
+  it('含 NUL 或反斜杠的条件使用文本字面量，让列决定排序规则', () => {
+    const result = buildWhere(model([
+      cond({ id: 'a', value: 'x\0a' }),
+      cond({ id: 'b', operator: 'in', values: ['X\\a', 'X\\b', 'x\0a'] }),
+      cond({ id: 'c', operator: 'startsWith', value: 'x\\%' }),
+    ]));
+    expect(result).toEqual({
+      sql: '(`status` = ? AND `status` IN (?, ?, ?) AND `status` LIKE ?)',
+      params: ['x\0a', 'X\\a', 'X\\b', 'x\0a', 'x\\%%'],
+      preview: "WHERE (`status` = _utf8mb4 X'780061' AND `status` IN (_utf8mb4 X'585c61', _utf8mb4 X'585c62', " +
+        "_utf8mb4 X'780061') AND `status` LIKE _utf8mb4 X'785c2525')",
+    });
+  });
 
   it.each([
     ['contains', 'LIKE', '%', '%'],
@@ -607,8 +621,8 @@ describe('MySQL 预览按完整绑定值生成，不依赖会话的反斜杠转�
     ]));
     expect(result.sql).toBe('(`status` BETWEEN ? AND ? AND `status` ' + op + ' (?, ?, ?, ?))');
     expect(result.params).toEqual(['a\n', 'z', "O'Brien", null, '', 'a\tb']);
-    expect(result.preview).toBe("WHERE (`status` BETWEEN CONVERT(X'610a' USING utf8mb4) AND 'z' AND `status` " +
-      op + " ('O''Brien', NULL, '', CONVERT(X'610962' USING utf8mb4)))");
+    expect(result.preview).toBe("WHERE (`status` BETWEEN _utf8mb4 X'610a' AND 'z' AND `status` " +
+      op + " ('O''Brien', NULL, '', _utf8mb4 X'610962'))");
   });
 
   it('精确文本反斜杠 N 与 NULL、二进制值互不混淆', () => {
@@ -620,7 +634,7 @@ describe('MySQL 预览按完整绑定值生成，不依赖会话的反斜杠转�
     expect(result).toEqual({
       sql: '(`status` = ? AND `status` = ? AND `status` = UNHEX(?))',
       params: ['\\N', null, '0027'],
-      preview: "WHERE (`status` = CONVERT(X'5c4e' USING utf8mb4) AND `status` = NULL AND `status` = UNHEX('0027'))",
+      preview: "WHERE (`status` = _utf8mb4 X'5c4e' AND `status` = NULL AND `status` = UNHEX('0027'))",
     });
   });
 
