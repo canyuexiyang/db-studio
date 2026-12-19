@@ -1,5 +1,6 @@
 import type { FilterModel } from '@dbstudio/core-filter';
 import type { SortSpec } from '@dbstudio/core-grid-view';
+import type { ToastTone } from '../ui/toastTone';
 
 export interface ReloadOptions {
   keepSort?: boolean;
@@ -11,6 +12,22 @@ export interface ReloadOptions {
 }
 
 export type TableLoadError = string | { kind: 'filter-change'; message: string };
+export type FilterNotice = string | { text: string; tone: ToastTone };
+
+/** loadTable 在更新已生效模型后才返回行数。取消、失败及过期返回 null，零行则是成功。 */
+export async function notifyAppliedFilter(
+  request: Promise<number | null>,
+  next: FilterModel,
+  notice: FilterNotice | undefined,
+  visibleTab: () => { filter: FilterModel | null; loading: boolean; loadError: TableLoadError | null } | null,
+  notify: (text: string, tone?: ToastTone) => void,
+): Promise<void> {
+  if (!notice || await request === null) return;
+  const tab = visibleTab();
+  if (!tab || tab.filter !== next || tab.loading || tab.loadError) return;
+  if (typeof notice === 'string') notify(notice);
+  else notify(notice.text, notice.tone);
+}
 
 /** 无新条件时始终从已生效的视图恢复，清空则显式传入空模型。 */
 export function reloadViewOptions(

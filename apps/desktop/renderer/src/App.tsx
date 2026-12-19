@@ -58,7 +58,7 @@ import { isDocumentTab, useWorkspaceTabs, type TableTabState, type WorkspaceTab 
 import { dirtyEntriesOf } from './workspace/tabContextMenuModel';
 // 0.8.0（#46）：表数据拉取的并发闸门（同一 tab 只有最新请求的结果能写入）
 import { RequestGate } from './workspace/requestGate';
-import { reloadViewOptions, tableLoadFailure, type ReloadOptions } from './workspace/tableReload';
+import { notifyAppliedFilter, reloadViewOptions, tableLoadFailure, type FilterNotice, type ReloadOptions } from './workspace/tableReload';
 // 0.8.0（#68）：SQL 执行前置流程期间的可中止闸门
 import { QueryCancelGate } from './editor/queryCancelGate';
 // 0.8.0（#79）：单槽位模态（脏改动守卫）的并发收口
@@ -2271,6 +2271,15 @@ export function App() {
     [ws, loadTable],
   );
 
+  const visibleTableIdRef = useRef<string | undefined>(undefined);
+  visibleTableIdRef.current = browseMode ? undefined : openTab?.id;
+  const reloadWithFilterNotice = useCallback((tab: TableTabState, next: FilterModel, notice?: FilterNotice) => {
+    const { id, connId, database, tableName, table } = tab;
+    const request = loadTable(id, { connId, database, tableName, table }, reloadViewOptions(tab, next));
+    void notifyAppliedFilter(request, next, notice,
+      () => visibleTableIdRef.current === id ? ws.getTable(id) : null, setToast);
+  }, [ws.getTable, loadTable, setToast]);
+
   // ---- A22：单元格右键快速筛选 —— 并进该 tab 的 FilterModel 后走既有重拉 ----
   const onQuickFilter = useCallback(
     (tabId: string, column: string, input: CellFilterInput, op: 'eq' | 'ne' | 'contains') => {
@@ -2300,16 +2309,9 @@ export function App() {
       // 🔴 这里**不需要**再同步任何全局编辑态：`loadTable` 会把 filter 写回
       //    `tab.filter`，而筛选弹窗打开时是从 `openTab.filter` 取种子的 ——
       //    真值只有一处，弹开面板自然看到刚加的这条。
-      void loadTable(
-        tabId,
-        { connId: tab.connId, database: tab.database, tableName: tab.tableName, table: tab.table },
-        reloadViewOptions(tab, next),
-      );
-      const notice = cellFilterNotice(column, op, label);
-      setToast(notice.text, notice.tone);
+      reloadWithFilterNotice(tab, next, cellFilterNotice(column, op, label));
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [ws, loadTable],
+    [ws, reloadWithFilterNotice, setToast],
   );
 
   // ---- 保存：先预演（硬要求，没有"直接保存"路径） ----
@@ -3377,12 +3379,7 @@ export function App() {
       onFilterChange: (tabId, next, note) => {
         const t = ws.getTable(tabId);
         if (!t) return;
-        if (note) setToast(note);
-        void loadTable(
-          tabId,
-          { connId: t.connId, database: t.database, tableName: t.tableName, table: t.table },
-          reloadViewOptions(t, next),
-        );
+        reloadWithFilterNotice(t, next, note);
       },
       onOpenFilterBuilder: (tab, draft, conditionId) => {
         if (filterTabId) return false;
@@ -3419,7 +3416,7 @@ export function App() {
       },
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [beginFilterDraft, filterTabId, pgCatalogRef, setToast, onSortChange, onRequestSave, openTab, sources, ws, onDuplicateRow, onAddBlankRow, onQuickFilter, onPasteRows, onDeleteRows, onBatchEdit, onBatchDiscard, onFindReferencingRows, onFollowForeignKey, onLookupForeignKeyValues, readOnlyConns, registerExportSnapshot],
+    [beginFilterDraft, filterTabId, pgCatalogRef, setToast, onSortChange, onRequestSave, openTab, sources, ws, onDuplicateRow, onAddBlankRow, onQuickFilter, reloadWithFilterNotice, onPasteRows, onDeleteRows, onBatchEdit, onBatchDiscard, onFindReferencingRows, onFollowForeignKey, onLookupForeignKeyValues, readOnlyConns, registerExportSnapshot],
   );
 
   const onCellModalCommitDraft = useCallback((text: string | null) => {

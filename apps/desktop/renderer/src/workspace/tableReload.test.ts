@@ -1,6 +1,7 @@
 import type { FilterModel } from '@dbstudio/core-filter';
-import { describe, expect, it } from 'vitest';
-import { reloadViewOptions, tableLoadFailure } from './tableReload';
+import { describe, expect, it, vi } from 'vitest';
+import { cellFilterNotice } from '../grid/filterBarModel';
+import { notifyAppliedFilter, reloadViewOptions, tableLoadFailure } from './tableReload';
 
 const original: FilterModel = { groups: [{ id: 'g', logic: 'AND', conditions: [
   { id: 'id', column: 'id', operator: 'gte', value: '2' },
@@ -9,6 +10,50 @@ const next: FilterModel = { groups: [{ id: 'g', logic: 'AND', conditions: [
   { id: 'date', column: 'created_at', operator: 'eq', value: '2025-02-29' },
 ] }] };
 const sorts = [{ column: 'id', direction: 'DESC' as const }];
+
+describe('主动筛选的成功提示', () => {
+  const visible = () => ({ filter: next, loading: false, loadError: null });
+  const cell = cellFilterNotice('note', 'eq', '错误字样也可以是正常文本');
+
+  it('先保存再重载也要等到首个成功结果，零行有效，保留快筛指定的语气', async () => {
+    let finish!: (rows: number) => void;
+    const request = new Promise<number>(resolve => { finish = resolve; });
+    const toast = vi.fn();
+    const done = notifyAppliedFilter(request, next, cell, visible, toast);
+    await Promise.resolve();
+    expect(toast).not.toHaveBeenCalled();
+    finish(0);
+    await done;
+    expect(toast.mock.calls).toEqual([[cell.text, 'ok']]);
+  });
+
+  it.each(['已清空全部筛选条件', '已删除条件：id', 'id 等于'])('%s 仅在生效后按原文提示', async note => {
+    const toast = vi.fn();
+    const draft = note.includes('清空') ? { groups: [] } : next;
+    await notifyAppliedFilter(Promise.resolve(3), draft, note, () => ({ ...visible(), filter: draft }), toast);
+    expect(toast.mock.calls).toEqual([[note]]);
+  });
+
+  it('取消、失败及被丢弃的请求返回 null，不覆盖已有反馈', async () => {
+    const toast = vi.fn();
+    for (const note of [cell, '已删除条件：id', '已清空全部筛选条件']) {
+      await notifyAppliedFilter(Promise.resolve(null), next, note, visible, toast);
+    }
+    expect(toast).not.toHaveBeenCalled();
+  });
+
+  it('以响应时可见的表为准，切走、关闭、被新条件替代或已重新加载均不误报', async () => {
+    const toast = vi.fn();
+    for (const changed of [null, { ...visible(), filter: original }, { ...visible(), loading: true },
+      { ...visible(), loadError: '刷新失败' }]) {
+      let current: ReturnType<typeof visible> | typeof changed = visible();
+      const done = notifyAppliedFilter(Promise.resolve(1), next, cell, () => current, toast);
+      current = changed;
+      await done;
+    }
+    expect(toast).not.toHaveBeenCalled();
+  });
+});
 
 describe('表数据重载', () => {
   it.each([
