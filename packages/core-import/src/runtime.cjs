@@ -251,7 +251,7 @@ const DELIM_WINDOW = 64;
  * 对齐 mysql CLI / Navicat「运行 SQL 文件」的语义：
  *  - 语句以分隔符结束（默认 ';'；行首 DELIMITER 指令可改写 —— 存储过程/触发器脚本依赖）
  *  - 引号（' " `）内的分隔符、注释符不生效；'' "" `` 双写与 \' 反斜杠为转义（反引号内只有双写）
- *  - `-- `（MySQL 要求后跟空白）、`#` 行注释与 `/* *\/` 块注释内的分隔符不生效
+ *  - `--`（后跟 ASCII 空白、控制字符或文件末尾）、`#` 行注释与 `/* *\/` 块注释内的分隔符不生效
  *  - 条件注释 /*!nnnn ... *\/ 是【发给服务器的内容】，不是注释 —— mysqldump 头部全靠它
  *  - DELIMITER 指令仅在「行首 + 当前语句为空」时生效，与 mysql CLI 一致
  *
@@ -404,11 +404,14 @@ function createStatementSplitter(onStatement) {
             return;
           }
           const c2 = text[i + 1] ?? '';
-          if (c === '-' && c2 === '-' && isBlankOrEol(text[i + 2] ?? '')) {
-            // MySQL 语义：`-- ` 后跟空白才是注释（1--2 是双负号表达式）
-            state = ST_LINE_COMMENT;
-            i += 2;
-            continue;
+          if (c === '-' && c2 === '-') {
+            // 与编辑器 startsDashComment 一致。块尾已留待下次判定，只有 flush 才视为文件末尾。
+            const code = text.charCodeAt(i + 2);
+            if (i + 2 === n || code <= 32 || code === 127) {
+              state = ST_LINE_COMMENT;
+              i += 2;
+              continue;
+            }
           }
           if (c === '/' && c2 === '*') {
             // 第三字符（是否条件注释）恰在块边界 → 留尾巴等下个块判定

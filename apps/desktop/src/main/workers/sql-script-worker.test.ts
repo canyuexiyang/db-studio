@@ -84,6 +84,16 @@ function runScript(sql: string, options: {
 describe('SQL 脚本 worker 的执行边界', () => {
   const insert = (table: string, id: number) => `INSERT INTO ${table} (id) VALUES (${id})`;
 
+  it.each([1, 2])('双减号第 %i 个字符落在 256 KiB 块末时，扫描和执行均跳过注释中的 SQL', async count => {
+    const sql = 'SELECT 2 AS n'.padEnd(256 * 1024 - count) + '--\f note; SELECT 90; \n;\nSELECT 3;--';
+    const { result, query, messages } = runScript(sql);
+    expect(await result).toMatchObject({ type: 'done', executed: 2, failed: 0 });
+    expect(messages.find(({ type }) => type === 'scan')?.stats).toMatchObject({
+      statements: 2, session: 2, dml: 0, ddl: 0, hasDropDatabase: false,
+    });
+    expect(query.mock.calls.map(([statement]) => statement)).toEqual(['SELECT 2 AS n', 'SELECT 3']);
+  });
+
   it.each(['INSERT INTO child (parent_id) VALUES (LAST_INSERT_ID())', 'SELECT ROW_COUNT ()',
     'SELECT /*!80000 FOUND_ROWS() */', 'GET DIAGNOSTICS @affected = ROW_COUNT', 'SHOW WARNINGS'])
   ('依赖上一条语句的 %s 禁止合并 INSERT 或插入额外事务语句', async (dependent) => {

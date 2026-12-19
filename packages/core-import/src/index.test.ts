@@ -807,6 +807,42 @@ describe('createStatementSplitter', () => {
     expect(splitScript(text, 1)).toEqual(splitScript(text, 1000));
   });
 
+  it('双减号后所有 ASCII 空白及控制字符均开启行注释，跨块时仍保留有效语句和行号', () => {
+    for (const code of [...Array.from({ length: 33 }, (_, i) => i), 127]) {
+      const comment = code === 10 ? '--\n' : '--' + String.fromCharCode(code) + ' note; SELECT 90; $$\r\n';
+      const sql = comment + 'SELECT 2 AS n ' + comment + ';\nDELIMITER $$\n' + comment +
+        'SELECT 3$$\nDELIMITER ;\nSELECT 4;--';
+      const expected = [['SELECT 2 AS n', 2], ['SELECT 3', 6], ['SELECT 4', 8]];
+      for (const size of [1, 2, 3, 7, 19, sql.length]) {
+        expect(splitScript(sql, size), '字符 ' + code + '，分块 ' + size).toEqual(expected);
+      }
+    }
+  });
+
+  it('双减号跨任意切点的注释不能拆出额外语句，真正文件结尾的双减号也作注释', () => {
+    const sql = 'SELECT 2 AS n --\f note; SELECT 90; \n;\nSELECT 3;--';
+    for (let cut = 0; cut <= sql.length; cut++) {
+      const out: [string, number][] = [];
+      const splitter = runtimeSplit((text, line) => out.push([text, line]));
+      splitter.push(sql.slice(0, cut));
+      splitter.push('');
+      splitter.push(sql.slice(cut));
+      splitter.flush();
+      expect(out, '切点 ' + cut).toEqual([['SELECT 2 AS n', 1], ['SELECT 3', 3]]);
+    }
+    expect(splitScript('--', 1)).toEqual([]);
+    expect(splitScript('SELECT 1--', 1)).toEqual([['SELECT 1', 1]]);
+  });
+
+  it('双减号在算式、引号和需保留的注释中维持原文，普通空白判断不扩展至非 ASCII', () => {
+    const statements = ['SELECT 2--1', 'SELECT 2--a', 'SELECT 2--\u00a0a', 'SELECT 2--\u0080a',
+      'SELECT \'--\f;\' AS "--\u007f;", `--\t;`', 'SELECT /*+ --\f; */ 3', '/*!80000 SELECT 4 --\f; */'];
+    const sql = statements.join(';\n') + ';';
+    for (const size of [1, 2, 5, 64, sql.length]) {
+      expect(splitScript(sql, size)).toEqual(statements.map((text, i) => [text, i + 1]));
+    }
+  });
+
   it('条件注释 /*!nnnn ...*/ 是语句内容（mysqldump 头部依赖）', () => {
     const text = '/*!40101 SET NAMES utf8 */;';
     expect(splitScript(text, 100)).toEqual([['/*!40101 SET NAMES utf8 */', 1]]);
