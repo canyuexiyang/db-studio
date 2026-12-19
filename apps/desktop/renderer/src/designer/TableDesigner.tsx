@@ -5,7 +5,7 @@
  *
  * 两种模式：
  *  - 新建表：树库节点「新建表」入口 → newTableDesign() → 保存执行 CREATE TABLE
- *  - 编辑表：从 TableMeta 反构造 → buildAlterStatements 算 diff → 逐条执行 ALTER
+ *  - 编辑表：从 TableMeta 反构造 → buildDesignPreview 算 diff → 逐条执行 ALTER
  *
  * 保存前必须确认（红色表/危险操作走 DangerConfirm 二次弹窗 —— 与 P0-3 联动，
  * DROP COLUMN 的语句在确认文案里逐条列出）。
@@ -28,8 +28,7 @@ import {
   typeDefaultLength,
   typeSupportsLength,
   typeSupportsScale,
-  buildCreateTable,
-  buildAlterStatements,
+  buildDesignPreview,
   runAlterStatements,
   describeAlterFailure,
   remainingAlterCount,
@@ -100,15 +99,11 @@ export function TableDesigner({
   const [reopenReason, setReopenReason] = useState<string>();
 
   // DDL 预览（diff 模式编辑表；新建表给完整 CREATE）
-  const create = useMemo(() => buildCreateTable(database, design), [database, design]);
-  const errors = create.issues;
-  const alter = useMemo(
-    () =>
-      isEdit && baseMeta
-        ? buildAlterStatements(database, baseMeta.name, baseMeta, design)
-        : { statements: [], summary: [] },
-    [isEdit, database, baseMeta, design],
+  const { create, alter } = useMemo(
+    () => buildDesignPreview(database, design, baseMeta),
+    [database, design, baseMeta],
   );
+  const errors = create.issues;
 
   // 三个分区都用稳定的行 key 增删改，补丁类型跟随各自的模型。
   function editRows<K extends 'columns' | 'indexes' | 'foreignKeys'>(field: K, empty: () => TableDesign[K][number]) {
@@ -233,7 +228,7 @@ export function TableDesigner({
   const hasChanges = !isEdit || alter.statements.length > 0;
   const colNames = design.columns.map((c) => c.name).filter(Boolean);
 
-  const ddlPreview = isEdit && ddlView === 'diff'
+  const ddlPreview = create.sql && isEdit && ddlView === 'diff'
     ? alter.statements.map(s => s + ';').join('\n') || '-- 无结构改动'
     : create.sql ?? '-- 校验未通过，无法生成 DDL';
 

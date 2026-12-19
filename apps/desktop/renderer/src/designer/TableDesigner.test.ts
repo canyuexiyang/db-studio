@@ -26,8 +26,44 @@ function find(node: unknown, name: string): Control | undefined {
   if (Array.isArray(node)) return node.map(child => find(child, name)).find(Boolean);
   if (!isValidElement<Control>(node)) return;
   const p = node.props;
-  return p['data-testid'] === name || p.children === name ? p : find(p.children, name);
+  if (p['data-testid'] === name || p.children === name || (Array.isArray(p.children) && p.children[0] === name)) return p;
+  return find(p.children, name);
 }
+
+it.each([true, false])('添加未选字段的索引后可继续编辑或删除，改表模式 %s', editing => {
+  hooks.slots = [];
+  const confirmDanger = vi.fn();
+  const props: TableDesignerProps = {
+    backend: {} as TableDesignerProps['backend'], database: 'demo', connId: 'test', databases: [],
+    existingTable: editing ? { name: 'orders', kind: 'table', estimatedRows: null, engine: 'InnoDB', collation: null,
+      comment: null, columns: [{ name: 'id', dataType: 'int', nullable: false, defaultValue: null, comment: null,
+        isPrimaryKey: true, isUnique: false, autoIncrement: false, charset: null, collation: null }] } : null,
+    onClose: vi.fn(), onToast: vi.fn(), onSaved: vi.fn(), confirmDanger,
+  };
+  function render() {
+    hooks.i = 0;
+    return TableDesigner(props);
+  }
+  const get = (name: string) => find(render(), name)!;
+  if (editing) {
+    get('designer-add-column').onClick();
+    get('col-name-1').onChange({ target: { value: 'pending' } });
+  } else get('designer-table-name').onChange({ target: { value: 'orders' } });
+  get('索引').onClick();
+  const before = renderToStaticMarkup(render());
+  expect(before).toMatch(editing ? /ADD COLUMN/ : /CREATE TABLE/);
+  get('designer-add-index').onClick();
+  get('＋ 加字段').onClick();
+  const pending = renderToStaticMarkup(render());
+  expect(pending).not.toMatch(/ALTER TABLE|CREATE TABLE/);
+  expect(pending).toMatch(/选.*索引字段/);
+  expect(get('designer-save').disabled).toBe(true);
+  get('designer-save').onClick();
+  expect(confirmDanger).not.toHaveBeenCalled();
+  get('删除').onClick();
+  expect(get('designer-save').disabled).toBe(false);
+  expect(renderToStaticMarkup(render())).toBe(before);
+});
 
 it.each(['重读失败', '重读成功', '新建表'] as const)('%s 时区分阻塞错误与可收起报告', async mode => {
   hooks.slots = [];

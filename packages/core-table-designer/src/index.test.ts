@@ -328,6 +328,66 @@ describe('buildAlterStatements', () => {
     expect(buildCreateTable('db', d).sql).toContain(index + " COMMENT 'it''s'");
     expect(buildAlterStatements('db', 't', original, d).statements).toEqual(['ALTER TABLE `db`.`t` ADD ' + index]);
   });
+
+  it.each(['', '  ', '\t　'])('索引未选列 %j 时拦下其他改动，补齐、清空和删除后重新生成', blank => {
+    const d = baseDesign();
+    d.columns[1].length = '77';
+    const modify = 'ALTER TABLE `db`.`t` MODIFY `name` varchar(77) NOT NULL';
+    const alter = () => buildAlterStatements('db', 't', original, d);
+    const idx = emptyIndex();
+    d.indexes.push(idx);
+    expect(alter()).toEqual({ statements: [], summary: [] });
+    idx.columns = [{ column: 'name', prefixLength: '7' }, { column: blank, prefixLength: '' }];
+    expect(alter()).toEqual({ statements: [], summary: [] });
+    expect(buildCreateTable('db', d).sql).toBeNull();
+    expect(validateDesign(d)).toContainEqual({ field: 'idx:' + idx.key, level: 'error', message: expect.stringMatching(/选.*索引字段/) });
+    idx.columns[1].column = 'id';
+    expect(alter().statements).toEqual([modify, 'ALTER TABLE `db`.`t` ADD INDEX `idx_name_id` (`name`(7), `id`)']);
+    idx.columns[0].column = '';
+    expect(alter()).toEqual({ statements: [], summary: [] });
+    d.indexes.pop();
+    expect(alter().statements).toEqual([modify]);
+  });
+
+  it.each(['columns', 'refColumns'] as const)('外键 %s 未选时新建和改表都不预演部分语句', field => {
+    for (const blank of ['', '  ', '\t　']) {
+      const d = baseDesign();
+      d.columns[1].length = '77';
+      const fk = { ...emptyForeignKey(), columns: ['id', 'name'], refTable: 'users', refColumns: ['uid', ' alias'] };
+      d.foreignKeys.push(fk);
+      fk[field][1] = blank;
+      const alter = () => buildAlterStatements('db', 't', original, d);
+      expect(alter()).toEqual({ statements: [], summary: [] });
+      const create = buildCreateTable('db', d);
+      expect(create.sql).toBeNull();
+      expect(create.issues).toContainEqual({ field: 'fk:' + fk.key, level: 'error',
+        message: expect.stringMatching(field === 'columns' ? /选.*本表字段/ : /选.*引用字段/) });
+      fk[field][1] = field === 'columns' ? 'name' : ' alias';
+      const definition = 'FOREIGN KEY (`id`, `name`) REFERENCES `db`.`users` (`uid`, ` alias`)';
+      expect(buildCreateTable('db', d).sql).toContain(definition);
+      expect(alter().statements).toHaveLength(2);
+      expect(alter().statements[1]).toContain(definition);
+      fk.refColumns[0] = '';
+      expect(alter().statements).toEqual([]);
+      d.foreignKeys.pop();
+      expect(alter().statements).toEqual(['ALTER TABLE `db`.`t` MODIFY `name` varchar(77) NOT NULL']);
+    }
+  });
+
+  it('已有列前导空白按原文引用，只有 SET NULL 警告时不拦预览', () => {
+    const originalColumns = [...original.columns, { ...original.columns[1], name: ' name' }];
+    const meta = { comment: null, engine: null, collation: null, columns: originalColumns };
+    const d = designFromTableMeta('t', meta);
+    d.indexes.push({ ...emptyIndex(), name: 'idx', columns: [{ column: ' name', prefixLength: '5' }] });
+    d.foreignKeys.push({ ...emptyForeignKey(), columns: [' name'], refTable: 'users', refColumns: [' id'], onDelete: 'SET NULL' });
+    expect(validateDesign(d)).toEqual([expect.objectContaining({ level: 'warning', message: expect.stringContaining('SET NULL') })]);
+    expect(buildCreateTable('db', d).sql).toContain('INDEX `idx` (` name`(5))');
+    const alter = buildAlterStatements('db', 't', meta, d);
+    expect(alter.statements[0]).toContain('ADD INDEX `idx` (` name`(5))');
+    expect(alter.statements[1]).toContain('FOREIGN KEY (` name`) REFERENCES `db`.`users` (` id`)');
+    d.indexes[0].columns[0].prefixLength = 'x';
+    expect(buildAlterStatements('db', 't', meta, d)).toEqual({ statements: [], summary: [] });
+  });
 });
 
 describe('已有 ENUM 和 SET 的成员只读保真', () => {

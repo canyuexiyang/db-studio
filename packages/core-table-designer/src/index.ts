@@ -358,7 +358,9 @@ export function validateDesign(d: TableDesign): DesignIssue[] {
       issue(field, '索引至少要选一个字段');
     }
     for (const ic of idx.columns) {
-      if (!reference(ic.column)) {
+      if (!ic.column.trim()) {
+        issue(field, '请选择索引字段');
+      } else if (!reference(ic.column)) {
         issue(field, `索引引用了不存在的字段「${ic.column}」`);
       }
       if (ic.prefixLength && !/^\d+$/.test(ic.prefixLength)) {
@@ -379,8 +381,11 @@ export function validateDesign(d: TableDesign): DesignIssue[] {
     if (fk.columns.length !== fk.refColumns.length) {
       issue(field, '外键字段与引用字段数量必须一致');
     }
+    if (fk.refColumns.some(c => !c.trim())) issue(field, '请选择外键引用字段');
     for (const c of fk.columns) {
-      if (!reference(c)) {
+      if (!c.trim()) {
+        issue(field, '请选择外键本表字段');
+      } else if (!reference(c)) {
         issue(field, `外键引用了不存在的字段「${c}」`);
       }
     }
@@ -440,8 +445,8 @@ function columnDef(c: DesignColumn): string {
 
 // ---------- DDL 生成：索引 / 外键 ----------
 
-function indexDef(idx: DesignIndex, includeComment = true): string | null {
-  if (idx.columns.length === 0) return null;
+// 仅由通过整份设计校验的 CREATE 和 ALTER 构造器调用。
+function indexDef(idx: DesignIndex, includeComment = true): string {
   const parts = idx.columns.map((ic) => {
     const name = quoteIdentifier(ic.column);
     return ic.prefixLength ? `${name}(${ic.prefixLength})` : name;
@@ -456,8 +461,7 @@ function autoIndexName(idx: DesignIndex): string {
   return 'idx_' + idx.columns.slice(0, 2).map((c) => c.column).join('_');
 }
 
-function fkDef(fk: DesignForeignKey, database: string): string | null {
-  if (!fk.refTable.trim() || fk.columns.length === 0 || fk.columns.length !== fk.refColumns.length) return null;
+function fkDef(fk: DesignForeignKey, database: string): string {
   const refDb = fk.refDatabase.trim() || database;
   const name = fk.name.trim() || `fk_${fk.columns[0]}`;
   const cols = fk.columns.map(quoteIdentifier).join(', ');
@@ -487,14 +491,8 @@ export function buildCreateTable(database: string, d: TableDesign): CreateDdlRes
   if (pk.length > 0) {
     parts.push(`  PRIMARY KEY (${pk.map((c) => quoteIdentifier(c.name)).join(', ')})`);
   }
-  for (const idx of d.indexes) {
-    const def = indexDef(idx);
-    if (def) parts.push(def);
-  }
-  for (const fk of d.foreignKeys) {
-    const def = fkDef(fk, database);
-    if (def) parts.push(def);
-  }
+  for (const idx of d.indexes) parts.push(indexDef(idx));
+  for (const fk of d.foreignKeys) parts.push(fkDef(fk, database));
 
   let sql = `CREATE TABLE ${quoteQualified([database, d.tableName.trim()])} (\n${parts.join(',\n')}\n)`;
   sql += ` ENGINE=${d.engine || 'InnoDB'}`;
@@ -513,6 +511,21 @@ export interface AlterDiff {
   summary: string[];
 }
 
+interface OriginalTable {
+  columns: {
+    name: string; dataType: string; nullable: boolean; defaultValue: string | null;
+    comment: string | null; isPrimaryKey: boolean; autoIncrement: boolean;
+    charset: string | null; collation: string | null;
+  }[];
+}
+
+/** 两个预览共享同一次校验。编辑中有错误时不拼装任何差异，避免显示部分变更。 */
+export function buildDesignPreview(database: string, design: TableDesign, base: (OriginalTable & { name: string }) | null) {
+  const create = buildCreateTable(database, design);
+  const alter = base && create.sql ? alterDiff(database, base.name, base, design) : { statements: [], summary: [] };
+  return { create, alter };
+}
+
 /**
  * 对照原表结构，生成 ALTER TABLE 语句集。
  * 原始结构来自 TableMeta（introspect），设计态来自 TableDesign。
@@ -527,10 +540,15 @@ export interface AlterDiff {
 export function buildAlterStatements(
   database: string,
   tableName: string,
-  original: { columns: { name: string; dataType: string; nullable: boolean; defaultValue: string | null; comment: string | null; isPrimaryKey: boolean; autoIncrement: boolean; charset: string | null; collation: string | null }[] },
+  original: OriginalTable,
   design: TableDesign,
 ): AlterDiff {
-  if (design.columns.some(c => renamed(c) || invalidMembers(c))) return { statements: [], summary: [] };
+  if (validateDesign(design).some(i => i.level === 'error')) return { statements: [], summary: [] };
+  return alterDiff(database, tableName, original, design);
+}
+
+/** 已通过 validateDesign，字段名非空，索引和外键均已选完字段。 */
+function alterDiff(database: string, tableName: string, original: OriginalTable, design: TableDesign): AlterDiff {
   const stmts: string[] = [];
   const summary: string[] = [];
   const qualified = quoteQualified([database, tableName]);
@@ -543,14 +561,13 @@ export function buildAlterStatements(
 
   // ADD COLUMN
   for (const c of design.columns) {
-    if (!c.name.trim()) continue;
     if (!origByName.has(columnKey(c))) {
       append(`ADD COLUMN ${columnDef(c).trim()}`, `新增字段 ${c.name}`);
     }
   }
 
   // DROP COLUMN（危险：UI 必须确认；这里只生成语句）
-  const designNames = new Set(design.columns.map(columnKey).filter(Boolean));
+  const designNames = new Set(design.columns.map(columnKey));
   for (const o of original.columns) {
     if (!designNames.has(o.name.toLowerCase())) {
       append(`DROP COLUMN ${quoteIdentifier(o.name)}`, `删除字段 ${o.name}`);
@@ -559,9 +576,7 @@ export function buildAlterStatements(
 
   // MODIFY COLUMN（同名且定义变化）
   for (const c of design.columns) {
-    const name = columnKey(c);
-    if (!name) continue;
-    const o = origByName.get(name);
+    const o = origByName.get(columnKey(c));
     if (!o) continue; // 新列已走 ADD
 
     const newType = columnType(c);
@@ -589,7 +604,7 @@ export function buildAlterStatements(
     if (origPk.length > 0) {
       append('DROP PRIMARY KEY', '删除原主键');
     }
-    if (newPk.length > 0 && newPk.every((n) => n)) {
+    if (newPk.length > 0) {
       append(`ADD PRIMARY KEY (${newPk.map(quoteIdentifier).join(', ')})`, `设置主键：${newPk.join(', ')}`);
     }
   }
@@ -597,17 +612,12 @@ export function buildAlterStatements(
   // 索引：v1 只生成「新增索引」（原有索引的删除需要索引元数据支持，v1 设计器
   // 新建索引保存后刷新 schema；删除索引走 SQL 编辑器）
   for (const idx of design.indexes) {
-    const def = indexDef(idx, false);
-    if (!def) continue;
-    append(`ADD ${def.trim()}`, `新增索引 ${idx.name.trim() || autoIndexName(idx)}`);
+    append(`ADD ${indexDef(idx, false).trim()}`, `新增索引 ${idx.name.trim() || autoIndexName(idx)}`);
   }
 
   // 外键：同上，v1 只生成新增
   for (const fk of design.foreignKeys) {
-    const def = fkDef(fk, database);
-    if (def) {
-      append(`ADD ${def.trim()}`, `新增外键 ${fk.name.trim() || fk.columns[0]}`);
-    }
+    append(`ADD ${fkDef(fk, database).trim()}`, `新增外键 ${fk.name.trim() || fk.columns[0]}`);
   }
 
   return { statements: stmts, summary };
