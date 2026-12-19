@@ -51,6 +51,14 @@ export const DEMO_TABLE_META: TableMeta = {
 };
 
 const STATUSES = ['paid', 'unpaid', 'refunded'];
+const ORDER_NO_BASE = 100_000;
+
+/** 订单与明细使用同一编号规则，但两表行数不同。只接受生成器能产生的完整编号。 */
+export function demoOrderOffset(value: unknown, rows: number): number | null {
+  if (typeof value !== 'string' || !/^NO[1-9]\d{5,7}$/.test(value)) return null;
+  const offset = Number(value.slice(2)) - ORDER_NO_BASE;
+  return offset >= 0 && offset < rows ? offset : null;
+}
 
 /** 造 rows。刻意让部分行为 NULL，用来验证 NULL 与空串的视觉区分 */
 export function buildDemoPayload(n: number, offset = 0, step: 1 | -1 = 1) {
@@ -59,7 +67,7 @@ export function buildDemoPayload(n: number, offset = 0, step: 1 | -1 = 1) {
     const r = offset + i * step;
     rows[i] = [
       String(r + 1), // R10 副作用：BIGINT 也是字符串
-      `NO${String(100000 + r)}`,
+      `NO${ORDER_NO_BASE + r}`,
       String(1000 + (r % 900)),
       (r % 5000) === 0 ? null : ((r * 37) % 100000 / 100).toFixed(2),
       STATUSES[r % 3],

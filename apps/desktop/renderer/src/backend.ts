@@ -88,6 +88,7 @@ import {
   DEMO_TABLE_META,
   DEMO_WIDE_TABLE_META,
   DEMO_WIDE_TABLE_NAME,
+  demoOrderOffset,
   buildDemoPayload,
   buildDemoWidePayload,
   buildDemoEmptyPayload,
@@ -887,19 +888,20 @@ const demoBackend: Backend = {
     };
   },
   queryOpenTable: async (req) => {
-    // 演示页也按外键值返回真实匹配的子记录，浏览器可断言没误开整张表。
-    const byOrderNo = req.database === 'order_db' && req.table === 'order_item' && req.where === '`order_no` = ?';
-    const orderNumber = byOrderNo ? /^NO(\d{6})$/.exec(String(req.whereParams?.[0] ?? '')) : null;
-    const pageOffset = Math.max(0, req.offset ?? 0);
-    const sourceOffset = orderNumber ? Number(orderNumber[1]) - 100_000 : 0;
+    // 双向外键跳转都使用单项等值条件。参数缺失或当前表没有该编号时仍返回带列定义的空页。
+    const byOrderNo = req.database === 'order_db' && (req.table === 'order' || req.table === 'order_item')
+      && req.where === '`order_no` = ?';
     const rows = demoRowCount(req.database, req.table);
-    const total = byOrderNo ? Number(!!orderNumber && sourceOffset >= 0 && sourceOffset < rows) : rows;
+    const sourceOffset = byOrderNo && Array.isArray(req.whereParams) && req.whereParams.length === 1
+      ? demoOrderOffset(req.whereParams[0], rows) : null;
+    const total = byOrderNo ? Number(sourceOffset !== null) : rows;
+    const pageOffset = Math.max(0, req.offset ?? 0);
     const remaining = Math.max(0, total - pageOffset);
     const count = Math.min(remaining, req.limit ?? 3000);
     // id 是连续且唯一的主键。先从匹配区间的末端定位降序页，再按原行号只生成这一页。
     const first = req.orderBy?.[0];
     const descending = first?.column === 'id' && first.direction === 'DESC';
-    const start = sourceOffset + (descending ? remaining - 1 : pageOffset);
+    const start = (sourceOffset ?? 0) + (descending ? remaining - 1 : pageOffset);
     const buildPage = req.table === DEMO_WIDE_TABLE_NAME ? buildDemoWidePayload : buildDemoPayload;
     const payload = buildPage(count, start, descending ? -1 : 1);
     return {

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { buildWhere, filterByCellValue } from '@dbstudio/core-filter';
 import { ColumnarReader } from '@dbstudio/core-ipc-codec';
 import type { OpenTableRequest } from '@dbstudio/shared-ipc';
 import { pickBackend } from './backend';
@@ -98,5 +99,70 @@ describe('MySQL 演示表按第一排序列 id 的全局顺序分页', () => {
     expect(one.hasMore).toBe(false);
     expect((await open({ ...request, offset: 1 })).ids).toEqual([]);
     expect((await open({ ...request, whereParams: ['missing'] })).ids).toEqual([]);
+  });
+});
+
+describe('MySQL 演示订单与明细按订单号双向定位', () => {
+  it('从明细第七行跳到订单、从降序首单反查明细，均按界面生成的单项条件定位', async () => {
+    const detail = await open({ table: 'order_item', offset: 6, limit: 1 });
+    const newest = await open({ orderBy: [desc], limit: 1 });
+    for (const [source, table, expected] of [
+      [detail, 'order', 'NO100006'],
+      [newest, 'order_item', 'NO12549999'],
+    ] as const) {
+      const condition = filterByCellValue('order_no', source.reader.decodeCell(0, 1));
+      const { sql, params } = buildWhere({ groups: [{ id: 'g1', logic: 'AND', conditions: [condition] }] });
+      expect(sql).toBe('`order_no` = ?');
+      expect(params).toEqual([expected]);
+      const match = await open({ table, where: sql, whereParams: params });
+      expect(match.ids).toEqual(source.ids);
+      expect(match.reader.decodeRow(0)).toEqual(source.reader.decodeRow(0));
+      expect(match.hasMore).toBe(false);
+    }
+  });
+
+  it.each([
+    ['order', 12_450_000],
+    ['order_item', 88_000_000],
+  ] as const)('%s 按本表行数校验六至八位编号，分页和排序仅作用于命中行', async (table, total) => {
+    for (const id of [1, 900_000, 900_001, 9_900_000, 9_900_001, total]) {
+      const orderNo = `NO${99_999 + id}`;
+      const request = { table, where: '`order_no` = ?', whereParams: [orderNo] };
+      for (const orderBy of [[], [asc], [desc]]) {
+        const one = await open({ ...request, orderBy });
+        expect(one.ids).toEqual([id]);
+        expect(one.reader.decodeCell(0, 1)).toBe(orderNo);
+        expect(one.hasMore).toBe(false);
+        const zero = await open({ ...request, orderBy, limit: 0 });
+        expect(zero.ids).toEqual([]);
+        expect(zero.hasMore).toBe(true);
+        const skipped = await open({ ...request, orderBy, offset: 1 });
+        expect(skipped.ids).toEqual([]);
+        expect(skipped.hasMore).toBe(false);
+      }
+    }
+  });
+
+  it.each(['order', 'order_item'])('%s 的缺失、畸形或越界参数保留空页列定义', async (table) => {
+    const invalid = [null, undefined, '', 100000, ['NO100000'], 'NO99999', 'NO0100000', 'NO000100000',
+      'no100000', 'NO100000 ', 'NO100000\n', 'NO1e0005', 'NO88100000', 'NO100000000'];
+    for (const whereParams of [undefined, [], ['NO100000', 'NO100001'], ...invalid.map(value => [value])]) {
+      const page = await open({ table, where: '`order_no` = ?', whereParams });
+      expect(page.ids).toEqual([]);
+      expect(page.hasMore).toBe(false);
+      expect(page.reader.payload.columns.map(c => c.name)).toEqual(DEMO_TABLE_META.columns.map(c => c.name));
+    }
+  });
+
+  it.each([
+    ['NO12550000', 12_450_001],
+    ['NO88099999', 88_000_000],
+  ] as const)('明细 %s 超出订单范围，跳转到缺失订单时不退回全表', async (orderNo, id) => {
+    const request = { where: '`order_no` = ?', whereParams: [orderNo], orderBy: [desc] };
+    expect((await open({ ...request, table: 'order_item' })).ids).toEqual([id]);
+    const missing = await open(request);
+    expect(missing.ids).toEqual([]);
+    expect(missing.hasMore).toBe(false);
+    expect((await open({ ...request, limit: 0 })).hasMore).toBe(false);
   });
 });
