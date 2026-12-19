@@ -1,7 +1,12 @@
 import type { FilterModel } from '@dbstudio/core-filter';
+import type { TableMeta } from '@dbstudio/core-schema-cache';
 import { describe, expect, it, vi } from 'vitest';
 import { cellFilterNotice } from '../grid/filterBarModel';
-import { notifyAppliedFilter, reloadViewOptions, tableLoadFailure } from './tableReload';
+import { RequestGate } from './requestGate';
+import {
+  failedFilterDraft, notifyAppliedFilter, reloadViewOptions, tableLoadErrorToast, tableLoadFailure, tableReloadStarted,
+  toastAfterSuccessfulLoad,
+} from './tableReload';
 
 const original: FilterModel = { groups: [{ id: 'g', logic: 'AND', conditions: [
   { id: 'id', column: 'id', operator: 'gte', value: '2' },
@@ -10,6 +15,90 @@ const next: FilterModel = { groups: [{ id: 'g', logic: 'AND', conditions: [
   { id: 'date', column: 'created_at', operator: 'eq', value: '2025-02-29' },
 ] }] };
 const sorts = [{ column: 'id', direction: 'DESC' as const }];
+
+describe('表格重载成功后的错误提示', () => {
+  it.each([
+    { filterChange: true, text: '筛选变更未应用：无效日期' },
+    { filterChange: false, text: '打开表失败：无效日期' },
+  ])('仅清除本表较早的 $text，来源只含标签与请求序号', ({ filterChange, text }) => {
+    const gate = new RequestGate();
+    const error = tableLoadErrorToast('a', gate.begin('a'), '无效日期', filterChange);
+    expect(error).toStrictEqual({ text, tone: 'error', tableLoad: { tabId: 'a', seq: 1 } });
+    expect(toastAfterSuccessfulLoad(error, 'a', gate.begin('a'))).toBeNull();
+  });
+
+  it('同文跨标签、非查表错误、另一条正常提示以及手动关闭均保持原状态', () => {
+    const other = tableLoadErrorToast('b', 1, '无效日期', true);
+    const unrelated = { text: other.text, tone: other.tone };
+    const info = cellFilterNotice('name', 'eq', '常规值');
+    for (const current of [other, unrelated, info, null]) {
+      expect(toastAfterSuccessfulLoad(current, 'a', 3)).toBe(current);
+    }
+  });
+
+  it('更晚的失败覆盖旧错误，即使文案相同也不能被旧成功回调关闭', () => {
+    const gate = new RequestGate();
+    const stale = gate.begin('a');
+    const later = gate.begin('a');
+    const current = tableLoadErrorToast('a', later, '无效日期', true);
+    expect(toastAfterSuccessfulLoad(current, 'a', stale)).toBe(current);
+    expect(toastAfterSuccessfulLoad(current, 'a', later)).toBe(current);
+    expect(toastAfterSuccessfulLoad(current, 'a', gate.begin('a'))).toBeNull();
+  });
+});
+
+describe('修正本次查询失败的条件', () => {
+  const table: TableMeta = {
+    name: 'orders', kind: 'table', comment: null, estimatedRows: null, engine: null, collation: null,
+    columns: ['id', 'created_at', 'name'].map(name => ({
+      name, dataType: 'varchar(64)', nullable: true, defaultValue: null, comment: null,
+      isPrimaryKey: false, isUnique: false, autoIncrement: false, charset: null, collation: null,
+    })),
+  };
+  const tab = { table, sorts, filter: original, database: 'shop' };
+  const options = reloadViewOptions(tab, next);
+
+  it('失败只保留草稿，重新打开与取消不改变生效模型，下一次失败换成新草稿', () => {
+    const first = { ...tab, ...tableLoadFailure(options, '无效日期', table) };
+    expect(first.loadError).toMatchObject({ kind: 'filter-change', message: '无效日期', draft: next });
+    expect(failedFilterDraft(first, true)).toBe(next);
+    const edited: FilterModel = { groups: [{ id: 'g', logic: 'AND', conditions: [
+      { id: 'rx', column: 'name', operator: 'regexp', value: '[' },
+    ] }] };
+    expect(failedFilterDraft(first, true)).toEqual(next);
+    const second = { ...first, ...tableLoadFailure(reloadViewOptions(first, edited), '正则错误', table) };
+    expect(second.loadError).not.toBe(first.loadError);
+    expect(failedFilterDraft(second, true)).toBe(edited);
+    expect(reloadViewOptions(second).filter).toBe(original);
+    const retry = { ...second, ...tableReloadStarted(second.loadError) };
+    expect(retry.loadError).toStrictEqual({ kind: 'filter-change', message: '正则错误' });
+    expect(failedFilterDraft({ ...retry, loading: false }, true)).toBeUndefined();
+  });
+
+  it('首个筛选也可修正，后台、加载、切库和列定义失效时不提供入口', () => {
+    const failed = { ...tab, filter: null, ...tableLoadFailure(options, '无效日期', table) };
+    expect(failedFilterDraft(failed, true)).toBe(next);
+    expect(failedFilterDraft(failed, false)).toBeUndefined();
+    expect(failedFilterDraft({ ...failed, loading: true }, true)).toBeUndefined();
+    expect(failedFilterDraft({ ...failed, staleSchema: true }, true)).toBeUndefined();
+    const pg = { ...failed, pg: { engine: 'postgresql' as const, version: 1 as const, schema: 'public', target: 'demo' } };
+    expect(failedFilterDraft(pg, true, 'shop')).toBe(next);
+    expect(failedFilterDraft(pg, true, 'other')).toBeUndefined();
+    expect(failedFilterDraft(pg, true)).toBeUndefined();
+  });
+
+  it('连接与元数据错误、普通重查、清空、停用、未填完或缺失列均无可恢复草稿', () => {
+    expect(tableLoadFailure(options, '连接失败').loadError).not.toHaveProperty('draft');
+    expect(tableLoadFailure(reloadViewOptions(tab), '重试失败', table).loadError).toBe('重试失败');
+    const candidate = next.groups[0].conditions[0];
+    for (const conditions of [[], [{ ...candidate, enabled: false }], [{ ...candidate, value: undefined }],
+      [candidate, { ...candidate, column: 'dropped' }]]) {
+      const model = { groups: [{ ...next.groups[0], conditions }] };
+      expect(tableLoadFailure(reloadViewOptions(tab, model), '失败', table).loadError)
+        .toStrictEqual({ kind: 'filter-change', message: '失败' });
+    }
+  });
+});
 
 describe('主动筛选的成功提示', () => {
   const visible = () => ({ filter: next, loading: false, loadError: null });

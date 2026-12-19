@@ -6536,6 +6536,14 @@ button.es-card:hover {
 .gs-error .gs-title { color: var(--error-bar); }
 .gs-error .gs-title,
 .gs-error .gs-retry { flex: none; }
+.gs-error-actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--sp-2);
+  max-width: 100%;
+}
 .gs-error .gs-hint {
   max-width: min(520px, 100%);
   min-height: 0;

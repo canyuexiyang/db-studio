@@ -53,6 +53,24 @@ describe('长错误正文与操作按钮', () => {
       expect(html).toContain('data-testid="grid-state-retry"');
     }
   });
+
+  it('失败草稿的修改与恢复按钮同排，长错误仍在独立正文内，草稿值不显示在错误区', () => {
+    const message = '原始错误\n'.repeat(32);
+    const error = { kind: 'filter-change' as const, message, draft: { groups: [
+      { id: 'g', logic: 'AND' as const, conditions: [{ id: 'a', column: 'name', operator: 'regexp' as const, value: '[private' }] },
+    ] } };
+    const html = renderToStaticMarkup(createElement(GridStateBlock, {
+      state: state({ error }), onRetry() {}, onEditFailedFilter() {},
+    }));
+    expect(html).toContain(message + '</div><div class="gs-error-actions"><button');
+    expect(html).toContain('data-testid="grid-state-retry">重新加载原结果</button>');
+    expect(html).toContain('data-testid="grid-state-edit-filter">修改失败条件</button>');
+    expect(html).not.toContain('[private');
+    expect(declarations('.gs-error-actions')).toMatch(/display:\s*flex;/);
+    expect(declarations('.gs-error-actions')).toMatch(/flex:\s*none;/);
+    const noEditor = renderToStaticMarkup(createElement(GridStateBlock, { state: state({ error }), onRetry() {} }));
+    expect(noEditor).not.toContain('修改失败条件');
+  });
 });
 
 describe('T47 resolveGridState', () => {

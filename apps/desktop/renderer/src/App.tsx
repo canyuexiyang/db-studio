@@ -58,7 +58,10 @@ import { isDocumentTab, useWorkspaceTabs, type TableTabState, type WorkspaceTab 
 import { dirtyEntriesOf } from './workspace/tabContextMenuModel';
 // 0.8.0（#46）：表数据拉取的并发闸门（同一 tab 只有最新请求的结果能写入）
 import { RequestGate } from './workspace/requestGate';
-import { notifyAppliedFilter, reloadViewOptions, tableLoadFailure, type FilterNotice, type ReloadOptions } from './workspace/tableReload';
+import {
+  notifyAppliedFilter, reloadViewOptions, tableLoadErrorToast, tableLoadFailure, tableReloadStarted,
+  toastAfterSuccessfulLoad, type FilterNotice, type ReloadOptions, type WorkspaceToast,
+} from './workspace/tableReload';
 // 0.8.0（#68）：SQL 执行前置流程期间的可中止闸门
 import { QueryCancelGate } from './editor/queryCancelGate';
 // 0.8.0（#79）：单槽位模态（脏改动守卫）的并发收口
@@ -140,7 +143,7 @@ import { TreeContextMenu, type TreeContextMenuState, type ContextMenuItem } from
 import { canWritePgCell, PasteReadGate, planBlankRowDraft, resolveEditability } from './workspace/editability';
 // T46：身份条与工具栏密度 / T47：行数口径（两者都是纯函数，单测钉住）
 import { isCollapsed, resolveIdentity, saveButton, toolbarDensity } from './workspace/identity';
-import { FILTER_CHANGE_FAILED, rowCountBasis } from './grid/gridStates';
+import { rowCountBasis } from './grid/gridStates';
 // P0-5：生产库删行/无 WHERE UPDATE 的第三层（输表名）判定 —— 纯函数，单测钉住
 import { previewRequiresText } from './grid/previewGuard';
 // P1-11：Toast 分级（ok/warn/error）+ 成功自动消失
@@ -735,7 +738,7 @@ export function App() {
    * tone 由文案推断（`inferToastTone`），调用点保持 `setToast(text)` 写法不变；
    * 需要精确语义时传第二个参数覆盖。
    */
-  const [toast, setToastState] = useState<{ text: string; tone: ToastTone } | null>(null);
+  const [toast, setToastState] = useState<WorkspaceToast | null>(null);
   const setToast = useCallback((text: string, tone?: ToastTone) => {
     setToastState({ text, tone: tone ?? inferToastTone(text) });
   }, []);
@@ -1438,6 +1441,7 @@ export function App() {
       const gate = loadGateRef.current;
       const seq = gate.begin(tabId);
       const isCurrent = () => gate.isCurrent(tabId, seq) && ws.getTable(tabId) !== null;
+      let queriedTable: TableMeta | undefined;
       try {
         const pg = ctx.table.postgres?.schema ?? ws.getTable(tabId)?.pg?.schema ?? null;
         const ensure = pg ? await ensurePgDatabaseRef.current(ctx.connId, ctx.database) ? 'ready' : 'failed'
@@ -1447,7 +1451,7 @@ export function App() {
           ws.patchTable(tabId, tableLoadFailure(opts, '连接不可用，无法加载数据（原因见连接提示）'));
           return null;
         }
-        ws.patchTable(tabId, { loading: true });
+        ws.patchTable(tabId, tableReloadStarted(ws.getTable(tabId)?.loadError ?? null));
         /**
          * 🔴 参数顺序是 `[...whereParams, ...limitParams]` —— 反了报的错
          *    完全指向别处（`syntax error near ''30''`，把值喂给了 LIMIT）。
@@ -1464,6 +1468,7 @@ export function App() {
         const built = !pg && f ? toOpenTableFilter(f) : null;
         const limit = opts.limit ?? rowLimitsRef.current[tabId] ?? TABLE_PAGE_LIMIT;
         const orderBy = sortsForQuery;
+        queriedTable = table;
         const pgOut = pg ? await backend.pgOpenTable({
           connId: ctx.connId, target: { database: ctx.database, schema: pg, table: ctx.tableName },
           limit, orderBy, filter: f,
@@ -1481,6 +1486,7 @@ export function App() {
           where: built?.where ?? null,
           whereParams: built?.params ?? [],
         });
+        queriedTable = undefined;
         // 🔴 #46：过期响应直接丢弃 —— 不 patchTable（否则旧条件结果会覆盖新条件、
         //    还会替最新那次把 loading 关掉），不写视图记忆，静默返回。
         //    收尾（loading:false / loadError）由最新序号的那次拉取负责。
@@ -1529,14 +1535,18 @@ export function App() {
           sorts: sortsForQuery,
           filter: stripPlaceholderConditions(f),
         }, pg ?? undefined);
+        setToastState(current => toastAfterSuccessfulLoad(current, tabId, seq));
         // 外键跳转使用这次响应自己的行数，无需等新网格挂载。
         return out.rowCount;
       } catch (e) {
         if (!isCurrent()) return null;
         const msg = e instanceof Error ? e.message : String(e);
-        if (!opts.filterChange) setToast(`打开表失败：${msg}`);
-        else if (activeTableIdRef.current === tabId) setToast(`${FILTER_CHANGE_FAILED}：${msg}`, 'error');
-        ws.patchTable(tabId, tableLoadFailure(opts, msg));
+        if (!opts.filterChange || activeTableIdRef.current === tabId) {
+          setToastState(tableLoadErrorToast(tabId, seq, msg, opts.filterChange));
+        }
+        const current = ws.getTable(tabId);
+        ws.patchTable(tabId, tableLoadFailure(opts, msg,
+          current && !current.staleSchema && current.table === queriedTable ? queriedTable : undefined));
         return null;
       } finally {
         if (!ws.getTable(tabId)) gate.clear(tabId);
@@ -3384,7 +3394,8 @@ export function App() {
       onOpenFilterBuilder: (tab, draft, conditionId) => {
         if (filterTabId) return false;
         const current = ws.getTable(tab.id);
-        if (!current || activeTableIdRef.current !== tab.id || current.loading || current.staleSchema ||
+        if (!current || visibleTableIdRef.current !== tab.id || current.loading || current.staleSchema ||
+            current.loadError !== tab.loadError ||
             current.filter !== tab.filter || current.table !== tab.table || current.payload !== tab.payload ||
             (current.pg && pgCatalogRef.current[current.connId]?.activeDatabase !== current.database)) {
           setToast('当前表或筛选条件已变化，请重新打开筛选器');
@@ -6504,6 +6515,7 @@ if (table.kind === 'table') {
             key={t.id}
             backend={backend}
             tab={t}
+            pgActiveDatabase={pgCatalogs[t.connId]?.activeDatabase}
             pgRelation={t.pg?.schema ? pgWorkspaceRelation(pgCatalogs[t.connId]?.database, t.pg.schema, t.tableName) : null}
             onOpenPgReference={(target) => onOpenTableRef(t.connId, target.database, target.table, target.schema)}
             active={!browseMode && ws.activeId === t.id}

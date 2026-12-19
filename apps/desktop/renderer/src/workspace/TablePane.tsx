@@ -15,6 +15,7 @@ import { useImperativeHandle, useCallback, useEffect, useMemo, useRef, useState 
 import { DataGrid, type DataGridHandle, type GridColumn, type GridForeignKey } from '../grid/DataGrid';
 import type { GridSnapshotSource } from '../grid/exportSnapshot';
 import { pgWorkspaceTableKey } from './postgresWorkspace';
+import { failedFilterDraft } from './tableReload';
 import type { Backend } from '../backend';
 import type { PgRelation } from '@dbstudio/core-schema-cache';
 import type { PgTableTarget } from '@dbstudio/shared-ipc';
@@ -166,6 +167,7 @@ export interface TablePaneProps {
   active: boolean;
   source: GridDataSource | null;
   pgRelation?: PgRelation | null;
+  pgActiveDatabase?: string | null;
   onOpenPgReference?: (target: PgTableTarget) => void;
   rowHeightMode: RowHeightMode;
   handlers: TablePaneHandlers;
@@ -240,6 +242,7 @@ export function TablePane({
   active,
   source,
   pgRelation,
+  pgActiveDatabase,
   onOpenPgReference,
   rowHeightMode,
   handlers,
@@ -505,6 +508,7 @@ export function TablePane({
     hasFilter,
   });
   const showStateBlock = needsStateBlock(gridState);
+  const failedDraft = failedFilterDraft(tab, active && !schemaMismatch, pgActiveDatabase);
   const handleReload = useCallback(() => {
     void onReload?.(tab.id);
   }, [onReload, tab.id]);
@@ -715,6 +719,7 @@ export function TablePane({
         <GridStateBlock
           state={gridState}
           onRetry={onReload ? handleReload : null}
+          onEditFailedFilter={failedDraft && handlers.onOpenFilterBuilder ? () => handleOpenBuilder(failedDraft) : null}
           onAddBlankRow={writable && (!pg || pg.canInsert) && source && handlers.onAddBlankRow ? handleAddBlankRow : null}
         />
       ) : null}
