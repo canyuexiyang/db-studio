@@ -12,10 +12,11 @@
  */
 
 import { createElement as h } from 'react';
+import { readFileSync } from 'node:fs';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { encodeColumnar, type ColumnDescriptor } from '@dbstudio/core-ipc-codec';
-import { DataGrid, type GridColumn, rowStripeSuffix } from './DataGrid';
+import { DataGrid, type GridColumn, rowStripeSuffix, scrollTopAfterResize } from './DataGrid';
 import { GridDataSource, SHOW_COLUMN_TYPES_KEY } from './useGridData';
 import { buildGroupStripes } from './groupStripe';
 
@@ -81,6 +82,7 @@ const QUERY_COLUMNS: GridColumn[] = [
 ];
 
 interface ExtraProps {
+  source?: GridDataSource;
   truncated?: boolean;
   estimatedRows?: number | null;
   hasMore?: boolean;
@@ -106,6 +108,64 @@ function render(extra: ExtraProps = {}): string {
   };
   return renderToStaticMarkup(h(DataGrid, props));
 }
+
+describe('网格工具、校验和统计栏独立占位', () => {
+  const css = readFileSync(new URL('../styles.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  const rule = (name: string) => {
+    const blocks = [...css.matchAll(new RegExp(`^\\.${name}\\s*\\{([^}]*)\\}`, 'gm'))];
+    expect(blocks.length, name).toBeGreaterThan(0);
+    return blocks.map(m => m[1]).join('\n');
+  };
+
+  it('各栏参与纵向布局，滚动和虚拟行高度计算只占剩余空间', () => {
+    expect(rule('grid')).toMatch(/display:\s*flex;/);
+    expect(rule('grid')).toMatch(/flex-direction:\s*column;/);
+    const viewport = rule('grid-viewport');
+    expect(viewport).toMatch(/flex:\s*1 1 0;/);
+    expect(viewport).toMatch(/min-height:\s*0;/);
+    expect(viewport).toMatch(/overflow:\s*auto;/);
+    expect(viewport).not.toMatch(/position:\s*absolute|inset:/);
+    expect(css).not.toMatch(/>\s*\.grid-viewport\s*\{[^}]*(?:top|bottom|inset):/);
+  });
+
+  it.each(['gd-toolbar', 'gd-batch-bar', 'gd-search', 'gd-expr-hint', 'gd-invalid-bar', 'gd-aggregate', 'gd-load-bar'])(
+    '%s 保留自身高度，不再浮于视口上方', name => {
+      const styles = rule(name);
+      expect(styles).not.toMatch(/position:\s*(absolute|fixed)|(?:^|[;\s])(?:top|bottom|inset):/);
+      expect(styles).toMatch(/flex:\s*none;/);
+    },
+  );
+
+  it('长列名只截断显示，保留定位按钮和整条原因，窄栏容纳不下时换行', () => {
+    const name = '长列'.repeat(30) + '尾部';
+    const source = new GridDataSource(encodeColumnar([['值']], [{ name, typeCode: 3 }]));
+    const reason = `列 ${name} 为 NOT NULL 且无默认值，必须填写`;
+    source.setDirty(0, 0, null, reason);
+    const html = render({ source, columns: [{ name, width: 100, dataType: 'text' }] });
+    expect(html).toContain(`title="${reason}">第 1 行 · ${name}</button>`);
+    source.setDirty(0, 0, '无效', '不是合法数字');
+    const corrected = render({ source, columns: [{ name, width: 100, dataType: 'int' }] });
+    expect(corrected).toContain(`title="${name}：不是合法数字">第 1 行 · ${name}</button>`);
+    expect(rule('gd-invalid-bar')).toMatch(/flex-wrap:\s*wrap;/);
+    expect(rule('gd-invalid-chip')).toMatch(/max-width:[^;]*100%/);
+    for (const name of ['gd-invalid-chip', 'gd-batch-label strong']) {
+      expect(rule(name)).toMatch(/overflow:\s*hidden;/);
+      expect(rule(name)).toMatch(/text-overflow:\s*ellipsis;/);
+    }
+  });
+
+  it.each([28, 32, 36])('行高 %i 时只给原先完整可见的焦点让位，手动滚离的选区不抢位置', height => {
+    const oldHeight = height * 10;
+    const top = 2990 * height;
+    expect(scrollTopAfterResize(2999, height, top, oldHeight, oldHeight - 25)).toBe(top + 25);
+    expect(scrollTopAfterResize(2998, height, top, oldHeight, oldHeight - 25)).toBe(top);
+    expect(scrollTopAfterResize(2999, height, top, oldHeight, oldHeight + 25)).toBe(top);
+    expect(scrollTopAfterResize(2999, height, top, oldHeight, 0)).toBe(top);
+    expect(scrollTopAfterResize(2999, height, top - 20, oldHeight, oldHeight - 25)).toBe(top - 20);
+    expect(scrollTopAfterResize(0, height, top, oldHeight, oldHeight - 25)).toBe(top);
+    expect(scrollTopAfterResize(2999, height, 0, 0, oldHeight)).toBe(0);
+  });
+});
 
 // ---------- V14：列头显示数据类型（默认关） ----------
 
@@ -254,6 +314,7 @@ describe('V22 加载更多提示条', () => {
     const html = render({ hasMore: true, onLoadMore: () => undefined });
     expect(html).toContain('data-testid="load-more-bar"');
     expect(html).toContain('已加载 3 行，还有更多');
+    expect(html).toContain('<span class="gd-load-text" title="已加载 3 行，还有更多">已加载 3 行，还有更多</span>');
     expect(html).toContain('data-testid="btn-load-more"');
     expect(html).toContain('>加载更多<');
   });

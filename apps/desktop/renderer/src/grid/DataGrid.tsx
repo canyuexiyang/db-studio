@@ -439,6 +439,17 @@ export function rowStripeSuffix(stripes: Uint8Array, rowIndex: number): string {
   return STRIPE_SUFFIX[stripeClassAt(stripes, rowIndex)];
 }
 
+/** 仅在视口缩短时保留原先完整可见的焦点行。用户已滚离选区时不抢回位置。 */
+export function scrollTopAfterResize(
+  row: number, rowHeight: number, scrollTop: number, previousBodyHeight: number, bodyHeight: number,
+): number {
+  if (bodyHeight < rowHeight || bodyHeight >= previousBodyHeight) return scrollTop;
+  const top = row * rowHeight;
+  const bottom = top + rowHeight;
+  if (top < scrollTop || bottom > scrollTop + previousBodyHeight) return scrollTop;
+  return Math.max(scrollTop, bottom - bodyHeight);
+}
+
 /** A8 统计值显示：整数带千分位，小数最多 6 位（avg 常见小数） */
 function formatAggValue(n: number): string {
   return n.toLocaleString('en-US', { maximumFractionDigits: 6 });
@@ -631,15 +642,24 @@ export function DataGrid(props: DataGridProps) {
     if (transposed) return; // 转置态没有 viewport 可观察
     const el = viewportRef.current;
     if (!el) return;
+    let previousBodyHeight = 0;
     const measure = () => {
-      setViewportHeight(el.clientHeight);
+      const height = el.clientHeight;
+      const bodyHeight = height - (gridHeaderRef.current?.offsetHeight ?? 0);
+      const top = scrollTopAfterResize(selection.focus.row, rowHeight, el.scrollTop, previousBodyHeight, bodyHeight);
+      previousBodyHeight = bodyHeight;
+      if (top !== el.scrollTop) {
+        el.scrollTop = top;
+        setScrollTop(el.scrollTop);
+      }
+      setViewportHeight(height);
       setViewportWidth(el.clientWidth);
     };
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     measure();
     return () => ro.disconnect();
-  }, [transposed]);
+  }, [transposed, rowHeight, selection]);
 
   const applyGridView = useCallback((view: GridViewState) => {
     setWidths(view.widths);
@@ -1595,15 +1615,14 @@ export function DataGrid(props: DataGridProps) {
   /** 点非法值条目 → 滚到那一格并选中（同时把原因说出来） */
   const gotoInvalidCell = useCallback(
     (row: number, col: number) => {
-      const el = viewportRef.current;
-      if (el) el.scrollTop = Math.max(0, row * rowHeight - rowHeight * 2);
       selection.selectCell({ row, col });
+      revealCell(row, col);
       bumpSelection();
-      el?.focus();
+      viewportRef.current?.focus({ preventScroll: true });
       const reason = source.invalidReason(row, col);
       if (reason) onNotice?.(`第 ${row + 1} 行「${columns[col]?.name ?? ''}」：${reason}`);
     },
-    [rowHeight, selection, bumpSelection, source, columns, onNotice],
+    [selection, revealCell, bumpSelection, source, columns, onNotice],
   );
 
   /**
@@ -2640,7 +2659,7 @@ export function DataGrid(props: DataGridProps) {
     <div className="grid">
       {editWarning ? <div className="banner">{editWarning}</div> : null}
 
-      {/* A5：网格顶部细工具栏（不属于滚动区；viewport 顶部让位见 data-grid.css） */}
+      {/* A5：网格顶部工具栏独立于滚动区 */}
       <div className="gd-toolbar">
         <button
           ref={colMenuButtonRef}
@@ -2875,7 +2894,7 @@ export function DataGrid(props: DataGridProps) {
       {batchOpen && batchTarget ? (
         <div className="gd-batch-bar" data-testid="batch-bar">
           <span className="gd-batch-label">
-            批量编辑 <strong>{batchColumn?.name ?? ''}</strong> · {batchTarget.rows.length} 行
+            批量编辑 <strong title={batchColumn?.name}>{batchColumn?.name ?? ''}</strong> · {batchTarget.rows.length} 行
           </span>
           <button
             type="button"
@@ -2914,7 +2933,7 @@ export function DataGrid(props: DataGridProps) {
             }}
           />
           {batchError ? (
-            <span className="gd-batch-error" data-testid="batch-error">{batchError}</span>
+            <span className="gd-batch-error" data-testid="batch-error" title={batchError}>{batchError}</span>
           ) : null}
           <button type="button" className="gd-batch-btn primary" data-testid="batch-apply" onClick={applyBatch}>
             应用
@@ -2928,7 +2947,7 @@ export function DataGrid(props: DataGridProps) {
         </div>
       ) : null}
 
-      {/* A1：查找条（grid 顶部浮层；在 viewport 外，输入框按键不会冒泡进网格键盘处理） */}
+      {/* A1：查找条在 viewport 外，输入框按键不会冒泡进网格键盘处理 */}
       {searchOpen ? (
         <div className="gd-search">
           <IconSearch size={12} />
@@ -2978,7 +2997,7 @@ export function DataGrid(props: DataGridProps) {
           🔴 必须挂在 grid 根部而不是单元格内 —— .grid-cell 是 overflow:hidden，
           内联报错会被裁掉只剩半行字（用户看到「有红字但读不全」比没提示更糟）。 */}
       {editExprError ? (
-        <div className="gd-expr-hint" role="alert" data-testid="expr-error">
+        <div className="gd-expr-hint" role="alert" data-testid="expr-error" title={editExprError}>
           {editExprError}
         </div>
       ) : null}
@@ -2999,7 +3018,7 @@ export function DataGrid(props: DataGridProps) {
               type="button"
               className="gd-invalid-chip"
               data-testid="invalid-chip"
-              title={c.invalid ?? ''}
+              title={c.invalid.includes(c.column) ? c.invalid : `${c.column}：${c.invalid}`}
               onClick={() => gotoInvalidCell(c.row, c.col)}
             >
               第 {c.row + 1} 行 · {c.column}
@@ -3377,7 +3396,7 @@ export function DataGrid(props: DataGridProps) {
       */}
       {loadMore.visible ? (
         <div className="gd-load-bar" role="status" data-testid="load-more-bar">
-          <span className="gd-load-text">{loadMore.loadedText}</span>
+          <span className="gd-load-text" title={loadMore.loadedText}>{loadMore.loadedText}</span>
           {loadMore.estimateText ? <span className="gd-load-dim">{loadMore.estimateText}</span> : null}
           {loadMore.warnText ? (
             <span className="gd-load-warn" data-testid="large-table-warn">

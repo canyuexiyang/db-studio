@@ -402,13 +402,19 @@ body.resizing { cursor: col-resize; user-select: none; -webkit-user-select: none
 
 .grid {
   flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
   position: relative;
   overflow: hidden;
 }
 
+/* 各栏按实际高度占位，只有视口伸缩。虚拟行和吸顶表头仍共用同一个滚动容器。 */
 .grid-viewport {
-  position: absolute;
-  inset: 0;
+  flex: 1 1 0;
+  min-height: 0;
+  position: relative;
   overflow: auto;
   outline: none;
 }
@@ -3900,18 +3906,12 @@ pre.import-sql { margin: 0; padding: 8px 10px; max-height: 240px; overflow: auto
 
 /* ---------- 工具栏（A5） ---------- */
 
-/* 工具栏占据 grid 顶部 34px，viewport 从其下开始（覆盖 styles.css 的 inset:0 顶边） */
-.grid > .grid-viewport {
-  top: 34px;
-}
-
 .gd-toolbar {
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
+  flex: none;
   height: 34px;
-  z-index: 6;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -4102,10 +4102,10 @@ pre.import-sql { margin: 0; padding: 8px 10px; max-height: 240px; overflow: auto
 /* ---------- A1 查找条 ---------- */
 
 .gd-search {
-  position: absolute;
-  top: 30px;
-  right: 16px;
-  z-index: 7;
+  flex: none;
+  align-self: flex-end;
+  max-width: 100%;
+  overflow-x: auto;
   display: flex;
   align-items: center;
   gap: var(--sp-1);
@@ -4113,12 +4113,12 @@ pre.import-sql { margin: 0; padding: 8px 10px; max-height: 240px; overflow: auto
   background: var(--bg);
   border: 1px solid var(--border-strong);
   border-radius: var(--r);
-  box-shadow: var(--shadow-pop);
   color: var(--text-dim);
 }
 
 .gd-search-input {
   width: 180px;
+  min-width: 6em;
   border: none;
   outline: none;
   background: transparent;
@@ -5482,21 +5482,15 @@ button.es-card:hover {
   pointer-events: none;
 }
 
-/* 表达式校验报错：挂 grid 根部（单元格 overflow:hidden 会裁掉内联报错）。
-   top:60px = 让开工具栏(26) 与批量条/查找条(26~56) —— 三者都可能在同一时刻出现，
-   叠在一起会变成一条读不全的红字。 */
+/* 表达式校验占独立一行，避免与查找条、批量编辑条重叠。 */
 .gd-expr-hint {
-  position: absolute;
-  top: 60px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 8;
-  max-width: 70%;
+  flex: none;
+  align-self: center;
+  max-width: 100%;
   padding: 5px 10px;
   background: var(--error-bg);
   border: 1px solid var(--error-bar);
   border-radius: var(--r);
-  box-shadow: var(--shadow-pop);
   color: var(--error-bar);
   font: 500 var(--fs-sm)/1.4 -apple-system, 'SF Pro Text', 'PingFang SC', sans-serif;
   white-space: nowrap;
@@ -5595,8 +5589,9 @@ button.es-card:hover {
 /* ---------- V12 转置视图 ---------- */
 
 .gd-transpose {
-  position: absolute;
-  inset: 0;
+  flex: 1 1 0;
+  min-height: 0;
+  position: relative;
   display: flex;
   flex-direction: column;
   background: var(--bg);
@@ -5738,24 +5733,17 @@ button.es-card:hover {
 /* ---------- V13 批量编辑条 ---------- */
 
 .gd-batch-bar {
-  position: absolute;
-  top: 26px;
-  left: 0;
-  right: 0;
-  z-index: 7;
+  flex: none;
+  overflow-x: auto;
   display: flex;
   align-items: center;
   gap: var(--sp-2);
-  height: 30px;
+  min-height: 34px;
   padding: 0 8px;
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border-strong);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
   user-select: none;
 }
-
-/* 批量条打开时给 viewport 让位（否则第一行被盖住） */
-.grid:has(.gd-batch-bar) > .grid-viewport { top: 56px; }
 
 .gd-batch-label {
   font: 500 var(--fs-sm)/1 -apple-system, 'SF Pro Text', 'PingFang SC', sans-serif;
@@ -5763,7 +5751,15 @@ button.es-card:hover {
   white-space: nowrap;
   flex-shrink: 0;
 }
-.gd-batch-label strong { font-weight: 600; color: var(--accent); }
+.gd-batch-label strong {
+  display: inline-block;
+  vertical-align: bottom;
+  max-width: 18ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 600;
+  color: var(--accent);
+}
 
 .gd-batch-kind {
   display: inline-flex;
@@ -5903,6 +5899,7 @@ button.es-card:hover {
 /* ---------- V22「加载更多」/ 大表行数警告 ---------- */
 .gd-load-bar {
   display: flex;
+  flex: none;
   align-items: center;
   gap: var(--sp-3);
   padding: 4px 8px;
@@ -6662,21 +6659,14 @@ button.es-card:hover {
 /* ---------- P2-18c：非法脏值汇总条（点击定位） ---------- */
 
 .gd-invalid-bar {
-  position: absolute;
-  left: 12px;
-  /* 让开 A8 聚合条（左下角 12px）—— 两条同时出现时不能叠在一起 */
-  bottom: 44px;
-  z-index: 5;
+  flex: none;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: var(--sp-2);
-  max-width: calc(100% - 48px);
-  padding: 4px 8px;
+  gap: var(--sp-1) var(--sp-2);
+  padding: var(--sp-1) var(--sp-3);
   background: var(--bg);
-  border: 1px solid var(--error-bar);
-  border-radius: var(--r);
-  box-shadow: var(--shadow-pop);
+  border-bottom: var(--hairline) solid var(--error-bar);
   font: 500 var(--fs-sm)/1.4 -apple-system, 'SF Pro Text', 'PingFang SC', sans-serif;
   color: var(--text);
 }
@@ -6684,11 +6674,15 @@ button.es-card:hover {
 .gd-invalid-title { color: var(--error-bar); font-weight: 600; }
 
 .gd-invalid-chip {
+  flex: none;
+  max-width: min(100%, 32ch);
+  overflow: hidden;
+  text-overflow: ellipsis;
   font: inherit;
-  font-size: 10.5px;
-  padding: 1px 6px;
+  height: 24px;
+  padding: 0 var(--sp-2);
   border: 1px solid var(--border-strong);
-  border-radius: 999px;
+  border-radius: var(--r-sm);
   background: var(--bg-alt);
   color: var(--text);
   cursor: pointer;
@@ -6697,7 +6691,7 @@ button.es-card:hover {
 .gd-invalid-chip:hover { border-color: var(--accent); color: var(--accent); }
 .gd-invalid-chip:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--focus-ring); }
 
-.gd-invalid-more { color: var(--text-dim); font-size: 10.5px; }
+.gd-invalid-more { color: var(--text-dim); }
 
 /* ---------- P0-2：树搜索的结果计数 + 清空按钮 ---------- */
 
