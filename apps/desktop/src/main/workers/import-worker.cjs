@@ -70,7 +70,9 @@ async function importDelimited(job, startedAt, source, snapshot) {
       try {
         connected = await connectWorker(connection);
       } catch (error) {
-        throw new Error(`导入建连失败：${error instanceof Error ? error.message : String(error)}`);
+        const failure = new Error(`导入建连失败：${error instanceof Error ? error.message : String(error)}`);
+        failure.code = error?.code;
+        throw failure;
       }
     }
     const statement = buildStatement(batch);
@@ -110,8 +112,8 @@ async function importDelimited(job, startedAt, source, snapshot) {
       batchChars += chars;
       if (batch.length >= batchSize || batchChars >= MAX_BATCH_CHARS) await flush(buildStatement);
     }
-    if (fileRow === 0) throw new Error('文件为空或没有可导入的行');
     if (!snapshot) assertUnchanged(source);
+    if (fileRow === 0) throw new Error('文件为空或没有可导入的行');
     await flush(buildStatement);
     send({ type: 'done', jobId, rowsDone, batches, totalRows: rowsRead, invalidRows, invalidDetail,
       invalidDetailsTruncated: issueCount > invalidDetail.length, sourceVersion: source.version, elapsedMs: Date.now() - startedAt });

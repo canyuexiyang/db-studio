@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import { runInNewContext } from 'node:vm';
 import ExcelJS from 'exceljs';
 import { afterAll, describe, expect, it, vi } from 'vitest';
@@ -53,14 +54,36 @@ function createFile(name: string, text: string | Uint8Array) {
   return filePath;
 }
 
-function runWorker(name: string, data: unknown, execute = vi.fn(async (_sql: string, _params: unknown[]) => {})) {
+interface ImportHooks {
+  sourceStream?: () => Readable;
+  beforeConnect?: () => void;
+}
+
+function runWorker(name: string, data: unknown, execute = vi.fn(async (_sql: string, _params: unknown[]) => {}), hooks: ImportHooks = {}) {
   const url = new URL(name, import.meta.url);
   const source = readFileSync(url, 'utf8');
   const workerRequire = createRequire(url);
   const progress: WorkerResult[] = [];
   const query = vi.fn(async () => { throw new Error('导入不得回退到文本插值'); });
   const close = vi.fn(async () => {});
-  const connectWorker = vi.fn(async () => ({ connection: { execute, query }, close }));
+  const connectWorker = vi.fn(async () => {
+    hooks.beforeConnect?.();
+    return { connection: { execute, query }, close };
+  });
+  // 只替换字节流，原有解码器、分隔符解析器、文件描述符和版本检查都照常工作。
+  const requireWorker = (specifier: string) => {
+    if (specifier === './worker-connection.cjs') return { connectWorker };
+    if (specifier !== './import-delimited.cjs' || !hooks.sourceStream) return workerRequire(specifier);
+    const reader = new URL(specifier, url);
+    const module = { exports: {} };
+    runInNewContext(readFileSync(reader, 'utf8'), {
+      module, Error, Buffer, TextDecoder,
+      require: (id: string) => id === './import-source.cjs'
+        ? { ...workerRequire(id), sourceStream: hooks.sourceStream }
+        : workerRequire(id),
+    }, { filename: reader.pathname });
+    return module.exports;
+  };
   const result = new Promise<WorkerResult>((resolve) => {
     runInNewContext(source, {
       Error,
@@ -74,19 +97,17 @@ function runWorker(name: string, data: unknown, execute = vi.fn(async (_sql: str
           },
         },
       },
-      require: (specifier: string) => specifier === './worker-connection.cjs'
-        ? { connectWorker }
-        : workerRequire(specifier),
+      require: requireWorker,
     }, { filename: url.pathname });
   });
   return { result, connectWorker, execute, query, close, progress };
 }
 
-function runImport(job: ImportJob, execute?: ReturnType<typeof vi.fn<(sql: string, params: unknown[]) => Promise<void>>>) {
+function runImport(job: ImportJob, execute?: ReturnType<typeof vi.fn<(sql: string, params: unknown[]) => Promise<void>>>, hooks?: ImportHooks) {
   return runWorker('./import-worker.cjs', {
     jobId: 'test-import', database: 'db', tableName: 'target',
     mapping: job.columns.map((column) => column.name), ...job,
-  }, execute);
+  }, execute, hooks);
 }
 
 function readPreview(filePath: string, maxRows = 50) {
@@ -214,6 +235,93 @@ describe('导入 worker 保真与失败行回执', () => {
     expect(await result).toMatchObject({ type: 'error', code: 'SOURCE_CHANGED', rowsDone: 1 });
     expect(execute).toHaveBeenCalledTimes(1);
     expect(execute.mock.calls[0]?.[1]).toEqual(['1', 'first']);
+  });
+
+  describe.each(['csv', 'tsv'] as const)('%s 流式读取失败与源版本', (format) => {
+    const sep = format === 'csv' ? ',' : '\t';
+    const prefix = `id${sep}note\n1${sep}first\n2${sep}"`;
+    const job = (name: string, content = prefix + 'second"\n') => ({
+      filePath: createFile(`${name}.${format}`, content), format, hasHeader: true, batchSize: 1,
+      columns: [integer('id'), text('note')],
+    });
+    it.each(['引号', '编码', '流异常'])('第一批后改写，%s 错误应提示重新预检', async (kind) => {
+      const input = job(kind);
+      // 禁用预读，第二次取块只在第一批已确认后发生，不依赖文件系统异步调度。
+      function* chunks() {
+        yield Buffer.from(prefix);
+        if (kind === '流异常') throw Object.assign(new Error('读取中断'), { code: 'EIO' });
+        yield readFileSync(input.filePath).subarray(Buffer.byteLength(prefix));
+      }
+      const stream = Readable.from(chunks(), { highWaterMark: 0 });
+      const execute = vi.fn(async (_sql: string, _params: unknown[]) => {
+        writeFileSync(input.filePath, kind === '编码' ? Buffer.concat([Buffer.from(prefix), Buffer.of(0xff)]) : prefix + '未闭合');
+      });
+      const { result, progress, query, close } = runImport(input, execute, { sourceStream: () => stream });
+      expect(await result).toMatchObject({
+        type: 'error', code: 'SOURCE_CHANGED', rowsRead: 1, rowsDone: 1, message: expect.stringContaining('重新预检'),
+      });
+      expect(progress.map(item => item.rowsDone)).toEqual([1]);
+      expect(execute.mock.calls.map(([, params]) => params)).toEqual([['1', 'first']]);
+      expect(query).not.toHaveBeenCalled();
+      expect(close).toHaveBeenCalledOnce();
+      expect(stream.destroyed).toBe(true);
+    });
+
+    it.each(['空文件', '坏编码'])('首块读取前被改成%s时优先报告源已变更', async kind => {
+      const input = job('early-' + kind);
+      const { result, connectWorker } = runImport(input, undefined, { sourceStream: () => {
+        writeFileSync(input.filePath, kind === '空文件' ? '' : Buffer.of(0xff));
+        return Readable.from([readFileSync(input.filePath)]);
+      } });
+      expect(await result).toMatchObject({ type: 'error', code: 'SOURCE_CHANGED', rowsDone: 0 });
+      expect(connectWorker).not.toHaveBeenCalled();
+    });
+
+    it('源未变更时保留流异常的原始错误码和原因', async () => {
+      const stream = Readable.from((function* () { throw Object.assign(new Error('读取中断'), { code: 'EIO' }); })());
+      const { result, connectWorker } = runImport(job('unchanged'), undefined, { sourceStream: () => stream });
+      expect(await result).toMatchObject({ type: 'error', code: 'EIO', message: '读取中断', rowsDone: 0 });
+      expect(connectWorker).not.toHaveBeenCalled();
+      expect(stream.destroyed).toBe(true);
+    });
+
+    it('建连或执行出错且源同时变化时优先保留数据库错误', async () => {
+      const input = job('connect');
+      const failed = runImport(input, undefined, { beforeConnect: () => {
+        writeFileSync(input.filePath, '');
+        throw Object.assign(new Error('连接被拒绝'), { code: 'ECONNREFUSED' });
+      } });
+      expect(await failed.result).toMatchObject({
+        type: 'error', code: 'ECONNREFUSED', rowsDone: 0, message: expect.stringContaining('连接被拒绝'),
+      });
+      expect(failed.execute).not.toHaveBeenCalled();
+      const second = job('execute');
+      const execute = vi.fn(async (_sql: string, _params: unknown[]) => {}).mockResolvedValueOnce(undefined)
+        .mockImplementationOnce(async () => {
+          writeFileSync(second.filePath, '');
+          throw Object.assign(new Error('主键冲突'), { code: 'ER_DUP_ENTRY' });
+        });
+      const failedBatch = runImport(second, execute);
+      expect(await failedBatch.result).toMatchObject({
+        type: 'error', code: 'ER_DUP_ENTRY', rowsDone: 1, message: expect.stringContaining('主键冲突'),
+      });
+      expect(execute).toHaveBeenCalledTimes(2);
+      expect(failedBatch.close).toHaveBeenCalledOnce();
+    });
+
+    it('重试从快照读取，原文件随后变化不掩盖快照自己的格式错误', async () => {
+      const input = job('retry-snapshot', prefix + '未闭合');
+      const { openSource } = createRequire(import.meta.url)('./import-source.cjs');
+      const source = openSource(input.filePath);
+      source.close();
+      const execute = vi.fn(async (_sql: string, _params: unknown[]) => { writeFileSync(input.filePath, ''); });
+      const { result, close } = runImport({ ...input, retryRows: [0, 1], sourceVersion: source.version }, execute);
+      const outcome = await result;
+      expect(outcome).toMatchObject({ type: 'error', rowsDone: 1, message: expect.stringContaining('引号未闭合') });
+      expect(outcome.code).toBeUndefined();
+      expect(execute).toHaveBeenCalledOnce();
+      expect(close).toHaveBeenCalledOnce();
+    });
   });
 
   it('TSV 遵循确认过的分号，含换行的字段不会导致失败和重试记录号偏移', async () => {
