@@ -21,7 +21,7 @@
 
 const { quoteIdentifier, quoteQualified, joinIdentifiers } = require('./sql-ident-core.cjs');
 const { connectWorker } = require('./worker-connection.cjs');
-const { makeCsvCellWriter, makePgCsvCellWriter, markdownCellText, excelWriterOptions, mysqlTextLiteral } = require('./export-core.cjs');
+const { makeCsvCellWriter, makePgCsvCellWriter, makeMarkdownCellWriter, excelWriterOptions, mysqlTextLiteral } = require('./export-core.cjs');
 const parentPort = process.parentPort;
 
 function send(msg) {
@@ -204,6 +204,7 @@ async function main() {
         closeAllFds();
       } else {
         // markdown 整库：每个表一个 `## 表名` 分节，复用单表的单元格规则
+        const mdCell = makeMarkdownCellWriter(nullText);
         const fd = openOutFd();
         if (bom) fs.writeSync(fd, BOM);
         for (let i = 0; i < tables.length; i++) {
@@ -220,11 +221,11 @@ async function main() {
           const cols = await showColumns(db, t);
           fs.writeSync(fd, `## ${t}\n\n`);
           if (includeHeader) {
-            fs.writeSync(fd, '| ' + cols.map((c) => markdownCellText(c, nullText)).join(' | ') + ' |\n');
+            fs.writeSync(fd, '| ' + cols.map(mdCell).join(' | ') + ' |\n');
             fs.writeSync(fd, '| ' + cols.map(() => '---').join(' | ') + ' |\n');
           }
           await streamQuery(`SELECT * FROM ${quoteQualified([db, t])}`, (row) => {
-            fs.writeSync(fd, '| ' + row.map((v) => markdownCellText(v, nullText)).join(' | ') + ' |\n');
+            fs.writeSync(fd, '| ' + row.map(mdCell).join(' | ') + ' |\n');
           });
           fs.writeSync(fd, '\n');
         }
@@ -270,15 +271,16 @@ async function main() {
           finish: async () => closeAllFds(),
         };
       } else if (format === 'markdown') {
+        const mdCell = makeMarkdownCellWriter(nullText);
         const fd = openOutFd();
         if (bom) fs.writeSync(fd, BOM);
         handle = {
           header: () => {
             if (!includeHeader) return;
-            fs.writeSync(fd, '| ' + outCols.map((c) => markdownCellText(c.name, nullText)).join(' | ') + ' |\n');
+            fs.writeSync(fd, '| ' + outCols.map((c) => mdCell(c.name)).join(' | ') + ' |\n');
             fs.writeSync(fd, '| ' + outCols.map(() => '---').join(' | ') + ' |\n');
           },
-          row: (vals) => fs.writeSync(fd, '| ' + vals.map((v) => markdownCellText(v, nullText)).join(' | ') + ' |\n'),
+          row: (vals) => fs.writeSync(fd, '| ' + vals.map(mdCell).join(' | ') + ' |\n'),
           finish: async () => closeAllFds(),
         };
       } else if (format === 'json') {

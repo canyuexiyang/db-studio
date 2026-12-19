@@ -275,15 +275,17 @@ export function columnName(index0: number): string {
   return s;
 }
 
+/** NULL 标记与普通文本遵守相同的单元格规则，每次导出只转义一次标记。 */
+function makeTextCellWriter(nullText: string, escape: (text: string) => string): (value: unknown) => string {
+  const nullCell = escape(nullText);
+  return value => value == null ? nullCell : escape(value instanceof Date ? value.toISOString() : String(value));
+}
+
 /** CSV 写入按格式编译转义规则，避免每一格创建正则。 */
 export function makeCsvCellWriter(delimiter: string, nullText: string): (value: unknown) => string {
   const escaped = delimiter.replace(/[.*+?^${}()|[\]\\-]/g, '\\$&');
   const needsQuote = new RegExp('["\\r\\n' + escaped + ']');
-  return (value) => {
-    if (value == null) return nullText;
-    const text = value instanceof Date ? value.toISOString() : String(value);
-    return needsQuote.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
-  };
+  return makeTextCellWriter(nullText, text => needsQuote.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text);
 }
 
 export function makePgCsvCellWriter(delimiter: string): (value: unknown) => string {
@@ -332,9 +334,12 @@ export function markdownEscapeCell(s: string): string {
 }
 
 export function markdownCellText(value: unknown, nullText: string): string {
-  if (value == null) return nullText;
   if (value instanceof Date) return value.toISOString();
-  return markdownEscapeCell(String(value));
+  return markdownEscapeCell(value == null ? nullText : String(value));
+}
+
+export function makeMarkdownCellWriter(nullText: string): (value: unknown) => string {
+  return makeTextCellWriter(nullText, markdownEscapeCell);
 }
 
 /**
@@ -348,11 +353,12 @@ export function toMarkdownTable(
   options?: MarkdownTableOptions,
 ): string {
   const nullText = options?.nullText == null ? '\\N' : String(options.nullText);
+  const writeCell = makeMarkdownCellWriter(nullText);
   const lines: string[] = [];
   lines.push(`| ${columns.map((c) => markdownEscapeCell(c.name)).join(' | ')} |`);
   lines.push(`| ${columns.map(() => '---').join(' | ')} |`);
   for (const r of rows) {
-    lines.push(`| ${columns.map((_, i) => markdownCellText(r[i], nullText)).join(' | ')} |`);
+    lines.push(`| ${columns.map((_, i) => writeCell(r[i])).join(' | ')} |`);
   }
   return lines.join('\n');
 }

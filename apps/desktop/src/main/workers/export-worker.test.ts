@@ -88,6 +88,37 @@ describe('导出 worker', () => {
     return readFileSync(outputPath, 'utf8');
   }
 
+  it.each(['csv', 'markdown'])('%s 普通快照、分批快照和流式重查询中的 NULL 标记只占一格', async format => {
+    const options = { delimiter: ';', nullText: '未|填;"空"\r\n下一行' };
+    const columns = [{ name: 'id' }, { name: '备注' }, { name: '末列' }];
+    const rows = [[1, null, 'A'], [2, undefined, 'B'], [3, options.nullText, 'C'], [4, '', 'D']];
+    const expected = format === 'csv'
+      ? 'id;备注;末列\n1;"未|填;""空""\r\n下一行";A\n2;"未|填;""空""\r\n下一行";B\n3;"未|填;""空""\r\n下一行";C\n4;;D\n'
+      : '| id | 备注 | 末列 |\n| --- | --- | --- |\n| 1 | 未\\|填;"空"<br>下一行 | A |\n' +
+        '| 2 | 未\\|填;"空"<br>下一行 | B |\n| 3 | 未\\|填;"空"<br>下一行 | C |\n| 4 |  | D |\n';
+    const job = { format, columns, options };
+    expect(await runWorker({ ...job, rows })).toBe(expected);
+    expect(await runWorker({ ...job, snapshotRowCount: 4 }, [rows.slice(0, 1), rows.slice(1)])).toBe(expected);
+    expect(nativeQuery).not.toHaveBeenCalled();
+    nativeQuery.mockImplementationOnce(() => rowsStream(rows, columns));
+    expect(await runWorker(job)).toBe(expected);
+    expect(nativeQuery).toHaveBeenCalledOnce();
+  });
+
+  it('整库 Markdown 使用同一转义规则并保留表章节', async () => {
+    nativeQuery.mockImplementationOnce(() => rowsStream([[null], [undefined], ['未|填\n空']]));
+    const output = await runWorker({ format: 'markdown', scope: 'database', options: { nullText: '未|填\n空' } });
+    expect(output).toBe('## base\n\n| payload |\n| --- |\n' + '| 未\\|填<br>空 |\n'.repeat(3) + '\n');
+  });
+
+  it('保留普通 CSV 的默认、显式空标记和 PostgreSQL 专用标记', async () => {
+    const job = { format: 'csv', columns: [{ name: 'a' }, { name: 'b' }, { name: 'c' }], rows: [[null, '', '\\N']] };
+    expect(await runWorker(job)).toBe('a,b,c\n\\N,,\\N\n');
+    expect(await runWorker({ ...job, options: { nullText: '' } })).toBe('a,b,c\n,,\\N\n');
+    expect(await runWorker({ ...job, snapshotEncoding: 'postgresql', options: { nullText: '空,值' } }))
+      .toBe('a,b,c\n\\N,,\\\\N\n');
+  });
+
   it.each(['csv', 'sql', 'json', 'markdown', 'xlsx'])('%s 有参重查恢复时间精度和单精度浮点数，结果与快照一致', async (format) => {
     const readPrecision = vi.fn(() => 6);
     const columns = [

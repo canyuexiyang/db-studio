@@ -6,11 +6,13 @@ import {
   dateToExcelSerial,
   columnName,
   csvRow,
+  makeCsvCellWriter,
   makePgCsvCellWriter,
   mysqlTextLiteral,
   pgTextLiteral,
   excelWriterOptions,
   markdownEscapeCell,
+  markdownCellText,
   toMarkdownTable,
   XLSX_MAX_CELL_CHARS,
 } from './index.js';
@@ -137,6 +139,21 @@ describe('columnName（A1 列名）', () => {
 });
 
 describe('csvRow（RFC 4180）', () => {
+  it.each([
+    [',', '空,值', '"空,值"'],
+    [';', '空,值', '空,值'],
+    [';', '缺;"失"', '"缺;""失"""'],
+    ['\t', 'a\tb', '"a\tb"'],
+    ['|', '未|填', '"未|填"'],
+    [',', '"', '""""'],
+    [',', 'a\rb\nc\r\nd', '"a\rb\nc\r\nd"'],
+    [',', '\\N', '\\N'],
+    [',', '', ''],
+  ])('自定义 NULL 文本按当前分隔符转义（%j，%j）', (delimiter, nullText, expected) => {
+    const write = makeCsvCellWriter(delimiter, nullText);
+    expect([null, undefined, nullText, '', false, 0].map(write)).toEqual([expected, expected, expected, '', 'false', '0']);
+  });
+
   it('普通值逗号连接', () => {
     expect(csvRow([1, 'a', true])).toBe('1,a,true');
   });
@@ -195,6 +212,16 @@ describe('excelWriterOptions（S3 实测强制项）', () => {
 
 describe('toMarkdownTable（E1）', () => {
   const cols = [{ name: 'id' }, { name: 'name' }];
+
+  it('NULL 标记与普通文本同样转义竖线和三种换行，空缺列也不能增加行列', () => {
+    const nullText = '未|填\r\n换\r行\n|';
+    const escaped = '未\\|填<br>换<br>行<br>\\|';
+    for (const value of [null, undefined, nullText]) expect(markdownCellText(value, nullText)).toBe(escaped);
+    expect(toMarkdownTable(cols, [[1, null], [2], [3, nullText], [4, '']], { nullText })).toBe([
+      '| id | name |', '| --- | --- |', '| 1 | ' + escaped + ' |', '| 2 | ' + escaped + ' |',
+      '| 3 | ' + escaped + ' |', '| 4 |  |',
+    ].join('\n'));
+  });
 
   it('表头行 + |---| 分隔行 + 值行', () => {
     const md = toMarkdownTable(cols, [
