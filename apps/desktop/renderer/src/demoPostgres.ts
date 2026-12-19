@@ -7,6 +7,7 @@ import { toPgTableMeta } from '@dbstudio/core-schema-cache/postgresql';
 import { quotePgQualified } from '@dbstudio/core-sql-ident';
 import { parseDemoBytea } from './demoPgBytea';
 import { compareDemoNumbers, parseDemoNumber } from './demoPgNumber';
+import { compareDemoTimestamps, parseDemoTimestamp } from './demoPgTimestamp';
 import type {
   PgConfirmMutationResult, PgObjectInfoRequest, PgOpenTableRequest, PgPrepareMutationRequest,
   PgRunQueryRequest, PgTableTarget, QueryOutcomeDto,
@@ -148,6 +149,13 @@ function prepareGroup(group: FilterGroup) {
         : orderedPredicate(criterion, parseDemoBytea, compareBytes, byteaCell);
     } else if ((oid === 23 || oid === 1700) && item.operator !== 'isNull' && item.operator !== 'isNotNull') {
       test = orderedPredicate(item, text => parseDemoNumber(text, oid), compareDemoNumbers);
+    } else if (oid === 1184) {
+      if (item.exactValue === 'hex' || !operatorsForColumn(columns[index], 'postgresql').includes(item.operator)) {
+        throw new Error('PostgreSQL 演示时间戳筛选无效，请检查条件');
+      }
+      test = item.operator === 'isNull' || item.operator === 'isNotNull'
+        ? cell => matches(cell, item)
+        : orderedPredicate(item, parseDemoTimestamp, compareDemoTimestamps);
     } else if (oid === 25 && ['gt', 'gte', 'lt', 'lte', 'between'].includes(item.operator)) {
       // 与排序共用 UTF-8 字节序。查询边界只编码一次，避免按 UTF-16 比较补充平面字符。
       const utf8 = new TextEncoder();
@@ -201,6 +209,7 @@ function orderRows(rows: CellValue[][], orderBy: PgOpenTableRequest['orderBy']):
     }
     if (oid === 23 || oid === 1700) return byKey(cell => parseDemoNumber(String(cell), oid), compareDemoNumbers);
     if (oid === 17) return byKey(byteaCell, compareBytes);
+    if (oid === 1184) return byKey(cell => parseDemoTimestamp(String(cell)), compareDemoTimestamps);
     if (oid === 3802) {
       // 演示种子均为 JSON 对象。先比较成员数，同大小暂按原文字节排序。
       return byKey(cell => {
@@ -210,7 +219,7 @@ function orderRows(rows: CellValue[][], orderBy: PgOpenTableRequest['orderBy']):
         return { count, bytes: utf8.encode(text) };
       }, (a, b) => a.count - b.count || compareBytes(a.bytes, b.bytes));
     }
-    // 文本按 UTF-8 的 C 排序规则，种子时间戳使用相同的 UTC 格式。
+    // 文本按 UTF-8 的 C 排序规则比较。
     return byKey(cell => cell instanceof Uint8Array ? cell : utf8.encode(String(cell)), compareBytes);
   });
   const positions = rows.map((_, index) => index);

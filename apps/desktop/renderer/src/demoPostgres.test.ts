@@ -3,6 +3,7 @@ import { defaultConnectionConfig } from '@dbstudio/core-connection';
 import { ColumnarReader } from '@dbstudio/core-ipc-codec';
 import { buildWhere, type FilterCondition, type FilterModel } from '@dbstudio/core-filter';
 import { postgresDemo } from './demoPostgres';
+import { parseDemoTimestamp } from './demoPgTimestamp';
 import { DataNavigation } from './workspace/dataNavigation';
 import { appendFilterGroups, buildInGroups, planCellFilterValue, planColumnQuickFilter, planInValues, splitInInput } from './grid/filterBarModel';
 import { HEX_PREVIEW_BYTES, isHexTruncated, toHexText } from './detail/hex';
@@ -240,6 +241,98 @@ describe('PostgreSQL 演示表的排序与分页', () => {
     expect(open({ orderBy: [desc('amount')] }).ids).toEqual([3, 4, 8, 1, 7, -2, 2, 10, 6, 5, 9]);
   });
 
+  it('timestamptz 按同一时刻排序，微秒、无穷、NULL 与二级排序在分页后不丢失', () => {
+    const open = setup([
+      { id: 4, created_at: '2026-12-14T09:02:03.123456+08:00' },
+      { id: 5, created_at: '2026-12-13 20:02:03.123457-05' },
+      { id: 6, created_at: '0001-12-31' }, { id: 7, created_at: '0099-02-28' },
+      { id: 8, created_at: '2026-12-14T16:02:03.123455+1500' },
+      { id: 9, created_at: 'epoch' }, { id: 10, created_at: '+infinity' },
+      { id: 11, created_at: '-INFINITY' }, { id: 12, created_at: '294276-12-31 23:59:59.999999' },
+    ]);
+    const orderBy = [asc('created_at')];
+    expect(open({ orderBy }).ids).toEqual([11, 6, 7, 9, 8, 1, 4, 5, 12, 10, 2, 3]);
+    expect(open({ orderBy: [desc('created_at'), desc('id')] }).ids).toEqual([3, 2, 10, 12, 5, 4, 1, 8, 9, 7, 6, 11]);
+    const match = (criterion: Omit<FilterCondition, 'id' | 'column'>, offset = 0, limit = 100) => {
+      const filter = appendFilterGroups(null, [{ conditions: [{ ...criterion, column: 'created_at' }] }]);
+      return open({ filter, orderBy, offset, limit });
+    };
+    const value = '2026-12-14T01:02:03.123456Z';
+    expect(match({ operator: 'eq', value }).ids).toEqual([1, 4]);
+    expect(match({ operator: 'ne', value }).ids).toEqual([11, 6, 7, 9, 8, 5, 12, 10]);
+    expect(match({ operator: 'lt', value }).ids).toEqual([11, 6, 7, 9, 8]);
+    expect(match({ operator: 'lte', value }).ids).toEqual([11, 6, 7, 9, 8, 1, 4]);
+    expect(match({ operator: 'gt', value }).ids).toEqual([5, 12, 10]);
+    expect(match({ operator: 'gte', value }, 1, 3)).toEqual({ ids: [4, 5, 12], hasMore: true });
+    expect(match({ operator: 'between', value, value2: '2026-12-14 01:02:03.123457' }).ids).toEqual([1, 4, 5]);
+    expect(match({ operator: 'in', values: [value, 'infinity'] }).ids).toEqual([1, 4, 10]);
+    expect(match({ operator: 'notIn', values: ['1970-01-01', value, '-infinity'] }).ids).toEqual([6, 7, 8, 5, 12, 10]);
+    expect(match({ operator: 'isNull', value: '无效旧值' }).ids).toEqual([2, 3]);
+    expect(match({ operator: 'isNotNull' }).ids).toEqual([11, 6, 7, 9, 8, 1, 4, 5, 12, 10]);
+  });
+
+  it.each([
+    ['2026-12-14 01:02:03.123456', ['2026-12-14t01:02:03.1234555z', ' 2026-12-14 01:02:03.1234565000 UTC ']],
+    ['2026-12-14 01:02:03.123457', ['2026-12-14T01:02:03.123456789012345678901234567890Z']],
+    ['2024-03-01', ['2024-02-29 24:00', '2024-02-29 23:59:60Z', '2024-02-29 23:59:59.9999995']],
+    ['2000-02-29 01:03:00.5', ['2000-02-29 01:02:60.5', '2000-02-29T02:05:03.500000+1:2:3']],
+    ['2024-01-02 00:01:02.5', ['2024-01-02 01:02.5', '2024-1-2 0:1:2.5']],
+    ['2024-01-01 16:00:00', ['2024-01-02+08', '2024-01-02 00:00:00.+0800', '20240101T160000Z']],
+    ['2024-01-01 18:30:00', ['2024-01-02 00:00:00+530', '2024-01-01 17:30:00-1']],
+    ['294276-12-31 16:00', ['294277-01-01+08', '294276-12-31 24:00+08']],
+    ['1970-01-01', ['EPOCH', '1969-12-31 08:00:01-15:59:59', '1970-01-01 00:00:00.0000005']],
+  ] as const)('timestamptz 对齐 UTC 与微秒舍入 %s', (stored, values) => {
+    const open = setup([{ id: 4, created_at: stored }]);
+    for (const value of values) {
+      const filter = appendFilterGroups(null, [{ conditions: [{ column: 'created_at', operator: 'eq', value }] }]);
+      expect(open({ filter }).ids, value).toEqual(stored === '2026-12-14 01:02:03.123456' ? [1, 4] : [4]);
+    }
+  });
+
+  it.each(['\u00a0', '\u2007', '\u3000', '\ufeff'])('时间戳拒绝非 ASCII 空白 %#', space => {
+    for (const text of [
+      space + '2026-12-13' + space, '2026-12-14' + space + '12:00:00',
+      'epoch' + space, '2026-01-01 00:00:00' + space + '+08',
+    ]) expect(() => parseDemoTimestamp(text)).toThrow(/时间戳无效/);
+  });
+
+  it('时间戳仍接受 ASCII 空白，超长小数秒和超长时区不得当成合法输入', () => {
+    for (const space of [' ', '\t', '\r', '\n', ' '.repeat(180)]) {
+      expect(parseDemoTimestamp(space + 'epoch' + space)).toBe(0n);
+      expect(parseDemoTimestamp('1970-01-01' + space + '08:00:00' + space + '+08')).toBe(0n);
+    }
+    expect(() => parseDemoTimestamp('2024-01-02 03:04:05.' + '0'.repeat(200) + '12Z')).toThrow(/时间戳无效/);
+    expect(() => parseDemoTimestamp('2024-01-02 03:04:05+' + '0'.repeat(160) + '08')).toThrow(/时间戳无效/);
+  });
+
+  it.each([
+    ['1970-01-01 00:00:00.', 130, 'Z'],
+    ['1970-01-01 00:08:00+', 129, '08'],
+    ['1970-01-01T08:00:00.', 123, '+08:00'],
+  ] as const)('时间戳字段容量边界 %s', (start, limit, end) => {
+    expect(parseDemoTimestamp(start + '0'.repeat(limit) + end)).toBe(0n);
+    expect(() => parseDemoTimestamp(start + '0'.repeat(limit + 1) + end)).toThrow(/时间戳无效/);
+  });
+
+  it('拒绝无效日历、时分秒、偏移和范围，停用及未填完时不解析条件', () => {
+    const open = setup();
+    const match = (criterion: Omit<FilterCondition, 'id' | 'column'>) => open({
+      filter: appendFilterGroups(null, [{ conditions: [{ ...criterion, column: 'created_at' }] }]),
+    });
+    for (const value of [
+      '', '0000-01-01', '0100-02-29', '1900-02-29', '2026-02-29', '2024-02-30', '2024-13-01', '2026-01-00',
+      '2024-01-01 24:00:00.000001', '2024-01-01 23:59:60.1', '2024-01-01 01:60:00', '2024-01-01 01:02:61',
+      '2024-01-01T00:00+16', '2024-01-01 00:00-10:60', '2024-01-01 00:00+01:02:60', '2024-01-01-08',
+      '294276-12-31 24:00', '294276-12-31 23:59:59.9999995', '294277-01-01 08:00+08', '+epoch', '私密原文',
+    ]) {
+      expect(() => match({ operator: 'eq', value }), value).toThrow(/^PostgreSQL 演示时间戳无效，请检查日期、时间和时区$/);
+    }
+    expect(() => match({ operator: 'in', values: ['2026-12-14T01:02:03.123456Z', '错误'] })).toThrow(/时间戳无效/);
+    expect(() => match({ operator: 'between', value: 'epoch', value2: '错误' })).toThrow(/时间戳无效/);
+    expect(match({ operator: 'eq', value: '错误', enabled: false }).ids).toEqual([1, 2, 3]);
+    expect(match({ operator: 'between', value: '错误', value2: '' }).ids).toEqual([1, 2, 3]);
+  });
+
   it('text 按 UTF-8 字节比较，bytea 区分前缀、无符号字节和空串', () => {
     const open = setup([
       { id: 4, note: '🌙', bytes: Uint8Array.of(0, 255, 0) },
@@ -399,6 +492,10 @@ describe('PostgreSQL 单元格二进制快筛', () => {
     expect(writable.confirm(plan.planId!).committed).toBe(true);
     expect(writable.openTable({ connId, target }).rowCount).toBe(0);
     expect(() => writable.openTable({ connId, target, filter })).toThrow(/bytea 输入无效/);
+    const timeFilter = appendFilterGroups(null, [{ conditions: [
+      { column: 'created_at', operator: 'notIn', values: ['epoch', '2023-02-29'] },
+    ] }]);
+    expect(() => writable.openTable({ connId, target, filter: timeFilter })).toThrow(/时间戳无效/);
   });
 
   it('二进制列的文字或 NULL 草稿按当前值处理，提示不暴露输入', () => {
