@@ -65,6 +65,33 @@ it.each([true, false])('添加未选字段的索引后可继续编辑或删除�
   expect(renderToStaticMarkup(render())).toBe(before);
 });
 
+it('新建表名超长或字段含 NUL 时保留输入，改正后恢复正常预览', () => {
+  hooks.slots = [];
+  const confirmDanger = vi.fn();
+  const props: TableDesignerProps = {
+    backend: {} as TableDesignerProps['backend'], database: 'demo', connId: 'test', databases: [],
+    existingTable: null, onClose: vi.fn(), onToast: vi.fn(), onSaved: vi.fn(), confirmDanger,
+  };
+  const render = () => {
+    hooks.i = 0;
+    return TableDesigner(props);
+  };
+  const control = (name: string) => find(render(), name)!;
+  const change = (key: string, value: string) => control(key).onChange({ target: { value } });
+  for (const [key, value, reason] of [['designer-table-name', 'x'.repeat(65), '64'], ['col-name-0', 'a\0b', 'NUL']]) {
+    change(key, value);
+    expect(control(key)).toHaveProperty('value', value);
+    expect(renderToStaticMarkup(render())).toContain(reason);
+    expect(renderToStaticMarkup(render())).not.toContain('CREATE TABLE');
+    expect(control('designer-save').disabled).toBe(true);
+    control('designer-save').onClick();
+    expect(confirmDanger).not.toHaveBeenCalled();
+    change(key, 'z'.repeat(64));
+    expect(renderToStaticMarkup(render())).toContain('CREATE TABLE');
+    expect(control('designer-save').disabled).toBe(false);
+  }
+});
+
 it.each(['重读失败', '重读成功', '新建表'] as const)('%s 时区分阻塞错误与可收起报告', async mode => {
   hooks.slots = [];
   const editing = mode !== '新建表';

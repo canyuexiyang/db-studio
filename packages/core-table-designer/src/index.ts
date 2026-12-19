@@ -17,7 +17,7 @@
  *  - 删列 = DROP（危险操作，UI 要二次确认 —— 与 P0-3 危险确认联动）
  */
 
-import { quoteIdentifier, quoteQualified } from '@dbstudio/core-sql-ident';
+import { identifierIssue, quoteIdentifier, quoteQualified } from '@dbstudio/core-sql-ident';
 
 // ---------- 模型 ----------
 
@@ -227,19 +227,13 @@ export function emptyForeignKey(): DesignForeignKey {
 
 /** 空设计（新建表）：预置一个 id 主键列 —— 90% 的表都这么开始 */
 export function newTableDesign(tableName = ''): TableDesign {
-  const id = emptyColumn();
-  id.name = 'id';
-  id.type = 'bigint';
-  id.unsigned = true;
-  id.nullable = false;
-  id.autoIncrement = true;
-  id.isPrimaryKey = true;
   return {
     tableName,
     comment: '',
     engine: 'InnoDB',
     collation: 'utf8mb4_general_ci',
-    columns: [id],
+    columns: [{ ...emptyColumn(), name: 'id', type: 'bigint', unsigned: true,
+      nullable: false, autoIncrement: true, isPrimaryKey: true }],
     indexes: [],
     foreignKeys: [],
   };
@@ -260,10 +254,6 @@ export function rebaseColumns(d: TableDesign, meta: { columns: { name: string }[
   const names = new Set(meta.columns.map(c => c.name));
   return { ...d, columns: d.columns.map(c =>
     c.originalName === undefined && names.has(c.name) ? { ...c, originalName: c.name } : c) };
-}
-
-function renamed(c: DesignColumn): boolean {
-  return c.originalName !== undefined && c.name !== c.originalName;
 }
 
 /** 已落表的名字可能含前导空格，新增行仍沿用原有的去空白规则。 */
@@ -288,16 +278,28 @@ function invalidMembers(c: DesignColumn): boolean {
   return true;
 }
 
-export function validateDesign(d: TableDesign): DesignIssue[] {
+export function validateDesign(d: TableDesign, targets: string[] = []): DesignIssue[] {
   const issues: DesignIssue[] = [];
   function issue(field: string, message: string, level: DesignIssue['level'] = 'error') {
     issues.push({ level, field, message });
   }
 
-  if (!d.tableName.trim()) {
-    issue('tableName', '表名不能为空');
-  } else if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(d.tableName.trim())) {
-    issue('tableName', '表名只能含字母、数字、下划线，且以字母或下划线开头');
+  // 与 quoteIdentifier 共用判定，检查转义前的最终名字。
+  function check(field: string, label: string, ...names: string[]) {
+    for (const name of names) {
+      const reason = identifierIssue(name);
+      if (reason) {
+        issue(field, label + reason);
+        return false;
+      }
+    }
+    return true;
+  }
+  const table = d.tableName.trim();
+  check('tableName', '表名', table);
+  check('tableName', '库表或字段名', ...targets);
+  if (table && !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(table)) {
+    issue('tableName', '表名限英文字母、数字和下划线，不能以数字开头');
   }
 
   if (d.columns.length === 0) {
@@ -313,14 +315,15 @@ export function validateDesign(d: TableDesign): DesignIssue[] {
     } else if (seen.has(key)) {
       issue(field, `字段名「${c.name}」重复`);
     } else {
+      check(field, '字段名', c.name);
       seen.set(key, c);
     }
-    if (renamed(c)) issue(field, `不支持将已有字段「${c.originalName}」改名`);
+    if (c.originalName !== undefined && c.name !== c.originalName) issue(field, `不支持将已有字段「${c.originalName}」改名`);
 
     if (!c.type) {
       issue(field, '字段类型不能为空');
     } else if (invalidMembers(c)) {
-      issue(field, `字段 ${c.name} 的成员清单无效或不支持，请用 SQL 编辑器处理`);
+      issue(field, `字段 ${c.name} 的成员清单无效或不支持，请用 SQL 编辑器`);
     }
 
     if (c.length && !/^\d+$/.test(c.length)) {
@@ -351,18 +354,19 @@ export function validateDesign(d: TableDesign): DesignIssue[] {
   }
 
   const reference = (name: string) => seen.get(name.toLowerCase()) ?? seen.get(name.trim().toLowerCase());
+  function local(field: string, label: string, name: string) {
+    if (!name.trim()) issue(field, '请选择' + label);
+    else if (check(field, label, name) && !reference(name)) issue(field, `${label}引用了不存在的字段「${name}」`);
+  }
   // 索引：名字可空（自动生成），但列必须存在
   for (const idx of d.indexes) {
     const field = `idx:${idx.key}`;
+    check(field, '索引名', indexName(idx));
     if (idx.columns.length === 0) {
       issue(field, '索引至少要选一个字段');
     }
     for (const ic of idx.columns) {
-      if (!ic.column.trim()) {
-        issue(field, '请选择索引字段');
-      } else if (!reference(ic.column)) {
-        issue(field, `索引引用了不存在的字段「${ic.column}」`);
-      }
+      local(field, '索引字段', ic.column);
       if (ic.prefixLength && !/^\d+$/.test(ic.prefixLength)) {
         issue(field, `索引前缀长度必须是数字`);
       }
@@ -372,23 +376,19 @@ export function validateDesign(d: TableDesign): DesignIssue[] {
   // 外键：列/引用列数量要一致，且引用了存在的字段
   for (const fk of d.foreignKeys) {
     const field = `fk:${fk.key}`;
+    check(field, '外键名', fkName(fk));
+    check(field, '外键引用表', fk.refTable.trim());
+    const refDb = fk.refDatabase.trim();
+    if (refDb) check(field, '引用库名', refDb);
     if (fk.columns.length === 0) {
       issue(field, '外键至少要选一个字段');
-    }
-    if (!fk.refTable.trim()) {
-      issue(field, '外键引用表不能为空');
     }
     if (fk.columns.length !== fk.refColumns.length) {
       issue(field, '外键字段与引用字段数量必须一致');
     }
     if (fk.refColumns.some(c => !c.trim())) issue(field, '请选择外键引用字段');
-    for (const c of fk.columns) {
-      if (!c.trim()) {
-        issue(field, '请选择外键本表字段');
-      } else if (!reference(c)) {
-        issue(field, `外键引用了不存在的字段「${c}」`);
-      }
-    }
+    else check(field, '引用字段', ...fk.refColumns);
+    for (const c of fk.columns) local(field, '外键本表字段', c);
     if ((fk.onDelete === 'SET NULL' || fk.onUpdate === 'SET NULL')) {
       const nullableOk = fk.columns.every(c => reference(c)?.nullable);
       if (!nullableOk) {
@@ -421,10 +421,7 @@ function columnDefault(c: DesignColumn): string {
   if (c.defaultValue === null) return '';
   const v = c.defaultValue.trim();
   if (v === '') return ' DEFAULT \'\'';
-  if (NUMERIC_TYPES.test(c.type)) {
-    return ` DEFAULT ${v}`;
-  }
-  if (VALUE_FUNCS.test(v)) {
+  if (NUMERIC_TYPES.test(c.type) || VALUE_FUNCS.test(v)) {
     return ` DEFAULT ${v}`;
   }
   return ` DEFAULT '${v.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
@@ -451,19 +448,23 @@ function indexDef(idx: DesignIndex, includeComment = true): string {
     const name = quoteIdentifier(ic.column);
     return ic.prefixLength ? `${name}(${ic.prefixLength})` : name;
   });
-  const name = idx.name.trim() || autoIndexName(idx);
+  const name = indexName(idx);
   const kind = idx.kind === 'unique' ? 'UNIQUE ' : idx.kind === 'fulltext' ? 'FULLTEXT ' : idx.kind === 'spatial' ? 'SPATIAL ' : '';
   return `  ${kind}INDEX ${quoteIdentifier(name)} (${parts.join(', ')})${includeComment && idx.comment ? ` COMMENT '${idx.comment.replace(/'/g, "''")}'` : ''}`;
 }
 
 /** 自动生成索引名（未命名时）：idx_<col1>_<col2>（复合取前两个） */
-function autoIndexName(idx: DesignIndex): string {
-  return 'idx_' + idx.columns.slice(0, 2).map((c) => c.column).join('_');
+function indexName(idx: DesignIndex): string {
+  return idx.name.trim() || 'idx_' + idx.columns.slice(0, 2).map((c) => c.column).join('_');
+}
+
+function fkName(fk: DesignForeignKey): string {
+  return fk.name.trim() || `fk_${fk.columns[0]}`;
 }
 
 function fkDef(fk: DesignForeignKey, database: string): string {
   const refDb = fk.refDatabase.trim() || database;
-  const name = fk.name.trim() || `fk_${fk.columns[0]}`;
+  const name = fkName(fk);
   const cols = fk.columns.map(quoteIdentifier).join(', ');
   const refCols = fk.refColumns.map(quoteIdentifier).join(', ');
   const ref = quoteQualified([refDb, fk.refTable.trim()]);
@@ -481,8 +482,8 @@ export interface CreateDdlResult {
  * 生成 CREATE TABLE（新表保存）。
  * 返回 null + issues 表示有校验错误，不能执行。
  */
-export function buildCreateTable(database: string, d: TableDesign): CreateDdlResult {
-  const issues = validateDesign(d).filter((i) => i.level === 'error');
+export function buildCreateTable(database: string, d: TableDesign, base?: (OriginalTable & { name: string }) | null): CreateDdlResult {
+  const issues = validateDesign(d, base ? targets(database, base.name, base) : [database]).filter(i => i.level === 'error');
   if (issues.length > 0) return { sql: null, issues };
 
   const parts: string[] = [];
@@ -519,9 +520,14 @@ interface OriginalTable {
   }[];
 }
 
+/** DROP 引用的原始列不一定仍留在草稿中。 */
+function targets(database: string, name: string, base: OriginalTable) {
+  return [database, name, ...base.columns.map(c => c.name)];
+}
+
 /** 两个预览共享同一次校验。编辑中有错误时不拼装任何差异，避免显示部分变更。 */
 export function buildDesignPreview(database: string, design: TableDesign, base: (OriginalTable & { name: string }) | null) {
-  const create = buildCreateTable(database, design);
+  const create = buildCreateTable(database, design, base);
   const alter = base && create.sql ? alterDiff(database, base.name, base, design) : { statements: [], summary: [] };
   return { create, alter };
 }
@@ -543,7 +549,7 @@ export function buildAlterStatements(
   original: OriginalTable,
   design: TableDesign,
 ): AlterDiff {
-  if (validateDesign(design).some(i => i.level === 'error')) return { statements: [], summary: [] };
+  if (validateDesign(design, targets(database, tableName, original)).some(i => i.level === 'error')) return { statements: [], summary: [] };
   return alterDiff(database, tableName, original, design);
 }
 
@@ -582,8 +588,7 @@ function alterDiff(database: string, tableName: string, original: OriginalTable,
     const newType = columnType(c);
     const typeChanged = normalizeType(o.dataType) !== normalizeType(newType);
     const nullChanged = o.nullable !== c.nullable;
-    const defaultChanged = (o.defaultValue ?? null) !== (c.defaultValue === '' && !NUMERIC_TYPES.test(c.type) ? c.defaultValue : c.defaultValue ?? null) &&
-      String(o.defaultValue ?? '') !== String(c.defaultValue ?? '');
+    const defaultChanged = String(o.defaultValue ?? '') !== String(c.defaultValue ?? '');
     const commentChanged = (o.comment ?? '') !== c.comment;
     const autoIncChanged = o.autoIncrement !== c.autoIncrement;
     const charsetChanged = (o.charset ?? '') !== c.charset || (o.collation ?? '') !== c.collation;
@@ -612,7 +617,7 @@ function alterDiff(database: string, tableName: string, original: OriginalTable,
   // 索引：v1 只生成「新增索引」（原有索引的删除需要索引元数据支持，v1 设计器
   // 新建索引保存后刷新 schema；删除索引走 SQL 编辑器）
   for (const idx of design.indexes) {
-    append(`ADD ${indexDef(idx, false).trim()}`, `新增索引 ${idx.name.trim() || autoIndexName(idx)}`);
+    append(`ADD ${indexDef(idx, false).trim()}`, `新增索引 ${indexName(idx)}`);
   }
 
   // 外键：同上，v1 只生成新增

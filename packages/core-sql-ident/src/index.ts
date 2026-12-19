@@ -24,20 +24,20 @@ export class IdentifierError extends Error {
   }
 }
 
+/** 预检与最终转义共用同一判定，编辑中只提示原因，不回显无效名字。 */
+export function identifierIssue(name: string): string | undefined {
+  if (typeof name !== 'string' || !name) return '不能为空';
+  if (name.length > MAX_IDENT_LEN) return `超过 MySQL 标识符上限 ${MAX_IDENT_LEN} 字符`;
+  if (name.includes('\0')) return '包含 NUL 字符';
+}
+
 /**
  * 校验并转义单个标识符。
  * @throws IdentifierError 名字为空 / 超长 / 含 NUL 字符
  */
 export function quoteIdentifier(name: string): string {
-  if (typeof name !== 'string' || name.length === 0) {
-    throw new IdentifierError(String(name), '不能为空');
-  }
-  if (name.length > MAX_IDENT_LEN) {
-    throw new IdentifierError(name, `超过 MySQL 标识符上限 ${MAX_IDENT_LEN} 字符`);
-  }
-  if (name.includes('\0')) {
-    throw new IdentifierError(name, '包含 NUL 字符');
-  }
+  const issue = identifierIssue(name);
+  if (issue) throw new IdentifierError(String(name), issue);
   return `\`${name.replace(/`/g, '``')}\``;
 }
 

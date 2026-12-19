@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { quoteIdentifier } from '@dbstudio/core-sql-ident';
 import {
   newTableDesign,
   emptyColumn,
@@ -6,6 +7,7 @@ import {
   emptyForeignKey,
   validateDesign,
   buildCreateTable,
+  buildDesignPreview,
   buildAlterStatements,
   designFromTableMeta,
   rebaseColumns,
@@ -387,6 +389,85 @@ describe('buildAlterStatements', () => {
     expect(alter.statements[1]).toContain('FOREIGN KEY (` name`) REFERENCES `db`.`users` (` id`)');
     d.indexes[0].columns[0].prefixLength = 'x';
     expect(buildAlterStatements('db', 't', meta, d)).toEqual({ statements: [], summary: [] });
+  });
+
+  it.each(['表名', '字段名', '索引名', '外键名', '引用库', '引用表', '引用字段'] as const)(
+    '%s 使用实际标识符长度，非法时所有预览都不产出语句', target => {
+      for (const name of ['x'.repeat(64), 'x'.repeat(65), 'x\0y', '中文`'.repeat(21) + '字', ' ' + '字'.repeat(63)]) {
+        if (target === '表名' && !name.startsWith('x')) continue;
+        const d = baseDesign();
+        d.columns[1].comment = '保留草稿';
+        const fk = { ...emptyForeignKey(), columns: ['name'], refTable: 'users', refColumns: ['user_id'] };
+        if (target === '表名') d.tableName = name;
+        else if (target === '字段名') d.columns.push(col({ name, type: 'int' }));
+        else if (target === '索引名') d.indexes.push({ ...emptyIndex(), name, columns: [{ column: 'id', prefixLength: '' }] });
+        else {
+          if (target === '外键名') fk.name = name;
+          if (target === '引用库') fk.refDatabase = name;
+          if (target === '引用表') fk.refTable = name;
+          if (target === '引用字段') fk.refColumns = [name];
+          d.foreignKeys.push(fk);
+        }
+        const issues = validateDesign(d);
+        const create = buildCreateTable('db', d);
+        const alter = buildAlterStatements('db', 't', original, d);
+        if (name.length <= 64 && !name.includes('\0')) {
+          expect(issues).toEqual([]);
+          expect(create.sql).toContain(quoteIdentifier(['字段名', '引用字段'].includes(target) ? name : name.trim()));
+          expect(alter.statements.length).toBeGreaterThan(0);
+        } else {
+          expect(() => quoteIdentifier(name)).toThrow();
+          expect(issues.some(i => i.level === 'error' && i.message.includes(name.includes('\0') ? 'NUL' : '64'))).toBe(true);
+          expect(create.sql).toBeNull();
+          expect(alter).toEqual({ statements: [], summary: [] });
+        }
+      }
+    },
+  );
+
+  it.each(['索引', '复合索引', '外键'])('自动%s名过长时提示显式命名，保留字段原文', kind => {
+    const d = baseDesign();
+    const name = '字'.repeat(kind === '复合索引' ? 58 : 64);
+    d.columns.push(col({ name, type: 'int' }));
+    if (kind === '外键') d.foreignKeys.push({ ...emptyForeignKey(), columns: [name], refTable: 'users', refColumns: ['uid'] });
+    else d.indexes.push({ ...emptyIndex(), columns: (kind === '复合索引' ? [name, 'id'] : [name])
+      .map(column => ({ column, prefixLength: '' })) });
+    const preview = () => buildDesignPreview('db', d, { ...original, name: 't' });
+    const invalid = preview();
+    expect(invalid.create.sql).toBeNull();
+    expect(invalid.create.issues[0].message).toMatch(kind === '外键' ? /外键名.*64/ : /索引名.*64/);
+    expect(invalid.alter).toEqual({ statements: [], summary: [] });
+    const short = '短`名';
+    (d.foreignKeys[0] ?? d.indexes[0]).name = short;
+    const corrected = preview();
+    expect(corrected.create.issues).toEqual([]);
+    expect(corrected.alter.statements[1]).toContain(quoteIdentifier(short));
+    expect(corrected.alter.statements[1]).toContain(quoteIdentifier(name));
+    expect(corrected.create.sql).toContain(quoteIdentifier(name));
+  });
+
+  it.each([' '.repeat(63) + 'id', '未'.repeat(65), '未\0选'])('索引和外键引用本表字段时直接检查原文 %j', long => {
+    const d = baseDesign();
+    d.indexes.push({ ...emptyIndex(), name: 'idx', columns: [{ column: long, prefixLength: '' }] });
+    d.foreignKeys.push({ ...emptyForeignKey(), name: 'fk', columns: [long], refTable: 'users', refColumns: ['uid'] });
+    expect(validateDesign(d).filter(i => i.level === 'error' && i.message.includes(long.includes('\0') ? 'NUL' : '64'))).toHaveLength(2);
+    expect(buildCreateTable('db', d).sql).toBeNull();
+    expect(buildAlterStatements('db', 't', original, d).statements).toEqual([]);
+  });
+
+  it('目标库、原表与删除列名非法时也不输出部分语句', () => {
+    const d = baseDesign();
+    d.columns[1].comment = '变更';
+    for (const name of ['x\0y', '表'.repeat(65)]) {
+      expect(buildCreateTable(name, d).sql).toBeNull();
+      expect(buildAlterStatements(name, 't', original, d).statements).toEqual([]);
+      expect(buildAlterStatements('db', name, original, d).statements).toEqual([]);
+      const base = { name: 't', columns: [...original.columns, { ...original.columns[1], name }] };
+      const result = buildDesignPreview('db', d, base);
+      expect(result.create.sql).toBeNull();
+      expect(result.alter).toEqual({ statements: [], summary: [] });
+      expect(buildAlterStatements('db', 't', base, d).statements).toEqual([]);
+    }
   });
 });
 

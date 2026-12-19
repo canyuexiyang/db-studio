@@ -144,7 +144,7 @@ export function TableDesigner({
   async function save() {
     if (reopenReason) return;
     if (errors.length > 0) {
-      onToast(`还有 ${errors.length} 个校验错误，先修正再保存`);
+      onToast(errors[0].message);
       return;
     }
 
@@ -230,7 +230,7 @@ export function TableDesigner({
 
   const ddlPreview = create.sql && isEdit && ddlView === 'diff'
     ? alter.statements.map(s => s + ';').join('\n') || '-- 无结构改动'
-    : create.sql ?? '-- 校验未通过，无法生成 DDL';
+    : create.sql ?? '-- 校验未通过';
 
   return (
     <div className="modal-mask" onClick={saving ? undefined : onClose}>
@@ -300,7 +300,7 @@ export function TableDesigner({
                     type="button"
                     className="designer-failure-close"
                     onClick={() => setFailure(null)}
-                    title="收起这条报告（结构改动不会回滚）"
+                    title="收起报告（不会回滚）"
                     data-testid="designer-failure-close"
                   >
                     <IconX size={11} />
