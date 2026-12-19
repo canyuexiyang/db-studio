@@ -896,9 +896,12 @@ const demoBackend: Backend = {
     const total = byOrderNo ? Number(!!orderNumber && sourceOffset >= 0 && sourceOffset < rows) : rows;
     const remaining = Math.max(0, total - pageOffset);
     const count = Math.min(remaining, req.limit ?? 3000);
-    const payload = req.table === DEMO_WIDE_TABLE_NAME
-      ? buildDemoWidePayload(count, pageOffset)
-      : buildDemoPayload(count, sourceOffset + pageOffset);
+    // id 是连续且唯一的主键。先从匹配区间的末端定位降序页，再按原行号只生成这一页。
+    const first = req.orderBy?.[0];
+    const descending = first?.column === 'id' && first.direction === 'DESC';
+    const start = sourceOffset + (descending ? remaining - 1 : pageOffset);
+    const buildPage = req.table === DEMO_WIDE_TABLE_NAME ? buildDemoWidePayload : buildDemoPayload;
+    const payload = buildPage(count, start, descending ? -1 : 1);
     return {
       payload,
       elapsedMs: 8,

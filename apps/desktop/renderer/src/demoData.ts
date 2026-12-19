@@ -53,10 +53,10 @@ export const DEMO_TABLE_META: TableMeta = {
 const STATUSES = ['paid', 'unpaid', 'refunded'];
 
 /** 造 rows。刻意让部分行为 NULL，用来验证 NULL 与空串的视觉区分 */
-export function buildDemoPayload(n: number, offset = 0) {
+export function buildDemoPayload(n: number, offset = 0, step: 1 | -1 = 1) {
   const rows: unknown[][] = new Array(n);
   for (let i = 0; i < n; i++) {
-    const r = i + offset;
+    const r = offset + i * step;
     rows[i] = [
       String(r + 1), // R10 副作用：BIGINT 也是字符串
       `NO${String(100000 + r)}`,
@@ -140,10 +140,10 @@ export const DEMO_WIDE_TABLE_NAME = DEMO_WIDE_TABLE_META.name;
  * 行数刻意给 2000（不是 50000）：宽表的验证重点是横向，
  * 少一点行数让 e2e 打开更快，纵向虚拟滚动的压力测试已由 order 表覆盖。
  */
-export function buildDemoWidePayload(n = 2000, offset = 0) {
+export function buildDemoWidePayload(n = 2000, offset = 0, step: 1 | -1 = 1) {
   const rows: unknown[][] = new Array(n);
   for (let index = 0; index < n; index++) {
-    const r = index + offset;
+    const r = offset + index * step;
     const vals: unknown[] = [String(r + 1), `实体 ${r + 1}`];
     for (let i = 1; i <= 38; i++) {
       if (i % 3 === 0) vals.push(i % 7 === 0 ? null : `v${i}-${r % 100}`);
