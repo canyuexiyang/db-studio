@@ -1,12 +1,14 @@
 'use strict';
 // 导入预演、独立 worker 和网格共享。不得依赖文件读取、UI 或构建产物。
 
-// 仅对整型识别显示宽度与修饰符。不能从 enum 候选项等其他声明中截取类型名。
+// 只解析完整声明，不从 enum 候选项等文字中截取类型名。
 const INTEGER_DECL = /^(tinyint|smallint|mediumint|int|integer|bigint)\b(?:\s*\(\s*\d+\s*\))?(?:\s*(?:unsigned|signed)\b)?(?:\s*zerofill)?$/;
+const DECIMAL_DECL = /^(decimal|numeric)\b(?:\s*\(\s*(\d+)(?:\s*,\s*(\d+))?\s*\))?(?:\s*(?:unsigned|signed)\b)?(?:\s*zerofill)?$/i;
+const UNSIGNED = /\b(?:unsigned|zerofill)\b/i;
 
 function baseType(dataType) {
   const declaration = (dataType || '').trim().toLowerCase();
-  return INTEGER_DECL.exec(declaration)?.[1] ?? declaration.replace(/\(.*\)$/, '').trim();
+  return INTEGER_DECL.exec(declaration)?.[1] ?? DECIMAL_DECL.exec(declaration)?.[1] ?? declaration.replace(/\(.*\)$/, '').trim();
 }
 
 function isNumericType(dataType) {
@@ -32,7 +34,7 @@ function integerRangeIssue(text, col, type) {
   let start = negative ? 1 : 0;
   while (text[start] === '0') start++;
   if (start === text.length) return null; // -0 对无符号列也是零
-  const unsigned = /\b(?:unsigned|zerofill)\b/i.test(col.dataType);
+  const unsigned = UNSIGNED.test(col.dataType);
   const [lower, upper, unsignedMax] = INTEGER_LIMITS[type === 'integer' ? 'int' : type];
   const max = unsigned ? unsignedMax : upper;
   const limit = negative ? (unsigned ? '0' : lower) : max;
@@ -43,6 +45,35 @@ function integerRangeIssue(text, col, type) {
     reasonCode: 'range',
     reason: `列 ${col.name} 超出 ${type}${unsigned ? ' unsigned' : ''} 范围，请输入 ${min} 至 ${max} 的整数`,
   };
+}
+
+/** 只计数，不转换原值。整数前导零和小数尾零均不占用有效位。 */
+function decimalIssue(text, col) {
+  const declaration = DECIMAL_DECL.exec(col.dataType.trim());
+  if (!declaration) return null;
+  const negative = text.startsWith('-');
+  const dot = text.indexOf('.');
+  const integerEnd = dot < 0 ? text.length : dot;
+  let start = negative ? 1 : 0;
+  while (text[start] === '0') start++;
+  let end = text.length;
+  if (dot >= 0) while (text[end - 1] === '0') end--;
+  const whole = integerEnd - start;
+  const fraction = dot < 0 ? 0 : end - dot - 1;
+  if (negative && (whole || fraction) && UNSIGNED.test(col.dataType)) {
+    return { reasonCode: 'decimal', reason: `列 ${col.name} 是无符号定点数，请输入非负数` };
+  }
+  // 未声明精度时没有可靠的位数限制。DECIMAL(p) 的小数位数为零。
+  if (!declaration[2]) return null;
+  const precision = Number(declaration[2]);
+  const scale = Number(declaration[3] ?? 0);
+  if (whole > precision - scale || fraction > scale) {
+    return {
+      reasonCode: 'decimal',
+      reason: `列 ${col.name} 超出定点数精度，整数部分最多 ${precision - scale} 位，小数部分最多 ${scale} 位`,
+    };
+  }
+  return null;
 }
 
 function isTemporalType(dataType) {
@@ -88,15 +119,18 @@ function validateValue(text, col, source, raw = text) {
   if (isNumericType(type)) {
     const trimmed = text.trim();
     const integer = isIntegerType(type);
+    const decimal = type === 'decimal' || type === 'numeric';
     if (!/^-?\d+(\.\d+)?$/.test(trimmed)) {
-      const sample = integer && text.length > 64 ? '' : ` "${text}" `;
+      const sample = (integer || decimal) && text.length > 64 ? '' : ` "${text}" `;
       return { reasonCode: 'number', reason: `列 ${col.name} 是 ${type}，但值${sample}不是合法数值` };
     }
     if (integer && trimmed.includes('.')) {
       const sample = text.length > 64 ? '' : ` "${text}"`;
       return { reasonCode: 'integer', reason: `列 ${col.name} 是整数类型 ${type}，不接受小数${sample}` };
     }
-    return integer && !col.postgres ? integerRangeIssue(trimmed, col, type) : null;
+    if (col.postgres) return null;
+    if (integer) return integerRangeIssue(trimmed, col, type);
+    return decimal ? decimalIssue(trimmed, col) : null;
   }
 
   if (isTemporalType(col.dataType)) {

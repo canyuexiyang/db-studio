@@ -118,6 +118,21 @@ const integer = (name: string): Column => ({ name, dataType: 'bigint', nullable:
 const text = (name: string): Column => ({ name, dataType: 'text', nullable: true });
 
 describe('导入 worker 保真与失败行回执', () => {
+  it.each(['csv', 'json'] as const)('%s 定点数有损时跳过整行，精确参数按原顺序提交', async format => {
+    const rows = [['1', '000999.9900'], ['2', '1.001'], ['3', '1000'], ['4', '-0.001'], ['5', '-0.00']];
+    const filePath = createFile('fixed.' + format, format === 'csv'
+      ? rows.map(row => row.join(',')).join('\n')
+      : JSON.stringify(rows.map(([id, price]) => ({ id, price }))));
+    const columns = [integer('id'), { ...integer('price'), dataType: 'decimal(5,2) unsigned' }];
+    const { result, execute, query, close } = runImport({ filePath, format, hasHeader: false, columns });
+    expect(await result).toMatchObject({ type: 'done', rowsDone: 2, invalidRows: 3,
+      invalidDetail: [2, 3, 4].map(fileRow => ({ fileRow, column: 'price', reasonCode: 'decimal' })),
+    });
+    expect(execute.mock.calls.flatMap(call => call[1])).toEqual([...rows[0], ...rows[4]]);
+    expect(query).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['csv', 'json'] as const)('%s 对两种有符号范围逐行校验，合法参数不转为 Number', async format => {
     const rows = [['-128', '18446744073709551615'], ['128', '-1'], ['127', '0007'], ['1', '18446744073709551616']];
     const filePath = createFile('integer-range.' + format, format === 'csv'

@@ -112,6 +112,38 @@ describe('MySQL 整数的预演与绑定范围', () => {
   });
 });
 
+describe('MySQL 定点数的预演与绑定', () => {
+  const opts = { hasHeader: false, json: true, withPreview: true };
+  it.each([
+    ['decimal(5,2)', ['0', '999.99', '-999.99', ' 000999.9900 ', '-0.0000'], ['1000', '1.001', '-9000.01', '0.00001']],
+    ['NuMeRiC (10, 4) UNSIGNED', ['-0', '999999.9999', '0.00010', '-000.000'], ['1000000.00', '-0.01', '0.00105']],
+    ['decimal(3,3)', ['0.999', '-0.1000', '00.000'], ['1.0', '10', '0.0009']],
+    ['numeric(3)', ['999.0000', '-001'], ['1000', '1.01']],
+    ['decimal(2,0) zerofill', ['99', '-0.00'], ['-1', '100', '0.2']],
+    ['decimal(65,30)', ['9'.repeat(35) + '.' + '9'.repeat(30)], ['1' + '0'.repeat(35), '0.' + '0'.repeat(30) + '1']],
+  ] as const)('%s 只允许可精确表示的值，执行参数保留原文', (dataType, ok, bad) => {
+    const rows = [...ok, ...bad].map(value => [value]);
+    const columns = [C({ dataType })];
+    const preview = validatePreview(rows, ['c'], columns, false, opts);
+    const plan = buildInsertBatches('db', 't', rows, ['c'], columns, opts);
+    expect(plan.statements.flatMap(s => s.params)).toEqual(ok);
+    expect(plan.invalidRows).toEqual(preview.issues);
+    expect(preview.invalidRowCount).toBe(bad.length);
+    expect(plan.invalidRows).toMatchObject(bad.map((_, i) => ({ fileRow: ok.length + i + 1, reasonCode: 'decimal' })));
+    expect(runtime.buildInsertBatches('db', 't', rows, ['c'], columns, opts)).toEqual(plan);
+  });
+
+  it('可忽略的长前后零保留，极远处非零的小数位不四舍五入', () => {
+    const zeros = '0'.repeat(400000);
+    const ok = [zeros + '123.000', '-0.' + zeros, null];
+    const rows = [...ok, '0.' + zeros + '1', '9'.repeat(400000), zeros + 'x'].map(v => [v]);
+    const plan = buildInsertBatches('db', 't', rows, ['c'], [C({ dataType: 'decimal(65,30) unsigned' })], opts);
+    expect(plan.statements[0].params).toEqual(ok);
+    expect(plan.invalidRowCount).toBe(3);
+    expect(plan.invalidRows.every(issue => issue.reason.length < 130)).toBe(true);
+  });
+});
+
 describe('parseDelimited', () => {
   it('真正到达 EOF 时拒绝仍未闭合的引号', () => {
     expect(() => parseDelimited('id,note\r\n1,"unfinished\r\n', ',')).toThrow('引号未闭合');

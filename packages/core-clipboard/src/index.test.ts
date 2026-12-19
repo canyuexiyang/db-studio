@@ -498,6 +498,32 @@ describe('仅识别占据整个剪贴板的 HTML 表格', () => {
 });
 
 describe('类型校验', () => {
+  it('定点数只扣除整数前导零和小数末尾零，不能静默截断或舍入', () => {
+    const dataType = 'NuMeRiC(5, 2) unsigned zerofill';
+    const column = col('price', { dataType });
+    expect(baseType(dataType)).toBe('numeric');
+    expect(isNumericType(dataType)).toBe(true);
+    const target = { startRow: 0, startCol: 0, loadedRows: 2, columns: [column], editable: true };
+    const plan = planPasteFromText('0000999.9900\n-0.00\n1000\n0.001\n-0.1\nNULL\n""', target);
+    expect(plan.cells.map(cell => cell.value)).toEqual(['0000999.9900', '-0.00', null]);
+    expect(plan.issues.map(cell => cell.row)).toEqual([2, 3, 4, 6]);
+    expect(plan.issues[0].reason).toMatch(/整数.*3/);
+    expect(plan.issues[1].reason).toMatch(/小数.*2/);
+    expect(plan.issues[2].reason).toMatch(/非负|负数/);
+    expect(validateCellValue('0.00100', column)).toBe(plan.issues[1].reason);
+  });
+
+  it('无精度声明、浮点数、PostgreSQL 与枚举列不套用 MySQL 定点数限制', () => {
+    const postgres = { oid: 1700, attributeNumber: 1, typeKind: 'b', generated: false, insertable: true, updatable: true };
+    const value = '9'.repeat(70) + '.001';
+    for (const dataType of ['numeric', 'decimal', 'float', 'double(5,2)', 'real']) {
+      expect(validateCellValue(value, col('n', { dataType }))).toBeNull();
+    }
+    expect(validateCellValue(value, col('n', { dataType: 'numeric(100,10)', postgres }))).toBeNull();
+    expect(validateCellValue(value, col('n', { dataType: 'numeric', postgres }))).toBeNull();
+    expect(validateCellValue('ok', col('n', { dataType: "enum('decimal(3,2)','ok')" }))).toBeNull();
+  });
+
   it('无符号整数的网格粘贴保留精确值，越界值只进入错误草稿', () => {
     const dataType = 'BiGiNt(20) UnSiGnEd ZeRoFiLL';
     const column = col('key', { dataType });

@@ -7,7 +7,7 @@ interface ValidatedColumn {
 }
 
 interface ValidationIssue {
-  reasonCode: 'unicode' | 'not-null' | 'empty' | 'number' | 'integer' | 'range' | 'datetime' | 'enum' | 'length';
+  reasonCode: 'unicode' | 'not-null' | 'empty' | 'number' | 'integer' | 'range' | 'decimal' | 'datetime' | 'enum' | 'length';
   reason: string;
 }
 

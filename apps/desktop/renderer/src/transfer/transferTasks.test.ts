@@ -19,6 +19,17 @@ function fixture() {
 }
 
 describe('传输任务窗口内存', () => {
+  it('定点数越界错误报告不导出原值', async () => {
+    const { tasks, emit, saveBinary } = fixture();
+    tasks.register({ jobId: 'price', kind: 'import', title: '示例' });
+    emit('import', { jobId: 'price', type: 'done', rowsDone: 0, invalidRows: 1,
+      invalidDetail: [{ fileRow: 9, reason: '1234.5678', reasonCode: 'decimal' }] });
+    await tasks.saveErrorReport('price');
+    const csv = new TextDecoder().decode(saveBinary.mock.calls[0][1]);
+    expect(csv).toContain('9,,定点数超出字段范围或精度');
+    expect(csv).not.toContain('1234.5678');
+  });
+
   it('传输错误报告按整数越界分类，不导出原值', async () => {
     const { tasks, emit, saveBinary } = fixture();
     tasks.register({ jobId: 'range', kind: 'import', title: '示例' });
