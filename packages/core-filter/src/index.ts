@@ -298,12 +298,61 @@ export function nextId(prefix: string, existing: string[]): string {
 
 // ---------- 值处理 ----------
 
-/** 把列表输入（逗号/换行分隔）拆成候选值 */
+/** 仅在整项为 @"..." 时解码 JSON 字符串。遇到未转义的双引号就停止，
+ * 因而一次试读不会跨过下一个 @" 前缀反复扫描后面的清单。 */
+function quotedListItem(text: string, start: number) {
+  for (let i = start + 2; i < text.length; i++) {
+    if (text[i] === '\n') return;
+    if (text[i] === '\\') {
+      i++;
+      continue;
+    }
+    if (text[i] !== '"') continue;
+    let end = i + 1;
+    while (end < text.length && text[end] !== '\n' && /\s/.test(text[end])) end++;
+    if (end < text.length && text[end] !== ',' && text[end] !== '\n') return;
+    try {
+      return { value: JSON.parse(text.slice(start + 1, i + 1)) as string, end };
+    } catch {
+      return; // 无效转义或尚未写完时，保留原有普通片段语义。
+    }
+  }
+}
+
+/** 完整筛选器自由清单。裸空片段跳过，两个单引号明确表示空串。 */
 export function parseListInput(text: string): string[] {
-  return (text ?? '')
-    .split(/[,\n]/)
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
+  const values: string[] = [];
+  if (!text) return values;
+  let start = 0;
+  while (start < text.length) {
+    if (text[start] === ',' || /\s/.test(text[start])) {
+      start++;
+      continue;
+    }
+    const quoted = text.startsWith('@"', start) && quotedListItem(text, start);
+    if (quoted) {
+      values.push(quoted.value);
+      start = quoted.end + 1;
+      continue;
+    }
+    let end = start + 1;
+    while (end < text.length && text[end] !== ',' && text[end] !== '\n') end++;
+    const value = text.slice(start, end).trimEnd();
+    values.push(value === "''" ? '' : value);
+    start = end + 1;
+  }
+  return values;
+}
+
+/** 仅对有歧义的原值加标记。单行输入框会去掉回车和换行，必须先转义。 */
+export function formatListInput(values: readonly string[]): string {
+  return values.map(value => {
+    if (value === '') return "''";
+    if (value === "''" || value.startsWith('@"') || value.trim() !== value || /[,\x00-\x1f]/.test(value)) {
+      return '@' + JSON.stringify(value);
+    }
+    return value;
+  }).join(',');
 }
 
 /**

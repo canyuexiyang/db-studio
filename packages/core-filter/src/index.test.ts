@@ -10,6 +10,7 @@ import {
   conditionCount,
   effectiveConditionCount,
   nextId,
+  formatListInput,
   parseListInput,
   isConditionComplete,
   isConditionActive,
@@ -114,6 +115,31 @@ describe('条件模型', () => {
   it('列表输入按逗号与换行拆分', () => {
     expect(parseListInput('a, b\nc,,')).toEqual(['a', 'b', 'c']);
     expect(parseListInput('')).toEqual([]);
+  });
+
+  it('只将明确的两个单引号作为空串，保留重复、普通引号和 NULL 原文', () => {
+    expect(parseListInput(",, '', \n  , NULL, \\N, O'Reilly, '', ,")).toEqual(['', 'NULL', '\\N', "O'Reilly", '']);
+    expect(parseListInput("'one',\"two\",', '''',NOW()")).toEqual(["'one'", '"two"', "'", "''''", 'NOW()']);
+    expect(parseListInput(' , \r\n,, ')).toEqual([]);
+  });
+
+  it('单行回显原模型中的两个引号、分隔符、空白、反斜杠与转义前缀，再追加不会改变已有值', () => {
+    const values = ['', "''", 'a,b', ' 前后 ', 'a\nb\r\nc', 'C:\\x', '@"x"', 'x"y', '  ', '\t', '@"a,b"', '尾巴'];
+    const text = formatListInput(values);
+    expect(text).toContain("'',@\"''\",@\"a,b\"");
+    expect(text).not.toMatch(/[\r\n]/);
+    expect(parseListInput(text)).toEqual(values);
+    expect(parseListInput(text + ',next')).toEqual([...values, 'next']);
+    expect(formatListInput([])).toBe('');
+    expect(formatListInput(["O'Reilly", '"abc"', "''", ''])).toBe("O'Reilly,\"abc\",@\"''\",''");
+  });
+
+  it('只解码整项的 JSON 字符串，未完成、尾随文字和无效转义都作为普通输入', () => {
+    expect(parseListInput(' @"a,b" , @" a " ,@"a\\nb" , @"x\\"y\\\\z", tail')).toEqual(['a,b', ' a ', 'a\nb', 'x"y\\z', 'tail']);
+    expect(parseListInput('@"abc')).toEqual(['@"abc']);
+    expect(parseListInput('@"abc"tail,@"bad\\q",@""x,@null')).toEqual(['@"abc"tail', '@"bad\\q"', '@""x', '@null']);
+    expect(parseListInput('@"x,y')).toEqual(['@"x', 'y']);
+    expect(parseListInput('@"unfinished,'.repeat(20000))).toEqual(Array(20000).fill('@"unfinished'));
   });
 
   it('完整性判定：为空不需要值，between 需要两个', () => {

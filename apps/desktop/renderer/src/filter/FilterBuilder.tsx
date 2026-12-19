@@ -46,6 +46,7 @@ import {
   isConditionComplete,
   suggestMultiSelect,
   enumOptions,
+  formatListInput,
   parseListInput,
   nextId,
   emptyFilter,
@@ -705,7 +706,7 @@ export function listInputValue(cond: FilterCondition, draft?: ListEdit): string 
   if (draft && draft.values === cond.values && draft.column === cond.column && draft.operator === cond.operator) {
     return draft.text;
   }
-  return (cond.values ?? []).join(',');
+  return formatListInput(cond.values ?? []);
 }
 
 /** 与 core-filter 的绑定规则一致。范围和列表始终按各自的操作符解释。 */
@@ -834,8 +835,8 @@ function ConditionRow(props: {
           ) : (
             <input
               className="fb-input"
-              placeholder="多个值用逗号分隔"
-              title={title}
+              placeholder="逗号分隔，空串写 ''"
+              title={"空串写 ''，空片段忽略。含逗号、首尾空格或换行时，在 JSON 字符串前加 @，如 @\"a,b\"、@\"a\\nb\"。两个单引号原文写 @\"''\"。\n" + title}
               value={listInputValue(cond, listEdit)}
               onChange={(e) => {
                 const text = e.target.value;

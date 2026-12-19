@@ -5,6 +5,7 @@ import { buildWhere, parseListInput, type FilterCondition, type FilterModel } fr
 import { appendFilterGroups, buildInGroups, planInValues, splitInInput } from '../grid/filterBarModel';
 import type { ColumnMeta } from '@dbstudio/core-schema-cache';
 import { FilterBuilder, listInputValue, setGroupLogic } from './FilterBuilder';
+import { DataNavigation } from '../workspace/dataNavigation';
 
 function quickFilter(negated = false) {
   const plan = planInValues(splitInInput('paid,NULL'));
@@ -125,6 +126,40 @@ describe('完整筛选器自由输入 IN 清单', () => {
     expect(html).toContain('<option value="b" selected="">b</option>');
     expect(html).not.toContain('逗号分隔');
   });
+
+  it.each(['in', 'notIn'] as const)('%s 快筛空串转入完整筛选器后能追加、失焦并恢复历史', operator => {
+    const plan = planInValues(splitInInput("'',public 示例"));
+    const model = appendFilterGroups(null, buildInGroups('note', plan, operator === 'notIn').groups);
+    const cond = model.groups[0].conditions[0];
+    expect(listInputValue(cond)).toBe("'',public 示例");
+    let changed = edit(listInputValue(cond), cond);
+    for (const key of ',next, ') changed = edit(changed.displayed + key, changed.cond);
+    expect(changed.displayed).toBe("'',public 示例,next, ");
+    expect(listInputValue(changed.cond)).toBe("'',public 示例,next");
+    const next: FilterModel = { groups: [{ id: 'g', logic: 'AND', conditions: [changed.cond] }] };
+    const history = new DataNavigation();
+    history.record({ id: 'pg', sorts: [], filter: model }, [pgColumn]);
+    history.record({ id: 'pg', sorts: [], filter: next }, [pgColumn]);
+    expect(history.restore(history.target(-1)!)).toBe(true);
+    expect(listInputValue(history.current.filter!.groups[0].conditions[0], changed.draft)).toBe("'',public 示例");
+    const restored = structuredClone(history.filters('pg')[0].model);
+    expect(listInputValue(restored.groups[0].conditions[0], changed.draft)).toBe("'',public 示例,next");
+    expect(buildWhere(restored, { dialect: 'postgresql', columns: [pgColumn] }).params).toEqual(['', 'public 示例', 'next']);
+  });
+
+  it.each(['in', 'notIn'] as const)('%s 手输空串和单引号原文可区分，方言继续各自处理 NULL', operator => {
+    const { cond } = edit("'', O'Reilly, NULL, @\"''\", '',", { ...condition, operator });
+    const model: FilterModel = { groups: [{ id: 'g', logic: 'AND', conditions: [cond] }] };
+    const op = operator === 'in' ? 'IN' : 'NOT IN';
+    expect(buildWhere(model)).toMatchObject({
+      params: ['', "O'Reilly", null, "''", ''],
+      preview: 'WHERE `note` ' + op + " ('', 'O''Reilly', NULL, '''''', '')",
+    });
+    expect(buildWhere(model, { dialect: 'postgresql', columns: [pgColumn] })).toMatchObject({
+      params: ['', "O'Reilly", 'NULL', "''", ''],
+      preview: 'WHERE "note" ' + op + " ('', 'O''Reilly', 'NULL', '''''', '')",
+    });
+  });
 });
 
 describe('完整筛选器输入提示与参数绑定一致', () => {
@@ -189,6 +224,16 @@ describe('完整筛选器输入提示与参数绑定一致', () => {
       expect(hex.inputs[0]).toContain('十六进制');
       expect(hex.inputs[0]).not.toContain('NULL 按文本');
       expect(hex.params).toEqual([col.postgres ? '\\x00ff' : '00ff']);
+    }
+  });
+
+  it('仅清单输入框提示空串与特殊值写法', () => {
+    for (const column of [mysql, pgColumn]) {
+      const list = hints(column, 'in').inputs[0];
+      expect(list).toContain('空串');
+      expect(list).toContain('&#x27;&#x27;');
+      expect(list).toContain('@&quot;a,b&quot;');
+      expect(hints(column, 'eq').inputs[0]).not.toContain('@&quot;a,b&quot;');
     }
   });
 });
