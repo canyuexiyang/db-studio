@@ -235,6 +235,25 @@ describe('二进制导出按有效视图保留字节', () => {
   });
 });
 
+describe('CSV 分隔符校验', () => {
+  it.each(['', '"', ';"', '\r', '\n', 'a\0b', '\ud800', '\udfff', 'a\ud800b', '12345', '𠀀𠀀1', 0, false, {}, []]
+    .map(value => [value] as const))(
+    '拒绝无法使用的分隔符 %j', input => {
+      for (const build of [makeCsvCellWriter, makePgCsvCellWriter]) {
+        expect(() => build(input as string, '\\N')).toThrow('分隔符');
+      }
+    },
+  );
+
+  it.each([undefined, null, ' ', '\t', 'a', '[]', '||', '𠀀𠀀', '💡,', 'a\u0300', '\\', '中'])(
+    '保留有效分隔符 %j 及其引号规则，空选项默认逗号', delimiter => {
+      const d = delimiter ?? ',';
+      expect(makeCsvCellWriter(delimiter, '空')('b' + d + 'c')).toBe('"b' + d + 'c"');
+      expect(makePgCsvCellWriter(delimiter)('b' + d + 'c')).toBe('"b' + d + 'c"');
+    },
+  );
+});
+
 describe('PostgreSQL 快照 CSV', () => {
   it('在 CSV 转义前区分 NULL、空串和空字节，并保持精确文本与字节切片', () => {
     const encode = makePgCsvCellWriter(',');

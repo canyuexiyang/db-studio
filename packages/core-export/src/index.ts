@@ -304,14 +304,24 @@ function makeTextCellWriter(nullText: string, escape: (text: string) => string):
   return value => value == null ? nullCell : escape(cellText(value));
 }
 
+/** 与自定义分隔符输入框的 maxLength 一致。空格和 Tab 均是有效分隔符。 */
+export function csvDelimiterError(value: unknown): string | undefined {
+  if (value == null) return;
+  if (typeof value !== 'string' || !value.length) return '请输入分隔符';
+  if (value.length > 4) return '分隔符最多占 4 个 UTF-16 单元';
+  if (/["\r\n\0\uD800-\uDFFF]/u.test(value)) return '分隔符不能含双引号、换行、空字符或不完整字符';
+}
+
 /** CSV 写入按格式编译转义规则，避免每一格创建正则。 */
-export function makeCsvCellWriter(delimiter: string, nullText: string): (value: unknown) => string {
-  const escaped = delimiter.replace(/[.*+?^${}()|[\]\\-]/g, '\\$&');
+export function makeCsvCellWriter(delimiter: string | null | undefined, nullText: string): (value: unknown) => string {
+  const error = csvDelimiterError(delimiter);
+  if (error) throw new Error(error);
+  const escaped = (delimiter ?? ',').replace(/[.*+?^${}()|[\]\\-]/g, '\\$&');
   const needsQuote = new RegExp('["\\r\\n' + escaped + ']');
   return makeTextCellWriter(nullText, text => needsQuote.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text);
 }
 
-export function makePgCsvCellWriter(delimiter: string): (value: unknown) => string {
+export function makePgCsvCellWriter(delimiter: string | null | undefined): (value: unknown) => string {
   const escapeCsv = makeCsvCellWriter(delimiter, '');
   return value => {
     if (value == null) return escapeCsv('\\N');

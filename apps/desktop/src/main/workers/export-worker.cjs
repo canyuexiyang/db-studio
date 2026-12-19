@@ -22,7 +22,7 @@
 const { quoteIdentifier, quoteQualified, joinIdentifiers } = require('./sql-ident-core.cjs');
 const { connectWorker } = require('./worker-connection.cjs');
 const {
-  makeCsvCellWriter, makePgCsvCellWriter, makeMarkdownCellWriter, mysqlTextLiteral,
+  csvDelimiterError, makeCsvCellWriter, makePgCsvCellWriter, makeMarkdownCellWriter, mysqlTextLiteral,
   excelWriterOptions, XLSX_DATA_ROWS_PER_SHEET, sanitizeCell, columnName,
 } = require('./export-core.cjs');
 const parentPort = process.parentPort;
@@ -61,8 +61,10 @@ async function main() {
   const streamedSnapshot = Number.isSafeInteger(job.snapshotRowCount) && job.snapshotRowCount > 0;
   // E2 细化选项：缺省回各格式历史默认值。xlsx/json/sql 刻意忽略 options（见各分支注释）
   const options = job.options || {};
-  const delimiter =
-    typeof options.delimiter === 'string' && options.delimiter.length > 0 ? options.delimiter : ',';
+  const delimiter = options.delimiter ?? ',';
+  // 尚未创建文件时直接拒绝，避免进入半截文件清理逻辑。
+  const message = format === 'csv' && csvDelimiterError(delimiter);
+  if (message) return send({ type: 'error', jobId, message, fatal: true });
   const bom = options.encoding === 'utf8-bom';
   const nullText = options.nullText == null ? '\\N' : String(options.nullText);
   const includeHeader = options.includeHeader !== false;

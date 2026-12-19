@@ -28,6 +28,8 @@ describe('导出 worker', () => {
   let outputPath: string;
   const nativeQuery = vi.fn((_sql: string) => rowsStream([[Buffer.from('c0ff00', 'hex')]]));
   const execute = vi.fn((_sql: string, values: string[]) => rowsStream([[values[0]]]));
+  const openSync = vi.fn(fs.openSync);
+  const unlinkSync = vi.fn(fs.unlinkSync);
   const metadataQuery = vi.fn(async (sql: string) => {
     if (sql === 'SHOW TABLES') return [[['base'], ['visible_view']]];
     if (sql === "SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'") return [[['base', 'BASE TABLE']]];
@@ -46,19 +48,21 @@ describe('导出 worker', () => {
     rmSync(directory, { recursive: true, force: true });
   });
 
-  async function writeWorkerFile(job: object, chunks?: readonly unknown[][][], core: object = exportCore): Promise<unknown> {
+  const connectWorker = vi.fn(async () => ({
+    connection: { connection: { query: nativeQuery, execute }, query: metadataQuery },
+    close: async () => undefined,
+  }));
+
+  async function workerTerminal(job: object, chunks?: readonly unknown[][][], core: object = exportCore): Promise<unknown> {
     const parentPort = new EventEmitter();
     const run = runInThisContext(`(function(require, process) {\n${source}\n})`);
     const modules = new Map<string, unknown>([
-      ['node:fs', fs],
+      ['node:fs', { ...fs, openSync, unlinkSync }],
       ['exceljs', ExcelJS],
       ['./export-core.cjs', core],
       ['./ipc-codec-core.cjs', codec],
       ['./sql-ident-core.cjs', sqlIdent],
-      ['./worker-connection.cjs', { connectWorker: async () => ({
-        connection: { connection: { query: nativeQuery, execute }, query: metadataQuery },
-        close: async () => undefined,
-      }) }],
+      ['./worker-connection.cjs', { connectWorker }],
     ]);
     const done = new Promise((resolve) => parentPort.on('output', (msg) => {
       if (msg.type === 'done' || msg.type === 'error') resolve(msg);
@@ -80,7 +84,11 @@ describe('导出 worker', () => {
         expect(await ack).toMatchObject({ type: 'snapshot-ack', offset });
       }
     }
-    const terminal = await done;
+    return done;
+  }
+
+  async function writeWorkerFile(job: object, chunks?: readonly unknown[][][], core: object = exportCore): Promise<unknown> {
+    const terminal = await workerTerminal(job, chunks, core);
     expect(terminal).toMatchObject({ type: 'done' });
     return terminal;
   }
@@ -89,6 +97,31 @@ describe('导出 worker', () => {
     await writeWorkerFile(job, chunks);
     return readFileSync(outputPath, 'utf8');
   }
+
+  it('无效 CSV 分隔符直接上报原任务错误，不连接、打开或删除文件，不等待快照批次', async () => {
+    fs.writeFileSync(outputPath, '原文件');
+    for (const delimiter of ['', '"', 'x"', '\r', '\n', 'a\0', '\ud800', '\udfff', '𠀀𠀀a', [], false, 1]) {
+      for (const source of [{}, { rows: [[1]] }, { snapshotRowCount: 1 }]) {
+        const result = await workerTerminal({ ...source, format: 'csv', columns: fields, options: { delimiter } });
+        expect(result).toMatchObject({ type: 'error', jobId: 'test', message: expect.stringContaining('分隔符'), fatal: true });
+      }
+    }
+    expect(openSync).not.toHaveBeenCalled();
+    expect(unlinkSync).not.toHaveBeenCalled();
+    expect(connectWorker).not.toHaveBeenCalled();
+    expect(readFileSync(outputPath, 'utf8')).toBe('原文件');
+  });
+
+  it('CSV 缺省逗号，空格、Tab 和多字符分隔符原样生效，其余格式忽略该选项', async () => {
+    const job = { columns: [{ name: '一' }, { name: '二' }], rows: [[1, '"']] };
+    for (const delimiter of [undefined, null, ' ', '\t', '💡💡', ';;', '甲乙']) {
+      const d = delimiter ?? ',';
+      expect(await runWorker({ ...job, format: 'csv', options: { delimiter } })).toBe('一' + d + '二\n1' + d + '""""\n');
+    }
+    for (const format of ['xlsx', 'markdown', 'sql', 'json']) {
+      expect(await writeWorkerFile({ ...job, format, options: { delimiter: '"' } })).toMatchObject({ rowsWritten: 1 });
+    }
+  });
 
   it.each(['csv', 'markdown', 'json', 'xlsx'])('%s 普通及分批快照、重查统一保留完整二进制、空字节和 NULL', async format => {
     const columns = ['id', 'payload', 'empty_bytes', 'missing', 'stamp'].map(name => ({ name }));

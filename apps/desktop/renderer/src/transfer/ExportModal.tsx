@@ -24,9 +24,9 @@
  *  - xlsx/json/sql：忽略 options（列名行是 Excel 结构必需 / JSON 自带键 / SQL 无表头概念）
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { Backend } from '../backend';
-import type { ExportResult } from '@dbstudio/core-export';
+import { csvDelimiterError, type ExportResult } from '@dbstudio/core-export';
 import type { TableMeta } from '@dbstudio/core-schema-cache';
 import { toOpenTableFilter, type FilterModel } from '@dbstudio/core-filter';
 import {
@@ -150,6 +150,8 @@ export function ExportModal({
   const [onlyVisibleColumns, setOnlyVisibleColumns] = useState(locallyFiltered);
   const [advOpen, setAdvOpen] = useState(false);
   const [delimiter, setDelimiter] = useState<string>(',');
+  const issueId = useId();
+  const delimiterError = format === 'csv' ? csvDelimiterError(delimiter) : undefined;
   const [encoding, setEncoding] = useState<'utf8' | 'utf8-bom'>('utf8');
   const [nullText, setNullText] = useState<string>('\\N');
   const [includeHeader, setIncludeHeader] = useState<boolean>(true);
@@ -225,7 +227,7 @@ export function ExportModal({
   );
 
   const start = useCallback(async () => {
-    if (startingRef.current) return;
+    if (startingRef.current || delimiterError) return;
     startingRef.current = true;
     let jobId: string | null = null;
     try {
@@ -305,7 +307,7 @@ export function ExportModal({
     } finally {
       startingRef.current = false;
     }
-  }, [backend, connId, database, format, table, sql, columns, hasSql, dbScope, delimiter, encoding, nullText, includeHeader, scope, exportFilter, resultColumns, snapshot, visibleColumns, onlyVisible, onToast, tasks, receiveEvent, postgres, snapshotQueryId]);
+  }, [backend, connId, database, format, table, sql, columns, hasSql, dbScope, delimiter, delimiterError, encoding, nullText, includeHeader, scope, exportFilter, resultColumns, snapshot, visibleColumns, onlyVisible, onToast, tasks, receiveEvent, postgres, snapshotQueryId]);
 
   const cancel = useCallback(async () => {
     if (!jobIdRef.current) return;
@@ -442,6 +444,8 @@ export function ExportModal({
                               placeholder="自定义"
                               title="自定义分隔符（1~4 个字符）"
                               aria-label="自定义分隔符"
+                              aria-invalid={!!delimiterError}
+                              aria-describedby={delimiterError ? issueId : undefined}
                             />
                           </div>
                         </div>
@@ -513,11 +517,15 @@ export function ExportModal({
             </div>
           )}
         </div>
+        {phase === 'pick' && delimiterError && (
+          <span className="export-hint" id={issueId} role="alert"><b className="bad">{delimiterError}</b></span>
+        )}
         <footer>
           {phase === 'pick' ? (
             <>
               <button onClick={onClose}>取消</button>
-              <button className="primary" disabled={!selectedScope?.enabled} onClick={() => void start()} data-testid="export-start">
+              <button className="primary" disabled={!selectedScope?.enabled || !!delimiterError}
+                title={delimiterError ?? selectedScope?.disabledReason ?? undefined} onClick={() => void start()} data-testid="export-start">
                 选择位置并导出
               </button>
             </>

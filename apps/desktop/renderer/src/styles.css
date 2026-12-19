@@ -2969,6 +2969,15 @@ pre.detail-ddl {
 .import-notes li.bad { color: var(--error-bar); }
 .export-hint b.ok { color: var(--ok-text); }
 
+/* 固定在滚动正文与底栏之间，避免取消保存的提示遮住分隔符错误。 */
+.export-modal > .export-hint[role="alert"] {
+  flex: none;
+  margin: 0;
+  padding: var(--sp-3) var(--sp-6);
+  background: var(--bg);
+}
+.export-modal .xf-input[aria-invalid="true"] { border-color: var(--error); }
+
 .export-done .ic { color: var(--ok-text); }
 .export-error .ic { color: var(--error-bar); }
 .import-notes .ic { margin-right: 3px; }
@@ -3066,6 +3075,7 @@ pre.detail-ddl {
 
 /* 导入向导 */
 
+.export-modal > footer button.primary:disabled,
 .import-modal > footer button:disabled { opacity: 0.42; cursor: default; }
 
 .modal.import-modal > header {
