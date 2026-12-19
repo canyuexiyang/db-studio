@@ -406,6 +406,94 @@ describe('剪贴板解析', () => {
   });
 });
 
+describe('仅识别占据整个剪贴板的 HTML 表格', () => {
+  const row = '<tr><td>4</td><td>内部值</td></tr>';
+  const table = `<table>${row}</table>`;
+  const fragment = `<!--StartFragment-->${table}<!--EndFragment-->`;
+  const document = `<html><body>${table}</body></html>`;
+
+  it('普通文本中的行和表格不改变原文，前后有记录时也不截取内部值', () => {
+    for (const value of [row, table, document, fragment]) {
+      for (const raw of ['示例 ' + value, value + ' 备注', value + table, value + '<tr>']) {
+        expect(parseClipboard(raw)).toEqual({ source: 'tsv', rows: [[raw]], rowCount: 1, colCount: 1 });
+      }
+      expect(parseClipboard(value + '\n下一行').rows).toEqual([[value], ['下一行']]);
+      expect(parseClipboard('上一行\r\n' + value).rows).toEqual([['上一行'], [value]]);
+    }
+  });
+
+  it.each(['tsv', 'csv'] as const)('%s 表格字面值可出现在首列、末列及单独一列，空的相邻列也保留', format => {
+    const sep = format === 'tsv' ? '\t' : ',';
+    for (const value of [row, table, fragment, document, '  ' + table, table.toUpperCase()]) {
+      const encoded = serializeCopy({ format, columns: ['memo'], rows: [[value]] });
+      expect(encoded).toBe(`"${value}"`);
+      expect(parseClipboard(encoded).rows).toEqual([[value]]);
+      for (const rows of [[[value, '']], [['', value]], [[value, '2'], ['3', value]], [['1', value], [value, '2']]]) {
+        const raw = rows.map(r => r.join(sep)).join('\n');
+        expect(parseClipboard(raw)).toEqual({ source: format, rows, rowCount: rows.length, colCount: 2 });
+        expect(parseClipboard(serializeCopy({ format, columns: ['id', 'memo'], rows })).rows).toEqual(rows);
+      }
+    }
+  });
+
+  it('分隔文本里的表格不会替换外层目标主键或内容', () => {
+    const target = { startRow: 4, startCol: 0, loadedRows: 8, columns: [
+      col('id', { dataType: 'int', isPrimaryKey: true }), col('memo', { dataType: 'text' }),
+    ], editable: true };
+    const plan = planPasteFromText('1\t' + table + '\n2\t正常', target);
+    expect(plan.cells.map(c => [c.row, c.column, c.value])).toEqual([
+      [4, 'id', '1'], [4, 'memo', table], [5, 'id', '2'], [5, 'memo', '正常'],
+    ]);
+    expect(plan.issues).toEqual([]);
+  });
+
+  it('单独的文档或片段后接其他记录时不拼成一张表，普通版本号与 HTML 说明照原样复制', () => {
+    for (const value of [`<html><body>${row}</body></html>`, `<!--StartFragment-->${row}<!--EndFragment-->`]) {
+      expect(parseClipboard(value + '\n' + row).rows).toEqual([[value], [row]]);
+    }
+    for (const value of ['Version:1.0', '<html>无表格</html>', '<table>']) {
+      expect(serializeCopy({ columns: ['memo'], format: 'tsv', rows: [[value]] })).toBe(value);
+    }
+  });
+
+  it('支持带 BOM、缩进、文档外壳、片段注释和 CF_HTML 头的完整表格', () => {
+    const prefix = '<!doctype html><html><head><meta charset="utf-8"></head><body><!--StartFragment-->';
+    const doc = prefix + table + '<!--EndFragment--></body></html>';
+    const header = (offsets: number[]) => 'Version:1.0\r\n' +
+      ['StartHTML', 'EndHTML', 'StartFragment', 'EndFragment'].map((key, i) =>
+        key + ':' + String(offsets[i]).padStart(10, '0') + '\r\n').join('');
+    const start = header([0, 0, 0, 0]).length;
+    const offsets = ['', doc, prefix, prefix + table].map(s => start + Buffer.byteLength(s));
+    const values = [row, table, fragment, document, '<html>' + table + '</html>', '\uFEFF \n' + table + ' \r\n',
+      doc, header(offsets) + doc, '<TABLE><TBODY>\n\t' + row + '\n</TBODY></TABLE>'];
+    for (const raw of values) {
+      expect(parseClipboard(raw)).toEqual({ source: 'html', rows: [['4', '内部值']], rowCount: 1, colCount: 2 });
+    }
+    expect(parseClipboard(row + '\n<tr><th>末行</th></tr>').rows).toEqual([['4', '内部值'], ['末行', '']]);
+  });
+
+  it('保留单元格首尾空格、行内样式的可见文字和换行，忽略注释及脚本样式内容', () => {
+    const raw = '<table><thead><tr><th title="a > b">  表头  </th></tr></thead><tbody>' +
+      '<tr><td>&nbsp;<span>甲<b>乙</b></span><BR class="nl"/>丙<br>丁&nbsp;</td></tr>' +
+      '<tr><td><!--无效内容--><style>td {color:red}</style>正文<script>ignored()</script><img src="about:blank"></td></tr>' +
+      '</tbody></table>';
+    expect(parseClipboard(raw).rows).toEqual([['  表头  '], [' 甲乙\n丙\n丁 '], ['正文']]);
+  });
+
+  it('实体按原文只解码一层，支持十六进制、十进制与补充平面字符，非法码点不生成非法文本', () => {
+    const invalid = '&#0;&#55296;&#xDFFF;&#x110000;&#999999999999999999999;&#xGG;&unknown;';
+    const raw = '<tr><td>&lt;p&gt;&amp;&quot;&apos;&#39;</td><td>&amp;quot;&amp;#x2a;&amp;lt;</td>' +
+      '<td>&#x4E2D;&#25991;&#X1F34F;&#128079;</td><td>' + invalid + '</td></tr>';
+    expect(parseClipboard(raw).rows).toEqual([['<p>&"\'\'', '&quot;&#x2a;&lt;', '中文🍏👏', invalid]]);
+  });
+
+  it('不提取未闭合表格和混入表格的残缺标签中的部分行', () => {
+    for (const raw of ['<table>' + row, '<table>' + row + '<tr><td>5</table>', '<table><tr><td>1</th></tr></table>']) {
+      expect(parseClipboard(raw).rows).toEqual([[raw]]);
+    }
+  });
+});
+
 describe('类型校验', () => {
   it('手动修订区分真实 NULL 和字符串，保留粘贴约定及长度上限', () => {
     const required = col('order_no', { dataType: 'varchar(4)', nullable: false });

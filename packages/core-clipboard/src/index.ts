@@ -21,6 +21,7 @@
 import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
 import { mysqlTextLiteral, pgTextLiteral } from '@dbstudio/core-export';
 import { IdentifierError, quoteIdentifier, quotePgIdentifier, quoteQualified } from '@dbstudio/core-sql-ident';
+import { mayStartHtmlTable, readHtmlTable } from './htmlTable.js';
 
 // ---------- 值 → 文本（复制侧） ----------
 
@@ -232,7 +233,9 @@ export const COPY_FORMAT_LABELS: Record<CopyFormat, string> = {
 
 /** 单列 TSV 没有制表符可供识别，需保护逗号。单列空串也要与空剪贴板和行尾换行区分。 */
 function escapeDelimited(s: string, delimiter: string, singleColumn: boolean): string {
-  if (/[\t"\r\n]/.test(s) || ((singleColumn || delimiter === ',') && s.includes(',')) || (singleColumn && !s)) {
+  // 字面表格也要显式引用，避免粘贴时把单元格内部的行当成网格记录。
+  const quoteComma = (singleColumn || delimiter === ',') && s.includes(',');
+  if (/[\t"\r\n]/.test(s) || quoteComma || (singleColumn && !s) || mayStartHtmlTable(s)) {
     return `"${s.replace(/"/g, '""')}"`;
   }
   return s;
@@ -579,8 +582,7 @@ export interface ParsedTable {
 /**
  * 解析剪贴板文本。
  *
- * 优先级：HTML table > TSV > CSV。Excel/Numbers 同时提供 HTML 与 TSV，
- * HTML 能正确表达"单元格内含制表符/换行"，优先用它更稳。
+ * 仅完整的 HTML 表格和行片段按表格解析，文本字段中的 HTML 保留原文。
  */
 export function parseClipboard(text: string): ParsedTable {
   const parsed = readClipboard(text);
@@ -592,8 +594,11 @@ export function parseClipboard(text: string): ParsedTable {
 
 /** 生成粘贴计划时仅按目标列读取，缺列按需补齐，避免超限检查前把稀疏数据扩成巨大矩形。 */
 function readClipboard(text: string): ParsedTable {
-  const html = tryParseHtmlTable(text);
-  if (html) return html;
+  const html = readHtmlTable(text);
+  if (html) {
+    const colCount = html.reduce((m, r) => Math.max(m, r.length), 0);
+    return { source: 'html', rows: html, rowCount: html.length, colCount };
+  }
 
   // 外部表格常带末尾换行。字段内的 CR、LF、CRLF 要逐字保留。
   let end = text?.length ?? 0;
@@ -656,45 +661,6 @@ function splitRows(body: string, delimiter: string): string[][] | null {
     i++;
   }
   return rows;
-}
-
-const TD_RE = /<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi;
-const TR_RE = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
-
-function tryParseHtmlTable(text: string): ParsedTable | null {
-  if (!text || !/<t[dh]\b/i.test(text)) return null;
-  const rows: string[][] = [];
-  let m: RegExpExecArray | null;
-  TR_RE.lastIndex = 0;
-  while ((m = TR_RE.exec(text)) !== null) {
-    const cells: string[] = [];
-    let c: RegExpExecArray | null;
-    TD_RE.lastIndex = 0;
-    while ((c = TD_RE.exec(m[1])) !== null) cells.push(decodeHtmlEntities(c[1]));
-    if (cells.length > 0) rows.push(cells);
-  }
-  if (rows.length === 0) return null;
-
-  const colCount = rows.reduce((max, r) => Math.max(max, r.length), 0);
-  const padded = rows.map((r) => {
-    const out = r.slice();
-    while (out.length < colCount) out.push('');
-    return out;
-  });
-  return { source: 'html', rows: padded, rowCount: padded.length, colCount };
-}
-
-function decodeHtmlEntities(s: string): string {
-  return s
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/?[^>]+>/g, '')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
-    .replace(/&amp;/gi, '&')
-    .trim();
 }
 
 // ---------- 类型校验 ----------
