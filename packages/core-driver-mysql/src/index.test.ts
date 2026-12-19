@@ -929,18 +929,33 @@ describe('V9：buildReferencedValuesSql（候选值查询构造）', () => {
     const { sql, params } = buildReferencedValuesSql({
       database: 'd', table: 't', valueColumn: 'id', displayColumn: 'name', keyword: '张',
     });
-    expect(sql).toContain('WHERE `name` LIKE ? ESCAPE');
+    expect(sql).toBe("SELECT `id`, `name` FROM `d`.`t` WHERE `name` LIKE ? ESCAPE X'5C' ORDER BY `id` LIMIT ?");
     // 🔴 顺序契约：keyword 在前、LIMIT 在后（与 buildOpenTableSql 同源教训）
     expect(params).toEqual(['%张%', REFERENCED_VALUE_LIMIT_DEFAULT + 1]);
   });
 
   it('无 displayColumn 时 LIKE 打在值列上', () => {
-    const { sql } = buildReferencedValuesSql({ database: 'd', table: 't', valueColumn: 'id', keyword: 'ab' });
-    expect(sql).toContain('WHERE `id` LIKE ?');
+    const { sql, params } = buildReferencedValuesSql({ database: 'd', table: 't', valueColumn: 'id', keyword: 'ab' });
+    expect(sql).toBe("SELECT `id` FROM `d`.`t` WHERE `id` LIKE ? ESCAPE X'5C' ORDER BY `id` LIMIT ?");
+    expect(params).toEqual(['%ab%', REFERENCED_VALUE_LIMIT_DEFAULT + 1]);
+  });
+
+  it.each([
+    [' 100% ', '%100\\%%'],
+    ['a_b', '%a\\_b%'],
+    ['x\\', '%x\\\\%'],
+    ["O'Reilly!%_中文", "%O'Reilly!\\%\\_中文%"],
+  ])('NO_BACKSLASH_ESCAPES 下单字节转义符不改变关键字 %s 的包含匹配', (keyword, pattern) => {
+    const { sql, params } = buildReferencedValuesSql({
+      database: 'd', table: 't', valueColumn: 'id', displayColumn: 'label', keyword, limit: 3,
+    });
+    expect(sql).toBe("SELECT `id`, `label` FROM `d`.`t` WHERE `label` LIKE ? ESCAPE X'5C' ORDER BY `id` LIMIT ?");
+    expect(params).toEqual([pattern, 4]);
   });
 
   it('纯空白 keyword 视为无过滤（不给用户一个查不到的空结果）', () => {
-    const { params } = buildReferencedValuesSql({ database: 'd', table: 't', valueColumn: 'id', keyword: '   ' });
+    const { sql, params } = buildReferencedValuesSql({ database: 'd', table: 't', valueColumn: 'id', keyword: '   ' });
+    expect(sql).toBe('SELECT `id` FROM `d`.`t` ORDER BY `id` LIMIT ?');
     expect(params).toEqual([REFERENCED_VALUE_LIMIT_DEFAULT + 1]);
   });
 });

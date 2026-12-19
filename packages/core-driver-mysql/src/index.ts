@@ -1293,9 +1293,10 @@ export function buildReferencedValuesSql(o: ReferencedValueQuery): {
   let where = '';
   const kw = o.keyword?.trim();
   if (kw) {
-    // 对展示列（没有则对值列）做包含匹配；ESCAPE 显式声明，配合 escapeLikeKeyword
+    // 十六进制字面量在两种 SQL 模式下都表示单个反斜杠，与 escapeLikeKeyword 一致。
+    // NO_BACKSLASH_ESCAPES 下引号内的两个反斜杠会被当成两个字符，导致 ESCAPE 报错。
     const target = displayCol ?? valueCol;
-    where = ` WHERE ${target} LIKE ? ESCAPE '\\\\'`;
+    where = ` WHERE ${target} LIKE ? ESCAPE X'5C'`;
     params.push(`%${escapeLikeKeyword(kw)}%`);
   }
   params.push(limit + 1);
