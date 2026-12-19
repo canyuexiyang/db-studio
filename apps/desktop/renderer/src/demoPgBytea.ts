@@ -2,6 +2,12 @@ import { filterValueError } from '@dbstudio/core-filter';
 
 const utf8 = new TextEncoder();
 
+export function compareBytes(a: Uint8Array, b: Uint8Array): number {
+  const common = Math.min(a.length, b.length);
+  for (let i = 0; i < common; i++) if (a[i] !== b[i]) return a[i] - b[i];
+  return a.length - b.length;
+}
+
 function invalid(): never {
   throw new Error('PostgreSQL 演示 bytea 输入无效');
 }

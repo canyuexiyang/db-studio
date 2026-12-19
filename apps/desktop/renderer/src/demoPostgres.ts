@@ -5,7 +5,8 @@ import { buildMutationPlan, type EditWithLocate, type SqlStatement } from '@dbst
 import type { PgColumn, PgRelation } from '@dbstudio/core-schema-cache';
 import { toPgTableMeta } from '@dbstudio/core-schema-cache/postgresql';
 import { quotePgQualified } from '@dbstudio/core-sql-ident';
-import { parseDemoBytea } from './demoPgBytea';
+import { compareBytes, parseDemoBytea } from './demoPgBytea';
+import { compareDemoJsonb, parseDemoJsonb } from './demoPgJsonb';
 import { compareDemoNumbers, parseDemoNumber } from './demoPgNumber';
 import { compareDemoTimestamps, parseDemoTimestamp } from './demoPgTimestamp';
 import type {
@@ -149,13 +150,13 @@ function prepareGroup(group: FilterGroup) {
         : orderedPredicate(criterion, parseDemoBytea, compareBytes, byteaCell);
     } else if ((oid === 23 || oid === 1700) && item.operator !== 'isNull' && item.operator !== 'isNotNull') {
       test = orderedPredicate(item, text => parseDemoNumber(text, oid), compareDemoNumbers);
-    } else if (oid === 1184) {
+    } else if (oid === 1184 || oid === 3802) {
       if (item.exactValue === 'hex' || !operatorsForColumn(columns[index], 'postgresql').includes(item.operator)) {
-        throw new Error('PostgreSQL 演示时间戳筛选无效，请检查条件');
+        throw new Error(oid === 1184 ? 'PostgreSQL 演示时间戳筛选无效，请检查条件' : 'PostgreSQL 演示 jsonb 筛选无效，请检查条件');
       }
-      test = item.operator === 'isNull' || item.operator === 'isNotNull'
-        ? cell => matches(cell, item)
-        : orderedPredicate(item, parseDemoTimestamp, compareDemoTimestamps);
+      if (item.operator === 'isNull' || item.operator === 'isNotNull') test = cell => matches(cell, item);
+      else if (oid === 1184) test = orderedPredicate(item, parseDemoTimestamp, compareDemoTimestamps);
+      else test = orderedPredicate(item, parseDemoJsonb, compareDemoJsonb);
     } else if (oid === 25 && ['gt', 'gte', 'lt', 'lte', 'between'].includes(item.operator)) {
       // 与排序共用 UTF-8 字节序。查询边界只编码一次，避免按 UTF-16 比较补充平面字符。
       const utf8 = new TextEncoder();
@@ -173,12 +174,6 @@ function sameValue(a: unknown, b: unknown): boolean {
     return a.length === b.length && a.every((byte, index) => byte === b[index]);
   }
   return a === b;
-}
-
-function compareBytes(a: Uint8Array, b: Uint8Array): number {
-  const common = Math.min(a.length, b.length);
-  for (let i = 0; i < common; i++) if (a[i] !== b[i]) return a[i] - b[i];
-  return a.length - b.length;
 }
 
 function orderRows(rows: CellValue[][], orderBy: PgOpenTableRequest['orderBy']): CellValue[][] {
@@ -210,15 +205,7 @@ function orderRows(rows: CellValue[][], orderBy: PgOpenTableRequest['orderBy']):
     if (oid === 23 || oid === 1700) return byKey(cell => parseDemoNumber(String(cell), oid), compareDemoNumbers);
     if (oid === 17) return byKey(byteaCell, compareBytes);
     if (oid === 1184) return byKey(cell => parseDemoTimestamp(String(cell)), compareDemoTimestamps);
-    if (oid === 3802) {
-      // 演示种子均为 JSON 对象。先比较成员数，同大小暂按原文字节排序。
-      return byKey(cell => {
-        const text = String(cell);
-        const value: unknown = JSON.parse(text);
-        const count = value && typeof value === 'object' ? Object.keys(value).length : 0;
-        return { count, bytes: utf8.encode(text) };
-      }, (a, b) => a.count - b.count || compareBytes(a.bytes, b.bytes));
-    }
+    if (oid === 3802) return byKey(cell => parseDemoJsonb(String(cell)), compareDemoJsonb);
     // 文本按 UTF-8 的 C 排序规则比较。
     return byKey(cell => cell instanceof Uint8Array ? cell : utf8.encode(String(cell)), compareBytes);
   });

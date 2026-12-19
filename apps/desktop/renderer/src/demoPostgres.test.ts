@@ -333,6 +333,83 @@ describe('PostgreSQL 演示表的排序与分页', () => {
     expect(match({ operator: 'between', value: '错误', value2: '' }).ids).toEqual([1, 2, 3]);
   });
 
+  const dataFilter = (criterion: Omit<FilterCondition, 'id' | 'column'>) =>
+    appendFilterGroups(null, [{ conditions: [{ column: 'data', ...criterion }] }]);
+
+  it('jsonb 区分 SQL NULL、JSON null 和字符串，键排序去重后比较所有成员', () => {
+    const open = setup([
+      { id: 4, data: 'null' }, { id: 5, data: '"null"' },
+      { id: 6, data: '{"x":[1.00,{"foo":true,"bar":null}],"z":false}' },
+      { id: 7, data: '{"__proto__":{"changed":1},"constructor":"a","prototype":false}' },
+      { id: 8, data: '"😀"' }, { id: 9, data: '{"demo":0,"demo":true}' },
+    ]);
+    const match = (criterion: Omit<FilterCondition, 'id' | 'column'>) => open({ filter: dataFilter(criterion) }).ids;
+    expect(match({ operator: 'eq', value: ' \n{ "demo": false, "\\u0064emo":true }\t' })).toEqual([1, 9]);
+    expect(match({ operator: 'eq', value: '{"z":false,"x":[10e-1,{"bar":null,"foo":true}]}' })).toEqual([6]);
+    expect(match({ operator: 'eq', value: '{"prototype":false,"constructor":"a","__proto__":{"changed":1.0}}' })).toEqual([7]);
+    expect(Object.hasOwn(Object.prototype, 'changed')).toBe(false);
+    expect(match({ operator: 'ne', value: 'null' })).toEqual([1, 2, 5, 6, 7, 8, 9]);
+    expect(match({ operator: 'in', values: ['null', '"\\uD83D\\uDE00"', '{ }'] })).toEqual([2, 4, 8]);
+    expect(match({ operator: 'notIn', values: ['"null"', ' { "demo": true } '] })).toEqual([2, 4, 6, 7, 8]);
+    expect(match({ operator: 'isNull', value: '旧值' })).toEqual([3]);
+    expect(match({ operator: 'isNotNull' })).toEqual([1, 2, 4, 5, 6, 7, 8, 9]);
+  });
+
+  it('jsonb 数字按精确十进制比较，不折叠大整数、超长尾数与非零极小值', () => {
+    const open = setup([
+      { id: 4, data: '9007199254740993' }, { id: 5, data: '9007199254740992' },
+      { id: 6, data: '1.00000000000000001' }, { id: 7, data: '1' },
+      { id: 8, data: '1e131071' }, { id: 9, data: '1e-16383' },
+      { id: 10, data: '-0.00' }, { id: 11, data: '0e131072' }, { id: 12, data: '-1e-16383' },
+    ]);
+    expect(open({ orderBy: [asc('data')] }).ids).toEqual([12, 10, 11, 9, 7, 6, 5, 4, 8, 2, 1, 3]);
+    const filter = dataFilter({ operator: 'in', values: ['90071992547409930e-1', '1.000000000000000010', '10e131070', '0.1e-16382'] });
+    expect(open({ filter, orderBy: [desc('data')] }).ids).toEqual([8, 4, 6, 9]);
+  });
+
+  it('jsonb 根空数组在 null 之前，嵌套空数组在布尔值之后，键按长度归位再逐字节比较', () => {
+    const pre = ['null', '""', '"é"', '"中"', '"\\ue000"', '"𐀀"', '-1', '0', '1', 'false', 'true'];
+    const post = ['[null]', '[true]', '[null,null]', '{}', '{"a":0}', '{"aaaa":0}', '{"b":-1}',
+      '{"1":1,"222":2}', '{"a":0,"aa":1}', '{"ab":false,"b":0}'];
+    const nested = [...pre, '[]', ...post];
+    for (const values of [
+      ['[]', ...pre, ...post], nested.map(item => '[' + item + ']'), nested.map(item => '{"v":' + item + '}'),
+    ]) {
+      const open = setup(values.map((data, i) => ({ id: values.length + 3 - i, data })));
+      const filter = appendFilterGroups(null, [{ conditions: [{ column: 'id', operator: 'gte', value: '4' }] }]);
+      const ids = values.map((_, i) => values.length + 3 - i);
+      expect(open({ filter, orderBy: [asc('data')] }).ids).toEqual(ids);
+      expect(open({ filter, orderBy: [desc('data')], offset: 3, limit: 12 }))
+        .toEqual({ ids: ids.toReversed().slice(3, 15), hasMore: true });
+    }
+  });
+
+  it('无效 jsonb 在清单首项已匹配和重复键被覆盖时也不能放过或回显', () => {
+    const open = setup();
+    for (const value of [
+      '', '私密原文', '[true,]', '[1 2]', '[00]', '{\u00a0}', '1_0', '0x1', '+1', '1.', '1e', 'NaN', 'Infinity',
+      '"\\z"', '"\\uD800"', '"\\uDC00"', '"\\u0000"', '{"\\u0000":1}', '{"a":1,"\\uDFFF":0}', '"原文\0"',
+      '{"v":"\\ud800","v":1}', '{"v":"\\u0000","v":1}', '{"v":1e131072,"v":1}', '0.00e-16382', '1e-16384',
+    ]) {
+      const filter = dataFilter({ operator: 'in', values: ['{"demo":true}', value] });
+      expect(() => open({ filter }), value).toThrow(/^PostgreSQL 演示 jsonb 输入无效，请检查格式、字符和数值范围$/);
+    }
+    expect(open({ filter: dataFilter({ operator: 'eq', value: '错误', enabled: false }) }).ids).toEqual([1, 2, 3]);
+    for (const operator of ['contains', 'gt'] as const) {
+      expect(() => open({ filter: dataFilter({ operator, value: 'null' }) })).toThrow(/筛选无效/);
+    }
+  });
+
+  it('极深、超长和过多成员的 jsonb 输入受控拒绝，后续查询仍可用', () => {
+    const open = setup();
+    for (const value of [
+      '['.repeat(10000) + '0' + ']'.repeat(10000), '"' + 'x'.repeat(2 ** 21) + '"', '[' + '0,'.repeat(100000) + '0]',
+    ]) {
+      expect(() => open({ filter: dataFilter({ operator: 'eq', value }) })).toThrow(/jsonb 输入过大或嵌套过深/);
+    }
+    expect(open({ filter: dataFilter({ operator: 'eq', value: '{ }' }) }).ids).toEqual([2]);
+  });
+
   it('text 按 UTF-8 字节比较，bytea 区分前缀、无符号字节和空串', () => {
     const open = setup([
       { id: 4, note: '🌙', bytes: Uint8Array.of(0, 255, 0) },
@@ -496,6 +573,10 @@ describe('PostgreSQL 单元格二进制快筛', () => {
       { column: 'created_at', operator: 'notIn', values: ['epoch', '2023-02-29'] },
     ] }]);
     expect(() => writable.openTable({ connId, target, filter: timeFilter })).toThrow(/时间戳无效/);
+    const dataFilter = appendFilterGroups(null, [{ conditions: [
+      { column: 'data', operator: 'notIn', values: ['null', '{"v":1e131072,"v":1}'] },
+    ] }]);
+    expect(() => writable.openTable({ connId, target, filter: dataFilter })).toThrow(/jsonb 输入无效/);
   });
 
   it('二进制列的文字或 NULL 草稿按当前值处理，提示不暴露输入', () => {
