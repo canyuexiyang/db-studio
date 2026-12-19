@@ -12,7 +12,7 @@
  *  3. 浮层挂 fixed（与右键菜单同款），否则会被 .grid-viewport 的 overflow 裁掉。
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { IconLink, IconX } from '../ui/icons';
 import type { GridForeignKey } from './DataGrid';
 import { isImeComposing } from '../ui/imeGuard';
@@ -20,11 +20,14 @@ import { isImeComposing } from '../ui/imeGuard';
 /** 单次候选值上限（服务端 LIMIT，超出提示继续输入过滤） */
 const LOOKUP_LIMIT = 200;
 
+type Candidate = { value: unknown; label: string };
+type Candidates = { items: Candidate[]; truncated: boolean };
+
 export interface ForeignKeyPickerProps {
   fk: GridForeignKey;
   /** 单元格视口坐标（浮层定位基准） */
   anchor: { x: number; y: number; width: number };
-  lookup: (fk: GridForeignKey, keyword: string | null) => Promise<{ items: { value: unknown; label: string }[]; truncated: boolean } | null>;
+  lookup: (fk: GridForeignKey, keyword: string | null) => Promise<Candidates | null>;
   /** 选中一个候选值（value 已转成网格文本口径） */
   onPick: (value: string | null) => void;
   onClose: () => void;
@@ -33,54 +36,39 @@ export interface ForeignKeyPickerProps {
 export function ForeignKeyPicker({ fk, anchor, lookup, onPick, onClose }: ForeignKeyPickerProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [keyword, setKeyword] = useState('');
-  const [items, setItems] = useState<{ value: unknown; label: string }[]>([]);
-  const [truncated, setTruncated] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<(Candidates & { seq: number; error?: string }) | null>(null);
+  const loading = result === null;
+  const { items = [], truncated, error } = result ?? {};
   /** 高亮项（键盘上下移动） */
   const [cursor, setCursor] = useState(0);
   /** 竞态守卫：只认最后一次请求的结果 */
   const reqSeq = useRef(0);
 
-  const run = useCallback(
-    async (kw: string | null) => {
-      const seq = ++reqSeq.current;
-      setLoading(true);
-      setError(null);
+  // 宿主重渲染可能重建回调，只有实际外键或输入变化才重新查。
+  const lookupRef = useRef(lookup);
+  useLayoutEffect(() => { lookupRef.current = lookup; }, [lookup]);
+
+  useLayoutEffect(() => {
+    const seq = ++reqSeq.current;
+    const kw = keyword.trim() || null;
+    setResult(null);
+    setCursor(0);
+    const timer = window.setTimeout(async () => {
+      if (seq !== reqSeq.current) return;
       try {
-        const res = await lookup(fk, kw);
-        if (seq !== reqSeq.current) return; // 已被更新的请求取代
-        if (res === null) {
-          setItems([]);
-          setError('拿不到引用表的候选值（连接未就绪或无权限）');
-        } else {
-          setItems(res.items);
-          setTruncated(res.truncated);
-          setCursor(0);
-        }
+        const res = await lookupRef.current(fk, kw);
+        if (seq !== reqSeq.current) return;
+        setResult(res ? { ...res, seq } : { seq, items: [], truncated: false, error: '拿不到引用表的候选值（连接未就绪或无权限）' });
       } catch (e) {
         if (seq !== reqSeq.current) return;
-        setItems([]);
-        setError(e instanceof Error ? e.message : String(e));
-      } finally {
-        if (seq === reqSeq.current) setLoading(false);
+        setResult({ seq, items: [], truncated: false, error: e instanceof Error ? e.message : String(e) });
       }
-    },
-    [fk, lookup],
-  );
-
-  // 首次打开：拉一批默认候选（不带关键字）
-  useEffect(() => {
-    void run(null);
-  }, [run]);
-
-  // 输入过滤：200ms 防抖（服务端 LIKE，不能每敲一个字就打一次库）
-  useEffect(() => {
-    const kw = keyword.trim();
-    if (kw === '') return;
-    const t = window.setTimeout(() => void run(kw), 200);
-    return () => window.clearTimeout(t);
-  }, [keyword, run]);
+    }, kw ? 200 : 0);
+    return () => {
+      ++reqSeq.current;
+      window.clearTimeout(timer);
+    };
+  }, [keyword, fk.column, fk.referencedDatabase, fk.referencedTable, fk.referencedColumn, fk.displayColumn]);
 
   // 点外关闭（放行浮层内部）
   useEffect(() => {
@@ -92,43 +80,24 @@ export function ForeignKeyPicker({ fk, anchor, lookup, onPick, onClose }: Foreig
     return () => window.removeEventListener('pointerdown', onPointerDown, true);
   }, [onClose]);
 
-  const pick = useCallback(
-    (item: { value: unknown; label: string }) => {
-      // 网格的值口径是文本（R10：BIGINT 也以字符串到达），这里保持一致
-      onPick(item.value === null || item.value === undefined ? null : String(item.value));
-    },
-    [onPick],
-  );
+  function pick(item: Candidate) {
+    if (result?.seq !== reqSeq.current) return;
+    // 网格的值口径是文本（R10：BIGINT 也以字符串到达），这里保持一致
+    onPick(item.value === null || item.value === undefined ? null : String(item.value));
+  }
 
-  const onKeyDown = useCallback(
-    (e: React.KeyboardEvent) => {
-      if (isImeComposing(e)) return;
-      if (e.key === 'Escape') {
-        onClose();
-        e.preventDefault();
-        e.stopPropagation();
-        return;
-      }
-      if (e.key === 'ArrowDown') {
-        setCursor((c) => (items.length ? Math.min(items.length - 1, c + 1) : 0));
-        e.preventDefault();
-        e.stopPropagation();
-        return;
-      }
-      if (e.key === 'ArrowUp') {
-        setCursor((c) => (items.length ? Math.max(0, c - 1) : 0));
-        e.preventDefault();
-        e.stopPropagation();
-        return;
-      }
-      if (e.key === 'Enter' && items[cursor]) {
-        pick(items[cursor]);
-        e.preventDefault();
-        e.stopPropagation();
-      }
-    },
-    [items, cursor, pick, onClose],
-  );
+  function onKeyDown(e: React.KeyboardEvent) {
+    if (isImeComposing(e)) return;
+    if (e.key !== 'Escape' && e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Enter') return;
+    // 等待、失败或没有候选时也不能把 Enter 交给底层编辑器提交。
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === 'Escape') return onClose();
+    if (result?.seq !== reqSeq.current || !items.length) return;
+    if (e.key === 'ArrowDown') setCursor(c => Math.min(items.length - 1, c + 1));
+    else if (e.key === 'ArrowUp') setCursor(c => Math.max(0, c - 1));
+    else if (items[cursor]) pick(items[cursor]);
+  }
 
   // 浮层定位：贴单元格下方，超出视口则翻到上方
   const placeBelow = anchor.y + 320 < window.innerHeight;
@@ -157,7 +126,12 @@ export function ForeignKeyPicker({ fk, anchor, lookup, onPick, onClose }: Foreig
         data-testid="fk-filter"
         placeholder="输入过滤（服务端 LIKE，最多 200 条）"
         value={keyword}
-        onChange={(e) => setKeyword(e.target.value)}
+        onChange={(e) => {
+          if (e.target.value === keyword) return;
+          // 在防抖计时前就作废旧响应和旧按钮的点击事件。
+          ++reqSeq.current;
+          setKeyword(e.target.value);
+        }}
       />
 
       {error ? <div className="gd-fk-error">{error}</div> : null}
@@ -174,7 +148,7 @@ export function ForeignKeyPicker({ fk, anchor, lookup, onPick, onClose }: Foreig
               key={`${String(it.value)}-${i}`}
               className={`gd-fk-item${i === cursor ? ' gd-on' : ''}`}
               data-testid="fk-item"
-              onMouseEnter={() => setCursor(i)}
+              onMouseEnter={() => { if (result?.seq === reqSeq.current) setCursor(i); }}
               onClick={() => pick(it)}
             >
               <span className="gd-fk-value">{it.value === null || it.value === undefined ? 'NULL' : String(it.value)}</span>
