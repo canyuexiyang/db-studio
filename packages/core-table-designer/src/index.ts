@@ -90,25 +90,29 @@ export interface TableDesign {
 
 // ---------- MySQL 类型分组（下拉数据） ----------
 
-/** 下拉选项和编辑控件共用长度、小数位规则。 */
-function typeGroup(group: string, ...names: string[]) {
-  return {
+const DEFAULT_LENGTH = new Map([
+  ['varchar', '255'], ['varbinary', '255'], ['char', '16'], ['binary', '16'], ['decimal', '10'], ['bit', '1'],
+]);
+
+/** 下拉框只需要分组名与类型名。完整描述沿用相同的长度和小数位规则。 */
+export const TYPE_CHOICES = [
+  ['数值', 'tinyint', 'smallint', 'mediumint', 'int', 'bigint', 'decimal', 'float', 'double', 'bit'],
+  ['字符串', 'char', 'varchar', 'tinytext', 'text', 'mediumtext', 'longtext', 'binary', 'varbinary', 'enum', 'set'],
+  ['日期时间', 'date', 'datetime', 'timestamp', 'time', 'year'],
+  ['二进制', 'tinyblob', 'blob', 'mediumblob', 'longblob'],
+  ['JSON / 空间', 'json', 'geometry', 'point', 'linestring', 'polygon'],
+] as const;
+
+// 派生过程只查阅类型规则，不注册副作用。仅使用类型名的下拉框无需构造全部描述对象。
+export const TYPE_GROUPS: { group: string; types: { name: string; hasLength: boolean; hasScale: boolean }[] }[] =
+  /* @__PURE__ */ TYPE_CHOICES.map(([group, ...names]) => ({
     group,
     types: names.map(name => ({ name, hasLength: typeSupportsLength(name), hasScale: typeSupportsScale(name) })),
-  };
-}
-
-export const TYPE_GROUPS = [
-  typeGroup('数值', 'tinyint', 'smallint', 'mediumint', 'int', 'bigint', 'decimal', 'float', 'double', 'bit'),
-  typeGroup('字符串', 'char', 'varchar', 'tinytext', 'text', 'mediumtext', 'longtext', 'binary', 'varbinary', 'enum', 'set'),
-  typeGroup('日期时间', 'date', 'datetime', 'timestamp', 'time', 'year'),
-  typeGroup('二进制', 'tinyblob', 'blob', 'mediumblob', 'longblob'),
-  typeGroup('JSON / 空间', 'json', 'geometry', 'point', 'linestring', 'polygon'),
-];
+  }));
 
 /** 有默认长度的类型都允许修改长度。另有浮点和时间精度可填但默认留空。 */
 export function typeSupportsLength(type: string): boolean {
-  return !!typeDefaultLength(type) || ['float', 'datetime', 'timestamp', 'time'].includes(type);
+  return DEFAULT_LENGTH.has(type) || ['float', 'datetime', 'timestamp', 'time'].includes(type);
 }
 
 export function typeSupportsScale(type: string): boolean {
@@ -118,13 +122,14 @@ export function typeSupportsScale(type: string): boolean {
 // ---------- 工厂 ----------
 
 let keySeq = 0;
-function nextKey(prefix: string): string {
-  return `${prefix}-${Date.now().toString(36)}-${keySeq++}`;
+function nextKey(): string {
+  // 仅作设计器内的 React 行标识，递增序号已保证同一进程内不重用。
+  return String(keySeq++);
 }
 
 export function emptyColumn(): DesignColumn {
   return {
-    key: nextKey('col'),
+    key: nextKey(),
     name: '',
     type: 'varchar',
     // 长度默认空：不是所有类型都有“合理默认”（timestamp 的长度是精度 0-6），
@@ -144,29 +149,16 @@ export function emptyColumn(): DesignColumn {
 
 /** 类型切换时 UI 填的默认长度（空串 = 不带长度） */
 export function typeDefaultLength(type: string): string {
-  switch (type) {
-    case 'varchar':
-    case 'varbinary':
-      return '255';
-    case 'char':
-    case 'binary':
-      return '16';
-    case 'decimal':
-      return '10';
-    case 'bit':
-      return '1';
-    default:
-      return '';
-  }
+  return DEFAULT_LENGTH.get(type) ?? '';
 }
 
 export function emptyIndex(): DesignIndex {
-  return { key: nextKey('idx'), name: '', kind: 'normal', columns: [], comment: '' };
+  return { key: nextKey(), name: '', kind: 'normal', columns: [], comment: '' };
 }
 
 export function emptyForeignKey(): DesignForeignKey {
   return {
-    key: nextKey('fk'),
+    key: nextKey(),
     name: '',
     columns: [],
     refDatabase: '',
@@ -208,8 +200,7 @@ export function rebaseColumns(d: TableDesign, meta: { columns: {
   const fresh = new Map(meta.columns.map(c => [c.name, c]));
   let added = failure?.executed ?? Infinity;
   const columns = d.columns.map(c => {
-    if (c.originalName || added-- <= 0) return c;
-    const row = fresh.get(c.name);
+    const row = !c.originalName && added-- > 0 && fresh.get(c.name);
     // 仅补上新列实际继承的字符集和排序规则。主键另有语句，不能被回读覆盖。
     return row ? { ...c, originalName: c.name,
       charset: c.charset || row.charset || '', collation: c.collation || row.collation || '' } : c;
@@ -223,7 +214,7 @@ export function rebaseColumns(d: TableDesign, meta: { columns: {
 
 /** 已落表的名字可能含前导空格，新增行仍沿用原有的去空白规则。 */
 function columnKey(c: DesignColumn): string {
-  return (c.originalName === undefined ? c.name.trim() : c.name).toLowerCase();
+  return (c.originalName ? c.name : c.name.trim()).toLowerCase();
 }
 
 /** 逐项消耗单引号成员，双写引号是唯一转义。反斜杠依赖 sql_mode，不能安全复用。 */
@@ -235,7 +226,7 @@ function invalidMembers(c: DesignColumn): boolean {
   const item = /[ \t\r\n]*'((?:[^'\\\0\p{Cs}]|'')*)'[ \t\r\n]*([,)])/uy;
   item.lastIndex = head[0].length;
   const set = c.type === 'set';
-  for (let left = set ? 64 : 65535; left > 0; left--) {
+  for (let left = set ? 64 : 65535; left--; ) {
     const match = item.exec(declaration);
     if (!match || (set && match[1].includes(','))) return true;
     if (match[2] === ')') return item.lastIndex !== declaration.length;
@@ -263,11 +254,11 @@ export function validateDesign(d: TableDesign, targets: string[] = []): DesignIs
   const table = d.tableName.trim();
   check('tableName', '表名', table);
   check('tableName', '库表或字段名', ...targets);
-  if (table && !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(table)) {
+  if (table && !/^[a-z_]\w*$/i.test(table)) {
     issue('tableName', '表名限英文字母、数字和下划线，不能以数字开头');
   }
 
-  if (d.columns.length === 0) {
+  if (!d.columns.length) {
     issue('columns', '至少需要一列');
   }
 
@@ -297,11 +288,11 @@ export function validateDesign(d: TableDesign, targets: string[] = []): DesignIs
     if (c.scale && !/^\d+$/.test(c.scale)) {
       issue(field, `字段 ${c.name} 的小数位必须是数字`);
     }
-    if (c.length && c.scale && Number(c.scale) > Number(c.length)) {
+    if (c.length && c.scale && +c.scale > +c.length) {
       issue(field, `字段 ${c.name} 的小数位不能超过长度`);
     }
 
-    if (c.autoIncrement && !c.isPrimaryKey && !d.columns.some((x) => x.isPrimaryKey)) {
+    if (c.autoIncrement && !d.columns.some(x => x.isPrimaryKey)) {
       // MySQL 允许非主键自增（需有索引），但设计器简化：提示即可
       issue(field, `自增字段 ${c.name} 建议设为主键`, 'warning');
     }
@@ -327,7 +318,7 @@ export function validateDesign(d: TableDesign, targets: string[] = []): DesignIs
   for (const idx of d.indexes) {
     const field = `idx:${idx.key}`;
     check(field, '索引名', indexName(idx));
-    if (idx.columns.length === 0) {
+    if (!idx.columns.length) {
       issue(field, '索引至少要选一个字段');
     }
     for (const ic of idx.columns) {
@@ -345,7 +336,7 @@ export function validateDesign(d: TableDesign, targets: string[] = []): DesignIs
     check(field, '外键引用表', fk.refTable.trim());
     const refDb = fk.refDatabase.trim();
     if (refDb) check(field, '引用库名', refDb);
-    if (fk.columns.length === 0) {
+    if (!fk.columns.length) {
       issue(field, '外键至少要选一个字段');
     }
     if (fk.columns.length !== fk.refColumns.length) {
@@ -368,14 +359,13 @@ export function validateDesign(d: TableDesign, targets: string[] = []): DesignIs
 // ---------- DDL 生成：列 ----------
 
 /** 该类型的默认值是否需要引号（数值不加，函数/表达式不加，其余加） */
-const NUMERIC_TYPES = /^(tinyint|smallint|mediumint|int|integer|bigint|decimal|numeric|float|double|real|bit)$/;
+const NUMERIC_TYPES = /^(tinyint|smallint|mediumint|int|bigint|integer|decimal|numeric|float|double|real|bit)$/;
 const VALUE_FUNCS = /^(NOW\(\)|CURRENT_TIMESTAMP(?:\(\))?|NULL|UUID\(\)|RAND\(\))$/i;
 
 function columnType(c: DesignColumn): string {
   if (MEMBER_TYPE.test(c.type)) return c.memberType!;
   let t = c.type;
-  const hasLen = typeSupportsLength(c.type);
-  if (hasLen && c.length) {
+  if (typeSupportsLength(t) && c.length) {
     t += c.scale ? `(${c.length},${c.scale})` : `(${c.length})`;
   }
   if (c.unsigned) t += ' UNSIGNED';
@@ -385,8 +375,7 @@ function columnType(c: DesignColumn): string {
 function columnDefault(c: DesignColumn): string {
   if (c.defaultValue === null) return '';
   const v = c.defaultValue.trim();
-  if (v === '') return ' DEFAULT \'\'';
-  if (NUMERIC_TYPES.test(c.type) || VALUE_FUNCS.test(v)) {
+  if (v && (NUMERIC_TYPES.test(c.type) || VALUE_FUNCS.test(v))) {
     return ` DEFAULT ${v}`;
   }
   return ` DEFAULT '${v.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
@@ -409,13 +398,9 @@ function columnDef(c: DesignColumn): string {
 
 // 仅由通过整份设计校验的 CREATE 和 ALTER 构造器调用。
 function indexDef(idx: DesignIndex, includeComment = true): string {
-  const parts = idx.columns.map((ic) => {
-    const name = quoteIdentifier(ic.column);
-    return ic.prefixLength ? `${name}(${ic.prefixLength})` : name;
-  });
-  const name = indexName(idx);
-  const kind = idx.kind === 'unique' ? 'UNIQUE ' : idx.kind === 'fulltext' ? 'FULLTEXT ' : idx.kind === 'spatial' ? 'SPATIAL ' : '';
-  return `  ${kind}INDEX ${quoteIdentifier(name)} (${parts.join(', ')})${includeComment && idx.comment ? ` COMMENT '${idx.comment.replace(/'/g, "''")}'` : ''}`;
+  const parts = idx.columns.map(ic => quoteIdentifier(ic.column) + (ic.prefixLength ? `(${ic.prefixLength})` : ''));
+  const kind = /^(unique|fulltext|spatial)$/.test(idx.kind) ? idx.kind.toUpperCase() + ' ' : '';
+  return `  ${kind}INDEX ${quoteIdentifier(indexName(idx))} (${parts.join(', ')})${includeComment && idx.comment ? ` COMMENT '${idx.comment.replace(/'/g, "''")}'` : ''}`;
 }
 
 /** 自动生成索引名（未命名时）：idx_<col1>_<col2>（复合取前两个） */
@@ -424,16 +409,13 @@ function indexName(idx: DesignIndex): string {
 }
 
 function fkName(fk: DesignForeignKey): string {
-  return fk.name.trim() || `fk_${fk.columns[0]}`;
+  return fk.name.trim() || 'fk_' + fk.columns[0];
 }
 
 function fkDef(fk: DesignForeignKey, database: string): string {
-  const refDb = fk.refDatabase.trim() || database;
-  const name = fkName(fk);
-  const cols = fk.columns.map(quoteIdentifier).join(', ');
-  const refCols = fk.refColumns.map(quoteIdentifier).join(', ');
-  const ref = quoteQualified([refDb, fk.refTable.trim()]);
-  return `  CONSTRAINT ${quoteIdentifier(name)} FOREIGN KEY (${cols}) REFERENCES ${ref} (${refCols}) ON DELETE ${fk.onDelete} ON UPDATE ${fk.onUpdate}`;
+  return `  CONSTRAINT ${quoteIdentifier(fkName(fk))} FOREIGN KEY (${fk.columns.map(quoteIdentifier).join(', ')})` +
+    ` REFERENCES ${quoteQualified([fk.refDatabase.trim() || database, fk.refTable.trim()])} (${fk.refColumns.map(quoteIdentifier).join(', ')})` +
+    ` ON DELETE ${fk.onDelete} ON UPDATE ${fk.onUpdate}`;
 }
 
 // ---------- CREATE TABLE ----------
@@ -449,18 +431,17 @@ export interface CreateDdlResult {
  */
 export function buildCreateTable(database: string, d: TableDesign, base?: (OriginalTable & { name: string }) | null): CreateDdlResult {
   const issues = validateDesign(d, base ? targets(database, base.name, base) : [database]).filter(i => i.level === 'error');
-  if (issues.length > 0) return { sql: null, issues };
+  if (issues.length) return { sql: null, issues };
 
   const parts = d.columns.map(columnDef);
   const pk = d.columns.filter((c) => c.isPrimaryKey);
-  if (pk.length > 0) {
+  if (pk.length) {
     parts.push(`  PRIMARY KEY (${pk.map((c) => quoteIdentifier(c.name)).join(', ')})`);
   }
   for (const idx of d.indexes) parts.push(indexDef(idx));
   for (const fk of d.foreignKeys) parts.push(fkDef(fk, database));
 
-  let sql = `CREATE TABLE ${quoteQualified([database, d.tableName.trim()])} (\n${parts.join(',\n')}\n)`;
-  sql += ` ENGINE=${d.engine || 'InnoDB'}`;
+  let sql = `CREATE TABLE ${quoteQualified([database, d.tableName.trim()])} (\n${parts.join(',\n')}\n) ENGINE=${d.engine || 'InnoDB'}`;
   if (d.collation) sql += ` DEFAULT CHARSET=utf8mb4 COLLATE=${d.collation}`;
   if (d.comment) sql += ` COMMENT='${d.comment.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
   sql += ';';
@@ -479,7 +460,7 @@ export interface AlterDiff {
 interface OriginalTable {
   columns: {
     name: string; dataType: string; nullable: boolean; defaultValue: string | null;
-    comment: string | null; isPrimaryKey: boolean; autoIncrement: boolean;
+    comment: string | null; isPrimaryKey: boolean; autoIncrement: boolean; isUnique?: boolean;
     charset: string | null; collation: string | null;
   }[];
 }
@@ -517,14 +498,18 @@ export function buildAlterStatements(
   return alterDiff(database, tableName, original, design);
 }
 
-/** 已通过 validateDesign，字段名非空，索引和外键均已选完字段。 */
-function alterDiff(database: string, tableName: string, original: OriginalTable, design: TableDesign): AlterDiff {
+/** 已通过 validateDesign，字段名非空，索引和外键均已选完字段。
+ * 仅在中途失败后传入可变的原列副本 columns。append 为真表示本条确已执行。
+ * Map 迭代顺序按原表，追加放在末尾，原位修改不改变顺序。 */
+function alterDiff(database: string, tableName: string, original: OriginalTable, design: TableDesign,
+  columns?: Map<string, Partial<OriginalTable['columns'][number]>>, executed = 0): AlterDiff {
   const stmts: string[] = [];
   const summary: string[] = [];
   const qualified = quoteQualified([database, tableName]);
   function append(clause: string, message: string) {
     stmts.push(`ALTER TABLE ${qualified} ${clause}`);
     summary.push(message);
+    return stmts.length <= executed;
   }
 
   const origByName = new Map(original.columns.map((c) => [c.name.toLowerCase(), c]));
@@ -532,7 +517,9 @@ function alterDiff(database: string, tableName: string, original: OriginalTable,
   // ADD COLUMN
   for (const c of design.columns) {
     if (!origByName.has(columnKey(c))) {
-      append(`ADD COLUMN ${columnDef(c).trim()}`, `新增字段 ${c.name}`);
+      if (append(`ADD COLUMN ${columnDef(c).trim()}`, `新增字段 ${c.name}`)) {
+        columns!.set(c.name, { name: c.name, defaultValue: c.defaultValue, isPrimaryKey: false, isUnique: false });
+      }
     }
   }
 
@@ -540,7 +527,7 @@ function alterDiff(database: string, tableName: string, original: OriginalTable,
   const designNames = new Set(design.columns.map(columnKey));
   for (const o of original.columns) {
     if (!designNames.has(o.name.toLowerCase())) {
-      append(`DROP COLUMN ${quoteIdentifier(o.name)}`, `删除字段 ${o.name}`);
+      if (append(`DROP COLUMN ${quoteIdentifier(o.name)}`, `删除字段 ${o.name}`)) columns!.delete(o.name);
     }
   }
 
@@ -551,31 +538,31 @@ function alterDiff(database: string, tableName: string, original: OriginalTable,
 
     const change = (normalizeType(o.dataType) !== normalizeType(columnType(c)) ? '（类型）' : '') +
       (o.nullable !== c.nullable ? '（可空）' : '') + (o.autoIncrement !== c.autoIncrement ? '（自增）' : '');
-    const defaultChanged = String(o.defaultValue ?? '') !== String(c.defaultValue ?? '');
-    if (change || defaultChanged || (['comment', 'charset', 'collation'] as const).some(k => (o[k] ?? '') !== c[k])) {
-      append(`MODIFY ${columnDef(c).trim()}`, `修改字段 ${c.name}${change}`);
+    if (change || (['defaultValue', 'comment', 'charset', 'collation'] as const).some(k => (o[k] ?? '') !== (c[k] ?? ''))) {
+      if (append(`MODIFY ${columnDef(c).trim()}`, `修改字段 ${c.name}${change}`)) {
+        columns!.set(o.name, { name: o.name, defaultValue: c.defaultValue, isPrimaryKey: o.isPrimaryKey, isUnique: o.isUnique });
+      }
     }
   }
 
   // 主键变化：DROP + ADD
   const origPk = original.columns.filter((c) => c.isPrimaryKey).map((c) => c.name);
   const newPk = design.columns.filter((c) => c.isPrimaryKey).map(c => c.originalName ?? c.name.trim());
-  const pkChanged =
-    origPk.length !== newPk.length ||
-    origPk.some((n, i) => n.toLowerCase() !== (newPk[i] ?? '').toLowerCase());
-  if (pkChanged) {
-    if (origPk.length > 0) {
-      append('DROP PRIMARY KEY', '删除原主键');
+  if (JSON.stringify(origPk).toLowerCase() !== JSON.stringify(newPk).toLowerCase()) {
+    if (origPk.length && append('DROP PRIMARY KEY', '删除原主键')) {
+      for (const c of columns!.values()) c.isPrimaryKey = false;
     }
-    if (newPk.length > 0) {
-      append(`ADD PRIMARY KEY (${newPk.map(quoteIdentifier).join(', ')})`, `设置主键：${newPk.join(', ')}`);
+    if (newPk.length && append(`ADD PRIMARY KEY (${newPk.map(quoteIdentifier).join(', ')})`, `设置主键：${newPk.join(', ')}`)) {
+      for (const name of newPk) columns!.get(name)!.isPrimaryKey = true;
     }
   }
 
   // 索引：v1 只生成「新增索引」（原有索引的删除需要索引元数据支持，v1 设计器
   // 新建索引保存后刷新 schema；删除索引走 SQL 编辑器）
   for (const idx of design.indexes) {
-    append(`ADD ${indexDef(idx, false).trim()}`, `新增索引 ${indexName(idx)}`);
+    if (append(`ADD ${indexDef(idx, false).trim()}`, `新增索引 ${indexName(idx)}`) && idx.kind === 'unique') {
+      for (const c of idx.columns) columns!.get(c.column)!.isUnique = true;
+    }
   }
 
   // 外键：同上，v1 只生成新增
@@ -584,6 +571,23 @@ function alterDiff(database: string, tableName: string, original: OriginalTable,
   }
 
   return { statements: stmts, summary };
+}
+
+/** 按已确认的语句序号推演列身份和顺序，不解析 SQL。新建和已改列的定义由剩余差异核实；
+ * 尚未修改或删除的原列还要逐项核实，避免相同的 MODIFY/DROP 覆盖外部修改。 */
+export function retryDesign(database: string, d: TableDesign, base: OriginalTable & { name: string },
+  table: OriginalTable & { name: string }, failure: AlterRunFailure) {
+  const columns = new Map(base.columns.map(c => [c.name, { ...c }]));
+  const { executed } = failure;
+  const { statements } = alterDiff(database, base.name, base, d, columns, executed);
+  const next = rebaseColumns(d, table, failure);
+  if (table.name !== base.name || columns.size !== table.columns.length ||
+    [...columns.values()].some((c, i) => (Object.keys(c) as (keyof typeof c)[]).some(k =>
+      (k !== 'isUnique' || (c[k] != null && table.columns[i][k] != null)) && c[k] !== table.columns[i][k])) ||
+    JSON.stringify(buildDesignPreview(database, next, table).alter.statements) !== JSON.stringify(statements.slice(executed))) {
+    throw new Error();
+  }
+  return next;
 }
 
 // ---------- ALTER 执行（P1-12：失败即停 + 结构化失败报告） ----------
@@ -689,7 +693,7 @@ export function designFromTableMeta(tableName: string, meta: {
     const parsed = parseDataType(c.dataType);
     const members = MEMBER_TYPE.test(parsed.base);
     return {
-      key: nextKey('col'),
+      key: nextKey(),
       name: c.name,
       originalName: c.name,
       type: parsed.base,
@@ -719,7 +723,7 @@ export function designFromTableMeta(tableName: string, meta: {
 
 /** varchar(255) → { base: 'varchar', length: '255', scale: '' }；bigint unsigned → base=bigint */
 export function parseDataType(dataType: string): { base: string; length: string; scale: string } {
-  const m = /^([a-zA-Z]+)(?:\((\d+)(?:,(\d+))?\))?/.exec((dataType || '').trim());
-  if (!m) return { base: (dataType || '').trim().toLowerCase(), length: '', scale: '' };
-  return { base: m[1].toLowerCase(), length: m[2] ?? '', scale: m[3] ?? '' };
+  const text = (dataType || '').trim();
+  const [, base = text, length = '', scale = ''] = /^([a-z]+)(?:\((\d+)(?:,(\d+))?\))?/i.exec(text) ?? [];
+  return { base: base.toLowerCase(), length, scale };
 }

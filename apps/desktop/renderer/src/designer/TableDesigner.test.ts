@@ -441,3 +441,99 @@ it.each(['重读失败', '重读成功', '新建表'] as const)('%s 时区分阻
   get('designer-cancel').onClick();
   expect(onClose).toHaveBeenCalledOnce();
 });
+
+// 确认第二条失败后，只有第一条成功的字段可以出现在新基线。
+it.each(['正常', '换表', '多列', '少列', '未落表', '同名', '不同定义', '改长度', '原名', '位置', '主键', '备注', '默认值'])(
+  '部分成功后重读出现%s，保留原有报告和草稿且只允许确认无漂移的后续语句', async change => {
+    const { get, render, table, queryRun, schemaGetTable, confirmDanger, response } = pendingSave();
+    get('designer-add-column').onClick();
+    get('col-name-2').onChange({ target: { value: 'later' } });
+    const old = { ...table.columns[0] };
+    const added = { ...old, name: 'trial', dataType: 'varchar', nullable: true, isPrimaryKey: false };
+    const columns = [old, added];
+    if (change === '多列') columns.push({ ...added, name: 'outside' });
+    if (change === '少列') columns.shift();
+    if (change === '未落表') columns.pop();
+    if (change === '同名') columns.push({ ...added, name: 'later' });
+    if (change === '不同定义') columns.push({ ...old, name: 'later' });
+    if (change === '改长度') added.dataType = 'varchar(43)';
+    if (change === '原名') old.name = 'ID';
+    if (change === '位置') columns.reverse();
+    if (change === '主键') added.isPrimaryKey = true;
+    if (change === '备注') Object.assign(old, { comment: '来自其他变更' });
+    if (change === '默认值') Object.assign(old, { defaultValue: '' });
+    schemaGetTable.mockResolvedValue({ table: { ...table, name: change === '换表' ? 'other' : table.name, columns } });
+    queryRun.mockResolvedValueOnce({}).mockRejectedValueOnce(Error('模拟中断'));
+    const draft = hooks.slots[0];
+    response.resolve(true);
+    await get('designer-save').onClick();
+    const locked = change !== '正常';
+    expect(get('designer-save').disabled).toBe(locked);
+    expect(renderToStaticMarkup(render())).toContain('模拟中断');
+    if (locked) {
+      expect(hooks.slots[0]).toBe(draft);
+      expect(hooks.slots[1]).toBe(table);
+      expect(get('designer-save').title).toContain('重新打开');
+      expect(get('designer-failure-close')).toBeUndefined();
+      expect(renderToStaticMarkup(render())).not.toMatch(/outside|other|MODIFY|DROP COLUMN/);
+    }
+    get('col-name-2').onChange({ target: { value: 'adjusted' } });
+    get('完整 DDL').onClick();
+    expect(get('designer-save').disabled).toBe(locked);
+    await get('designer-save').onClick();
+    expect(confirmDanger).toHaveBeenCalledTimes(locked ? 1 : 2);
+    if (!locked) expect(confirmDanger.mock.calls[1][0].statements).toEqual(['ALTER TABLE `demo`.`orders` ADD COLUMN `adjusted` varchar NULL']);
+    expect(queryRun).toHaveBeenCalledTimes(2);
+  },
+);
+
+it.each(['drop', 'modify'])('待执行 %s 的原字段有变化时，即使剩余 SQL 完全相同也不允许重试', async action => {
+  for (const done of [0, 1, 2]) {
+    for (const patch of done === 2 ? [{}] : [{}, { nullable: false }, { autoIncrement: true }, { dataType: 'varchar(12)' },
+      { comment: '别的会话' }, { defaultValue: 'NEW' }, { charset: 'gbk' }, { collation: 'utf8mb4_bin' }, { name: 'NOTE' }]) {
+      const { get, table, queryRun, schemaGetTable, confirmDanger, response } = pendingSave();
+      const draft = hooks.slots[0] as TableDesign;
+      const note = { ...table.columns[0], name: 'note', isPrimaryKey: false, dataType: 'varchar', nullable: true };
+      table.columns.push(note);
+      if (action === 'modify') draft.columns.push({ ...draft.columns[1], key: 'note', originalName: 'note', name: 'note', length: '53' });
+      draft.indexes.push({ ...emptyIndex(), columns: [{ column: 'id', prefixLength: '' }] });
+      const columns: NonNullable<TableDesignerProps['existingTable']>['columns'] = [table.columns[0]];
+      if (done < 2 || action !== 'drop') columns.push({ ...note, dataType: done === 2 ? 'varchar(53)' : 'varchar', ...patch });
+      if (done) columns.push({ ...note, name: 'trial' });
+      schemaGetTable.mockResolvedValue({ table: { ...table, columns } });
+      for (let i = 0; i < done; i++) queryRun.mockResolvedValueOnce({});
+      queryRun.mockRejectedValueOnce(Error('模拟中断'));
+      response.resolve(true);
+      await get('designer-save').onClick();
+      const locked = Object.keys(patch).length > 0;
+      expect(get('designer-save').disabled, JSON.stringify({ done, patch })).toBe(locked);
+      await get('designer-save').onClick();
+      const sql = confirmDanger.mock.calls[0][0].statements;
+      expect(sql).toHaveLength(3);
+      if (locked) expect(confirmDanger).toHaveBeenCalledOnce();
+      else expect(confirmDanger.mock.calls[1][0].statements).toEqual(sql.slice(done));
+      expect(queryRun).toHaveBeenCalledTimes(done + 1);
+    }
+  }
+});
+
+it.each([0, 1, 2, 3])('主键改动前后中断，已成功 %i 条时按主键当前状态允许重试', async done => {
+  const { get, table, queryRun, schemaGetTable, confirmDanger, response } = pendingSave();
+  const draft = hooks.slots[0] as TableDesign;
+  draft.columns[0].isPrimaryKey = false;
+  Object.assign(draft.columns[1], { isPrimaryKey: true, nullable: false });
+  draft.indexes.push({ ...emptyIndex(), columns: [{ column: 'id', prefixLength: '' }] });
+  const id = { ...table.columns[0], isPrimaryKey: done < 2 };
+  const columns = [id];
+  if (done) columns.push({ ...id, name: 'trial', dataType: 'varchar', isPrimaryKey: done === 3 });
+  schemaGetTable.mockResolvedValue({ table: { ...table, columns } });
+  for (let i = 0; i < done; i++) queryRun.mockResolvedValueOnce({});
+  queryRun.mockResolvedValueOnce({ cancelled: true });
+  response.resolve(true);
+  await get('designer-save').onClick();
+  expect(get('designer-save').disabled).toBe(false);
+  await get('designer-save').onClick();
+  const sql = confirmDanger.mock.calls[0][0].statements;
+  expect(sql).toHaveLength(4);
+  expect(confirmDanger.mock.calls[1][0].statements).toEqual(sql.slice(done));
+});

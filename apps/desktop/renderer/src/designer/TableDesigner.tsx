@@ -22,7 +22,7 @@ import type { TableMeta, DatabaseMeta } from '@dbstudio/core-schema-cache';
 import {
   newTableDesign,
   designFromTableMeta,
-  rebaseColumns,
+  retryDesign,
   emptyColumn,
   emptyIndex,
   emptyForeignKey,
@@ -33,7 +33,7 @@ import {
   runAlterStatements,
   describeAlterFailure,
   remainingAlterCount,
-  TYPE_GROUPS,
+  TYPE_CHOICES,
   FK_ACTIONS,
   type TableDesign,
   type DesignColumn,
@@ -59,11 +59,7 @@ export interface TableDesignerProps {
   confirmDanger: (opts: DangerConfirmRequest & { targetTable: string }) => Promise<boolean>;
 }
 
-const TAB_LABELS: { key: 'columns' | 'indexes' | 'foreignKeys'; label: string }[] = [
-  { key: 'columns', label: '字段' },
-  { key: 'indexes', label: '索引' },
-  { key: 'foreignKeys', label: '外键' },
-];
+const TAB_LABELS = [['columns', '字段'], ['indexes', '索引'], ['foreignKeys', '外键']] as const;
 
 function option(name: string) {
   return <option key={name} value={name}>{name}</option>;
@@ -85,7 +81,7 @@ export function TableDesigner({
   onSaved,
   confirmDanger,
 }: TableDesignerProps) {
-  const isEdit = existingTable !== null;
+  const isEdit = !!existingTable;
 
   const [design, setDraft] = useState<TableDesign>(() =>
     isEdit
@@ -102,7 +98,7 @@ export function TableDesigner({
    * 语句在 diff 里自然消失，只剩真正还没跑的部分。
    */
   const [baseMeta, setBaseMeta] = useState<TableMeta | null>(existingTable);
-  const [tab, setTab] = useState<'columns' | 'indexes' | 'foreignKeys'>('columns');
+  const [tab, setTab] = useState<typeof TAB_LABELS[number][0]>('columns');
   const [ddlView, setDdlView] = useState<'diff' | 'full'>('diff');
   const [phase, setPhase] = useState<string>();
   const saving = !!phase;
@@ -148,10 +144,9 @@ export function TableDesigner({
 
   function moveColumn(i: number, dir: -1 | 1) {
     setDesign((d) => {
-      const columns = [...d.columns];
+      const columns = d.columns;
       const to = i + dir;
-      if (columns[to]) [columns[i], columns[to]] = [columns[to], columns[i]];
-      return { ...d, columns };
+      return columns[to] ? { ...d, columns: columns.with(i, columns[to]).with(to, columns[i]) } : d;
     });
   }
 
@@ -190,7 +185,7 @@ export function TableDesigner({
       const outcome = await runAlterStatements(statements, async (sql) => {
         const r = await backend.queryRun({ connId, sql, database });
         // 用户在确认框里取消 = 该条没执行，按失败处理（不能当成功继续往下跑）
-        if (r.cancelled) throw new Error('执行被取消');
+        if (r.cancelled) throw new Error('已取消');
       });
 
       if (!outcome.ok) {
@@ -198,16 +193,16 @@ export function TableDesigner({
         if (isEdit) {
           try {
             const { table } = await backend.schemaGetTable(connId, database, targetTable, { scope: 'table' });
+            setDraft(retryDesign(database, design, baseMeta!, table, f));
             setBaseMeta(table);
-            setDraft(d => rebaseColumns(d, table, f));
           } catch {
-            setReopenReason('读取表结构失败，请重新打开表设计器。');
+            setReopenReason('结构未确认，请重新打开表设计器');
           }
         }
         setFailure(f);
         onToast(describeAlterFailure(f));
         // 结构确实变了（前 N 条已落库）→ 让上层刷新 schema / 树，别显示旧列
-        if (f.executed > 0) onSaved();
+        if (f.executed) onSaved();
         return;
       }
 
@@ -276,7 +271,7 @@ export function TableDesigner({
           </div>
 
           {/* 校验错误条 */}
-          {errors.length > 0 ? (
+          {errors.length ? (
             <ul className="designer-issues" data-testid="designer-issues">
               {errors.slice(0, 4).map((e, i) => (
                 <li key={i}><IconX /> {e.message}</li>
@@ -315,18 +310,18 @@ export function TableDesigner({
               </div>
               <div className="designer-failure-note" data-testid="designer-failure-note">
                 {reopenReason ?? (isEdit
-                  ? `表结构已重读，已执行项不可回滚。剩余 ${remainingAlterCount(failure)} 条可重试。`
-                  : '请修正后重试。')}
+                  ? `已重读，不可回滚，可重试 ${remainingAlterCount(failure)} 条`
+                  : '请修正后重试')}
               </div>
             </div>
           ) : null}
 
           {/* 分区 tab */}
           <div className="ce-tabs">
-            {TAB_LABELS.map((t) => (
-              <button key={t.key} className={tab === t.key ? 'active' : ''} onClick={() => setTab(t.key)}>
-                {t.label}
-                {t.key === 'columns' ? ` (${design.columns.length})` : ''}
+            {TAB_LABELS.map(([key, label]) => (
+              <button key={key} className={tab === key ? 'active' : ''} onClick={() => setTab(key)}>
+                {label}
+                {key === 'columns' ? ` (${design.columns.length})` : ''}
               </button>
             ))}
           </div>
@@ -369,9 +364,9 @@ export function TableDesigner({
                       </td>
                       <td>
                         <select value={c.type} disabled={saving} onChange={(e) => changeColumnType(c, e.target.value)}>
-                          {TYPE_GROUPS.map((g) => (
-                            <optgroup key={g.group} label={g.group}>
-                              {g.types.map(namedOption)}
+                          {TYPE_CHOICES.map(([group, ...types]) => (
+                            <optgroup key={group} label={group}>
+                              {types.map(option)}
                             </optgroup>
                           ))}
                         </select>
@@ -524,7 +519,7 @@ export function TableDesigner({
               <button className="designer-add" onClick={indexRows.add} disabled={saving} data-testid="designer-add-index">
                 ＋ 添加索引
               </button>
-              <p className="designer-hint">仅可新增索引。删除请用 SQL 编辑器。</p>
+              <p className="designer-hint">删除索引请用 SQL 编辑器</p>
             </div>
           ) : null}
 
@@ -645,7 +640,7 @@ export function TableDesigner({
                 </span>
               ) : null}
             </div>
-            {isEdit && alter.summary.length > 0 && ddlView === 'diff' ? (
+            {isEdit && alter.summary.length && ddlView === 'diff' ? (
               <ul className="designer-ddl-summary">
                 {alter.summary.map((s, i) => (
                   <li key={i}>{s}</li>

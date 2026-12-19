@@ -11,6 +11,7 @@ import {
   buildAlterStatements,
   designFromTableMeta,
   rebaseColumns,
+  retryDesign,
   parseDataType,
   typeSupportsLength,
   typeSupportsScale,
@@ -272,6 +273,25 @@ describe('buildAlterStatements', () => {
     if (result.ok) throw Error('缺少中断');
     return result.failure;
   }
+
+  it.each([0, 1])('添加复合唯一索引后成功 %i 条，重读仅接受本次变更内的唯一键标志', async executed => {
+    const d = designWithKeys();
+    d.indexes[0].kind = 'unique';
+    d.indexes[0].columns.push({ column: 'name', prefixLength: '' });
+    const base = { ...original, name: 't' };
+    const plan = buildDesignPreview('db', d, base).alter.statements;
+    const failure = await interrupt(plan, executed);
+    const fresh = { ...base, columns: base.columns.map((c, i) => ({ ...c, isUnique: executed === 1 && i < 2 })) };
+    const next = retryDesign('db', d, base, fresh, failure);
+    expect(buildDesignPreview('db', next, fresh).alter.statements).toEqual(plan.slice(executed));
+    const unknown = { ...fresh, columns: fresh.columns.map(({ isUnique: _omitted, ...column }) => column) };
+    expect(retryDesign('db', d, base, unknown, failure)).toEqual(next);
+    for (const i of [0, 1, 2]) {
+      const changed = { ...fresh, columns: fresh.columns.map((c, n) => i === n ? { ...c, isUnique: !c.isUnique } : c) };
+      expect(() => retryDesign('db', d, base, changed, failure)).toThrow();
+    }
+    expect(base.columns.every(c => !c.isUnique)).toBe(true);
+  });
 
   it.each([0, 1, 2, 3, 4, 5, 6])('新增列及复合主键、索引和外键成功 %i 条后，重读仅保留剩余差异', async executed => {
     const d = designWithKeys();
