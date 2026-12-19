@@ -15,6 +15,7 @@
   "dependencies": {
     "@dbstudio/core-driver-mysql": "*",
     "@dbstudio/core-export": "*",
+    "@dbstudio/core-import": "*",
     "@dbstudio/core-schema-cache": "*"
   }
 }

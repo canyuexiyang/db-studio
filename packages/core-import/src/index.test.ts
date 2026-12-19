@@ -39,6 +39,37 @@ const C = (over: Partial<ColumnMeta> = {}): ColumnMeta => ({
   ...over,
 });
 
+describe('导入预演与执行的 Unicode 边界', () => {
+  const columns = [C({ nullable: false })];
+  const opts = { json: true, hasHeader: false, withPreview: true };
+  it('拒绝未配对的代理码元，整行排除且问题报告不回显原文', () => {
+    const good = ['�', '\0', '😺', '𐐷', '\\ud800', '', 'NULL', '\\N'];
+    const bad = ['隐私\ud800', '\udfff隐私', '\udfff\ud800', '\ud83d😺'];
+    const rows = [...good, ...bad].map(v => [v]);
+    const preview = validatePreview(rows, ['c'], columns, false, opts);
+    const plan = buildInsertBatches('db', 't', rows, ['c'], columns, opts);
+    expect(preview.invalidRowCount).toBe(bad.length);
+    expect(preview.issues.map(issue => issue.fileRow)).toEqual([9, 10, 11, 12]);
+    for (const issue of preview.issues) {
+      expect(issue).toMatchObject({ column: 'c', raw: '', reasonCode: 'unicode', reason: expect.stringMatching(/Unicode/) });
+      expect(issue.reason).not.toMatch(/隐私|[\ud800-\udfff]/u);
+    }
+    expect(issuesToCsv(preview.issues)).not.toMatch(/隐私|[\ud800-\udfff]/u);
+    expect(plan.invalidRows).toEqual(preview.issues);
+    expect(plan.invalidRowCount).toBe(bad.length);
+    expect(plan.statements[0].params).toEqual(good);
+    expect(plan.statements[0].previewSql).not.toMatch(/隐私|[\ud800-\udfff]/u);
+    expect(runtime.buildInsertBatches('db', 't', rows, ['c'], columns, opts)).toEqual(plan);
+  });
+
+  it('仅校验映射字段，不能通过去掉数字千分位意外拼合两个孤立码元', () => {
+    const rows = [['\ud800', '123'], ['a', '\ud83d,\ude03']];
+    const plan = buildInsertBatches('db', 't', rows, [null, 'c'], columns, { ...opts, parsers: ['auto', 'number'] });
+    expect(plan.statements[0].params).toEqual(['123']);
+    expect(plan.invalidRows).toMatchObject([{ fileRow: 2, column: 'c', reasonCode: 'unicode', raw: '' }]);
+  });
+});
+
 describe('parseDelimited', () => {
   it('真正到达 EOF 时拒绝仍未闭合的引号', () => {
     expect(() => parseDelimited('id,note\r\n1,"unfinished\r\n', ',')).toThrow('引号未闭合');

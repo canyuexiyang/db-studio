@@ -95,7 +95,7 @@ export default defineConfig({
   base: './',
   plugins: [react(), stripCrossorigin(), renderCsp()],
   // 导入核心与原生 worker 共用 runtime.cjs。开发时也要把入口的 require 转为浏览器模块。
-  optimizeDeps: { include: ['@dbstudio/core-import/preview'] },
+  optimizeDeps: { include: ['@dbstudio/core-import/preview', '@dbstudio/core-import/src/cell-validation.cjs'] },
   resolve: {
     /**
      * ⚠️ 用【数组】而不是对象：Vite/rolldown 的 alias 是【前缀匹配】的，
@@ -135,6 +135,7 @@ export default defineConfig({
       { find: '@dbstudio/core-sql-ident', replacement: resolve(root, 'packages/core-sql-ident/src/index.ts') },
       { find: '@dbstudio/core-history', replacement: resolve(root, 'packages/core-history/src/index.ts') },
       { find: '@dbstudio/core-table-designer', replacement: resolve(root, 'packages/core-table-designer/src/index.ts') },
+      { find: /^@dbstudio\/core-import\/src\/cell-validation\.cjs$/, replacement: resolve(root, 'packages/core-import/src/cell-validation.cjs') },
       { find: '@dbstudio/core-import/preview', replacement: resolve(root, 'packages/core-import/src/preview.ts') },
       { find: '@dbstudio/core-import', replacement: resolve(root, 'packages/core-import/src/index.ts') },
       // ⚠️ 指到 renderer-types.ts（只 re-export 类型），不是 ipc-channels.ts。

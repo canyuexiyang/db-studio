@@ -21,6 +21,7 @@
 import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
 import { mysqlTextLiteral, pgTextLiteral } from '@dbstudio/core-export';
 import { IdentifierError, quoteIdentifier, quotePgIdentifier, quoteQualified } from '@dbstudio/core-sql-ident';
+import cellValidation from '@dbstudio/core-import/src/cell-validation.cjs';
 import { mayStartHtmlTable, readHtmlTable } from './htmlTable.js';
 
 // ---------- 值 → 文本（复制侧） ----------
@@ -706,42 +707,7 @@ export interface CellIssue {
   reason: string;
 }
 
-/** 提取基础类型名：varchar(64) → varchar */
-export function baseType(dataType: string): string {
-  return (dataType ?? '').replace(/\(.*\)$/, '').trim().toLowerCase();
-}
-
-export function isNumericType(dataType: string): boolean {
-  return /^(tinyint|smallint|mediumint|int|integer|bigint|decimal|numeric|float|double|real|bit)$/.test(baseType(dataType));
-}
-
-export function isIntegerType(dataType: string): boolean {
-  return /^(tinyint|smallint|mediumint|int|integer|bigint)$/.test(baseType(dataType));
-}
-
-export function isTemporalType(dataType: string): boolean {
-  return /^(date|datetime|timestamp|time|year)$/.test(baseType(dataType));
-}
-
-/** ENUM/SET 的候选值：enum('a','b') → ['a','b'] */
-export function enumValues(dataType: string): string[] {
-  const m = /^enum\((.*)\)$/i.exec((dataType ?? '').trim());
-  if (!m) return [];
-  return m[1]
-    .split(',')
-    .map((s) => s.trim().replace(/^'(.*)'$/, '$1').replace(/^"(.*)"$/, '$1'))
-    .filter((s) => s.length > 0);
-}
-
-/** varchar(64) 的长度上限；无长度声明返回 null */
-export function charMaxLength(dataType: string): number | null {
-  const m = /\(([^)]+)\)/.exec(dataType ?? '');
-  if (!m) return null;
-  const n = Number(m[1].split(',')[0]);
-  return Number.isFinite(n) && n > 0 ? n : null;
-}
-
-const DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?)?$/;
+export const { baseType, isNumericType, isIntegerType, isTemporalType, enumValues, charMaxLength } = cellValidation;
 
 /**
  * 逐格类型校验。
@@ -760,48 +726,7 @@ export function validateCellText(raw: string, col: ColumnMeta): string | null {
 
 /** 按编辑器传来的实际值校验。空字符串是文本，只有 null 才是 SQL NULL。 */
 export function validateCellValue(text: string | null, col: ColumnMeta): string | null {
-  if (text === null) return col.nullable ? null : `列 ${col.name} 不允许为 NULL（NOT NULL）`;
-  const type = baseType(col.dataType);
-  if (isNumericType(col.dataType)) {
-    if (!/^-?\d+(\.\d+)?$/.test(text.trim())) {
-      return `列 ${col.name} 是 ${type}，但值 "${text}" 不是合法数值`;
-    }
-    if (isIntegerType(col.dataType) && /\./.test(text.trim())) {
-      return `列 ${col.name} 是整数类型 ${type}，不接受小数 "${text}"`;
-    }
-    return null;
-  }
-
-  if (isTemporalType(col.dataType)) {
-    // 允许 NOW()/CURRENT_TIMESTAMP 这类服务端函数
-    if (/^(NOW\(\)|CURRENT_TIMESTAMP(?:\(\))?)$/i.test(text.trim())) return null;
-    const m = DATETIME_RE.exec(text.trim());
-    if (!m) return `列 ${col.name} 是 ${type}，但值 "${text}" 不是合法日期时间`;
-    const [, y, mo, d, h, mi, s] = m;
-    const dt = new Date(Number(y), Number(mo) - 1, Number(d), Number(h ?? 0), Number(mi ?? 0), Number(s ?? 0));
-    if (dt.getFullYear() !== Number(y) || dt.getMonth() !== Number(mo) - 1 || dt.getDate() !== Number(d)) {
-      return `列 ${col.name} 的日期 "${text}" 不存在（如 2026-02-30）`;
-    }
-    return null;
-  }
-
-  if (type === 'enum') {
-    const vals = enumValues(col.dataType);
-    if (vals.length > 0 && !vals.includes(text)) {
-      return `列 ${col.name} 是 ENUM，可选值：${vals.join(' / ')}`;
-    }
-    return null;
-  }
-
-  if (/^(char|varchar|text|tinytext|mediumtext|longtext)$/.test(type)) {
-    const max = charMaxLength(col.dataType);
-    // 字符数而非字节数：UI 提示按用户直觉走，服务端才是字节边界
-    if (max != null && [...text].length > max) {
-      return `列 ${col.name} 超长：${[...text].length} > ${max} 字符`;
-    }
-  }
-
-  return null;
+  return cellValidation.validateValue(text, col, 'grid')?.reason ?? null;
 }
 
 // ---------- 粘贴计划 ----------

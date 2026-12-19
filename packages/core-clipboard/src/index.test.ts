@@ -497,6 +497,28 @@ describe('仅识别占据整个剪贴板的 HTML 表格', () => {
 });
 
 describe('类型校验', () => {
+  it.each(['text', 'varchar(2)', 'integer', 'date', 'json', "enum('a','b')"])(
+    '%s 在类型判断前拒绝孤立代理码元，错误说明不带原文', dataType => {
+      const meta = col('v', { dataType });
+      for (const bad of ['隐私\ud800', '\udfff隐私', '隐私\udc00\ud800', '\ud800😺']) {
+        for (const validate of [validateCellText, validateCellValue]) {
+          const reason = validate(bad, meta);
+          expect(reason).toMatch(/Unicode/);
+          expect(reason).not.toMatch(/隐私|[\ud800-\udfff]/u);
+        }
+      }
+    },
+  );
+
+  it('粘贴保留合法码点和真正的替换字符，错误的原文只用于草稿修订', () => {
+    const target = { startRow: 0, startCol: 0, loadedRows: 2, columns: [col('v')], editable: true };
+    const valid = ['�', '😺', '\0', 'A𐐷', '\\ud800'];
+    const plan = planPasteFromText(['隐私\ud800', '"\udffe"', ...valid].join('\n'), target);
+    expect(plan.cells.map(cell => cell.value)).toEqual(valid);
+    expect(plan.issues.map(issue => issue.raw)).toEqual(['隐私\ud800', '\udffe']);
+    expect(plan.issues.every(issue => issue.reason.includes('Unicode') && !issue.reason.includes('隐私'))).toBe(true);
+  });
+
   it('手动修订区分真实 NULL 和字符串，保留粘贴约定及长度上限', () => {
     const required = col('order_no', { dataType: 'varchar(4)', nullable: false });
     expect(validateCellValue(null, required)).toMatch(/NOT NULL/);

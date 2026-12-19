@@ -19,6 +19,17 @@ function fixture() {
 }
 
 describe('传输任务窗口内存', () => {
+  it('Unicode 导入错误报告保留行号和固定原因，不复制输入原文', async () => {
+    const { tasks, emit, saveBinary } = fixture();
+    tasks.register({ jobId: 'bad', kind: 'import', title: '示例' });
+    emit('import', { jobId: 'bad', type: 'done', rowsDone: 1, invalidRows: 1,
+      invalidDetail: [{ fileRow: 7, reason: '私密\ud800', reasonCode: 'unicode' }] });
+    await tasks.saveErrorReport('bad');
+    const csv = new TextDecoder().decode(saveBinary.mock.calls[0][1]);
+    expect(csv).toContain('7,,Unicode 字符不完整');
+    expect(csv).not.toMatch(/私密|�/);
+  });
+
   it('开始请求返回前的进度和终态可以回放，部分成功回调仅执行一次', () => {
     const { tasks, emit } = fixture();
     const refresh = vi.fn();

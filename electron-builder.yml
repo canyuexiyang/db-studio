@@ -84,6 +84,7 @@ extraResources:
       - package.json
       - src/runtime.cjs
       - src/preview-runtime.cjs
+      - src/cell-validation.cjs
   # 主进程 bundle require('node-sql-parser')（core-sql-guard 的 AST 只读拦截；
   # vite SSR 构建把它留在外部，但它不在根 dependencies 里 → 依赖收集器不收。
   # 缺失后果：主进程模块求值即抛 "Cannot find module 'node-sql-parser'"，

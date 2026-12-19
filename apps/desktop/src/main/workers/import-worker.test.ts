@@ -118,6 +118,25 @@ const integer = (name: string): Column => ({ name, dataType: 'bigint', nullable:
 const text = (name: string): Column => ({ name, dataType: 'text', nullable: true });
 
 describe('导入 worker 保真与失败行回执', () => {
+  it('JSON 孤立代理码元不进参数，错误行重试仍拒绝且不发起连接', async () => {
+    const good = ['\ufffd', '🌙', 'a\0b', '', '\\ud800'];
+    const filePath = createFile('unicode.json', JSON.stringify([...good, '\ud800隐私', '隐私\udfff'].map(v => ({ v }))));
+    const job = { filePath, format: 'json' as const, hasHeader: false, columns: [text('v')] };
+    const { result, execute, query, close } = runImport(job);
+    const report = await result;
+    expect(report).toMatchObject({
+      type: 'done', rowsDone: 5, invalidRows: 2,
+      invalidDetail: [6, 7].map(fileRow => ({ fileRow, column: 'v', reasonCode: 'unicode', reason: expect.stringMatching(/Unicode/) })),
+    });
+    expect(JSON.stringify(report.invalidDetail)).not.toContain('隐私');
+    expect(execute.mock.calls.map(call => call[1])).toEqual([good]);
+    expect(query).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledTimes(1);
+    const retry = runImport({ ...job, retryRows: [5, 6], sourceVersion: report.sourceVersion });
+    expect(await retry.result).toMatchObject({ type: 'done', rowsDone: 0, invalidRows: 2, invalidDetail: report.invalidDetail });
+    expect(retry.connectWorker).not.toHaveBeenCalled();
+  });
+
   it.each(['csv', 'json'] as const)('%s 按有效映射列拆批，恰好 65535 个绑定后下一行另起一批', async (format) => {
     const columns = Array.from({ length: 256 }, (_, i) => text('c' + i));
     const mapping = columns.map((column, i) => i === 0 ? null : column.name);
