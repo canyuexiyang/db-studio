@@ -3640,6 +3640,22 @@ pre.import-sql { margin: 0; padding: 8px 10px; max-height: 240px; overflow: auto
   color: var(--error-bar);
 }
 
+/* 名称本身可能包含前导或连续空格，核对时按原文显示。 */
+.danger-modal > header,
+.danger-modal .danger-reason,
+.danger-modal .danger-input-row label {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.danger-modal > header,
+.danger-modal > header .state-dot,
+.danger-modal > header .ic {
+  flex-shrink: 0;
+}
+
+.danger-modal > footer button:disabled { opacity: 0.42; cursor: default; }
+
 /* 生产环境红点(替代旧 emoji) */
 .state-dot {
   display: inline-block;

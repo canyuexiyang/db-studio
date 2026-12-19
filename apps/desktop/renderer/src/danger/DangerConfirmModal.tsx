@@ -11,7 +11,7 @@
  *  - 生产环境 + 危险 = 手动输入表名，输错不给过
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { IconAlert } from '../ui/icons';
 import { isImeComposing } from '../ui/imeGuard';
 import { useEscapeClose } from '../ui/useEscapeClose';
@@ -59,6 +59,7 @@ export function DangerConfirmModal({ request, onResolve }: DangerConfirmModalPro
    */
   const needsText = request.requireText != null && request.requireText !== '';
   const [input, setInput] = useState('');
+  const inputId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
 
   // 需要输名时自动聚焦输入框（键盘用户不必先 Tab）
@@ -82,7 +83,7 @@ export function DangerConfirmModal({ request, onResolve }: DangerConfirmModalPro
       <div className="modal danger-modal" onClick={(e) => e.stopPropagation()}>
         <header className={needsText ? 'danger' : ''}>
           {needsText ? <span className="state-dot danger-dot" aria-label="危险操作" /> : <IconAlert />}
-          {request.title}
+          <span>{request.title}</span>
         </header>
         <div className="body">
           {request.reason ? <p className="danger-reason">{request.reason}</p> : null}
@@ -96,10 +97,11 @@ export function DangerConfirmModal({ request, onResolve }: DangerConfirmModalPro
 
           {needsText ? (
             <div className="danger-input-row">
-              <label>
+              <label htmlFor={inputId}>
                 请输入 <b>{request.requireText}</b> 以确认（此操作不可恢复）：
               </label>
               <input
+                id={inputId}
                 ref={inputRef}
                 value={input}
                 placeholder={request.requireText ?? ''}
@@ -120,6 +122,7 @@ export function DangerConfirmModal({ request, onResolve }: DangerConfirmModalPro
           <button
             className="primary danger-primary"
             disabled={!match}
+            title={match ? undefined : '请输入与上方提示一致的名称或数量'}
             onClick={confirm}
             data-testid="danger-confirm-btn"
           >
