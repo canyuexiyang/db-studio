@@ -15,6 +15,7 @@
 
 import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
 import { mysqlTextLiteral, pgTextLiteral } from '@dbstudio/core-export';
+import cellValidation from '@dbstudio/core-import/src/cell-validation.cjs';
 import { quoteIdentifier, quotePgIdentifier } from '@dbstudio/core-sql-ident';
 
 // ---------- 操作符 ----------
@@ -91,7 +92,7 @@ export function isListOperator(op: FilterOperator): boolean {
 // ---------- 操作符按字段类型动态变化 ----------
 
 function baseType(dataType: string): string {
-  return (dataType ?? '').replace(/\(.*\)$/, '').trim().toLowerCase();
+  return (dataType ?? '').trim().replace(/\([\s\S]*\)$/, '').trimEnd().toLowerCase();
 }
 
 function isNumericType(dataType: string): boolean {
@@ -175,12 +176,7 @@ export function suggestMultiSelect(col: ColumnMeta): boolean {
 
 export function enumOptions(col: ColumnMeta): string[] {
   if (col.postgres) return col.postgres.enumValues?.slice() ?? [];
-  const m = /^(?:enum|set)\((.*)\)$/i.exec((col.dataType ?? '').trim());
-  if (!m) return [];
-  return m[1]
-    .split(',')
-    .map((s) => s.trim().replace(/^'(.*)'$/, '$1').replace(/^"(.*)"$/, '$1'))
-    .filter((s) => s.length > 0);
+  return cellValidation.enumValues(col.dataType, true);
 }
 
 // ---------- 条件模型 ----------
@@ -193,7 +189,7 @@ export interface FilterCondition {
   operator: FilterOperator;
   /** 单值 / between 的第一个值 */
   value?: string;
-  /** 来自已加载单元格的精确值；二进制以十六进制保存。 */
+  /** 来自已加载单元格或枚举多选的精确值。二进制以十六进制保存。 */
   exactValue?: 'literal' | 'hex';
   /** between 的第二个值 */
   value2?: string;
@@ -483,7 +479,7 @@ function mysqlCondition(c: FilterCondition, params: unknown[], literal: (value: 
       case 'notIn': {
         const values = c.values ?? [];
         if (values.length === 0) return null;
-        const operands = values.map((v) => bind(textToParam(v))).join(', ');
+        const operands = values.map((v) => bind(c.exactValue === 'literal' ? v : textToParam(v))).join(', ');
         return `${name} ${c.operator === 'in' ? 'IN' : 'NOT IN'} (${operands})`;
       }
       case 'contains': {

@@ -8,7 +8,7 @@ const UNSIGNED = /\b(?:unsigned|zerofill)\b/i;
 
 function baseType(dataType) {
   const declaration = (dataType || '').trim().toLowerCase();
-  return INTEGER_DECL.exec(declaration)?.[1] ?? DECIMAL_DECL.exec(declaration)?.[1] ?? declaration.replace(/\(.*\)$/, '').trim();
+  return INTEGER_DECL.exec(declaration)?.[1] ?? DECIMAL_DECL.exec(declaration)?.[1] ?? declaration.replace(/\([\s\S]*\)$/, '').trim();
 }
 
 function isNumericType(dataType) {
@@ -80,13 +80,51 @@ function isTemporalType(dataType) {
   return /^(date|datetime|timestamp|time|year)$/.test(baseType(dataType));
 }
 
-function enumValues(dataType) {
-  const m = /^enum\((.*)\)$/i.exec((dataType || '').trim());
-  if (!m) return [];
-  return m[1]
-    .split(',')
-    .map((s) => s.trim().replace(/^'(.*)'$/, '$1').replace(/^"(.*)"$/, '$1'))
-    .filter((s) => s.length > 0);
+// COLUMN_TYPE 中的逗号可能属于值。只接受完整的引号列表，语法不明时不给部分选项。
+// SET 仅供多选下拉，不能按 ENUM 的单值规则限制 SET 的写入。
+function enumValues(dataType, includeSet = false) {
+  const declaration = (dataType || '').trim();
+  const head = /^(enum|set)\s*\(/i.exec(declaration);
+  if (!head || (!includeSet && head[1].toLowerCase() === 'set')) return [];
+  const values = [];
+  let i = head[0].length;
+  while (i < declaration.length) {
+    while (/\s/.test(declaration[i])) i++;
+    const quote = declaration[i++];
+    if (quote !== "'" && quote !== '"') return [];
+    let value = '';
+    while (i < declaration.length) {
+      const ch = declaration[i++];
+      if (ch === quote && declaration[i] !== quote) break;
+      // 引号双写或反斜杠转义，均只解码一次，与网格枚举编辑器一致。
+      if (ch === quote || ch === '\\') {
+        if (i === declaration.length) return [];
+        value += declaration[i++];
+      } else {
+        value += ch;
+      }
+    }
+    values.push(value);
+    while (/\s/.test(declaration[i])) i++;
+    const separator = declaration[i++];
+    if (separator === ')' && i === declaration.length) return values;
+    if (separator !== ',') return [];
+  }
+  return [];
+}
+
+// 按列复用成员集合。声明变化时重新解析，不跨列共享可变数组或保留已卸载的列。
+const enumCache = new WeakMap();
+
+function enumIssue(text, col) {
+  let entry = enumCache.get(col);
+  if (entry?.dataType !== col.dataType) {
+    entry = { dataType: col.dataType, values: new Set(enumValues(col.dataType)) };
+    enumCache.set(col, entry);
+  }
+  if (!entry.values.size || entry.values.has(text)) return null;
+  const choices = entry.values.size <= 16 ? [...entry.values].join(' / ') : '共 ' + entry.values.size + ' 项，请按枚举定义填写';
+  return { reasonCode: 'enum', reason: `列 ${col.name} 是 ENUM，可选值：${choices}` };
 }
 
 function charMaxLength(dataType) {
@@ -152,6 +190,8 @@ function validateValue(text, col, source, raw = text) {
     return { reasonCode: 'unicode', reason: '含不完整的 Unicode 字符，请修正后重试' };
   }
   if (text === null) return col.nullable ? null : { reasonCode: 'not-null', reason: `列 ${col.name} 不允许为 NULL（NOT NULL）` };
+  // 空串也是枚举成员之一。先按列校验，避免对很长的声明逐行转换大小写。
+  if (/^\s*enum\s*\(/i.test(col.dataType)) return enumIssue(text, col);
   const type = baseType(col.dataType);
   if (source === 'import' && text === '') {
     // 数值、日期和布尔列拒绝空串，避免 MySQL 静默转换为 0。
@@ -193,13 +233,6 @@ function validateValue(text, col, source, raw = text) {
     const dt = new Date(Number(y), Number(mo) - 1, Number(d), Number(h || 0), Number(mi || 0), Number(s || 0));
     if (dt.getFullYear() !== Number(y) || dt.getMonth() !== Number(mo) - 1 || dt.getDate() !== Number(d)) {
       return { reasonCode: 'datetime', reason: `列 ${col.name} 的日期 "${text}" 不存在（如 2026-02-30）` };
-    }
-  }
-
-  if (type === 'enum') {
-    const vals = enumValues(col.dataType);
-    if (vals.length > 0 && !vals.includes(text)) {
-      return { reasonCode: 'enum', reason: `列 ${col.name} 是 ENUM，可选值：${vals.join(' / ')}` };
     }
   }
 

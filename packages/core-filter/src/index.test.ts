@@ -53,6 +53,31 @@ function model(conditions: ReturnType<typeof cond>[], groupOver: Partial<{ id: s
 }
 
 describe('操作符按字段类型动态变化', () => {
+  it('MySQL ENUM/SET 逐项反转义，PG 沿用已有数组，声明损坏时不提供半截选项', () => {
+    const data = String.raw` ( 'a,b', 'it''s', 'a\'b', 'C:\\temp', '', ' 前 后 ', '🐋', 'NULL' ) `;
+    for (const kind of ['ENUM', 'sEt']) {
+      const column = col('v', { dataType: ' ' + kind + data });
+      expect(suggestMultiSelect(column)).toBe(true);
+      expect(enumOptions(column)).toEqual(['a,b', "it's", "a'b", 'C:\\temp', '', ' 前 后 ', '🐋', 'NULL']);
+      expect(enumOptions(col('v', { dataType: kind + "('ok', 'bad'x)" }))).toEqual([]);
+      expect(enumOptions({ ...column, postgres: {
+        oid: 12345, attributeNumber: 1, typeKind: 'e', generated: false, insertable: true, updatable: true,
+        enumValues: ['pg,a', "pg'b", '', 'NULL'],
+      } })).toEqual(['pg,a', "pg'b", '', 'NULL']);
+    }
+  });
+
+  it.each([['in', 'IN'], ['notIn', 'NOT IN']] as const)('%s 的枚举选择保留字面值，手填仍识别空值标记', (operator, op) => {
+    const values = ['NULL', '\\N', '', 'a,b', "it's", ' 前 后 '];
+    const choice = model([cond({ operator, values, exactValue: 'literal' })]);
+    const sql = '`status` ' + op + ' (?, ?, ?, ?, ?, ?)';
+    expect(buildWhere(choice)).toEqual({ sql, params: values,
+      preview: 'WHERE `status` ' + op + " ('NULL', _utf8mb4 X'5c4e', '', 'a,b', 'it''s', ' 前 后 ')" });
+    expect(buildWhere(choice, { dialect: 'mysql', view: true })).toMatchObject({ sql, params: values });
+    expect(buildWhere(model([cond({ operator, values })]))).toEqual({ sql, params: [null, null, ...values.slice(2)],
+      preview: 'WHERE `status` ' + op + " (NULL, NULL, '', 'a,b', 'it''s', ' 前 后 ')" });
+  });
+
   it('数值字段不给"包含"', () => {
     const ops = operatorsForColumn(col('amount', { dataType: 'decimal(12,2)' }));
     expect(ops).not.toContain('contains');

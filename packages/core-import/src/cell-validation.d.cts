@@ -16,7 +16,7 @@ declare const validation: {
   isNumericType(dataType: string): boolean;
   isIntegerType(dataType: string): boolean;
   isTemporalType(dataType: string): boolean;
-  enumValues(dataType: string): string[];
+  enumValues(dataType: string, includeSet?: boolean): string[];
   charMaxLength(dataType: string): number | null;
   validateValue(text: string | null, col: ValidatedColumn, source: 'grid' | 'import', raw?: string | null): ValidationIssue | null;
 };

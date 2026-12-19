@@ -118,6 +118,21 @@ const integer = (name: string): Column => ({ name, dataType: 'bigint', nullable:
 const text = (name: string): Column => ({ name, dataType: 'text', nullable: true });
 
 describe('导入 worker 保真与失败行回执', () => {
+  it.each(['csv', 'json'] as const)('%s 枚举值原文入参，不接收拆开的片段', async format => {
+    const values = ['a,b', 'a', "it's", "it''s", 'C:\\temp', '', '🐋'];
+    const filePath = createFile('enum.' + format, format === 'csv'
+      ? values.map((s, i) => (i + 1) + ',"' + s + '"').join('\n')
+      : JSON.stringify(values.map((s, i) => ({ id: String(i + 1), s }))));
+    const columns = [integer('id'), { ...integer('s'), dataType: String.raw`enum('a,b','it''s','C:\\temp','','🐋')` }];
+    const { result, execute, query, close } = runImport({ filePath, format, emptyAsNull: false, hasHeader: false, columns });
+    expect(await result).toMatchObject({ type: 'done', rowsDone: 5, invalidRows: 2, invalidDetail: [
+      { fileRow: 2, column: 's', reasonCode: 'enum' }, { fileRow: 4, column: 's', reasonCode: 'enum' },
+    ] });
+    expect(execute.mock.calls.flatMap(call => call[1])).toEqual(['1', 'a,b', '3', "it's", '5', 'C:\\temp', '6', '', '7', '🐋']);
+    expect(query).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['csv', 'json'] as const)('%s 日期时间列不把绑定文字当函数，保留跨天时长和闰日', async format => {
     const rows = [['-838:59:59', '0000', '2000-02-29'], ['839:00:00', '2156', '2026-12-19 11:59:60'],
       ['NOW()', '2026', 'CURRENT_TIMESTAMP'], ['101:10:10.000003', '2155', '2024-02-29T01:02:03.123456']];

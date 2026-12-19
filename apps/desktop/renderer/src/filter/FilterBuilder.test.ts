@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { buildWhere, parseListInput, type FilterCondition, type FilterModel } from '@dbstudio/core-filter';
 import { appendFilterGroups, buildInGroups, planColumnQuickFilter, planInValues, splitInInput } from '../grid/filterBarModel';
 import type { ColumnMeta } from '@dbstudio/core-schema-cache';
-import { editLineInput, FilterBuilder, lineInputValue, listInputValue, setGroupLogic } from './FilterBuilder';
+import { editFilterCondition, editLineInput, FilterBuilder, lineInputValue, listInputValue, setGroupLogic } from './FilterBuilder';
 import { DataNavigation } from '../workspace/dataNavigation';
 import { openTableSqlPreview } from './preview';
 
@@ -225,6 +225,37 @@ describe('完整筛选器自由输入 IN 清单', () => {
     expect(listInputValue(structuredClone(cond), draft)).toBe('a,b');
     expect(listInputValue({ ...cond, values: ['新', '值'] }, draft)).toBe('新,值');
     expect(listInputValue(cond)).toBe('a,b');
+  });
+
+  it('枚举多选显示空串并说明 NULL 是文字，按原文恢复选中项', () => {
+    const columns = [{ ...pgColumn, postgres: undefined, dataType: "enum('NULL','a,b','')" }];
+    const model: FilterModel = { groups: [{ id: 'g', logic: 'AND', conditions: [
+      { ...condition, values: ['NULL', 'a,b', ''], exactValue: 'literal' },
+    ] }] };
+    const html = renderToStaticMarkup(createElement(FilterBuilder, { model, columns, onChange: () => {} }));
+    expect(html).toContain('<option value="" selected="">空字符串</option>');
+    expect(html).toContain('<option value="a,b" selected="">a,b</option>');
+    expect(html).toContain('<option value="NULL" selected="">NULL</option>');
+    expect(html).toContain('NULL 按文本传入');
+    expect(html).not.toContain('转为 SQL NULL');
+  });
+
+  it('枚举选值切换包含与排除保持文字，切列、切换单值或手填清单时不沿用标记', () => {
+    const columns = [{ ...pgColumn, postgres: undefined, dataType: "enum('NULL','text')" },
+      { ...pgColumn, postgres: undefined, name: 'normal' }];
+    const values = ['NULL', 'text'];
+    let current = editFilterCondition(condition, { values }, columns);
+    for (const operator of ['notIn', 'in', 'notIn'] as const) {
+      current = editFilterCondition(current, { operator }, columns);
+      expect(current).toMatchObject({ operator, values, exactValue: 'literal' });
+      expect(buildWhere({ groups: [{ id: 'g', logic: 'AND', conditions: [current] }] }).params).toEqual(values);
+    }
+    expect(editFilterCondition(current, { operator: 'eq' }, columns).exactValue).toBeUndefined();
+    const free = editFilterCondition(current, { column: 'normal' }, columns);
+    expect(free.exactValue).toBeUndefined();
+    expect(editFilterCondition(free, { values }, columns).exactValue).toBeUndefined();
+    expect(editFilterCondition(condition, { values }, [pgColumn]).exactValue).toBeUndefined();
+    expect(editFilterCondition(current, { values }, [{ ...columns[0], dataType: "enum('bad',)" }]).exactValue).toBeUndefined();
   });
 
   it('有枚举选项的列仍使用多选框', () => {

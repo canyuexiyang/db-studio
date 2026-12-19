@@ -151,6 +151,26 @@ export function setGroupLogic(model: FilterModel, id: string, logic: LogicOp): F
   };
 }
 
+export function editFilterCondition(c: FilterCondition, patch: Partial<FilterCondition>, columns: ColumnMeta[]): FilterCondition {
+  const next = { ...c, ...patch };
+  if (next.column !== c.column || (next.operator !== c.operator &&
+      !(isListOperator(c.operator) && isListOperator(next.operator)))) delete next.exactValue;
+  if (patch.column !== undefined || patch.values !== undefined) {
+    const col = columns.find(x => x.name === next.column);
+    // 换列时操作符可能不再合法（如文本列换成数值列）。
+    if (col && patch.column !== undefined) {
+      const ops = operatorsForColumn(col);
+      if (!ops.includes(next.operator)) next.operator = ops[0] ?? 'eq';
+    }
+    // 只有实际从 MySQL 多选框选出的列表按字面值绑定，旧清单和自由输入仍识别空值标记。
+    if (patch.values !== undefined && isListOperator(next.operator)) {
+      if (col && !col.postgres && enumOptions(col).length) next.exactValue = 'literal';
+      else delete next.exactValue;
+    }
+  }
+  return next;
+}
+
 function GroupLogic({ group, onChange }: { group: FilterGroup; onChange: (v: LogicOp) => void }) {
   // 首行没有连接符。组头反馈其余各行的实际选择，混合时不高亮任何一侧。
   const inherited = group.logic ?? 'AND';
@@ -211,20 +231,7 @@ export function FilterBuilder({ model, preview: supplied, onChange, columns, con
             ? g
             : {
                 ...g,
-                conditions: g.conditions.map((c) => {
-                  if (c.id !== condId) return c;
-                  const next = { ...c, ...patch };
-                  if ((patch.column !== undefined && patch.column !== c.column) ||
-                    (patch.operator !== undefined && patch.operator !== c.operator)) delete next.exactValue;
-                  // 换列时操作符可能不再合法（数值列 → 文本列）→ 回落到"等于"
-                  if (patch.column !== undefined) {
-                    const col = columns.find((x) => x.name === patch.column);
-                    if (col && !operatorsForColumn(col).includes(next.operator)) {
-                      next.operator = operatorsForColumn(col)[0] ?? 'eq';
-                    }
-                  }
-                  return next;
-                }),
+                conditions: g.conditions.map(c => c.id === condId ? editFilterCondition(c, patch, columns) : c),
               },
         ),
       });
@@ -792,10 +799,10 @@ function ConditionRow(props: {
   const isList = isListOperator(cond.operator);
   const complete = isConditionComplete(cond);
   const enabled = cond.enabled !== false;
-  const multi = col ? suggestMultiSelect(col) : false;
-  const options = col ? enumOptions(col) : [];
+  const options = isList && col && suggestMultiSelect(col) ? enumOptions(col) : [];
   const hint = inputHint(cond, props.postgres, ops.includes('contains'));
-  const title = hint.note + '查询或排除空值请选择「为空」或「不为空」。' +
+  const note = options.length && !props.postgres ? '选项中的 NULL 按文本传入。' : hint.note;
+  const title = note + '查询或排除空值请选择「为空」或「不为空」。' +
     (col?.comment ? '\n' + col.comment : '');
   const first = useLineInput(showValue && !isList ? cond.value : undefined, value => onChange({ value }));
   const last = useLineInput(isRange ? cond.value2 : undefined, value2 => onChange({ value2 }));
@@ -866,7 +873,7 @@ function ConditionRow(props: {
         {!showValue ? (
           <span className="fb-value-none">无需填值</span>
         ) : isList ? (
-          multi && options.length > 0 ? (
+          options.length > 0 ? (
             <select
               className="fb-select fb-multi"
               multiple
@@ -876,7 +883,7 @@ function ConditionRow(props: {
             >
               {options.map((o) => (
                 <option key={o} value={o}>
-                  {o}
+                  {o === '' ? '空字符串' : o}
                 </option>
               ))}
             </select>

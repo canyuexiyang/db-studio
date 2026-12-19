@@ -146,6 +146,25 @@ describe('MySQL 定点数的预演与绑定', () => {
   });
 });
 
+describe('MySQL 枚举的预演与写入', () => {
+  it.each([
+    [String.raw`enum('a,b','it''s','',' 前 后 ','\\N','NULL','🐋')`,
+      ['a,b', "it's", '', ' 前 后 ', '\\N', 'NULL', '🐋'], ['a', 'b', "it''s", '前 后']],
+    [" ENUM ( 'ok',\n 'done' ) ", ['ok', 'done'], ['', 'unlisted']],
+  ] as const)('%s 只接收完整成员，空串也需要列声明', (dataType, good, bad) => {
+    const cols = [C({ dataType, nullable: false })];
+    const opts = { hasHeader: false, emptyAsNull: false, json: true, withPreview: true };
+    const rows = [...good, ...bad].map(value => [value]);
+    const preview = validatePreview(rows, ['c'], cols, false, opts);
+    const plan = buildInsertBatches('db', 't', rows, ['c'], cols, opts);
+    expect(plan.statements.flatMap(s => s.params)).toEqual(good);
+    expect(plan.invalidRows).toEqual(preview.issues);
+    expect(preview.invalidRowCount).toBe(bad.length);
+    expect(plan.invalidRows).toMatchObject(bad.map((_, i) => ({ fileRow: good.length + i + 1, reasonCode: 'enum' })));
+    expect(runtime.buildInsertBatches('db', 't', rows, ['c'], cols, opts)).toEqual(plan);
+  });
+});
+
 describe('MySQL 各日期时间类型的预演与写入', () => {
   it('无须系统时钟或本地时区也能校验部分地区曾跳过的公历日期', () => {
     const module = { exports: {} };

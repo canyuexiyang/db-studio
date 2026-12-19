@@ -575,6 +575,41 @@ describe('类型校验', () => {
     expect(validateCellValue('42', col('s', { dataType: "enum('int unsigned','red')" }))).toMatch(/ENUM/);
   });
 
+  it('枚举声明只在引号外拆分，保留空串和空白，网格按真实成员校验', () => {
+    const dataType = String.raw` EnUm ( 'a,b', 'it''s', 'a\'b', "a""b", 'C:\\temp', '', ' 前 后 ', '🐋', 'NULL' ) `;
+    const items = ['a,b', "it's", "a'b", 'a"b', 'C:\\temp', '', ' 前 后 ', '🐋', 'NULL'];
+    const column = col('s', { dataType, nullable: false });
+    expect(enumValues(dataType)).toEqual(items);
+    for (const item of items) expect(validateCellValue(item, column)).toBeNull();
+    for (const bad of ['a', 'b', "it''s", '前 后']) expect(validateCellValue(bad, column)).toMatch(/ENUM/);
+    const plan = planPasteFromText('"a,b"\n""\n"NULL"\nNULL\na', {
+      startRow: 0, startCol: 0, loadedRows: 5, editable: true, columns: [column],
+    });
+    expect(plan.cells.map(cell => cell.value)).toEqual(['a,b', '', 'NULL']);
+    expect(plan.issues.map(cell => cell.row)).toEqual([3, 4]);
+    expect(enumValues("set('a','b')")).toEqual([]);
+  });
+
+  it('复用列元数据时缓存不泄漏选项，声明更新后立即使用新列表', () => {
+    const dataType = "enum('old','a,b')";
+    const column = col('s', { dataType });
+    expect(validateCellValue('old', column)).toBeNull();
+    const options = enumValues(dataType);
+    options[0] = 'tampered';
+    expect(enumValues(dataType)).toEqual(['old', 'a,b']);
+    expect(validateCellValue('tampered', column)).toMatch(/ENUM/);
+    column.dataType = "enum('new','')";
+    expect(validateCellValue('old', column)).toMatch(/ENUM/);
+    expect(validateCellValue('new', column)).toBeNull();
+    expect(validateCellValue('', column)).toBeNull();
+  });
+
+  it.each(["enum('a,b',)", "enum('a',bad)", "enum('a','b'x)", "enum('a', 'b)", 'enum()',
+    "enum('a', ,'b')", "enum('a' 'b')", "enum('a','b')))"])('不完整定义不形成部分选项 %s', dataType => {
+    expect(enumValues(dataType)).toEqual([]);
+    expect(validateCellValue('自定义', col('s', { dataType }))).toBeNull();
+  });
+
   it.each(['text', 'varchar(2)', 'integer', 'date', 'json', "enum('a','b')"])(
     '%s 在类型判断前拒绝孤立代理码元，错误说明不带原文', dataType => {
       const meta = col('v', { dataType });
