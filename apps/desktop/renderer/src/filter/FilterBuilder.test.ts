@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { buildWhere, parseListInput, type FilterCondition, type FilterModel } from '@dbstudio/core-filter';
 import { appendFilterGroups, buildInGroups, planColumnQuickFilter, planInValues, splitInInput } from '../grid/filterBarModel';
 import type { ColumnMeta } from '@dbstudio/core-schema-cache';
-import { FilterBuilder, listInputValue, setGroupLogic } from './FilterBuilder';
+import { editLineInput, FilterBuilder, lineInputValue, listInputValue, setGroupLogic } from './FilterBuilder';
 import { DataNavigation } from '../workspace/dataNavigation';
 import { openTableSqlPreview } from './preview';
 
@@ -89,6 +89,70 @@ const pgColumn: ColumnMeta = {
   isUnique: false, autoIncrement: false, charset: null, collation: null,
   postgres: { oid: 25, typeKind: 'b', attributeNumber: 1, generated: false, insertable: true, updatable: true },
 };
+
+describe('完整筛选器单值与区间的换行', () => {
+  const raw = 'A\r\nB\nC\rD\\n';
+  const shown = 'A\\r\\nB\\nC\\rD\\\\n';
+  const path = 'C:\\new\\report\\';
+  const model = (value: string, value2?: string) => appendFilterGroups(null, [{
+    conditions: [{ column: 'note', operator: value2 === undefined ? 'eq' : 'between', value, value2 }],
+  }]);
+
+  it('单行框内不出现真实 CR 或 LF，只有含换行的值展示转义说明', () => {
+    const html = render(model(raw)).html;
+    expect(html).toContain('value="' + shown + '"');
+    expect(html).toContain('\\r 回车，\\n 换行，\\\\ 反斜杠');
+    expect(html).not.toContain(raw);
+    const plain = render(model(path)).html;
+    expect(plain).toContain('value="' + path + '"');
+    expect(plain).not.toContain('反斜杠');
+  });
+
+  it.each([[raw, path, '起始值'], [path, raw, '结束值'], [raw, raw, '起始值和结束值']])(
+    '区间 %j 到 %j 仅对%s启用转义', (from, to, scope) => {
+      const draft = model(from, to);
+      const html = render(draft).html;
+      expect([...html.matchAll(/<input class="fb-input"[^>]*value="([^"]*)"/g)].map(m => m[1]))
+        .toEqual([from, to].map(value => value === raw ? shown : path));
+      expect(html).toContain(scope + '使用转义输入');
+      expect(buildWhere(draft).params).toEqual([from, to]);
+      expect(buildWhere(draft, { dialect: 'postgresql', columns: [pgColumn] }).params).toEqual([from, to]);
+    },
+  );
+
+  it('转义输入清空再逐字重填，保留未写完的反斜杠、字面量和未识别的转义', () => {
+    for (const [text, expected] of [
+      [shown, raw], ['\\r\\n', '\r\n'], ['\\\\n', '\\n'], ['\\q\\r尾\\', '\\q\r尾\\'], ['abc', 'abc'],
+    ]) {
+      let edit = editLineInput('');
+      expect(lineInputValue(edit.value, edit)).toEqual({ text: '', escaped: true });
+      for (const char of text) {
+        const next = edit.text + char;
+        edit = editLineInput(next);
+        expect(lineInputValue(edit.value, edit)).toEqual({ text: next, escaped: true });
+      }
+      expect(edit.value).toBe(expected);
+      expect(lineInputValue(path, edit)).toEqual({ text: path, escaped: false });
+      expect(lineInputValue(edit.value).escaped).toBe(/[\r\n]/.test(expected));
+    }
+  });
+
+  it.each([false, true])('快筛转草稿追加文字后仍能从历史回读，PostgreSQL=%s', postgres => {
+    const before = planColumnQuickFilter(null, 'note', 'eq', raw, postgres).build('draft')!;
+    const text = lineInputValue(before.groups[0].conditions[0].value).text;
+    expect(text).toBe(shown);
+    const after = structuredClone(before);
+    after.groups[0].conditions[0].value = editLineInput(text + 'z').value;
+    const columns = postgres ? [pgColumn] : undefined;
+    expect(openTableSqlPreview(after, columns).params).toEqual([raw + 'z']);
+    const history = new DataNavigation();
+    history.record({ id: 'tab', sorts: [], filter: before }, columns);
+    history.record({ id: 'tab', sorts: [], filter: after }, columns);
+    expect(history.restore(history.target(-1)!)).toBe(true);
+    expect(openTableSqlPreview(history.current.filter!, columns).params).toEqual([raw]);
+    expect(render(history.current.filter!).html).toContain('value="' + shown + '"');
+  });
+});
 
 describe('完整筛选器自由输入 IN 清单', () => {
   const condition: FilterCondition = { id: 'c1', column: 'note', operator: 'in' };

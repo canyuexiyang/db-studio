@@ -712,6 +712,42 @@ export function listInputValue(cond: FilterCondition, draft?: ListEdit): string 
   return formatListInput(cond.values ?? []);
 }
 
+interface LineEdit {
+  text: string;
+  value: string;
+}
+
+/** 单行 input 会丢弃 CR 和 LF。只有原值含换行时才转义，路径等普通文字直接回显。 */
+export function lineInputValue(value = '', draft?: LineEdit) {
+  if (draft && draft.value === value) return { text: draft.text, escaped: true };
+  if (!/[\r\n]/.test(value)) return { text: value, escaped: false };
+  const text = value.replace(/[\\\r\n]/g, c => c === '\\' ? '\\\\' : c === '\r' ? '\\r' : '\\n');
+  return { text, escaped: true };
+}
+
+export function editLineInput(text: string): LineEdit {
+  // 一次解码，避免把字面量 \\n 再解成换行。未写完的反斜杠和其他组合保留原文。
+  const value = text.replace(/\\([\\rn])/g, (_, c: string) => c === '\\' ? '\\' : c === 'r' ? '\r' : '\n');
+  return { text, value };
+}
+
+function useLineInput(value: string | undefined, onChange: (value: string) => void) {
+  // 每个端点独立保留输入中的原文，清空重填不切换模式，失焦后按实际值重新判断。
+  const [draft, setDraft] = useState<LineEdit>();
+  const { text, escaped } = lineInputValue(value, draft);
+  const input = {
+    value: text,
+    onChange(e: React.ChangeEvent<HTMLInputElement>) {
+      const next = e.target.value;
+      const edit = escaped ? editLineInput(next) : undefined;
+      setDraft(edit);
+      onChange(edit?.value ?? next);
+    },
+    onBlur: () => setDraft(undefined),
+  };
+  return { input, escaped };
+}
+
 /** 与 core-filter 的绑定规则一致。范围和列表始终按各自的操作符解释。 */
 function inputHint(cond: FilterCondition, postgres: boolean, textColumn: boolean) {
   const { operator, exactValue } = cond;
@@ -761,8 +797,13 @@ function ConditionRow(props: {
   const hint = inputHint(cond, props.postgres, ops.includes('contains'));
   const title = hint.note + '查询或排除空值请选择「为空」或「不为空」。' +
     (col?.comment ? '\n' + col.comment : '');
+  const first = useLineInput(showValue && !isList ? cond.value : undefined, value => onChange({ value }));
+  const last = useLineInput(isRange ? cond.value2 : undefined, value2 => onChange({ value2 }));
+  const escapedFields = isRange
+    ? [first.escaped && '起始值', last.escaped && '结束值'].filter(Boolean).join('和')
+    : first.escaped && '当前值';
 
-  return (
+  const row = (
     <div
       className={`filter-cond${complete ? '' : ' incomplete'}${enabled ? '' : ' disabled'}`}
       data-cond-id={cond.id}
@@ -860,16 +901,14 @@ function ConditionRow(props: {
               className="fb-input"
               placeholder="起始值"
               title={`区间起始值。${title}`}
-              value={cond.value ?? ''}
-              onChange={(e) => onChange({ value: e.target.value })}
+              {...first.input}
             />
             <span className="fb-range-sep">至</span>
             <input
               className="fb-input"
               placeholder="结束值"
               title={`区间结束值。${title}`}
-              value={cond.value2 ?? ''}
-              onChange={(e) => onChange({ value2: e.target.value })}
+              {...last.input}
             />
           </>
         ) : (
@@ -877,8 +916,7 @@ function ConditionRow(props: {
             className="fb-input"
             placeholder={hint.placeholder}
             title={title}
-            value={cond.value ?? ''}
-            onChange={(e) => onChange({ value: e.target.value })}
+            {...first.input}
           />
         )}
       </span>
@@ -890,5 +928,13 @@ function ConditionRow(props: {
         <IconX size={11} />
       </button>
     </div>
+  );
+  return (
+    <>
+      {row}
+      {escapedFields && (
+        <div className="fb-group-label">{escapedFields}使用转义输入。{'\\r 回车，\\n 换行，\\\\ 反斜杠。'}</div>
+      )}
+    </>
   );
 }
