@@ -476,6 +476,55 @@ describe('WHERE 生成', () => {
 });
 
 describe('快捷筛选', () => {
+  it.each([
+    ['discount 10%', '%discount 10!%%'],
+    ['x_y', '%x!_y%'],
+    ['!%_', '%!!!%!_%'],
+    ['!!', '%!!!!%'],
+    ['a\\b', '%a\\b%'],
+    ['x\\', '%x\\%'],
+    ['中_🌙', '%中!_🌙%'],
+    ["O'Reilly", "%O'Reilly%"],
+    ['\n%\\_!', '%\n!%\\!_!!%'],
+    ['  a  ', '%  a  %'],
+    ['NULL', '%NULL%'],
+    ['\\N', '%\\N%'],
+    ['', '%%'],
+  ])('MySQL 单元格包含 %j 只在两端添加通配符，旧模型仍使用原模式', (value, pattern) => {
+    const entry = cond({ ...filterByCellValue('status', value), operator: 'contains' });
+    const literal = /[\\\n]/.test(pattern)
+      ? "_utf8mb4 X'" + Buffer.from(pattern).toString('hex') + "'"
+      : "'" + pattern.replaceAll("'", "''") + "'";
+    const filter = model([entry]);
+    const result = buildWhere(filter);
+    expect(result).toEqual({
+      sql: "`status` LIKE ? ESCAPE '!'",
+      params: [pattern],
+      preview: 'WHERE `status` LIKE ' + literal + " ESCAPE '!'",
+    });
+    expect(toOpenTableFilter(filter)).toEqual({ where: result.sql, params: [pattern] });
+    expect(entry.value).toBe(value);
+    const legacy = buildWhere(model([cond({ operator: 'contains', value })]));
+    expect(legacy.sql).toBe('`status` LIKE ?');
+    expect(legacy.params).toEqual(['%' + value + '%']);
+    expect(legacy.preview).not.toContain(' ESCAPE ');
+  });
+
+  it('PostgreSQL 包含匹配始终沿用原来的反斜杠转义', () => {
+    const column = col('status', {
+      postgres: { oid: 25, attributeNumber: 1, typeKind: 'b', generated: false, insertable: true, updatable: true },
+    });
+    const options = { dialect: 'postgresql' as const, columns: [column], startAt: 3 };
+    const entry = cond({ operator: 'contains', value: '!%_\\' });
+    const original = buildWhere(model([entry]), options);
+    expect(original).toEqual({
+      sql: '"status" LIKE $3',
+      params: ['%!\\%\\_\\\\%'],
+      preview: "WHERE \"status\" LIKE '%!\\%\\_\\\\%'",
+    });
+    expect(buildWhere(model([{ ...entry, exactValue: 'literal' }]), options)).toEqual(original);
+  });
+
   it.each(['NULL', '\\N', ' NULL '])('精确快筛保留字符串 %j，不当作 SQL NULL', (value) => {
     for (const operator of ['eq', 'ne'] as const) {
       const condition = { ...filterByCellValue('status', value), operator };

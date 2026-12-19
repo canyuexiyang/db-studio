@@ -452,7 +452,12 @@ function mysqlCondition(c: FilterCondition, params: unknown[]) {
         const operands = values.map((v) => bind(textToParam(v))).join(', ');
         return `${name} ${c.operator === 'in' ? 'IN' : 'NOT IN'} (${operands})`;
       }
-      case 'contains': return `${name} LIKE ${bind(`%${value}%`)}`;
+      case 'contains': {
+        if (c.exactValue !== 'literal') return `${name} LIKE ${bind(`%${value}%`)}`;
+        // 单元格里的通配符按原文查找。显式指定转义符，反斜杠不再受会话模式影响。
+        const escaped = value.replace(/[!%_]/g, '!$&');
+        return `${name} LIKE ${bind(`%${escaped}%`)} ESCAPE '!'`;
+      }
       case 'notContains': return `${name} NOT LIKE ${bind(`%${value}%`)}`;
       case 'startsWith': return `${name} LIKE ${bind(`${value}%`)}`;
       case 'endsWith': return `${name} LIKE ${bind(`%${value}`)}`;

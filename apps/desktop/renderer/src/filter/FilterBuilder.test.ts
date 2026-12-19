@@ -256,4 +256,26 @@ describe('完整筛选器输入提示与参数绑定一致', () => {
       expect(hints(column, 'eq').inputs[0]).not.toContain('@&quot;a,b&quot;');
     }
   });
+
+  it('MySQL 单元格包含提示通配符按原文匹配，历史区分同值手工模式并保留来源', () => {
+    const input = hints(mysql, 'contains', 'literal').inputs[0];
+    expect(input).toContain('NULL 按文本');
+    expect(input).toContain('% 和 _ 按原文匹配');
+    expect(hints(mysql, 'contains').inputs[0]).not.toContain('% 和 _ 按原文匹配');
+    expect(hints(pgColumn, 'contains').inputs[0]).not.toContain('% 和 _ 按原文匹配');
+    const history = new DataNavigation();
+    for (const exactValue of ['literal', undefined] as const) {
+      const condition = { id: 'c1', column: 'note', operator: 'contains' as const, value: 'x_y', exactValue };
+      const filter: FilterModel = { groups: [{ id: 'g', logic: 'AND', conditions: [condition] }] };
+      history.record({ id: 't', filter, sorts: [] });
+    }
+    expect(history.current.filterLabel).toBe("WHERE `note` LIKE '%x_y%'");
+    expect(history.restore(history.target(-1)!)).toBe(true);
+    expect(history.current.filterLabel).toBe("WHERE `note` LIKE '%x!_y%' ESCAPE '!'");
+    expect(history.filters('t')).toHaveLength(2);
+    const draft = structuredClone(history.filters('t')[1].model);
+    draft.groups[0].conditions[0].value = '!%_';
+    expect(buildWhere(draft).params).toEqual(['%!!!%!_%']);
+    expect(buildWhere(history.current.filter!).params).toEqual(['%x!_y%']);
+  });
 });

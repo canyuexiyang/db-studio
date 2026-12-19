@@ -721,7 +721,11 @@ function inputHint(cond: FilterCondition, postgres: boolean, textColumn: boolean
   }
   if (postgres || (equality && exactValue === 'literal') ||
       ['contains', 'notContains', 'startsWith', 'endsWith', 'regexp'].includes(operator)) {
-    return { placeholder: '输入值，NULL 按文本处理', note: 'NULL 按文本传入。' };
+    const literalContains = !postgres && operator === 'contains' && exactValue === 'literal';
+    return {
+      placeholder: '输入值，NULL 按文本处理',
+      note: literalContains ? '单元格快筛中 % 和 _ 按原文匹配。NULL 按文本传入。' : 'NULL 按文本传入。',
+    };
   }
   return {
     placeholder: '查空值请选择「为空」',

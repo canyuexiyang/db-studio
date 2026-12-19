@@ -55,6 +55,20 @@ function mkModel(column = 'age', value = '18'): SavedFilter['model'] {
 const EMPTY_MODEL: SavedFilter['model'] = { groups: [{ id: 'g1', logic: 'AND', conditions: [] }] };
 
 describe('saveFilter / listSavedFilters', () => {
+  it('MySQL 单元格包含条件保存后仍保留原始值和字面匹配语义', () => {
+    const draft = mkModel('note', 'x_y');
+    const cond = draft.groups[0].conditions[0];
+    cond.operator = 'contains';
+    cond.exactValue = 'literal';
+    const storage = makeStorage();
+    expect(saveFilter(createSavedFilterStore(storage), KEY, '包含此值', draft).ok).toBe(true);
+    const restored = listSavedFilters(createSavedFilterStore(storage), KEY)[0].model;
+    expect(restored).toEqual(draft);
+    expect(buildWhere(restored)).toEqual({
+      sql: "`note` LIKE ? ESCAPE '!'", params: ['%x!_y%'], preview: "WHERE `note` LIKE '%x!_y%' ESCAPE '!'",
+    });
+  });
+
   it('跨组 OR 后追加快筛，保存方案重新读取保留原分组和整体连接范围', () => {
     const base = mkModel('age', '18');
     base.groups.push({ id: 'g2', logic: 'AND', join: 'OR', conditions: [{ id: 'c2', column: 'status', operator: 'isNull' }] });

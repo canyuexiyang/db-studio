@@ -2286,7 +2286,7 @@ export function App() {
       const { value, label } = plan;
       const condition: Omit<FilterCondition, 'id'> = value === null
         ? { column, operator: op === 'ne' ? 'isNotNull' : 'isNull' }
-        : { column, operator: op, value, exactValue: op === 'contains' ? undefined : 'literal' };
+        : { column, operator: op, value, exactValue: op === 'contains' && tab.table.postgres ? undefined : 'literal' };
       const next = quick.append([{ conditions: [condition] }]);
       // 🔴 这里**不需要**再同步任何全局编辑态：`loadTable` 会把 filter 写回
       //    `tab.filter`，而筛选弹窗打开时是从 `openTab.filter` 取种子的 ——
