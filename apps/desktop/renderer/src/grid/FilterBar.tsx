@@ -189,6 +189,7 @@ export function FilterBar({
         <QuickFilter
           // 🔴 快筛是「在已生效条件上再加一条」（AND），所以必须拿到真值模型
           base={applied}
+          postgres={postgres}
           columns={columns}
           initialColumn={quick.column}
           initialMode={quick.mode}
@@ -208,6 +209,7 @@ export function FilterBar({
 function QuickFilter(props: {
   /** 要往哪份模型上追加（真值 tab.filter；null = 当前没有筛选） */
   base: FilterModel | null;
+  postgres: boolean;
   columns: readonly ColumnMeta[];
   initialColumn: string;
   initialMode: ColumnFilterMode;
@@ -234,7 +236,7 @@ function QuickFilter(props: {
   const effectiveOp = operators.includes(operator) ? operator : operators[0];
 
   const equality = effectiveOp === 'eq' || effectiveOp === 'ne';
-  const plan = planColumnQuickFilter(base, column, inMode ? negate ? 'notIn' : 'in' : effectiveOp, inMode ? valuesText : value);
+  const plan = planColumnQuickFilter(base, column, inMode ? negate ? 'notIn' : 'in' : effectiveOp, inMode ? valuesText : value, props.postgres);
   const builderReason = !onOpenBuilder ? '宿主未接入筛选构建器'
     : props.builderBlocked || plan.draftReason ||
       (props.builderColumns.some(c => c.name === column) ? '' : '完整筛选器中没有这一列，请使用快筛');
@@ -347,6 +349,7 @@ function QuickFilter(props: {
             data-testid="fb-qf-value"
             value={value}
             disabled={!needsValue(effectiveOp)}
+            title={needsValue(effectiveOp) ? undefined : '该条件不需要值'}
             placeholder={equality ? "写 NULL 筛 NULL，写 '' 筛空串" : needsValue(effectiveOp) ? '输入要匹配的值' : '该条件不需要值'}
             onChange={(e) => setValue(e.target.value)}
           />

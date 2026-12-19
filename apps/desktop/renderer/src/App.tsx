@@ -43,6 +43,7 @@ import { CommandPalette } from './palette/CommandPalette';
 import { DetailPanel } from './detail/DetailPanel';
 import { CellValueModal, type CellSelection } from './detail/CellValueModal';
 import { FilterBuilder } from './filter/FilterBuilder';
+import { openTableSqlPreview } from './filter/preview';
 import { pickBackend, hasIpc, type Backend } from './backend';
 // P1-8：创建副本的命名（重名递增）—— 纯函数，单测钉住
 import { duplicateConnectionName } from './connection/duplicate';
@@ -99,6 +100,7 @@ import {
   emptyFilter,
   stripPlaceholderConditions,
   filterableColumns,
+  filterValueError,
   toOpenTableFilter,
   effectiveConditionCount,
   filterByCellValue,
@@ -2275,6 +2277,11 @@ export function App() {
       const quick = planQuickFilterAppend(tab.filter);
       if (!quick.ok) {
         setToast(quick.reason);
+        return;
+      }
+      const valueError = typeof input === 'string' && filterValueError(input, !!tab.table.postgres);
+      if (valueError) {
+        setToast(valueError);
         return;
       }
       const bytea = !!tab.table.postgres && tab.table.columns.some(c => c.name === column && c.postgres?.oid === 17);
@@ -5143,7 +5150,7 @@ if (table.kind === 'table') {
     return backend.queryCancel(queryId);
   }, []);
 
-  // ---- 应用筛选（预览文本由 TablePane 自己显示，这里只管过滤动作的触发） ----
+  // ---- 应用筛选 ----
   /**
    * 已应用的条件数：从 `openTab.filter` 派生（**唯一真值**），不读草稿。
    * 这样徽标只会在「真的筛了数据」之后才亮，且切表自动跟随。
@@ -5158,8 +5165,13 @@ if (table.kind === 'table') {
     if (openTab) beginFilterDraft(openTab.id, openTab.filter ?? emptyFilter());
   }, [openTab, beginFilterDraft]);
 
+  // 草稿预览、按钮和执行入口复用同一次编译，空筛选与编译失败不能混淆。
+  const draftTable = openTab?.id === filterTabId ? openTab.table : null;
+  const draftColumns = useMemo(() => draftTable ? filterableColumns(draftTable) : [], [draftTable]);
+  const draftPreview = useMemo(() => openTableSqlPreview(filterDraft, draftTable?.postgres ? draftColumns : undefined),
+    [filterDraft, draftTable, draftColumns]);
   const applyFilter = useCallback(() => {
-    if (!openTab || !filterDraft) return;
+    if (!openTab || !draftTable || !filterDraft || draftPreview.error) return;
     const next = filterDraft;
     closeFilter();
     void loadTable(
@@ -5167,7 +5179,7 @@ if (table.kind === 'table') {
       { connId: openTab.connId, database: openTab.database, tableName: openTab.tableName, table: openTab.table },
       { keepSort: true, sorts: openTab.sorts, filter: next },
     );
-  }, [openTab, filterDraft, closeFilter, loadTable]);
+  }, [openTab, draftTable, filterDraft, draftPreview.error, closeFilter, loadTable]);
 
   const clearFilter = useCallback(() => {
     const next = emptyFilter();
@@ -6982,7 +6994,8 @@ if (table.kind === 'table') {
               <FilterBuilder
                 model={filterDraft}
                 onChange={setFilterDraft}
-                columns={filterableColumns(openTab.table)}
+                columns={draftColumns}
+                preview={draftPreview}
                 // V18：方案按表持久化（三元组 → tableKey），保存失败的原因经 toast 出来
                 connId={openTab.connId}
                 database={openTab.database}
@@ -6998,7 +7011,8 @@ if (table.kind === 'table') {
               <button onClick={closeFilter} data-testid="btn-filter-cancel">
                 取消
               </button>
-              <button className="primary" onClick={applyFilter} data-testid="btn-filter-apply">
+              <button className="primary" onClick={applyFilter} data-testid="btn-filter-apply"
+                disabled={!!draftPreview.error} title={draftPreview.error}>
                 应用
               </button>
             </footer>

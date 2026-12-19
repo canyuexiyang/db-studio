@@ -350,7 +350,7 @@ export function parseListInput(text: string): string[] {
 export function formatListInput(values: readonly string[]): string {
   return values.map(value => {
     if (value === '') return "''";
-    if (value === "''" || value.startsWith('@"') || value.trim() !== value || /[,\x00-\x1f]/.test(value)) {
+    if (value === "''" || value.startsWith('@"') || value.trim() !== value || /[,\x00-\x1f\uD800-\uDFFF]/u.test(value)) {
       return '@' + JSON.stringify(value);
     }
     return value;
@@ -411,6 +411,21 @@ export interface PgFilterOptions {
   maxIdentifierLength?: number;
 }
 
+/** 按 Unicode 码点匹配，只拦截未配对的代理项，避免 UTF-8 编码时被替换为 U+FFFD。 */
+export function filterValueError(value: string | null, postgres: boolean): string {
+  if (value === null) return '';
+  if (/[\uD800-\uDFFF]/u.test(value)) return '筛选值含不完整的 Unicode 字符，请修正后重试。';
+  if (postgres && value.includes('\0')) return 'PostgreSQL 筛选值不能包含 NUL 字符（U+0000），请删除后重试。';
+  return '';
+}
+
+/** 仅在实际绑定时校验，不读取停用条件、未完成的范围或切换操作符后残留的值。 */
+function pushFilterParam(params: unknown[], value: string | null, postgres: boolean): number {
+  const error = filterValueError(value, postgres);
+  if (error) throw new Error(error);
+  return params.push(value);
+}
+
 function valueLiteral(v: unknown): string {
   if (v === null) return 'NULL';
   if (typeof v === 'number') return String(v);
@@ -467,7 +482,7 @@ function mysqlCondition(c: FilterCondition, params: unknown[]) {
   };
   return {
     sql: build((entry) => {
-      params.push(entry);
+      pushFilterParam(params, entry, false);
       return '?';
     }),
     preview: build(mysqlPreviewLiteral),
@@ -510,7 +525,7 @@ function pgCondition(c: FilterCondition, options: PgFilterOptions, params: unkno
     }
   };
   return {
-    sql: build((entry) => `$${(options.startAt ?? 1) + params.push(entry) - 1}`),
+    sql: build((entry) => `$${(options.startAt ?? 1) + pushFilterParam(params, entry, true) - 1}`),
     preview: build(valueLiteral),
   };
 }

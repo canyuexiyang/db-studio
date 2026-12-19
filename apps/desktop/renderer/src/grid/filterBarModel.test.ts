@@ -814,6 +814,31 @@ describe('列头快筛转入完整筛选草稿', () => {
   const pg = { dialect: 'postgresql' as const, columns };
   const base = model(cond({ id: 'c1', column: 'id', value: '42' }), cond({ id: 'c2', column: 'note', enabled: false }));
 
+  it.each(['eq', 'contains', 'in', 'notIn'] as const)('%s 快筛拒绝不可绑定的值，直接应用和转入草稿共用规则', operator => {
+    const list = operator === 'in' || operator === 'notIn';
+    const raw = (value: string) => list ? 'NULL,正常,' + value : value;
+    for (const postgres of [false, true]) {
+      for (const value of ['隐私\ud800', '\udfff隐私', ...(postgres ? ['隐私\0'] : [])]) {
+        const plan = planColumnQuickFilter(base, 'note', operator, raw(value), postgres);
+        expect(plan.applyReason).toMatch(value.includes('\0') ? /PostgreSQL.*NUL/ : /Unicode/);
+        expect(plan.applyReason).not.toMatch(/隐私|正常/);
+        expect(plan.draftReason).toBe(plan.applyReason);
+        expect(plan.build('apply')).toBeNull();
+        expect(plan.build('draft')).toBeNull();
+      }
+      for (const value of ['x�', 'x😺', ...(postgres ? [] : ['x\0'])]) {
+        const plan = planColumnQuickFilter(base, 'note', operator, raw(value), postgres);
+        expect(plan.applyReason).toBe('');
+        const filter = plan.build('apply')!;
+        expect(filter).toEqual(plan.build('draft'));
+        expect(buildWhere(filter, postgres ? pg : undefined).params).toContain(operator === 'contains' ? '%' + value + '%' : value);
+      }
+    }
+    const noValue = planColumnQuickFilter(base, 'note', 'isNull', '残留\0\ud800', true);
+    expect(noValue.applyReason).toBe('');
+    expect(buildWhere(noValue.build('apply')!, pg).params).toEqual(['42']);
+  });
+
   it.each(['eq', 'contains', 'in', 'notIn'] as const)('%s 空输入预选列但不生效，原条件不被修改', operator => {
     const before = structuredClone(base);
     const plan = planColumnQuickFilter(base, 'note', operator, '');

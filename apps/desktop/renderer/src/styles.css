@@ -2668,7 +2668,16 @@ pre.detail-ddl {
   transition: background 0.12s ease, border-color 0.12s ease;
 }
 .fb-btn:hover:not(:disabled) { background: var(--bg-alt); }
-.fb-btn:disabled { opacity: 0.4; cursor: default; }
+/* 快筛和完整筛选器应以相同的视觉状态提示不可用操作。
+   仅作用于筛选控件，避免影响其它弹窗的主按钮。
+   保留指针事件，让用户可以悬停查看禁用原因。 */
+.fb-btn:disabled,
+.filter-modal > footer button:disabled,
+.filter-bar button:disabled,
+.filter-bar .fbbar-input:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
 .fb-btn:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--focus-ring); }
 .fb-btn.sm { padding: 2px 7px; font-size: var(--fs-sm); }
 .fb-btn.danger:hover:not(:disabled) {

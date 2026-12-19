@@ -69,7 +69,7 @@ import {
   searchSavedFilters,
   type SavedFilter,
 } from './savedFilters';
-import { openTableSqlPreview } from './preview';
+import { openTableSqlPreview, type OpenTablePreview } from './preview';
 import { pgWorkspaceTableKey } from '../workspace/postgresWorkspace';
 import { IconPlus, IconX, IconTrash } from '../ui/icons';
 // P1-15：命名对话框的组合期守卫（中文输入法 Enter 是「确认候选词」不是「提交」）
@@ -78,6 +78,8 @@ import { isModalEscape } from '../ui/modalFocus';
 
 export interface FilterBuilderProps {
   model: FilterModel;
+  /** 宿主有应用按钮时，传入同一份草稿的编译结果。 */
+  preview?: OpenTablePreview;
   onChange: (next: FilterModel) => void;
   columns: ColumnMeta[];
   /**
@@ -162,8 +164,9 @@ function GroupLogic({ group, onChange }: { group: FilterGroup; onChange: (v: Log
   );
 }
 
-export function FilterBuilder({ model, onChange, columns, connId, database, table, schema, onToast }: FilterBuilderProps) {
-  const preview = useMemo(() => openTableSqlPreview(model, schema !== undefined ? columns : undefined), [model, columns, schema]);
+export function FilterBuilder({ model, preview: supplied, onChange, columns, connId, database, table, schema, onToast }: FilterBuilderProps) {
+  const preview = useMemo(() => supplied ?? openTableSqlPreview(model, schema !== undefined ? columns : undefined),
+    [supplied, model, columns, schema]);
   /**
    * 🔴 两个计数刻意不同源：
    *  - `effective` = **会真进 WHERE** 的条件数（`effectiveConditionCount`，与 buildWhere 同判据）
@@ -395,7 +398,7 @@ export function FilterBuilder({ model, onChange, columns, connId, database, tabl
         <div className="fb-preview-head">
           <span>WHERE 预览</span>
           <span className="fb-preview-count" data-testid="fb-preview-count">
-            {effective > 0 ? `${effective} 条有效条件` : '无有效条件'}
+            {preview.error ? '条件无效，无法应用' : effective > 0 ? `${effective} 条有效条件` : '无有效条件'}
             {disabledCount > 0 ? ` · ${disabledCount} 条已停用` : ''}
             {skippedCount > 0 ? ` · ${skippedCount} 条未填完已跳过` : ''}
           </span>

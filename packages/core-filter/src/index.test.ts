@@ -475,6 +475,76 @@ describe('WHERE 生成', () => {
   });
 });
 
+describe('筛选参数不能静默丢失字符', () => {
+  const column = col('status', {
+    postgres: { oid: 25, attributeNumber: 1, typeKind: 'b', generated: false, insertable: true, updatable: true },
+  });
+  const pg = { dialect: 'postgresql' as const, columns: [column] };
+
+  it.each(['\ud800', '\udbff', '\udc00', '\udfff', '\udc00\ud800', '\ud800x\udc00'])(
+    '两种方言拒绝不完整的 Unicode 字符 %j，错误不含原文', malformed => {
+      const value = '保密' + malformed + '内容';
+      const conditions = [
+        cond({ value }), cond({ value, operator: 'ne', exactValue: 'literal' }),
+        cond({ value, operator: 'contains', exactValue: 'literal' }),
+        cond({ value, operator: 'between', value2: 'z' }),
+        cond({ value: 'a', operator: 'between', value2: value }),
+        cond({ operator: 'in', values: ['正常', value] }),
+        cond({ operator: 'notIn', values: [value, '正常'] }),
+      ];
+      for (const options of [undefined, pg]) {
+        for (const condition of conditions) {
+          const filter = model([cond({ id: 'first' }), condition]);
+          expect(() => buildWhere(filter, options)).toThrow(/Unicode/);
+          expect(() => toOpenTableFilter(filter, options)).toThrow(/Unicode/);
+          expect(() => buildWhere(filter, options)).not.toThrow(/保密|内容|正常/);
+        }
+      }
+      expect(() => buildWhere(model([cond({ operator: 'regexp', value })]))).toThrow(/Unicode/);
+    },
+  );
+
+  it('只校验真正参与绑定的参数，停用、不完整、空占位和无值操作符保留原语义', () => {
+    const value = 'x\ud809\0';
+    const filter = model([
+      cond({ id: 'off', value, enabled: false }), cond({ id: 'empty', value, column: '' }),
+      cond({ id: 'half', operator: 'between', value, value2: '' }),
+      cond({ id: 'none', operator: 'isNull', value }),
+      cond({ id: 'one', operator: 'eq', value: '正常', value2: value, values: [value] }),
+      cond({ id: 'list', operator: 'in', value, values: ['😺', '\ufffd', '\ud800\udc00', '\udbff\udfff'] }),
+    ]);
+    for (const options of [undefined, pg]) {
+      expect(buildWhere(filter, options).params).toEqual(['正常', '😺', '\ufffd', '\ud800\udc00', '\udbff\udfff']);
+      expect(toOpenTableFilter(emptyFilter(), options)).toBeNull();
+    }
+    filter.groups[0].conditions[0].enabled = true;
+    expect(() => buildWhere(filter)).toThrow(/Unicode/);
+  });
+
+  it('PostgreSQL 拒绝参数中的真实 NUL，合法 bytea 与 MySQL NUL 保留', () => {
+    const value = 'x\0y';
+    for (const condition of [
+      cond({ value }), cond({ value, operator: 'notContains' }), cond({ operator: 'between', value: 'a', value2: value }),
+      cond({ operator: 'in', values: ['a', value] }),
+    ]) {
+      const filter = model([condition]);
+      expect(() => buildWhere(filter, pg)).toThrow(/PostgreSQL.*NUL/);
+      expect(buildWhere(filter).params.some(x => typeof x === 'string' && x.includes(value))).toBe(true);
+      expect(buildWhere(filter).preview).not.toContain('\0');
+    }
+    const bytes = { ...pg, columns: [{ ...column, postgres: { ...column.postgres!, oid: 17 } }] };
+    expect(buildWhere(model([cond({ value: '00ff', exactValue: 'hex' })]), bytes).params).toEqual(['\\x00ff']);
+    expect(buildWhere(model([cond({ value: '\\x00ff', exactValue: 'literal' })]), bytes).params).toEqual(['\\x00ff']);
+  });
+
+  it('清单回显孤立代理项时保留可修订的 JSON 转义，不混淆真实替换符和配对字符', () => {
+    const text = '@"x\\ud809",@"x\\udfee",x�,x😺';
+    const parsed = parseListInput(text);
+    expect(parsed).toEqual(['x\ud809', 'x\udfee', 'x�', 'x😺']);
+    expect(formatListInput(parsed)).toBe(text);
+  });
+});
+
 describe('快捷筛选', () => {
   it.each([
     ['discount 10%', '%discount 10!%%'],

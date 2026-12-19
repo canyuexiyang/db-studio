@@ -242,6 +242,8 @@ describe('T24 列头快筛浮层', () => {
     expect(tag(html, 'fb-qf-mode-in')).toContain('不支持 IN 筛选');
     // 退回单值：出现值输入框而不是值列表
     expect(html).toContain('data-testid="fb-qf-value"');
+    expect(tag(html, 'fb-qf-value', 'input')).toContain('disabled');
+    expect(tag(html, 'fb-qf-value', 'input')).toContain('title="该条件不需要值"');
     expect(html).not.toContain('data-testid="fb-qf-values"');
   });
 

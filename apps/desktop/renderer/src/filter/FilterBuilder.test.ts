@@ -6,6 +6,7 @@ import { appendFilterGroups, buildInGroups, planColumnQuickFilter, planInValues,
 import type { ColumnMeta } from '@dbstudio/core-schema-cache';
 import { FilterBuilder, listInputValue, setGroupLogic } from './FilterBuilder';
 import { DataNavigation } from '../workspace/dataNavigation';
+import { openTableSqlPreview } from './preview';
 
 function quickFilter(negated = false) {
   const plan = planInValues(splitInInput('paid,NULL'));
@@ -91,6 +92,30 @@ const pgColumn: ColumnMeta = {
 
 describe('完整筛选器自由输入 IN 清单', () => {
   const condition: FilterCondition = { id: 'c1', column: 'note', operator: 'in' };
+
+  it.each([false, true])('完整筛选草稿在错误时隐藏预览与参数，停用或修订可恢复，PostgreSQL=%s', postgres => {
+    const columns = [postgres ? pgColumn : { ...pgColumn, postgres: undefined }];
+    const invalid = postgres ? '@"私密\\u0000内容"' : '@"私密\\ud809内容"';
+    const item = { ...condition, values: parseListInput('正常,' + invalid), enabled: true };
+    const model: FilterModel = { groups: [{ id: 'g', logic: 'AND', conditions: [item] }] };
+    const preview = () => openTableSqlPreview(model, postgres ? columns : undefined);
+    const html = () => renderToStaticMarkup(createElement(FilterBuilder, {
+      model, columns, onChange() {}, schema: postgres ? 'public' : undefined,
+    }));
+    const error = postgres ? /PostgreSQL.*NUL/ : /Unicode/;
+    expect(preview()).toEqual({ where: null, params: [], label: '', error: expect.stringMatching(error) });
+    expect(preview().error).not.toMatch(/私密|内容|正常/);
+    expect(html()).toContain('条件无效，无法应用');
+    expect(html().match(/data-testid="fb-preview">([^<]*)</)?.[1]).toMatch(error);
+    item.enabled = false;
+    expect(preview()).toEqual({ where: null, params: [], label: '' });
+    expect(html()).toContain('1 条已停用');
+    item.enabled = true;
+    expect(preview().error).toMatch(error);
+    item.values = parseListInput('正常,@"x\\ufffd",😺');
+    expect(preview().params).toEqual(['正常', 'x�', '😺']);
+    expect(html()).toContain('1 条有效条件');
+  });
 
   function edit(text: string, initial = condition) {
     const values = parseListInput(text);
