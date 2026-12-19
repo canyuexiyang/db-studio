@@ -1,11 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
 import { encodeColumnar } from '@dbstudio/core-ipc-codec';
+import { planPasteFromText } from '@dbstudio/core-clipboard';
+import type { TableMeta } from '@dbstudio/core-schema-cache';
 import { applyEditEntry, EditHistory } from '../grid/editHistory';
 import { GridDataSource } from '../grid/useGridData';
 import {
   applyBlankRowDraft,
   blankRowFocusColumn,
   applyDraftBatch,
+  applyPasteDraft,
+  applyCellDraft,
+  pasteSaveError,
   adjacentPendingChange,
   collectPendingChanges,
   formatPendingChangeValue,
@@ -196,6 +201,138 @@ it('粘贴与整批放弃可分别撤销，保留表达式、无效原因和新�
   applyEditEntry(entry, 'redo', source);
   expect(source.extraRows).toBe(4);
   expect(source.dirtyCells()).toEqual(pasted);
+});
+
+describe('粘贴问题保留原始坐标和值，修正前阻止整批保存', () => {
+  function setup(pg: boolean) {
+    const table: TableMeta = {
+      kind: 'table', name: 'orders', engine: null, collation: null, estimatedRows: null, comment: null,
+      columns: ['id', 'note', 'amount'].map((name, i) => ({
+        name, dataType: ['integer', 'varchar(4)', 'numeric'][i], nullable: i === 1,
+        isPrimaryKey: i === 0, isUnique: i === 0, defaultValue: null, autoIncrement: false,
+        comment: null, charset: null, collation: null,
+        postgres: pg ? { oid: [23, 25, 1700][i], attributeNumber: i + 1, typeKind: 'b',
+          generated: false, insertable: true, updatable: true } : undefined,
+      })),
+      postgres: pg ? { schema: 'public', oid: 1, key: { kind: 'pk', columns: ['id'] },
+        canInsert: true, canUpdate: true, canDelete: false } : undefined,
+    };
+    const source = new GridDataSource(encodeColumnar([[1, '原值', '0.01']], table.columns.map(c => c.name)));
+    const plan = (text: string, columnIndexes = [0, 1, 2]) => planPasteFromText(text, {
+      startRow: 0, startCol: columnIndexes[0], columnIndexes, loadedRows: source.rowCount,
+      columns: table.columns, editable: true,
+    });
+    return { table, source, plan };
+  }
+
+  it.each([false, true])('现有和追加行的合格、错误格一起撤销与重做，PG %s', pg => {
+    const { source, table, plan } = setup(pg);
+    source.setDirty(0, 2, 'NOW()', undefined, 'sql-expr');
+    const original = source.dirtyCells();
+    const history = new EditHistory();
+    const batch = plan('错误\t新值\t1.20\n4\tNULL\tbad');
+    expect(batch.cells).toHaveLength(4);
+    expect(batch.issues).toHaveLength(2);
+    const result = applyPasteDraft(source, table, batch);
+    if (!result.ok) throw new Error(result.reason);
+    history.push(result.entry);
+    expect(history.depth).toEqual({ undo: 1, redo: 0 });
+    expect(source.extraRows).toBe(1);
+    const pasted = source.dirtyCells();
+    expect(pasted.map(d => [d.row, d.col, d.value, d.invalid])).toEqual([
+      [0, 0, '错误', batch.issues[0].reason], [0, 1, '新值', undefined], [0, 2, '1.20', undefined],
+      [1, 0, '4', undefined], [1, 1, null, undefined], [1, 2, 'bad', batch.issues[1].reason],
+    ]);
+    expect(source.valueKindOf(0, 2)).toBe('literal');
+    expect(pasteSaveError(pasted)).toMatch(/2 处.*修正/);
+    expect(pasteSaveError(pasted)).not.toContain('bad');
+    expect(batch.cells).toHaveLength(4);
+    applyEditEntry(history.undo()!, 'undo', source);
+    expect(source.extraRows).toBe(0);
+    expect(source.dirtyCells()).toEqual(original);
+    expect(pasteSaveError(source.dirtyCells())).toBeNull();
+    applyEditEntry(history.redo()!, 'redo', source);
+    expect(source.extraRows).toBe(1);
+    expect(source.dirtyCells()).toEqual(pasted);
+    const correction = applyPasteDraft(source, table, plan('2\t新值\t1.20\n4\tNULL\t31.90'));
+    if (!correction.ok) throw new Error(correction.reason);
+    expect(pasteSaveError(source.dirtyCells())).toBeNull();
+    applyEditEntry(correction.entry, 'undo', source);
+    expect(source.dirtyCells()).toEqual(pasted);
+    applyEditEntry(correction.entry, 'redo', source);
+    expect(source.value(1, 2)).toBe('31.90');
+    expect(pasteSaveError(source.dirtyCells())).toBeNull();
+  });
+
+  it('全错、空输入和字面 NULL 保留原文，按显示顺序跳过隐藏列，手动修订仍校验', () => {
+    const { source, table, plan } = setup(false);
+    const input = plan('NULL\t\nbad\t\\N', [2, 0]);
+    expect(input.cells).toHaveLength(0);
+    expect(applyPasteDraft(source, table, input).ok).toBe(true);
+    expect(source.dirtyCells().map(c => [c.row, c.col, c.value])).toEqual([
+      [0, 0, ''], [0, 2, 'NULL'], [1, 0, '\\N'], [1, 2, 'bad'],
+    ]);
+    expect(pasteSaveError(source.dirtyCells())).toMatch(/4 处/);
+    const change = (row: number, col: number, value: string | null) =>
+      applyCellDraft(source, table.columns[col], row, col, value, 'literal');
+    change(0, 0, '2.5');
+    expect(source.invalidReason(0, 0)).toContain('整数');
+    change(0, 0, '2');
+    change(0, 2, '3');
+    change(1, 0, '4');
+    change(1, 2, null);
+    expect(pasteSaveError(source.dirtyCells())).toMatch(/1 处/);
+    const entry = { label: '修正', changes: [change(1, 2, '8.20')] };
+    expect(pasteSaveError(source.dirtyCells())).toBeNull();
+    applyEditEntry(entry, 'undo', source);
+    expect(source.value(1, 2)).toBeNull();
+    expect(source.invalidReason(1, 2)).toContain('NOT NULL');
+    expect(pasteSaveError(source.dirtyCells())).toMatch(/1 处/);
+    applyEditEntry(entry, 'redo', source);
+    expect(pasteSaveError(source.dirtyCells())).toBeNull();
+  });
+
+  it('PG 被拒列自身是错误格时也整批拒绝，区分已有行及新增权限', () => {
+    for (const insert of [true, false]) {
+      const { source, table, plan } = setup(true);
+      const input = plan(insert ? '1\t甲\nbad\t乙' : 'bad\t甲\n2\t乙');
+      table.columns[0].postgres![insert ? 'insertable' : 'updatable'] = false;
+      expect(applyPasteDraft(source, table, input)).toMatchObject({ ok: false, reason: expect.stringContaining('只读') });
+      expect(source.revision).toBe(0);
+      expect(source.dirtyCount).toBe(0);
+      expect(source.extraRows).toBe(0);
+    }
+  });
+
+  it('已有空白行、复制行必填提示继续由原预演处理，手动文字 NULL 保持字符串', () => {
+    const { source, table, plan } = setup(false);
+    applyBlankRowDraft(source, [{ kind: 'needs-input', col: 0, column: 'id', reason: '需要主键' }]);
+    source.setDirty(2, 0, null, '复制行须填写主键');
+    expect(pasteSaveError(source.dirtyCells())).toBeNull();
+    expect(applyPasteDraft(source, table, plan('文字超过上限', [1])).ok).toBe(true);
+    expect(pasteSaveError(source.dirtyCells())).toMatch(/1 处/);
+    applyCellDraft(source, table.columns[1], 0, 1, 'NULL', 'literal');
+    expect(source.value(0, 1)).toBe('NULL');
+    expect(pasteSaveError(source.dirtyCells())).toBeNull();
+  });
+
+  it.each(['NULL', '\\N', ''])('NOT NULL 文本修订为 %j 保留原文，可空数值列同样的文字仍非法', raw => {
+    const { source, table, plan } = setup(false);
+    const text = table.columns[1], amount = table.columns[2];
+    text.nullable = false;
+    amount.nullable = true;
+    expect(applyPasteDraft(source, table, plan('文字超过上限\tbad', [1, 2])).ok).toBe(true);
+    applyCellDraft(source, text, 0, 1, null);
+    expect(source.invalidReason(0, 1)).toContain('NOT NULL');
+    applyCellDraft(source, text, 0, 1, raw);
+    expect(source.dirtyCellAt(0, 1)).toEqual({ value: raw });
+    applyCellDraft(source, amount, 0, 2, raw);
+    expect(source.invalidReason(0, 2)).toContain('不是合法数值');
+    expect(pasteSaveError(source.dirtyCells())).toMatch(/1 处/);
+    applyCellDraft(source, amount, 0, 2, null);
+    expect(source.dirtyCellAt(0, 2)).toEqual({ value: null });
+    expect(pasteSaveError(source.dirtyCells())).toBeNull();
+  });
 });
 
 it('修改行按原定位键标记身份，编辑主键也不能把新值当成旧条件', () => {

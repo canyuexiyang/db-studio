@@ -31,6 +31,7 @@ export function gridColumnsMatchTable(table: Pick<TableMeta, 'columns'>, payload
 export interface DirtyCell {
   value: string | null;
   invalid?: string;
+  pasteIssue?: true;
   /**
    * V10：`sql-expr` 表示 value 是一段 SQL 表达式（NOW() / amount * 2），
    * 保存时原样嵌进 SET/VALUES 而不走 ? 参数绑定。缺省 = 字面量。
@@ -129,8 +130,9 @@ export class GridDataSource {
     return this.dirtyCellAt(row, col)?.invalid;
   }
 
-  setDirty(row: number, col: number, value: string | null, invalid?: string, valueKind?: 'literal' | 'sql-expr'): void {
+  setDirty(row: number, col: number, value: string | null, invalid?: string, valueKind?: 'literal' | 'sql-expr', pasteIssue?: true): void {
     const cell: DirtyCell = invalid ? { value, invalid } : { value };
+    if (invalid && pasteIssue) cell.pasteIssue = true;
     // V10：只在确实是表达式时写 valueKind，字面量保持字段缺省（既有调用方零改动）
     if (valueKind === 'sql-expr') cell.valueKind = 'sql-expr';
     const key = cellKey(row, col);
@@ -196,14 +198,11 @@ export class GridDataSource {
   }
 
   /** 脏单元格列表，供保存预演与构造 mutation */
-  dirtyCells(): { row: number; col: number; column: string; value: string | null; invalid?: string; valueKind?: 'literal' | 'sql-expr' }[] {
-    const out: { row: number; col: number; column: string; value: string | null; invalid?: string; valueKind?: 'literal' | 'sql-expr' }[] = [];
+  dirtyCells(): (DirtyCell & { row: number; col: number; column: string })[] {
+    const out = [];
     for (const [k, v] of this.dirty) {
       const [r, c] = k.split(':').map(Number);
-      const cell: { row: number; col: number; column: string; value: string | null; invalid?: string; valueKind?: 'literal' | 'sql-expr' } =
-        { row: r, col: c, column: this.columnName(c), value: v.value, invalid: v.invalid };
-      if (v.valueKind === 'sql-expr') cell.valueKind = 'sql-expr';
-      out.push(cell);
+      out.push({ row: r, col: c, column: this.columnName(c), ...v });
     }
     return out.sort((a, b) => a.row - b.row || a.col - b.col);
   }

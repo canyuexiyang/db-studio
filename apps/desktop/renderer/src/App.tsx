@@ -79,7 +79,7 @@ import { resolveResultLocation } from './editor/resultCell';
 import { PendingChangesModal } from './workspace/PendingChangesModal';
 import {
   applyBlankRowDraft, applyDraftBatch, adjacentPendingChange, collectPendingChanges, revertPendingChange, type PendingChangeTarget,
-  blankRowFocusColumn, type BlankRowFocus,
+  applyCellDraft, applyPasteDraft, pasteSaveError, blankRowFocusColumn, type BlankRowFocus,
 } from './workspace/pendingChangesModel';
 // V7 目标库选择：组件很小，静态引入（避免弹窗加载间隙布局塌陷，不进 lazy）
 import { useTransferTasks, TransferTaskButton, TransferTaskCenter } from './transfer/TransferTaskCenter';
@@ -2386,6 +2386,11 @@ export function App() {
       setToast('没有待保存的改动');
       return false;
     }
+    const pasteError = pasteSaveError(dirty);
+    if (pasteError) {
+      setToast(pasteError);
+      return false;
+    }
 
     const strategy = locateStrategy(table);
     const locateCols = locateColumns(table);
@@ -2832,19 +2837,19 @@ export function App() {
         columns: table.columns,
         editable: true,
       });
-      if (plan.rejected) {
-        setToast(plan.rejected);
+      const result = applyPasteDraft(s, table, plan);
+      if (!result.ok) {
+        setToast(result.reason);
         return;
       }
-      if (table.postgres && plan.cells.some(({ row, col }) => !canWritePgCell(table, col, row >= s.rowCount))) {
-        setToast('粘贴范围包含 PostgreSQL 只读字段');
-        return;
-      }
-      historyFor(tabId).push(applyDraftBatch(s, plan.cells, plan.appendedRows));
+      historyFor(tabId).push(result.entry);
       ws.patchTable(tabId, { dirtyCount: s.dirtyCount });
       rerender();
       // 落点粘贴时顺带提示被丢弃的列，避免用户以为粘全了
-      setToast(plan.dropNotice ? `${plan.summary}；${plan.dropNotice}` : plan.summary);
+      const summary = plan.issues.length
+        ? `已粘贴 ${plan.rows} 行 × ${plan.cols} 列，${plan.issues.length} 处类型不匹配，请修正标红的单元格`
+        : plan.summary;
+      setToast(plan.dropNotice ? `${summary}；${plan.dropNotice}` : summary, plan.issues.length ? 'error' : undefined);
       // eslint-disable-next-line react-hooks/exhaustive-deps
     },
     [openTab, sources, ws, readOnlyConns],
@@ -2965,15 +2970,7 @@ export function App() {
         // 追加行（row >= rowCount）不参与批量编辑：它们还没落库，
         // 批量语义是「改已有多行的同一列」，混进来会产生无定位键的 UPDATE
         if (c.row < 0 || c.row >= source.rowCount) continue;
-        // T38：before 必须在 setDirty 之前取，否则撤销会退回「刚写的新值」
-        const before = source.snapshotCell(c.row, c.col);
-        source.setDirty(c.row, c.col, c.value, undefined, c.valueKind);
-        batchChanges.push({
-          row: c.row,
-          col: c.col,
-          before: before ? { row: c.row, col: c.col, ...before } : null,
-          after: { row: c.row, col: c.col, value: c.value, valueKind: c.valueKind },
-        });
+        batchChanges.push(applyCellDraft(source, tab.table.columns[c.col], c.row, c.col, c.value, c.valueKind));
       }
       historyFor(tabId).push({
         label: `批量编辑「${tab.table.columns[cells[0].col]?.name ?? '列'}」${batchChanges.length} 行`,
@@ -3274,20 +3271,9 @@ export function App() {
             return;
           }
         }
-        // T38：先快照 before（撤销时「回到干净」与「留下 NULL 草稿」是两条不同 SQL）
-        const before = source.snapshotCell(row, col);
-        // V10：valueKind 必须原样传进脏单元格 —— 它是「保存时该不该转义」的唯一依据
-        source.setDirty(row, col, value, undefined, valueKind);
         historyFor(tabId).push({
           label: '编辑单元格',
-          changes: [
-            {
-              row,
-              col,
-              before: before ? { row, col, ...before } : null,
-              after: { row, col, value, valueKind: valueKind ?? 'literal' },
-            },
-          ],
+          changes: [applyCellDraft(source, current?.table.columns[col], row, col, value, valueKind)],
         });
         ws.patchTable(tabId, { dirtyCount: source.dirtyCount });
         rerender();

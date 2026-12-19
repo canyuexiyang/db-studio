@@ -766,19 +766,18 @@ const DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?
  */
 export function validateCellText(raw: string, col: ColumnMeta): string | null {
   const text = raw ?? '';
-  const type = baseType(col.dataType);
-
-  // 约定：字面量 NULL 表示写 NULL（Excel 里没法表达真正的 NULL）
-  const isNullLiteral = text.trim().toUpperCase() === 'NULL' || text.trim() === '\\N';
-
   if (text === '') {
-    if (isNullLiteral) return null;
     return col.nullable ? null : `列 ${col.name} 不允许为 NULL（NOT NULL），但值为空`;
   }
-  if (isNullLiteral) {
-    return col.nullable ? null : `列 ${col.name} 不允许为 NULL（NOT NULL）`;
-  }
+  // 剪贴板用 NULL 和 \N 表达空值。手动编辑入口已经按各自约定解析，不能再转换一次。
+  const isNullLiteral = text.trim().toUpperCase() === 'NULL' || text.trim() === '\\N';
+  return validateCellValue(isNullLiteral ? null : text, col);
+}
 
+/** 按编辑器传来的实际值校验。空字符串是文本，只有 null 才是 SQL NULL。 */
+export function validateCellValue(text: string | null, col: ColumnMeta): string | null {
+  if (text === null) return col.nullable ? null : `列 ${col.name} 不允许为 NULL（NOT NULL）`;
+  const type = baseType(col.dataType);
   if (isNumericType(col.dataType)) {
     if (!/^-?\d+(\.\d+)?$/.test(text.trim())) {
       return `列 ${col.name} 是 ${type}，但值 "${text}" 不是合法数值`;

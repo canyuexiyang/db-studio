@@ -4,6 +4,7 @@ import {
   serializeCopy,
   parseClipboard,
   validateCellText,
+  validateCellValue,
   planPasteFromText,
   toMutationInput,
   baseType,
@@ -370,6 +371,29 @@ describe('剪贴板解析', () => {
 });
 
 describe('类型校验', () => {
+  it('手动修订区分真实 NULL 和字符串，保留粘贴约定及长度上限', () => {
+    const required = col('order_no', { dataType: 'varchar(4)', nullable: false });
+    expect(validateCellValue(null, required)).toMatch(/NOT NULL/);
+    for (const raw of ['NULL', 'null', '\\N', '']) {
+      expect(validateCellText(raw, required)).toMatch(/NOT NULL/);
+      expect(validateCellValue(raw, required)).toBeNull();
+    }
+    expect(validateCellValue(' NULL ', required)).toMatch(/超长/);
+    expect(validateCellValue('NULL', { ...required, dataType: 'varchar(3)' })).toMatch(/超长/);
+  });
+
+  it.each([
+    ['integer', /不是合法数值/], ['decimal(12,2)', /不是合法数值/],
+    ['date', /不是合法日期时间/], ["enum('paid','done')", /可选值/],
+  ] as const)('可空 %s 手动输入仍须通过类型校验', (dataType, reason) => {
+    const nullable = col('v', { dataType, nullable: true });
+    expect(validateCellValue(null, nullable)).toBeNull();
+    for (const raw of ['NULL', '\\N', '']) {
+      expect(validateCellText(raw, nullable)).toBeNull();
+      expect(validateCellValue(raw, nullable)).toMatch(reason);
+    }
+  });
+
   it('数值列拒绝非数值', () => {
     const c = col('n', { dataType: 'int' });
     expect(validateCellText('123', c)).toBeNull();
