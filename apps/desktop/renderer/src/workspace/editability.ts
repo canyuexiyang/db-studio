@@ -108,16 +108,57 @@ export function canWritePgCell(table: TableMeta, col: number, insert: boolean): 
 }
 
 
+interface CurrentGrid {
+  activeTableId?: string;
+  currentSource?: GridDataSource;
+  connection?: Pick<ConnectionConfig, 'id' | 'type' | 'readOnly'>;
+  activePgDatabase?: string | null;
+}
+
+type PasteTab = Pick<TableTabState, 'id' | 'connId' | 'database' | 'tableName' | 'table' | 'payload' | 'staleSchema' | 'loading'>;
+
+/** 一次只接受最后发起的粘贴。切走标签后即使回到同一个数据源，也不恢复旧请求。 */
+export class PasteReadGate {
+  private sequence = 0;
+
+  cancel(): void {
+    this.sequence++;
+  }
+
+  begin(target: PasteTab, source: GridDataSource) {
+    const request = ++this.sequence;
+    const revision = source.revision;
+    const reject = (reason: string | null) => ({ ok: false as const, reason });
+    return (current: CurrentGrid & { tab: PasteTab | null; saving?: boolean }) => {
+      // 失效的读取（包括读取失败）不能覆盖后一次操作的提示。
+      if (request !== this.sequence) return reject(null);
+      const { tab, connection } = current;
+      if (!tab || current.activeTableId !== target.id || tab.id !== target.id) return reject(null);
+      if (tab.connId !== target.connId || tab.database !== target.database || tab.tableName !== target.tableName ||
+          tab.table !== target.table || tab.loading || tab.staleSchema || !tab.payload ||
+          current.currentSource !== source || source.reader.payload !== tab.payload || !gridColumnsMatchTable(tab.table, tab.payload)) {
+        return reject('表格数据已变化，请重新选择粘贴位置');
+      }
+      if (!connection || connection.id !== tab.connId || connection.type !== (tab.table.postgres ? 'postgresql' : 'mysql')) {
+        return reject('连接已变化，请重新打开表标签');
+      }
+      if (connection.readOnly) return reject('该连接为只读模式，不允许粘贴写入');
+      if (tab.table.postgres && current.activePgDatabase !== tab.database) {
+        return reject('请切回此表所在的 PostgreSQL 数据库后再粘贴');
+      }
+      if (!isEditable(tab.table)) return reject('该表无主键/唯一键，网格只读，不支持粘贴');
+      if (current.saving) return reject('请先处理正在预演或提交的改动，再重新粘贴');
+      if (source.revision !== revision) return reject('网格已有新改动，请重新选择粘贴位置');
+      return { ok: true as const, table: tab.table };
+    };
+  }
+}
+
 /** 新增空白行共用的入口检查。菜单回调可能晚于标签、载荷或连接状态变化。 */
 export function planBlankRowDraft(
   tab: Pick<TableTabState, 'id' | 'connId' | 'database' | 'table' | 'payload' | 'staleSchema'>,
   source: GridDataSource,
-  current: {
-    activeTableId?: string;
-    currentSource?: GridDataSource;
-    connection?: Pick<ConnectionConfig, 'id' | 'type' | 'readOnly'>;
-    activePgDatabase?: string | null;
-  },
+  current: CurrentGrid,
 ) {
   const reject = (reason: string) => ({ ok: false as const, reason });
   const { connection, activeTableId, currentSource, activePgDatabase } = current;

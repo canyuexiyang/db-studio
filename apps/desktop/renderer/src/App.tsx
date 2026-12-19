@@ -136,7 +136,7 @@ import {
   IconPlug, IconPower, IconGear, IconX as IconXSmall, IconDatabase, IconTable, IconFileCode,
 } from './ui/icons';
 import { TreeContextMenu, type TreeContextMenuState, type ContextMenuItem } from './tree/TreeContextMenu';
-import { canWritePgCell, planBlankRowDraft, resolveEditability } from './workspace/editability';
+import { canWritePgCell, PasteReadGate, planBlankRowDraft, resolveEditability } from './workspace/editability';
 // T46：身份条与工具栏密度 / T47：行数口径（两者都是纯函数，单测钉住）
 import { isCollapsed, resolveIdentity, saveButton, toolbarDensity } from './workspace/identity';
 import { rowCountBasis } from './grid/gridStates';
@@ -2779,6 +2779,9 @@ export function App() {
   );
 
   // ---- D2/V1：从剪贴板粘贴多行 ----
+  const [pasteGate] = useState(() => new PasteReadGate());
+  useLayoutEffect(() => () => pasteGate.cancel(), [pasteGate, ws.activeId, browseMode]);
+
   /**
    * V1：⌘V 与工具栏「粘贴」共用这一条实现。
    *
@@ -2800,16 +2803,22 @@ export function App() {
       const tab = ws.getTable(tabId);
       if (!tab) return;
       const s = targetSource ?? sources.get(tabId);
-      const table = tab.table;
       if (!s) return;
-      if (!isEditable(table)) {
-        setToast('该表无主键/唯一键，网格只读，不支持粘贴');
-        return;
-      }
-      if (readOnlyConns[tab.connId]) {
-        setToast('该连接为只读模式，不允许粘贴写入（写语句会被主进程 AST 守卫拦截）');
-        return;
-      }
+      const check = pasteGate.begin(tab, s);
+      const target = () => {
+        const result = check({
+          tab: ws.getTable(tabId),
+          activeTableId: browseMode ? undefined : activeTableIdRef.current,
+          currentSource: sourcesRef.current.get(tabId)?.source,
+          connection: connectionsRef.current.find(c => c.id === tab.connId),
+          activePgDatabase: pgCatalogRef.current[tab.connId]?.activeDatabase,
+          saving: savingRef.current || pgPreviewPending.current || previewGateRef.current.busy,
+        });
+        if (result.ok) return result.table;
+        if (result.reason) setToast(result.reason);
+        return null;
+      };
+      if (!target()) return;
       // 在读取剪贴板前固定可见列，避免隐藏列被连续下标误写。
       const columnIndexes = s.totalRows ? gridRef.current?.visibleColumnIndexes() : undefined;
       if (s.totalRows && !columnIndexes?.length) {
@@ -2820,14 +2829,12 @@ export function App() {
       try {
         text = await navigator.clipboard.readText();
       } catch {
-        setToast('读不到剪贴板（Electron 下需经 preload 授权）');
+        if (target()) setToast('读不到剪贴板（Electron 下需经 preload 授权）');
         return;
       }
+      const table = target();
+      if (!table) return;
       // 脏单元格按原始列索引寻址，anchor.col 已是原始索引（DataGrid 契约）
-      if (sourcesRef.current.get(tabId)?.source !== s) {
-        setToast('表格数据已变化，请重新选择粘贴位置');
-        return;
-      }
       const anchorCol = anchor?.col ?? columnIndexes?.[0] ?? 0;
       const plan = planPasteFromText(text, {
         startRow: anchor?.row ?? 0,
@@ -2852,7 +2859,7 @@ export function App() {
       setToast(plan.dropNotice ? `${summary}；${plan.dropNotice}` : summary, plan.issues.length ? 'error' : undefined);
       // eslint-disable-next-line react-hooks/exhaustive-deps
     },
-    [openTab, sources, ws, readOnlyConns],
+    [openTab, sources, ws, pasteGate, pgCatalogRef, browseMode, setToast, rerender],
   );
 
   /**

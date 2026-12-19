@@ -85,7 +85,11 @@ export class GridDataSource {
   }
 
   setExtraRows(n: number): void {
-    this.rowOffset = Math.max(0, Math.floor(n));
+    const rows = Math.max(0, Math.floor(n));
+    if (rows === this.rowOffset) return;
+    this.rowOffset = rows;
+    // 全部使用默认值的新增行没有脏格，新增再撤销也必须让等待中的粘贴失效。
+    this.valueRevision++;
   }
 
   get totalRows(): number {

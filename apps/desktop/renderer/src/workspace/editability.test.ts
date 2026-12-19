@@ -1,11 +1,13 @@
 import { describe, it, expect } from 'vitest';
 import { encodeColumnar } from '@dbstudio/core-ipc-codec';
 import { GridDataSource } from '../grid/useGridData';
+import { applyEditEntry, EditHistory } from '../grid/editHistory';
 import { inferToastTone, toastAutoDismissMs } from '../ui/toastTone';
-import { applyBlankRowDraft } from './pendingChangesModel';
+import { applyBlankRowDraft, applyCellDraft } from './pendingChangesModel';
 import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
 import {
   canWritePgCell,
+  PasteReadGate,
   planBlankRowDraft,
   resolveEditability,
   NO_LOCATE_KEY_MESSAGE,
@@ -121,6 +123,107 @@ describe('canWritePgCell', () => {
     expect(canWritePgCell(pg, 0, false)).toBe(true);
     expect(canWritePgCell(pg, 1, true)).toBe(true);
     expect(canWritePgCell(pg, 1, false)).toBe(false);
+  });
+});
+
+describe('异步读取剪贴板只能改动当前表的原草稿', () => {
+  function setup(pg = false) {
+    const payload = encodeColumnar([[1, 2]], ['id', 'note']);
+    const source = new GridDataSource(payload);
+    const meta: TableMeta = pg ? {
+      ...WITH_PK,
+      columns: WITH_PK.columns.map((column, i) => ({
+        ...column,
+        postgres: { oid: 23, attributeNumber: i + 1, typeKind: 'b', generated: false, insertable: true, updatable: true },
+      })),
+      postgres: { schema: 'public', oid: 1, key: { kind: 'pk', columns: ['id'] },
+        canInsert: true, canUpdate: true, canDelete: false },
+    } : WITH_PK;
+    const tab = { id: 't', connId: 'c', database: 'demo', tableName: 'orders', table: meta, payload, loading: false };
+    const current = {
+      tab, currentSource: source, activeTableId: tab.id, activePgDatabase: 'demo',
+      connection: { id: 'c', type: pg ? 'postgresql' as const : 'mysql' as const, readOnly: false },
+    };
+    const gate = new PasteReadGate();
+    const history = new EditHistory();
+    const begin = () => gate.begin(tab, source);
+    const edit = (value: string) => history.push({
+      label: '编辑', changes: [applyCellDraft(source, meta.columns[1], 0, 1, value)],
+    });
+    return { current, tab, source, gate, history, begin, edit };
+  }
+
+  it.each([true, false])('两个请求同时等待，只保留最后发起的一次，先返回旧请求 %s', first => {
+    const { source, begin, edit, current, history } = setup();
+    const old = begin(), latest = begin();
+    const older = () => {
+      const check = old(current);
+      if (check.ok) edit('11');
+      expect(check).toEqual({ ok: false, reason: null });
+    };
+    const newer = () => {
+      expect(latest(current)).toEqual({ ok: true, table: current.tab.table });
+      edit('22');
+    };
+    for (const finish of first ? [older, newer] : [newer, older]) finish();
+    expect(source.value(0, 1)).toBe('22');
+    expect(history.depth).toEqual({ undo: 1, redo: 0 });
+    applyEditEntry(history.undo()!, 'undo', source);
+    expect(source.value(0, 1)).toBe(2);
+    expect(source.dirtyCount).toBe(0);
+  });
+
+  it('切离后再返回、较新请求失败或取消均不能复活此前的读取', () => {
+    const { gate, current, begin } = setup();
+    const old = begin();
+    expect(old({ ...current, activeTableId: 'audit' }).ok).toBe(false);
+    gate.cancel();
+    expect(old(current)).toEqual({ ok: false, reason: null });
+    const second = begin();
+    const latest = begin();
+    expect(latest({ ...current, connection: undefined }).ok).toBe(false);
+    expect(second(current).ok).toBe(false);
+    expect(old(current).ok).toBe(false);
+  });
+
+  it('编辑、撤销、重做和不含脏格的新增行都会使等待中的请求失效', () => {
+    const { current, source, history, begin, edit } = setup();
+    const old = begin();
+    edit('15');
+    expect(old(current)).toMatchObject({ ok: false, reason: expect.stringContaining('改动') });
+    const beforeUndo = begin();
+    applyEditEntry(history.undo()!, 'undo', source);
+    expect(source.value(0, 1)).toBe(2);
+    expect(old(current).ok).toBe(false);
+    expect(beforeUndo(current).ok).toBe(false);
+    const beforeRedo = begin();
+    applyEditEntry(history.redo()!, 'redo', source);
+    expect(beforeRedo(current).ok).toBe(false);
+    const beforeBlank = begin();
+    const blank = applyBlankRowDraft(source, []);
+    expect(beforeBlank(current).ok).toBe(false);
+    applyEditEntry(blank, 'undo', source);
+    expect(source.extraRows).toBe(0);
+    expect(beforeBlank(current).ok).toBe(false);
+    expect(begin()(current).ok).toBe(true);
+  });
+
+  it.each([false, true])('按返回时的表、数据源和连接权限复查，PG %s', pg => {
+    const { current, tab, begin, source } = setup(pg);
+    const check = begin();
+    expect(check(current).ok).toBe(true);
+    for (const changed of [
+      { ...current, tab: null }, { ...current, activeTableId: undefined }, { ...current, saving: true },
+      { ...current, currentSource: new GridDataSource(tab.payload) },
+      { ...current, tab: { ...tab, payload: encodeColumnar([[1, 2]], ['id', 'note']) } },
+      { ...current, tab: { ...tab, staleSchema: true } }, { ...current, tab: { ...tab, loading: true } },
+      { ...current, tab: { ...tab, database: 'archive' } },
+      { ...current, tab: { ...tab, table: WITHOUT_KEY } },
+      { ...current, connection: { ...current.connection, id: 'other' } },
+      { ...current, connection: { ...current.connection, readOnly: true } },
+    ]) expect(check(changed).ok).toBe(false);
+    expect(check({ ...current, activePgDatabase: 'archive' }).ok).toBe(!pg);
+    expect(source.dirtyCount).toBe(0);
   });
 });
 
