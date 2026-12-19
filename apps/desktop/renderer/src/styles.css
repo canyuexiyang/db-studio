@@ -6534,6 +6534,20 @@ button.es-card:hover {
   color: var(--text-dim);
 }
 .gs-error .gs-title { color: var(--error-bar); }
+.gs-error .gs-title,
+.gs-error .gs-retry { flex: none; }
+.gs-error .gs-hint {
+  max-width: min(520px, 100%);
+  min-height: 0;
+  max-height: 10lh;
+  overflow-wrap: anywhere;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+/* 底部提示浮在网格上方，窄窗放大时也要给三行提示和重试按钮分别留出空间。 */
+.workspace:has(> .shell-banner) .gs-error {
+  padding-block: var(--sp-8) calc(2 * var(--sp-9));
+}
 .gs-disconnected .gs-title { color: var(--warn-text); }
 .gs-loading .gs-title { color: var(--text-dim); }
 .gs-retry {
@@ -8204,6 +8218,12 @@ pre.detail-ddl {
 
 .banner.toast-warn { border-left-color: var(--warn); }
 .banner.toast-error { border-left-color: var(--error); }
+
+.banner.shell-banner .toast-text {
+  max-height: 3lh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 
 .banner.shell-banner .toast-close {
   color: var(--toast-muted);

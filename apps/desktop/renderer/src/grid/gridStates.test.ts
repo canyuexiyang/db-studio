@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
@@ -15,6 +16,44 @@ const base: GridStateInput = {
 function state(patch: Partial<GridStateInput>) {
   return resolveGridState({ ...base, ...patch });
 }
+
+describe('长错误正文与操作按钮', () => {
+  const css = readFileSync(new URL('../styles.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  const declarations = (selector: string) => css.split('}').flatMap(block => {
+    const [selectors, body] = block.split('{');
+    return selectors.split(',').some(s => s.trim() === selector) ? [body] : [];
+  }).join('\n');
+
+  it('网格错误正文按可用宽度折行，只有正文滚动，标题和重试不缩小', () => {
+    const hint = declarations('.gs-error .gs-hint');
+    expect(hint).toMatch(/max-width:\s*min\(520px,\s*100%\)/);
+    expect(hint).toMatch(/overflow-wrap:\s*anywhere/);
+    expect(hint).toMatch(/min-height:\s*0;/);
+    expect(hint).toMatch(/max-height:\s*\d+lh;/);
+    expect(hint).toMatch(/overflow-y:\s*auto;/);
+    expect(declarations('.gs-error .gs-title')).toMatch(/flex:\s*none;/);
+    expect(declarations('.gs-error .gs-retry')).toMatch(/flex:\s*none;/);
+    expect(declarations('.workspace:has(> .shell-banner) .gs-error')).toMatch(/padding-block:.*var\(--sp-/);
+  });
+
+  it('浮层长正文独立滚动，短提示不强制增高，关闭键不参与滚动', () => {
+    const text = declarations('.banner.shell-banner .toast-text');
+    expect(text).toMatch(/max-height:\s*[34]lh;/);
+    expect(text).not.toMatch(/(?:^|[;\s])height:/);
+    expect(text).toMatch(/overflow-y:\s*auto;/);
+    expect(declarations('.toast-text')).toMatch(/overflow-wrap:\s*anywhere;/);
+    expect(declarations('.toast-close')).toMatch(/flex:\s*0 0 auto;/);
+  });
+
+  it('普通和筛选错误的长原文均完整保留，重试按钮在正文外', () => {
+    const message = '开始' + 'a_long_name_'.repeat(120) + '\n详细信息'.repeat(32) + '末尾';
+    for (const error of [message, { kind: 'filter-change' as const, message }]) {
+      const html = renderToStaticMarkup(createElement(GridStateBlock, { state: state({ error }), onRetry() {} }));
+      expect(html).toContain('data-testid="grid-state-hint">' + message + '</div><button');
+      expect(html).toContain('data-testid="grid-state-retry"');
+    }
+  });
+});
 
 describe('T47 resolveGridState', () => {
   it.each([false, true])('筛选变更失败时说明原条件未变并保留真实错误，已有筛选 %s', hasFilter => {
