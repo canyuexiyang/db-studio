@@ -14,7 +14,9 @@
  */
 
 import type { DatabaseMeta, ColumnMeta, TableMeta, ObjectKind } from '@dbstudio/core-schema-cache';
+import type { ExecuteValues, TypedParameterValue } from 'mysql2';
 import { DEFAULT_MYSQL_CONNECT_TIMEOUT_MS } from '@dbstudio/core-connection';
+import { MYSQL_FIELD_TYPE } from '@dbstudio/core-ipc-codec';
 import { quoteIdentifier } from '@dbstudio/core-sql-ident';
 
 // 标识符转义已抽到零依赖的 core-sql-ident（原因见该包文件头）。
@@ -122,6 +124,8 @@ export function mysqlConnectionOptions(
     host: cred.host,
     port: cred.port,
     connectTimeout: cred.mysqlConnectTimeoutMs ?? DEFAULT_MYSQL_CONNECT_TIMEOUT_MS,
+    // 每个物理连接有独立 LRU。mysql2 默认 16000，浏览大量表时会挤占服务端的全局配额。
+    maxPreparedStatements: 64,
     user: cred.user,
     password: cred.password ?? '',
     ...(cred.database ? { database: cred.database } : {}),
@@ -193,6 +197,7 @@ export interface QueryResult {
 /** 最小连接契约 —— 真驱动与测试替身都实现它 */
 interface NativeQueryConnection {
   query(sql: string, values: unknown[]): { stream(options: { highWaterMark: number }): import('node:stream').Readable };
+  execute(sql: string, values: ExecuteValues[]): { stream(options: { highWaterMark: number }): import('node:stream').Readable };
   on(event: 'error', listener: (error: Error) => void): void;
   once(event: 'error', listener: (error: Error) => void): void;
   off(event: 'error', listener: (error: Error) => void): void;
@@ -201,6 +206,7 @@ interface NativeQueryConnection {
 
 export interface DriverConn {
   query(sql: string, values?: unknown[]): Promise<[unknown, unknown]>;
+  execute(sql: string, values: ExecuteValues[]): Promise<[unknown, unknown]>;
   end(): Promise<void>;
   /** mysql2/promise 暴露原生连接，读取事件时不能传收集整批数据的 callback。 */
   connection?: NativeQueryConnection;
@@ -223,8 +229,51 @@ function readFields(fields: unknown): FieldMeta[] {
   }));
 }
 
+/** 二进制协议把单精度数提升为 JS 双精度。只接受能回读为同一 FLOAT 的显示值。 */
+function restoreFloat(value: number, decimals: number): number {
+  if (!Number.isFinite(value) || value === 0) return value;
+  if (decimals >= 0 && decimals <= 30) {
+    const fixed = Number(value.toFixed(decimals));
+    return Math.fround(fixed) === value ? fixed : value;
+  }
+  // 未指定小数位（31）。普通 FLOAT 有至少 6 位有效数字，次正规数则须从 1 位尝试。
+  if (Number.isInteger(value) && Math.abs(value) < 2 ** 24) return value;
+  const first = Math.abs(value) < 2 ** -126 ? 1 : 6;
+  for (let precision = first; precision <= 9; precision++) {
+    const candidate = Number(value.toPrecision(precision));
+    if (Math.fround(candidate) === value) return candidate;
+  }
+  return value;
+}
+
+/** 每批只检查一次字段。mysql2 的二进制时间解码会省掉整秒的小数部分和 TIME 尾零。 */
+function binaryRowFixer(fields: unknown) {
+  if (!Array.isArray(fields)) return;
+  const columns: { index: number; decimals: number; float: boolean }[] = [];
+  fields.forEach((field: import('mysql2').FieldPacket, index) => {
+    const type = field?.columnType ?? field?.type;
+    const decimals = field?.decimals;
+    const float = type === MYSQL_FIELD_TYPE.FLOAT;
+    const time = type === MYSQL_FIELD_TYPE.TIME || type === MYSQL_FIELD_TYPE.DATETIME || type === MYSQL_FIELD_TYPE.TIMESTAMP;
+    if (float || (time && decimals >= 1 && decimals <= 6)) columns.push({ index, decimals, float });
+  });
+  if (!columns.length) return;
+  return (row: unknown[]) => {
+    for (const { index, decimals, float } of columns) {
+      const value = row[index];
+      if (float) {
+        if (typeof value === 'number') row[index] = restoreFloat(value, decimals);
+      } else if (typeof value === 'string') {
+        const dot = value.indexOf('.');
+        row[index] = dot < 0 ? value + '.000000'.slice(0, decimals + 1) : value.padEnd(dot + decimals + 1, '0');
+      }
+    }
+  };
+}
+
 export interface MySqlModuleLike {
   createConnection(opts: Record<string, unknown>): Promise<DriverConn>;
+  unsignedBigInt?: (value: bigint) => TypedParameterValue;
 }
 
 /**
@@ -253,6 +302,7 @@ async function defaultLoadModule(): Promise<MySqlModuleLike> {
   // promise 入口直到握手完成才交付连接。使用同一驱动的原生入口观测首包，不另发探测请求。
   const { default: mysql } = await import('mysql2');
   return {
+    unsignedBigInt: mysql.TypedParameter?.BIGINT?.unsigned,
     createConnection: (opts) => new Promise((resolve, reject) => {
       const raw = mysql.createConnection(opts);
       const { stream } = raw as typeof raw & { stream: import('node:stream').Duplex };
@@ -449,6 +499,7 @@ export interface ReferencingForeignKeyMeta {
 export class MySqlDriver {
   private conn: DriverConn | null = null;
   private admin: DriverConn | null = null;
+  private unsignedBigInt?: MySqlModuleLike['unsignedBigInt'];
   private _connectionId: number | null = null;
   private _serverVersion: string | null = null;
   /** 当前正在执行的查询序号，用于取消后识别"被 kill 的是哪一条" */
@@ -480,6 +531,7 @@ export class MySqlDriver {
     const load = this.deps.loadModule ?? defaultLoadModule;
     const started = this.now();
     const mod = await load();
+    this.unsignedBigInt = mod.unsignedBigInt;
     const base = mysqlConnectionOptions(this.cred);
 
     let stage: DriverError['connectionStage'] = '业务连接';
@@ -524,6 +576,21 @@ export class MySqlDriver {
     }
   }
 
+  /** 每个占位符对应一个标量。IPC 传回的字节视图也要按 BLOB 绑定，避免字符集转换。 */
+  private readonly executeValue = (value: unknown): ExecuteValues => {
+    if (typeof value === 'bigint') {
+      if (value < -(2n ** 63n) || value >= 2n ** 64n) throw new DriverError('整数参数超出 MySQL BIGINT 可表示范围');
+      if (value < 2n ** 63n) return value;
+      // 部分表达式的参数类型提示为有符号整数，默认绑定会将更大的值截到有符号上限。
+      if (!this.unsignedBigInt) throw new DriverError('当前驱动不支持无符号 BIGINT 参数');
+      return this.unsignedBigInt(value);
+    }
+    if (value === null || typeof value === 'string' || typeof value === 'number' ||
+        typeof value === 'boolean' || value instanceof Date || Buffer.isBuffer(value)) return value;
+    if (value instanceof Uint8Array) return Buffer.from(value);
+    throw new DriverError('MySQL 查询参数必须是单个值，空值请使用 null');
+  };
+
   /** 执行查询。rowsAsArray:true → rows 为二维数组 */
   async query(sql: string, values: unknown[] = []): Promise<QueryResult> {
     if (!this.conn) throw new DriverError('连接未建立');
@@ -533,12 +600,20 @@ export class MySqlDriver {
     let rowsRaw: unknown;
     let fieldsRaw: unknown;
     try {
-      [rowsRaw, fieldsRaw] = await this.conn.query(sql, values);
+      // query(sql, values) 会在客户端按反斜杠规则拼接，与 NO_BACKSLASH_ESCAPES 冲突。
+      // 有参语句只走服务端绑定。执行失败时绝不回退重发，避免重复写入。
+      [rowsRaw, fieldsRaw] = values.length
+        ? await this.conn.execute(sql, Array.from(values, this.executeValue))
+        : await this.conn.query(sql, values);
     } catch (e) {
       throw normalizeError(e);
     }
 
     const fields = readFields(fieldsRaw);
+    if (values.length && Array.isArray(rowsRaw)) {
+      const fix = binaryRowFixer(fieldsRaw);
+      if (fix) for (const row of rowsRaw) fix(row);
+    }
 
     // mysql2 对 INSERT/UPDATE/DELETE 返回 OkPacket（对象，非数组）
     const resultSet = rowsRaw as any;
@@ -576,11 +651,18 @@ export class MySqlDriver {
     // 无 callback 的命令在网络断开时由连接发 error，命令本身不一定收到终止。
     raw.on('error', onConnectionError);
     try {
-      stream = raw.query(sql, values).stream({ highWaterMark: 32 });
+      const command = values.length ? raw.execute(sql, Array.from(values, this.executeValue)) : raw.query(sql, values);
+      stream = command.stream({ highWaterMark: 32 });
       if (connectionError) stream.destroy(connectionError);
-      stream.on('fields', (fields: unknown) => observer.onFields(readFields(fields)));
+      let fix: ReturnType<typeof binaryRowFixer>;
+      stream.on('fields', (fields: unknown) => {
+        if (values.length) fix = binaryRowFixer(fields);
+        observer.onFields(readFields(fields));
+      });
       for await (const row of stream) {
-        if (Array.isArray(row)) observer.onRow(row);
+        if (!Array.isArray(row)) continue;
+        fix?.(row);
+        observer.onRow(row);
       }
     } catch (error) {
       throw normalizeError(error);
