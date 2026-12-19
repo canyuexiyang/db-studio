@@ -7426,7 +7426,9 @@ button.es-card:hover {
   background: var(--row-hover);
 }
 
-/* ---------- 条件条（此前 fbbar-* 无样式，这里补齐） ---------- */
+/* 只让条件列表滚动，状态与清空始终留在两端。
+   单条最长占满列表宽度，省略文字时保留删除按钮和草稿标记。
+   外层不能裁剪溢出内容，否则列头快筛浮层也会被截断。 */
 
 .filter-bar {
   position: relative;
@@ -7456,14 +7458,31 @@ button.es-card:hover {
   color: var(--error);
 }
 
+.fbbar-chips {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  height: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scroll-padding-inline: var(--sp-1);
+}
+
+.fbbar-chips::-webkit-scrollbar { height: 3px; }
+.fbbar-chips::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 2px; }
+.fbbar-chips:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+
 .fbbar-chip {
   height: 24px;
   flex: 0 0 auto;
+  min-width: 0;
+  max-width: 100%;
   display: inline-flex;
   align-items: center;
   gap: 5px;
   padding: 0 4px 0 8px;
-  border: var(--hairline) solid var(--border);
+  border: 1px solid var(--border);
   border-radius: var(--r-sm);
   background: var(--bg-elevated);
   color: var(--text-2);
@@ -7473,6 +7492,7 @@ button.es-card:hover {
 
 .fbbar-chip-text {
   min-width: 0;
+  font-family: var(--font-mono);
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -7482,6 +7502,7 @@ button.es-card:hover {
 }
 
 .fbbar-tag {
+  flex: none;
   padding: 0 3px;
   border-radius: var(--r-xs);
   background: var(--sel-bg);
@@ -7491,14 +7512,16 @@ button.es-card:hover {
 }
 
 .fbbar-chip-draft {
-  max-width: 180px;
+  flex: none;
+  max-width: min(45%, 180px);
   overflow: hidden;
   text-overflow: ellipsis;
   color: var(--warn-text);
   font-size: var(--fs-2xs);
 }
 
-.fbbar-del {
+.filter-bar .fbbar-del {
+  flex: none;
   width: 16px;
   height: 16px;
   display: inline-grid;
@@ -7518,7 +7541,7 @@ button.es-card:hover {
 
 .filter-bar .preview {
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 1 0 20%;
   overflow: hidden;
   text-overflow: ellipsis;
   color: var(--text-dim);

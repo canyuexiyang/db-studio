@@ -108,57 +108,67 @@ export function FilterBar({
         {status.label}
       </span>
 
-      {chips.map((c) => (
-        <span
-          key={c.id}
-          className="fbbar-chip"
-          data-testid="fb-bar-chip"
-          data-cond-id={c.id}
-          data-state={chipState(c)}
+      {chips.length > 0 ? (
+        <div
+          className="fbbar-chips"
+          data-testid="fb-bar-chips"
+          role="group"
+          aria-label="筛选条件"
+          tabIndex={chips.length > 1 ? 0 : undefined}
         >
-          {c.isList ? (
-            <span className="fbbar-tag" title="多值 IN 条件">
-              IN
-            </span>
-          ) : null}
-          {c.incomplete ? (
-            <span className="fbbar-chip-text incomplete" data-testid="fb-bar-chip-text" title="这条还没填完，不会进入 WHERE">
-              未填完
-            </span>
-          ) : (
-            <span className="fbbar-chip-text" data-testid="fb-bar-chip-text">
-              {c.text ?? '—'}
-            </span>
-          )}
-          {/* T26：草稿改了值 → 必须把「草稿值」和「已生效值」分开显示 */}
-          {c.draft ? (
+          {chips.map((c) => (
             <span
-              className="fbbar-chip-draft"
-              data-testid="fb-bar-chip-draft"
-              data-kind={c.draft.kind}
-              title={
-                c.draft.kind === 'changed'
-                  ? '筛选器里改了值，尚未应用'
-                  : c.draft.kind === 'new'
-                    ? '只在筛选器草稿里，尚未应用'
-                    : '筛选器草稿里已删除，尚未应用'
-              }
+              key={c.id}
+              className="fbbar-chip"
+              data-testid="fb-bar-chip"
+              data-cond-id={c.id}
+              data-state={chipState(c)}
             >
-              {c.draft.kind === 'changed' ? `草稿：${c.draft.text ?? '未填完'}` : c.draft.kind === 'new' ? `草稿新增：${c.draft.text ?? '未填完'}` : '草稿中已移除'}
+              {c.isList ? (
+                <span className="fbbar-tag" title="多值 IN 条件">
+                  IN
+                </span>
+              ) : null}
+              {c.incomplete ? (
+                <span className="fbbar-chip-text incomplete" data-testid="fb-bar-chip-text" title="这条还没填完，不会进入 WHERE">
+                  未填完
+                </span>
+              ) : (
+                <span className="fbbar-chip-text" data-testid="fb-bar-chip-text" title={c.text ?? undefined}>
+                  {c.text ?? '—'}
+                </span>
+              )}
+              {/* T26：草稿改了值 → 必须把「草稿值」和「已生效值」分开显示 */}
+              {c.draft ? (
+                <span
+                  className="fbbar-chip-draft"
+                  data-testid="fb-bar-chip-draft"
+                  data-kind={c.draft.kind}
+                  title={
+                    c.draft.kind === 'changed'
+                      ? `筛选器里改了值，尚未应用\n${c.draft.text ?? '未填完'}`
+                      : c.draft.kind === 'new'
+                        ? `只在筛选器草稿里，尚未应用\n${c.draft.text ?? '未填完'}`
+                        : '筛选器草稿里已删除，尚未应用'
+                  }
+                >
+                  {c.draft.kind === 'changed' ? `草稿：${c.draft.text ?? '未填完'}` : c.draft.kind === 'new' ? `草稿新增：${c.draft.text ?? '未填完'}` : '草稿中已移除'}
+                </span>
+              ) : null}
+              <button
+                type="button"
+                className="fbbar-del"
+                data-testid="fb-bar-chip-del"
+                title="删除这条条件并立即重新查询（服务端重查，不是只藏起徽标）"
+                aria-label={`删除条件 ${c.id}`}
+                onClick={() => onRemoveCondition(c.id)}
+              >
+                <IconX size={10} />
+              </button>
             </span>
-          ) : null}
-          <button
-            type="button"
-            className="fbbar-del"
-            data-testid="fb-bar-chip-del"
-            title="删除这条条件并立即重新查询（服务端重查，不是只藏起徽标）"
-            aria-label={`删除条件 ${c.id}`}
-            onClick={() => onRemoveCondition(c.id)}
-          >
-            <IconX size={10} />
-          </button>
-        </span>
-      ))}
+          ))}
+        </div>
+      ) : null}
 
       {/* 既有结构保留：scripts/e2e-ui.mjs 断言 .filter-bar .preview 的文案 */}
       <span className="preview" data-testid="fb-bar-preview" title={previewLabel}>

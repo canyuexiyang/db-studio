@@ -90,6 +90,37 @@ function block(html: string, testid: string, tagName = 'select'): string {
 }
 
 describe('T26 条件条：已生效徽标', () => {
+  it('长清单的已生效值、草稿和 SQL 提示均保留全文，删除按钮独立于省略文字', () => {
+    const values = Array.from({ length: 240 }, (_, i) => '客户编号' + i);
+    const clause = "`id` IN ('" + values.join("', '") + "')";
+    const applied = cond({ id: 'c1', column: 'id', operator: 'in', values });
+    const draft = { ...applied, values: [...values, '草稿尾项'] };
+    const html = render({ applied: model(applied), draft: model(draft), previewLabel: 'WHERE ' + clause });
+    expect(block(html, 'fb-bar-chip-text', 'span')).toContain('title="' + clause + '">' + clause + '</span>');
+    expect(tag(html, 'fb-bar-chip-draft', 'span')).toContain(clause.slice(0, -1) + ", '草稿尾项')");
+    expect(block(html, 'fb-bar-preview', 'span')).toContain('title="WHERE ' + clause + '">WHERE ' + clause + '</span>');
+    expect(html).toContain(block(html, 'fb-bar-chip-draft', 'span') + tag(html, 'fb-bar-chip-del'));
+    expect(tag(html, 'fb-bar-chip-del')).toContain('aria-label="删除条件 c1"');
+  });
+
+  it('仅条件列表可横向滚动和聚焦，状态、预览、清空和快筛浮层均在列表外', () => {
+    const applied = model(...Array.from({ length: 10 }, (_, i) => cond({ id: 'c' + i, column: 'id', value: String(i) })));
+    const html = render({ applied, quick: { column: 'id', mode: 'in' } });
+    const list = block(html, 'fb-bar-chips', 'div');
+    expect(list).toContain('role="group"');
+    expect(list).toContain('aria-label="筛选条件"');
+    expect(list).toMatch(/tabindex="0"/i);
+    expect(list.match(/data-testid="fb-bar-chip-del"/g)).toHaveLength(10);
+    for (const id of ['fb-bar-status', 'fb-bar-preview', 'fb-bar-clear', 'fb-qf']) {
+      expect(html).toContain('data-testid="' + id + '"');
+      expect(list).not.toContain('data-testid="' + id + '"');
+    }
+    expect(tag(html, 'fb-bar-clear')).not.toContain('disabled');
+    expect(tag(html, 'fb-bar-chip-del')).not.toContain('disabled');
+    expect(tag(render({}), 'fb-bar-chips', 'div')).not.toMatch(/tabindex="0"/i);
+    expect(render({ applied: null })).not.toContain('data-testid="fb-bar-chips"');
+  });
+
   it('每条条件一个徽标，带 cond-id / state，并有删除按钮', () => {
     const html = render({});
     expect(html).toContain('data-testid="fb-bar-chip"');
