@@ -230,9 +230,9 @@ export const COPY_FORMAT_LABELS: Record<CopyFormat, string> = {
   update: 'UPDATE 语句',
 };
 
-/** CSV/TSV 字段转义：含分隔符、引号、换行时加引号，内部引号翻倍 */
-function escapeDelimited(s: string, delimiter: string): string {
-  if (s.includes(delimiter) || s.includes('"') || s.includes('\n') || s.includes('\r')) {
+/** 单列 TSV 没有制表符可供识别，需保护逗号。单列空串也要与空剪贴板和行尾换行区分。 */
+function escapeDelimited(s: string, delimiter: string, singleColumn: boolean): string {
+  if (/[\t"\r\n]/.test(s) || ((singleColumn || delimiter === ',') && s.includes(',')) || (singleColumn && !s)) {
     return `"${s.replace(/"/g, '""')}"`;
   }
   return s;
@@ -299,15 +299,14 @@ export function serializeCopy(o: CopyOptions): string {
     case 'tsv':
     case 'csv': {
       const d = o.format === 'tsv' ? '\t' : ',';
+      const encode = (v: CellValue) => escapeDelimited(cellToDisplay(v), d, cols.length === 1);
       /**
        * 默认不带表头（见 CopyOptions.includeHeader 的取舍说明）。
        * 首行直接是数据 —— 复制出去粘进 Excel/聊天窗就是纯值。
        */
       const lines: string[] = [];
-      if (o.includeHeader === true) {
-        lines.push(cols.map((c) => escapeDelimited(c, d)).join(d));
-      }
-      for (const r of norm) lines.push(r.map((v) => escapeDelimited(cellToDisplay(v), d)).join(d));
+      if (o.includeHeader === true) lines.push(cols.map(encode).join(d));
+      for (const r of norm) lines.push(r.map(encode).join(d));
       return lines.join('\n');
     }
     case 'json': {
@@ -573,6 +572,8 @@ export interface ParsedTable {
   rows: string[][];
   rowCount: number;
   colCount: number;
+  /** 引用字段损坏时拒绝整批粘贴，不返回部分解析结果。 */
+  error?: string;
 }
 
 /**
@@ -582,93 +583,78 @@ export interface ParsedTable {
  * HTML 能正确表达"单元格内含制表符/换行"，优先用它更稳。
  */
 export function parseClipboard(text: string): ParsedTable {
+  const parsed = readClipboard(text);
+  for (const row of parsed.rows) {
+    while (row.length < parsed.colCount) row.push('');
+  }
+  return parsed;
+}
+
+/** 生成粘贴计划时仅按目标列读取，缺列按需补齐，避免超限检查前把稀疏数据扩成巨大矩形。 */
+function readClipboard(text: string): ParsedTable {
   const html = tryParseHtmlTable(text);
   if (html) return html;
 
-  const trimmed = (text ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  // 末尾换行是复制时的常态，不产生空行
-  const body = trimmed.replace(/\n+$/, '');
-  if (!body) return { source: 'unknown', rows: [], rowCount: 0, colCount: 0 };
+  // 外部表格常带末尾换行。字段内的 CR、LF、CRLF 要逐字保留。
+  let end = text?.length ?? 0;
+  while (end > 0 && (text[end - 1] === '\n' || text[end - 1] === '\r')) end--;
+  if (!end) return { source: 'unknown', rows: [], rowCount: 0, colCount: 0 };
 
-  const lines = body.split('\n');
-  const tabScore = medianCount(lines, '\t');
-  const commaScore = medianCount(lines, ',');
-
-  // 判定顺序：有制表符 → 一定是 TSV；否则有逗号、或任一行以引号开头（CSV 转义特征）→ CSV。
-  // ⚠️ 单行且既无逗号也无制表符的 CSV（如 `"a""b"`）只能靠"行首引号"识别出来，
-  //    少了这一条会退化成 TSV，引号不会被还原。
-  const quoted = lines.some((l) => l.startsWith('"'));
-  const asCsv = tabScore === 0 && (commaScore > 0 || quoted);
-
-  const rows = splitRows(body, asCsv);
+  const body = text.slice(0, end);
+  const source = delimitedSource(body);
+  const rows = splitRows(body, source === 'tsv' ? '\t' : ',');
+  if (!rows) {
+    return { source, rows: [], rowCount: 0, colCount: 0, error: '剪贴板字段引号未闭合或结束位置有误，请检查后重新粘贴' };
+  }
   const colCount = rows.reduce((m, r) => Math.max(m, r.length), 0);
-  const padded = rows.map((r) => {
-    const out = r.slice();
-    while (out.length < colCount) out.push('');
-    return out;
-  });
-
-  return { source: asCsv ? 'csv' : 'tsv', rows: padded, rowCount: padded.length, colCount };
+  return { source, rows, rowCount: rows.length, colCount };
 }
 
-function medianCount(lines: string[], ch: string): number {
-  const counts = lines.filter((l) => l.length > 0).map((l) => l.split(ch).length - 1);
-  if (counts.length === 0) return 0;
-  counts.sort((a, b) => a - b);
-  return counts[Math.floor(counts.length / 2)];
+/** 从字段首引号向后找闭引号，跳过内部双写的引号。 */
+function quotedEnd(body: string, start: number): number {
+  let end = body.indexOf('"', start + 1);
+  while (end !== -1 && body[end + 1] === '"') end = body.indexOf('"', end + 2);
+  return end;
 }
 
-/** CSV 需要按引号解析；TSV 直接切 */
-function splitRows(body: string, asCsv: boolean): string[][] {
-  if (!asCsv) return body.split('\n').map((l) => l.split('\t'));
+/** 引号外只要有制表符就优先按 TSV 解析。行首引号是无逗号单列 CSV 的识别特征。 */
+function delimitedSource(body: string): 'tsv' | 'csv' {
+  let source: 'tsv' | 'csv' = 'tsv';
+  for (let i = 0; i < body.length; i++) {
+    if (body[i] === '\t') return 'tsv';
+    if (body[i] === ',') source = 'csv';
+    if (body[i] === '"' && (i === 0 || body[i - 1] === ',' || body[i - 1] === '\r' || body[i - 1] === '\n')) {
+      source = 'csv';
+      i = quotedEnd(body, i);
+      if (i === -1) break;
+    }
+  }
+  return source;
+}
 
+function splitRows(body: string, delimiter: string): string[][] | null {
   const rows: string[][] = [];
   let row: string[] = [];
-  let field = '';
-  let inQuotes = false;
   let i = 0;
-
-  while (i < body.length) {
-    const c = body[i];
-    if (inQuotes) {
-      if (c === '"') {
-        if (body[i + 1] === '"') {
-          field += '"';
-          i += 2;
-          continue;
-        }
-        inQuotes = false;
-        i++;
-        continue;
-      }
-      field += c;
-      i++;
-      continue;
+  while (i <= body.length) {
+    const start = i;
+    if (body[start] === '"') {
+      const end = quotedEnd(body, start);
+      if (end === -1) return null;
+      row.push(body.slice(start + 1, end).replace(/""/g, '"'));
+      i = end + 1;
+    } else {
+      while (i < body.length && body[i] !== delimiter && body[i] !== '\r' && body[i] !== '\n') i++;
+      row.push(body.slice(start, i));
     }
-    if (c === '"') {
-      inQuotes = true;
-      i++;
-      continue;
-    }
-    if (c === ',') {
-      row.push(field);
-      field = '';
-      i++;
-      continue;
-    }
-    if (c === '\n') {
-      row.push(field);
+    if (body[i] !== delimiter) {
+      if (i < body.length && body[i] !== '\r' && body[i] !== '\n') return null;
       rows.push(row);
       row = [];
-      field = '';
-      i++;
-      continue;
+      if (body[i] === '\r' && body[i + 1] === '\n') i++;
     }
-    field += c;
     i++;
   }
-  row.push(field);
-  rows.push(row);
   return rows;
 }
 
@@ -905,6 +891,9 @@ export function buildPastePlan(
     };
   }
 
+  if (parsed.error) {
+    return { ...empty, rejected: parsed.error, summary: parsed.error };
+  }
   if (parsed.rowCount === 0 || parsed.colCount === 0) {
     return { ...empty, rejected: '剪贴板为空', summary: '剪贴板为空' };
   }
@@ -1000,7 +989,7 @@ export function buildPastePlan(
 
 /** 汇总一行：解析 + 计划，UI 里最常见的调用方式 */
 export function planPasteFromText(text: string, target: PasteTarget, maxRows = DEFAULT_MAX_PASTE_ROWS): PastePlan {
-  return buildPastePlan(parseClipboard(text), target, maxRows);
+  return buildPastePlan(readClipboard(text), target, maxRows);
 }
 
 // ---------- 与 core-mutation 的桥接 ----------

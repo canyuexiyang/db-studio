@@ -84,15 +84,18 @@ describe('复制序列化', () => {
     expect(t.split('\n')[1]).toBe('1\t张三\ta');
   });
 
-  it('CSV：含逗号的字段加引号（默认无表头，行下标从数据起算）', () => {
+  it('CSV 中逗号与制表符均加引号，默认无表头，粘贴仍是原来的三列', () => {
     const t = serializeCopy({ format: 'csv', columns, rows });
-    expect(t.split('\n')[1]).toBe('2,含\t制表符,"b,c"');
+    expect(t).toBe('1,张三,a\n2,"含\t制表符","b,c"\n3,NULL,');
+    expect(parseClipboard(t)).toEqual({
+      source: 'csv', rows: rows.map(row => row.map(cellToDisplay)), rowCount: 3, colCount: 3,
+    });
   });
 
   it('CSV includeHeader:true → 首行列名，数据顺延', () => {
     const t = serializeCopy({ format: 'csv', columns, rows, includeHeader: true });
-    expect(t.split('\n')[0]).toBe('id,name,note');
-    expect(t.split('\n')[2]).toBe('2,含\t制表符,"b,c"');
+    expect(t).toBe('id,name,note\n1,张三,a\n2,"含\t制表符","b,c"\n3,NULL,');
+    expect(parseClipboard(t).rows).toEqual([columns, ...rows.map(row => row.map(cellToDisplay))]);
   });
 
   it('引号内部翻倍', () => {
@@ -312,6 +315,39 @@ describe('rowsFromSelection：行勾选优先', () => {
 });
 
 describe('剪贴板解析', () => {
+  it.each(['tsv', 'csv'] as const)('%s 单列空串、逗号和末尾空行可回读，空串有明确的剪贴板内容', format => {
+    const columns = ['标,题'];
+    expect(serializeCopy({ format, columns, rows: [['']] })).toBe('""');
+    const rows = [[''], ['a,b'], ['\t'], ['"'], ['原文\r\n原文'], ['NULL'], [' '], ['']];
+    const text = serializeCopy({ format, columns, rows, includeHeader: true });
+    expect(text).toBe('"标,题"\n""\n"a,b"\n"\t"\n""""\n"原文\r\n原文"\nNULL\n \n""');
+    expect(parseClipboard(text).rows).toEqual([columns, ...rows]);
+  });
+
+  it.each(['tsv', 'csv'] as const)('%s 引号内连续换行和分隔符逐字往返，不影响外部行列', format => {
+    const values = ['\r', '\n', '\r\n', '\r\n\n\r', '\t', 'a,b', '"', '""', '', '  ', '汉字🍵'];
+    const rows = values.flatMap(a => values.map(b => [a, b, a + b, b + '"' + a]));
+    const columns = ['a', 'b', 'c', 'd'];
+    const text = serializeCopy({ format, columns, rows });
+    expect(parseClipboard(text)).toEqual({ source: format, rows, rowCount: rows.length, colCount: 4 });
+  });
+
+  it('只用字段外的制表符判断 TSV，少数行有分隔符也按正确列数补齐', () => {
+    expect(parseClipboard('a,b\r\nc,d\r"e,\t""f"\tlast\nend\r\n')).toEqual({
+      source: 'tsv', rows: [['a,b', ''], ['c,d', ''], ['e,\t"f', 'last'], ['end', '']], rowCount: 4, colCount: 2,
+    });
+    expect(parseClipboard('"a\tb","c\td"\r"1\t2",3\n')).toEqual({
+      source: 'csv', rows: [['a\tb', 'c\td'], ['1\t2', '3']], rowCount: 2, colCount: 2,
+    });
+  });
+
+  it('普通字段中间的引号属于原文，不会吞掉后续列和行', () => {
+    for (const sep of ['\t', ',']) {
+      const rows = [['屏幕 14"', 'a""b', '尾'], [' 原"文', '3"4', ' ']];
+      expect(parseClipboard(rows.map(r => r.join(sep)).join('\r\n')).rows).toEqual(rows);
+    }
+  });
+
   it('TSV（Excel 复制的默认格式）', () => {
     const p = parseClipboard('1\t张三\n2\t李四\n');
     expect(p.source).toBe('tsv');
@@ -363,7 +399,7 @@ describe('剪贴板解析', () => {
     expect(parseClipboard('   ').colCount).toBe(1); // 单列纯空格，是合法的一格
   });
 
-  it('CRLF 统一为 LF', () => {
+  it('引号外的 CRLF 只换一次行', () => {
     const p = parseClipboard('1\ta\r\n2\tb\r\n');
     expect(p.rowCount).toBe(2);
     expect(p.rows[1]).toEqual(['2', 'b']);
@@ -459,6 +495,27 @@ describe('类型校验', () => {
 describe('粘贴计划', () => {
   const columns = [col('id', { dataType: 'int', isPrimaryKey: true }), col('name', { dataType: 'varchar(64)' }), col('age', { dataType: 'int' })];
   const target = { startRow: 0, startCol: 0, loadedRows: 100, columns, editable: true };
+
+  it.each(['tsv', 'csv'] as const)('%s 按实际记录数限制粘贴，空字符串与空值标记仍不同', format => {
+    const text = serializeCopy({
+      format, columns: ['id', 'name', 'age'],
+      rows: [[1, '甲\t"乙"\r\n\n\r丙', 30], [2, '', null], [3, '\\N', 31]],
+    });
+    const plan = planPasteFromText(text, target, 3);
+    expect(plan).toMatchObject({ rejected: null, rows: 3, cols: 3, droppedColumns: 0, issues: [] });
+    expect(plan.cells.map(cell => cell.value)).toEqual(['1', '甲\t"乙"\r\n\n\r丙', '30', '2', '', null, '3', null, '31']);
+    expect(planPasteFromText(text, target, 2).rejected).toMatch(/上限 2 行，本次 3 行/);
+  });
+
+  it('未闭合或错误结束的引用字段整批拒绝，提示不带值', () => {
+    for (const text of ['1\t正常\t20\n2\t"隐私\r\n下一行', '1,正常,20\r2,"隐私"错误,30', '1,"隐私""']) {
+      const plan = planPasteFromText(text, target);
+      expect(plan).toMatchObject({ cells: [], issues: [], appendedRows: 0, rows: 0, cols: 0 });
+      expect(plan.rejected).toMatch(/引号/);
+      expect(plan.summary).toBe(plan.rejected);
+      expect(plan.summary).not.toContain('隐私');
+    }
+  });
 
   it('正常粘贴：全列对齐，产出脏单元格', () => {
     const plan = planPasteFromText('1\t张三\t20\n2\t李四\t30\n', target);
