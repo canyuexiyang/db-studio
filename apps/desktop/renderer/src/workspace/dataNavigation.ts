@@ -50,11 +50,11 @@ export class DataNavigation {
     return true;
   }
 
-  record(tab: Pick<Visit, 'id' | 'sorts' | 'filter'>, postgresColumns?: readonly ColumnMeta[]) {
+  record(tab: Pick<Visit, 'id' | 'sorts' | 'filter'>, postgresColumns?: readonly ColumnMeta[], mysqlView = false) {
     if (this.current && sameView(this.current, tab)) return;
     const filter = stripPlaceholderConditions(tab.filter);
     // 仅在记录时使用当时的列定义，历史和最近筛选共享生成的标签。
-    const { label, error } = openTableSqlPreview(filter, postgresColumns);
+    const { label, error } = openTableSqlPreview(filter, postgresColumns, mysqlView);
     const filterLabel = error ? '筛选条件无效' : label;
     this.visits.splice(this.index + 1);
     this.visits.push({ id: tab.id, sorts: tab.sorts, filter, filterLabel, viewport: null });

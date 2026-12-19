@@ -41,6 +41,7 @@ import {
 
 export interface FilterBarProps {
   postgres?: boolean;
+  mysqlView?: boolean;
   /** 🔴 真值：tab.filter */
   applied: FilterModel | null;
   /** 筛选弹窗里的草稿（弹窗没开时为 null） */
@@ -78,6 +79,7 @@ function chipState(c: FilterChip): string {
 
 export function FilterBar({
   postgres = false,
+  mysqlView = false,
   applied,
   draft = null,
   loading = false,
@@ -93,10 +95,10 @@ export function FilterBar({
   onCloseQuick,
 }: FilterBarProps) {
   const { chips, status } = useMemo(() => {
-    const input = { applied, draft, loading, postgresColumns: postgres ? columns : undefined };
+    const input = { applied, draft, loading, postgresColumns: postgres ? columns : undefined, mysqlView };
     const chips = planFilterChips(input);
     return { chips, status: planBarStatus(input, chips) };
-  }, [applied, draft, loading, postgres, columns]);
+  }, [applied, draft, loading, postgres, columns, mysqlView]);
 
   return (
     <div className="filter-bar" data-testid="fb-bar" data-tone={status.tone}>

@@ -545,6 +545,48 @@ describe('筛选参数不能静默丢失字符', () => {
   });
 });
 
+describe('MySQL 视图筛选预览', () => {
+  const view = { dialect: 'mysql', view: true } as const;
+  it.each([
+    ["O'Brien", '1327972978,6907246'], ['\\', '92'], ['A\r\nB', '1091373634'],
+    ['x\0a', '7864417'], ['\0\0😺☀', '0,0,4036991162,14850176'],
+    ['\r\n\0\0', '218759168'], ['´°\u0085\u2028\u2029', '3266626224,3263554176,2833416361'],
+  ])('特殊值 %j 以无符号大端字节表示，普通表和真正执行的内容不变', (value, decimal) => {
+    const filter = model([cond({ column: 'a?`b', value })]);
+    const sql = '`a?``b` = ?';
+    const ordinary = value === "O'Brien" ? "'O''Brien'" : "_utf8mb4 X'" + Buffer.from(value).toString('hex') + "'";
+    expect(buildWhere(filter, view)).toEqual({ sql, params: [value], preview: 'WHERE `a?``b` = CHAR(' + decimal + ' USING utf8mb4)' });
+    expect(buildWhere(filter)).toEqual({ sql, params: [value], preview: 'WHERE `a?``b` = ' + ordinary });
+    expect(buildWhere(filter, { dialect: 'mysql', view: false })).toEqual(buildWhere(filter));
+    expect(toOpenTableFilter(filter)).toEqual({ where: sql, params: [value] });
+  });
+
+  it('区间、清单和精确包含仅转义特殊参数，保留 NULL 和普通字面量', () => {
+    const filter = model([
+      cond({ operator: 'between', value: 'a\n', value2: '客户🐱' }),
+      cond({ operator: 'in', values: ['x\\y', '', 'NULL', "a'b"] }),
+      cond({ operator: 'contains', value: 'a%_\\!', exactValue: 'literal' }),
+    ]);
+    expect(buildWhere(filter, view)).toEqual({
+      sql: "(`status` BETWEEN ? AND ? AND `status` IN (?, ?, ?, ?) AND `status` LIKE ? ESCAPE '!')",
+      params: ['a\n', '客户🐱', 'x\\y', '', null, "a'b", '%a!%!_\\!!%'],
+      preview: "WHERE (`status` BETWEEN CHAR(24842 USING utf8mb4) AND '客户🐱' " +
+        "AND `status` IN (CHAR(7887993 USING utf8mb4), '', NULL, CHAR(6367074 USING utf8mb4)) " +
+        "AND `status` LIKE CHAR(627122469,559897633,8485 USING utf8mb4) ESCAPE '!')",
+    });
+  });
+
+  it('长输入跨块保留尾部与每个前置零，不让无效 Unicode 在预览中被替换', () => {
+    const value = '\0💡'.repeat(32_768) + '\\';
+    const filter = model([cond({ value })]);
+    expect(buildWhere(filter, view)).toEqual({
+      sql: '`status` = ?', params: [value],
+      preview: 'WHERE `status` = CHAR(' + '0,4036989601,'.repeat(32_768) + '92 USING utf8mb4)',
+    });
+    expect(() => buildWhere(model([cond({ value: "'\ud800" })]), view)).toThrow(/Unicode/);
+  });
+});
+
 describe('PostgreSQL 预览同时适用于标准与非标准字符串模式', () => {
   const column = col('status', {
     postgres: { oid: 25, attributeNumber: 1, typeKind: 'b', generated: false, insertable: true, updatable: true },

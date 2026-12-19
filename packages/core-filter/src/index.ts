@@ -412,6 +412,12 @@ export interface PgFilterOptions {
   maxIdentifierLength?: number;
 }
 
+export interface MysqlFilterOptions {
+  dialect: 'mysql';
+  /** 仅用于有明确视图元数据时生成可复制的预览，不改变执行参数。 */
+  view?: boolean;
+}
+
 /** 按 Unicode 码点匹配，只拦截未配对的代理项，避免 UTF-8 编码时被替换为 U+FFFD。 */
 export function filterValueError(value: string | null, postgres: boolean): string {
   if (value === null) return '';
@@ -427,7 +433,34 @@ function pushFilterParam(params: unknown[], value: string | null, postgres: bool
   return params.push(value);
 }
 
-function mysqlCondition(c: FilterCondition, params: unknown[]) {
+/**
+ * MySQL 将视图条件下推到 UNION 分支时可能重新解析字面量，在 NO_BACKSLASH_ESCAPES
+ * 下改变引号、反斜杠和控制字符。CHAR 的参数只含十进制数字，仍由列决定比较排序规则。
+ */
+function mysqlViewText(value: string): string {
+  if (!/['\\\p{Cc}\u2028\u2029]/u.test(value)) return mysqlTextLiteral(value);
+  const bytes = new TextEncoder().encode(value);
+  const chunks: string[] = [];
+  const args: number[] = [];
+  for (let i = 0; i < bytes.length;) {
+    // CHAR 按大端展开每个整数的最少字节数，前导零需单独传。乘法避免 32 位有符号截断。
+    let n = bytes[i++];
+    if (n !== 0) {
+      const end = Math.min(i + 3, bytes.length);
+      while (i < end) n = n * 256 + bytes[i++];
+    }
+    args.push(n);
+    // 分块转换，长字段不必同时保留所有参数及其十进制字符串。
+    if (args.length === 1024) {
+      chunks.push(args.join(','));
+      args.length = 0;
+    }
+  }
+  if (args.length) chunks.push(args.join(','));
+  return 'CHAR(' + chunks.join(',') + ' USING utf8mb4)';
+}
+
+function mysqlCondition(c: FilterCondition, params: unknown[], literal: (value: string) => string) {
   const name = quoteIdentifier(c.column);
   const value = c.value ?? '';
   // SQL 与预览共用同一个条件结构。直接替换 SQL 里的问号会误改带问号的列名。
@@ -471,7 +504,7 @@ function mysqlCondition(c: FilterCondition, params: unknown[]) {
       pushFilterParam(params, entry, false);
       return '?';
     }),
-    preview: build(entry => entry === null ? 'NULL' : mysqlTextLiteral(entry)),
+    preview: build(entry => entry === null ? 'NULL' : literal(entry)),
   };
 }
 
@@ -522,8 +555,10 @@ function pgCondition(c: FilterCondition, options: PgFilterOptions, params: unkno
  * 不完整的条件被静默跳过（不是抛异常）—— 用户是边填边看的，
  * 半截条件不该让整个查询失败。
  */
-export function buildWhere(model: FilterModel, options?: PgFilterOptions): BuiltWhere {
-  if (options?.startAt !== undefined && (!Number.isSafeInteger(options.startAt) || options.startAt < 1)) {
+export function buildWhere(model: FilterModel, options?: PgFilterOptions | MysqlFilterOptions): BuiltWhere {
+  const pg = options?.dialect === 'postgresql' ? options : undefined;
+  const literal = options?.dialect === 'mysql' && options.view ? mysqlViewText : mysqlTextLiteral;
+  if (pg?.startAt !== undefined && (!Number.isSafeInteger(pg.startAt) || pg.startAt < 1)) {
     throw new Error('PostgreSQL 筛选的起始参数序号无效');
   }
   const params: unknown[] = [];
@@ -542,12 +577,12 @@ export function buildWhere(model: FilterModel, options?: PgFilterOptions): Built
       const c = g.conditions[ci];
       if (!c.column || !isConditionActive(c)) continue;
 
-      const { sql, preview } = options ? pgCondition(c, options, params) : mysqlCondition(c, params);
+      const { sql, preview } = pg ? pgCondition(c, pg, params) : mysqlCondition(c, params, literal);
       if (!sql || !preview) continue;
 
       if (innerSql.length > 0) {
         const logic = (ci > 0 ? c.logic : undefined) ?? g.logic ?? 'AND';
-        if (options && logic !== 'AND' && logic !== 'OR') throw new Error('PostgreSQL 筛选条件的连接符无效');
+        if (pg && logic !== 'AND' && logic !== 'OR') throw new Error('PostgreSQL 筛选条件的连接符无效');
         innerSql.push(logic);
         innerPreview.push(logic);
       }
@@ -568,7 +603,7 @@ export function buildWhere(model: FilterModel, options?: PgFilterOptions): Built
 
     if (sqlParts.length > 0) {
       const join = g.join ?? 'AND';
-      if (options && join !== 'AND' && join !== 'OR') throw new Error('PostgreSQL 筛选分组的连接符无效');
+      if (pg && join !== 'AND' && join !== 'OR') throw new Error('PostgreSQL 筛选分组的连接符无效');
       if (join === 'OR') topLevelOr = true;
       else if (g.joinAllPrevious === true && topLevelOr) {
         // 只有 AND 会抢先于前面的 OR。左括号都位于表达式开头，最后统一补齐，

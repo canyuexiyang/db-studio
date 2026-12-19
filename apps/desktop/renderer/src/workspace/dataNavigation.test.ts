@@ -8,6 +8,18 @@ const view = (id: string, value?: string) => ({
 });
 
 describe('数据浏览历史', () => {
+  it('MySQL 视图在最近筛选和浏览历史使用相同预览，普通表及恢复的原值不变', () => {
+    const history = new DataNavigation();
+    const tab = view('v', "O'Brien");
+    history.record(tab, undefined, true);
+    history.record(view('t', "O'Brien"));
+    const label = 'WHERE `name` = CHAR(1327972978,6907246 USING utf8mb4)';
+    expect(history.entries().map(item => item.summary)).toEqual(["WHERE `name` = 'O''Brien'", label]);
+    expect(history.filters('v')).toEqual([{ label, model: tab.filter }]);
+    expect(history.restore(history.target(-1)!)).toBe(true);
+    expect(history.current.filter).toEqual(tab.filter);
+  });
+
   it('刷新不新增记录，回退后新访问丢弃前进分支', () => {
     const history = new DataNavigation();
     history.record(view('A'));
@@ -60,6 +72,12 @@ describe('PostgreSQL 浏览历史与最近筛选', () => {
     isPrimaryKey: false, isUnique: false, autoIncrement: false, charset: null, collation: null,
     postgres: { oid: 25, attributeNumber: 1, typeKind: 'b', generated: false, insertable: true, updatable: true },
   };
+
+  it('PostgreSQL 视图仍按原方言显示', () => {
+    const history = new DataNavigation();
+    history.record(view('v', "O'Brien"), [column], true);
+    expect(history.current.filterLabel).toBe("WHERE \"name\" = 'O''Brien'");
+  });
 
   it('记录时生成 PostgreSQL 标签，不保留列信息、结果和标签对象，仍能恢复原模型', () => {
     const history = new DataNavigation();

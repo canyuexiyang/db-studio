@@ -16,10 +16,12 @@ export interface OpenTablePreview {
   error?: string;
 }
 
-export function openTableSqlPreview(model: FilterModel | null, postgresColumns?: readonly ColumnMeta[]): OpenTablePreview {
+export function openTableSqlPreview(model: FilterModel | null, postgresColumns?: readonly ColumnMeta[], mysqlView = false): OpenTablePreview {
   if (!model) return { where: null, params: [], label: '' };
   try {
-    const built = buildWhere(model, postgresColumns ? { dialect: 'postgresql', columns: postgresColumns } : undefined);
+    const built = buildWhere(model, postgresColumns
+      ? { dialect: 'postgresql', columns: postgresColumns }
+      : { dialect: 'mysql', view: mysqlView });
     if (!built.sql) return { where: null, params: [], label: '' };
     return { where: built.sql, params: built.params, label: built.preview };
   } catch (error) {

@@ -467,14 +467,14 @@ export function planColumnQuickFilter(base: FilterModel | null, column: string, 
  * WHERE 是同一口径 —— 两套拼法迟早分叉，而分叉的那一侧就是「徽标说删了、SQL 没变」。
  * 未填完的条件 buildWhere 会静默跳过 → 返回 ''，正好用来标「未生效」。
  */
-function previewCondition(c: FilterCondition, postgresColumns?: readonly ColumnMeta[]) {
+function previewCondition(c: FilterCondition, postgresColumns?: readonly ColumnMeta[], mysqlView = false) {
   const model: FilterModel = { groups: [{ id: '__probe', logic: 'AND', conditions: [c] }] };
-  const { label, error } = openTableSqlPreview(model, postgresColumns);
+  const { label, error } = openTableSqlPreview(model, postgresColumns, mysqlView);
   return { text: error ? '筛选条件无效' : label.replace(/^WHERE /, ''), invalid: !!error };
 }
 
-export function conditionText(c: FilterCondition, postgresColumns?: readonly ColumnMeta[]): string {
-  return previewCondition(c, postgresColumns).text;
+export function conditionText(c: FilterCondition, postgresColumns?: readonly ColumnMeta[], mysqlView = false): string {
+  return previewCondition(c, postgresColumns, mysqlView).text;
 }
 
 export type DraftKind = 'changed' | 'new' | 'removed';
@@ -499,6 +499,7 @@ export interface FilterChip {
 export interface ChipPlanInput {
   /** PostgreSQL 用当前表的列定义，空数组也按 PostgreSQL 校验。 */
   postgresColumns?: readonly ColumnMeta[];
+  mysqlView?: boolean;
   /** 真值：tab.filter */
   applied: FilterModel | null;
   /** 筛选弹窗里的草稿（未打开时为 null） */
@@ -521,7 +522,7 @@ function flatten(model: FilterModel | null): { groupId: string; cond: FilterCond
  *  · 已生效里有、草稿里没了 → 「草稿中已删除」。
  * 用「草稿里有没有」而不是「值等不等于」判，是为了让**改回原值**也能正确收敛成已生效。
  */
-export function planFilterChips({ applied, draft, loading = false, postgresColumns }: ChipPlanInput): FilterChip[] {
+export function planFilterChips({ applied, draft, loading = false, postgresColumns, mysqlView }: ChipPlanInput): FilterChip[] {
   const appliedRows = flatten(applied);
   const draftRows = draft ? flatten(draft) : null;
   const draftById = new Map(draftRows?.map((r) => [r.cond.id, r.cond]) ?? []);
@@ -533,7 +534,7 @@ export function planFilterChips({ applied, draft, loading = false, postgresColum
     // 停用条件不进入 WHERE。仅当草稿重新启用或删除时才显示其变更。
     if (disabled && (!draftRows || dc?.enabled === false)) continue;
     const complete = isConditionComplete(cond);
-    const preview = !disabled && complete ? previewCondition(cond, postgresColumns) : null;
+    const preview = !disabled && complete ? previewCondition(cond, postgresColumns, mysqlView) : null;
     const text = disabled ? '已停用' : preview?.text ?? null;
     let d: FilterChip['draft'] = null;
     if (draftRows) {
@@ -542,7 +543,7 @@ export function planFilterChips({ applied, draft, loading = false, postgresColum
       } else if (dc.enabled === false) {
         d = { text: '已停用', kind: 'changed' };
       } else {
-        const dt = isConditionComplete(dc) ? conditionText(dc, postgresColumns) : null;
+        const dt = isConditionComplete(dc) ? conditionText(dc, postgresColumns, mysqlView) : null;
         if (disabled) d = { text: `重新启用 ${dt ?? '未填完'}`, kind: 'changed' };
         else if (dt !== text) d = { text: dt, kind: 'changed' };
       }
@@ -570,7 +571,7 @@ export function planFilterChips({ applied, draft, loading = false, postgresColum
         text: null,
         incomplete: !isConditionComplete(cond),
         pending: false,
-        draft: { text: isConditionComplete(cond) ? conditionText(cond, postgresColumns) : null, kind: 'new' },
+        draft: { text: isConditionComplete(cond) ? conditionText(cond, postgresColumns, mysqlView) : null, kind: 'new' },
         isList: isListOperator(cond.operator),
       });
     }

@@ -375,7 +375,9 @@ export function TablePane({
     [table],
   );
 
-  const filterPreview = useMemo(() => openTableSqlPreview(tab.filter, pg ? table.columns : undefined), [tab.filter, pg, table.columns]);
+  const mysqlView = !pg && table.kind === 'view';
+  const filterPreview = useMemo(() => openTableSqlPreview(tab.filter, pg ? table.columns : undefined, mysqlView),
+    [tab.filter, pg, table.columns, mysqlView]);
 
   // ---- T26：条件条 / T24：列头快筛 ----
   /**
@@ -683,6 +685,7 @@ export function TablePane({
           loading={tab.loading}
           previewLabel={filterPreview.label}
           postgres={!!pg}
+          mysqlView={mysqlView}
           columns={table.columns}
           onRemoveCondition={handleRemoveCondition}
           onClearAll={handleClearFilter}

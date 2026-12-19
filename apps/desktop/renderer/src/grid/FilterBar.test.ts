@@ -14,6 +14,7 @@ import { describe, it, expect } from 'vitest';
 import type { FilterCondition, FilterModel } from '@dbstudio/core-filter';
 import type { ColumnMeta } from '@dbstudio/core-schema-cache';
 import { FilterBar, type FilterBarProps } from './FilterBar';
+import { openTableSqlPreview } from '../filter/preview';
 
 function cond(patch: Partial<FilterCondition> & { id: string; column: string }): FilterCondition {
   return { operator: 'eq', value: '1', ...patch };
@@ -90,6 +91,19 @@ function block(html: string, testid: string, tagName = 'select'): string {
 }
 
 describe('T26 条件条：已生效徽标', () => {
+  it('MySQL 视图的已生效徽标、草稿与完整 SQL 使用同一预览规则', () => {
+    const applied = model(cond({ id: 'c', column: 'status', value: "a'b" }));
+    const draft = model(cond({ id: 'c', column: 'status', value: 'x\\y' }));
+    const preview = openTableSqlPreview(applied, undefined, true);
+    const clause = '`status` = CHAR(6367074 USING utf8mb4)';
+    expect(preview).toEqual({ where: '`status` = ?', params: ["a'b"], label: 'WHERE ' + clause });
+    const html = render({ applied, draft, previewLabel: preview.label, mysqlView: true });
+    expect(block(html, 'fb-bar-chip-text', 'span')).toContain(clause);
+    expect(block(html, 'fb-bar-chip-draft', 'span')).toContain('`status` = CHAR(7887993 USING utf8mb4)');
+    expect(block(html, 'fb-bar-preview', 'span')).toContain('WHERE ' + clause);
+    expect(openTableSqlPreview(applied).label).toBe("WHERE `status` = 'a''b'");
+  });
+
   it('长清单的已生效值、草稿和 SQL 提示均保留全文，删除按钮独立于省略文字', () => {
     const values = Array.from({ length: 240 }, (_, i) => '客户编号' + i);
     const clause = "`id` IN ('" + values.join("', '") + "')";

@@ -5163,7 +5163,8 @@ if (table.kind === 'table') {
   // 草稿预览、按钮和执行入口复用同一次编译，空筛选与编译失败不能混淆。
   const draftTable = openTab?.id === filterTabId ? openTab.table : null;
   const draftColumns = useMemo(() => draftTable ? filterableColumns(draftTable) : [], [draftTable]);
-  const draftPreview = useMemo(() => openTableSqlPreview(filterDraft, draftTable?.postgres ? draftColumns : undefined),
+  const draftPreview = useMemo(() => openTableSqlPreview(
+    filterDraft, draftTable?.postgres ? draftColumns : undefined, draftTable?.kind === 'view'),
     [filterDraft, draftTable, draftColumns]);
   const applyFilter = useCallback(() => {
     if (!openTab || !draftTable || !filterDraft || draftPreview.error) return;
