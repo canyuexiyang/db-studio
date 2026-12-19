@@ -252,6 +252,37 @@ describe('PostgreSQL 演示表的排序与分页', () => {
     expect(open({ orderBy: [asc('bytes')] }).ids).toEqual([2, 6, 5, 1, 4, 8, 7, 3]);
   });
 
+  it('bytea 文本与原始字节按同一字节序比较，空串、同值、分页和 NULL 互不混淆', () => {
+    const open = setup([
+      { id: 4, bytes: '\\000\\377' }, { id: 5, bytes: '\\x00 02' }, { id: 6, bytes: '00ff' },
+      { id: 7, bytes: '\\\\' }, { id: 8, bytes: '🍏' }, { id: 9, bytes: Uint8Array.of(255) },
+      { id: 10, bytes: '\\x' },
+    ]);
+    expect(open({ orderBy: [asc('bytes')] }).ids).toEqual([2, 10, 5, 1, 4, 6, 7, 8, 9, 3]);
+    expect(open({ orderBy: [desc('bytes'), desc('id')], offset: 4, limit: 4 }))
+      .toEqual({ ids: [6, 4, 1, 5], hasMore: true });
+    const match = (value: string) => open({
+      filter: appendFilterGroups(null, [{ conditions: [{ column: 'bytes', operator: 'eq', value }] }]),
+    }).ids;
+    expect(match('\\x00ff')).toEqual([1, 4]);
+    expect(match('00ff')).toEqual([6]);
+    expect(match('\\134')).toEqual([7]);
+    expect(match('\\xF0 9F 8D 8F')).toEqual([8]);
+    expect(match('')).toEqual([2, 10]);
+  });
+
+  it('bytea 接受全部 256 个八进制字节以及混合 UTF-8 和反斜杠转义', () => {
+    const bytes = Uint8Array.from({ length: 256 }, (_, i) => i);
+    const open = setup([{ id: 4, bytes }, { id: 5, bytes: new TextEncoder().encode('foo\\bar中文') }]);
+    const match = (value: string) => open({
+      filter: appendFilterGroups(null, [{ conditions: [{ column: 'bytes', operator: 'eq', value }] }]),
+    }).ids;
+    expect(match(Array.from(bytes, byte => '\\' + byte.toString(8).padStart(3, '0')).join(''))).toEqual([4]);
+    expect(match('\\x ' + Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('\r\n\t') + ' ')).toEqual([4]);
+    expect(match('foo\\\\bar中文')).toEqual([5]);
+    expect(match('foo\\134bar\\344\\270\\255\\346\\226\\207')).toEqual([5]);
+  });
+
   it('筛选后按多键排序再分页，空页与末页准确报告剩余行', () => {
     const open = setup([{ id: 9, amount: '4' }, { id: 6, amount: '4' }, { id: 4, amount: '-1' }]);
     const filter = appendFilterGroups(null, [{ conditions: [{ column: 'amount', operator: 'gte', value: '0' }] }]);
@@ -325,6 +356,49 @@ describe('PostgreSQL 单元格二进制快筛', () => {
     expect(ids(model({ operator: 'isNull' }))).toEqual([3]);
     expect(planCellFilterValue(null)).toEqual({ ok: true, value: null, label: null });
     expect(planCellFilterValue('00ff')).toEqual({ ok: true, value: '00ff', label: '00ff' });
+  });
+
+  it('十六进制和传统转义只按解码后的内容比较，否定运算仍排除 SQL NULL', () => {
+    expect(ids(model({ operator: 'eq', value: '\\x 00 \n\tFF\r' }))).toEqual([1]);
+    expect(ids(model({ operator: 'ne', value: '\\000\\377' }))).toEqual([2]);
+    expect(ids(model({ operator: 'in', values: ['\\x ', '\\000\\377'] }))).toEqual([1, 2]);
+    expect(ids(model({ operator: 'notIn', values: ['00ff', '\\x00 ff'] }))).toEqual([2]);
+    expect(ids(model({ operator: 'eq', value: '', exactValue: 'hex' }))).toEqual([2]);
+    expect(ids(model({ operator: 'isNotNull', value: '\\q' }))).toEqual([1, 2]);
+    expect(ids(model({ operator: 'eq', value: '\\q', enabled: false }))).toEqual([1, 2, 3]);
+  });
+
+  it('无效字节串明确拒绝且不回显，显式十六进制和允许的操作符与正式查询一致', () => {
+    for (const value of [
+      '\\', '\\X00FF', '\\q', '\\40', '\\400', '\\308', '\\389', '\\x0', '\\x0 0',
+      '\\x00\vff', '\\x00\fff', '\\x00\u00a0ff', '\\xGG', '\0', '\uD808', '私密内容\\invalid',
+    ]) {
+      expect(() => ids(model({ operator: 'eq', value }))).toThrow(/^PostgreSQL 演示 bytea 输入无效$/);
+    }
+    for (const invalid of [
+      model({ operator: 'eq', value: '00 ff', exactValue: 'hex' }),
+      model({ operator: 'gt', value: '\\x00' }),
+      model({ operator: 'contains', value: 'foo' }),
+    ]) {
+      expect(() => buildWhere(invalid, { dialect: 'postgresql', columns })).toThrow();
+      expect(() => ids(invalid)).toThrow();
+    }
+    expect(ids(model({ operator: 'eq', value: '\\x00ff' }))).toEqual([1]);
+  });
+
+  it('清单后置的错误项即使命中首项或演示表为空也必须报错', () => {
+    const filter = model({ operator: 'in', values: ['\\x00ff', '', '\\x0'] });
+    expect(() => ids(filter)).toThrow(/bytea 输入无效/);
+    const writable = postgresDemo(() => ({ ...config, readOnly: false }));
+    const connId = config.id;
+    writable.connect(connId);
+    const plan = writable.prepare({
+      mode: 'grid', connId, target, edits: [], inserts: [],
+      deletes: [1, 2, 3].map(id => ({ rowId: String(id), locate: 'pk', locateValues: [id] })),
+    });
+    expect(writable.confirm(plan.planId!).committed).toBe(true);
+    expect(writable.openTable({ connId, target }).rowCount).toBe(0);
+    expect(() => writable.openTable({ connId, target, filter })).toThrow(/bytea 输入无效/);
   });
 
   it('二进制列的文字或 NULL 草稿按当前值处理，提示不暴露输入', () => {

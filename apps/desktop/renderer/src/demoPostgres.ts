@@ -1,10 +1,11 @@
 import type { ConnectionConfig } from '@dbstudio/core-connection';
-import { isConditionActive, type FilterCondition, type FilterGroup, type LogicOp } from '@dbstudio/core-filter';
+import { isConditionActive, operatorsForColumn, type FilterCondition, type FilterGroup, type LogicOp } from '@dbstudio/core-filter';
 import { encodeColumnar, TypeCode, type CellValue } from '@dbstudio/core-ipc-codec';
 import { buildMutationPlan, type EditWithLocate, type SqlStatement } from '@dbstudio/core-mutation';
 import type { PgColumn, PgRelation } from '@dbstudio/core-schema-cache';
 import { toPgTableMeta } from '@dbstudio/core-schema-cache/postgresql';
 import { quotePgQualified } from '@dbstudio/core-sql-ident';
+import { parseDemoBytea } from './demoPgBytea';
 import { compareDemoNumbers, parseDemoNumber } from './demoPgNumber';
 import type {
   PgConfirmMutationResult, PgObjectInfoRequest, PgOpenTableRequest, PgPrepareMutationRequest,
@@ -40,14 +41,8 @@ function seed(schema: string): CellValue[][] {
   ];
 }
 
-function equalsInput(cell: CellValue, value: string, explicitHex = false): boolean {
-  if (!(cell instanceof Uint8Array)) return String(cell) === value;
-  // 只把显式 hex 或 PostgreSQL 的 \x 前缀视为十六进制，普通文本按 UTF-8 比较。
-  const hex = explicitHex ? value : value.startsWith('\\x') ? value.slice(2) : null;
-  return hex === null
-    ? sameValue(cell, new TextEncoder().encode(value))
-    : hex.length === cell.length * 2 && cell.every((byte, i) =>
-      byte.toString(16).padStart(2, '0') === hex.slice(2 * i, 2 * i + 2).toLowerCase());
+function byteaCell(cell: NonNullable<CellValue>): Uint8Array {
+  return cell instanceof Uint8Array ? cell : parseDemoBytea(String(cell));
 }
 
 function matches(cell: CellValue, criterion: FilterCondition): boolean {
@@ -58,13 +53,13 @@ function matches(cell: CellValue, criterion: FilterCondition): boolean {
     case 'eq':
     case 'ne': {
       if (cell === null) return false;
-      const equal = equalsInput(cell, value, criterion.exactValue === 'hex');
+      const equal = String(cell) === value;
       return operator === 'eq' ? equal : !equal;
     }
     case 'in':
     case 'notIn': {
       if (cell === null) return false;
-      const found = (criterion.values ?? []).some(item => equalsInput(cell, item));
+      const found = (criterion.values ?? []).includes(String(cell));
       return operator === 'in' ? found : !found;
     }
     // 真实 PostgreSQL 查询已转义 LIKE 通配符，演示直接比较输入原文。
@@ -106,6 +101,7 @@ function orderedPredicate<T>(
   criterion: FilterCondition,
   key: (text: string) => T,
   compare: (a: T, b: T) => number,
+  readCell: (cell: NonNullable<CellValue>) => T = cell => key(String(cell)),
 ) {
   const { operator, value = '', value2 = '' } = criterion;
   const inputs = operator === 'in' || operator === 'notIn' ? criterion.values ?? []
@@ -114,7 +110,7 @@ function orderedPredicate<T>(
   const targets = inputs.map(key);
   return (cell: CellValue) => {
     if (cell === null) return false;
-    const current = key(String(cell));
+    const current = readCell(cell);
     if (operator === 'in' || operator === 'notIn') {
       const found = targets.some(target => compare(current, target) === 0);
       return operator === 'in' ? found : !found;
@@ -139,7 +135,18 @@ function prepareGroup(group: FilterGroup) {
     if (index < 0) throw new Error('演示表中找不到筛选列');
     const oid = columns[index].postgres.oid;
     let test: (cell: CellValue) => boolean;
-    if ((oid === 23 || oid === 1700) && item.operator !== 'isNull' && item.operator !== 'isNotNull') {
+    if (oid === 17) {
+      if (!operatorsForColumn(columns[index], 'postgresql').includes(item.operator)) {
+        throw new Error('PostgreSQL 演示 bytea 筛选操作无效');
+      }
+      // 与正式绑定一致，显式十六进制只转换单值，清单项各自按 bytea 文本解析。
+      const hex = item.exactValue === 'hex';
+      if (hex && !/^(?:[0-9a-f]{2})*$/i.test(item.value ?? '')) throw new Error('PostgreSQL 演示 bytea 输入无效');
+      const criterion = hex ? { ...item, value: '\\x' + (item.value ?? '') } : item;
+      test = item.operator === 'isNull' || item.operator === 'isNotNull'
+        ? cell => matches(cell, item)
+        : orderedPredicate(criterion, parseDemoBytea, compareBytes, byteaCell);
+    } else if ((oid === 23 || oid === 1700) && item.operator !== 'isNull' && item.operator !== 'isNotNull') {
       test = orderedPredicate(item, text => parseDemoNumber(text, oid), compareDemoNumbers);
     } else if (oid === 25 && ['gt', 'gte', 'lt', 'lte', 'between'].includes(item.operator)) {
       // 与排序共用 UTF-8 字节序。查询边界只编码一次，避免按 UTF-16 比较补充平面字符。
@@ -193,6 +200,7 @@ function orderRows(rows: CellValue[][], orderBy: PgOpenTableRequest['orderBy']):
       };
     }
     if (oid === 23 || oid === 1700) return byKey(cell => parseDemoNumber(String(cell), oid), compareDemoNumbers);
+    if (oid === 17) return byKey(byteaCell, compareBytes);
     if (oid === 3802) {
       // 演示种子均为 JSON 对象。先比较成员数，同大小暂按原文字节排序。
       return byKey(cell => {
@@ -202,7 +210,7 @@ function orderRows(rows: CellValue[][], orderBy: PgOpenTableRequest['orderBy']):
         return { count, bytes: utf8.encode(text) };
       }, (a, b) => a.count - b.count || compareBytes(a.bytes, b.bytes));
     }
-    // bytea 直接比较无符号字节。文本按 UTF-8 的 C 排序规则，种子时间戳使用相同的 UTC 格式。
+    // 文本按 UTF-8 的 C 排序规则，种子时间戳使用相同的 UTC 格式。
     return byKey(cell => cell instanceof Uint8Array ? cell : utf8.encode(String(cell)), compareBytes);
   });
   const positions = rows.map((_, index) => index);
