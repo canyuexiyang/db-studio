@@ -16,7 +16,7 @@
 import type { DatabaseMeta, ColumnMeta, TableMeta, ObjectKind } from '@dbstudio/core-schema-cache';
 import type { ExecuteValues, TypedParameterValue } from 'mysql2';
 import { DEFAULT_MYSQL_CONNECT_TIMEOUT_MS } from '@dbstudio/core-connection';
-import { MYSQL_FIELD_TYPE } from '@dbstudio/core-ipc-codec';
+import { mysqlBinaryRowFixer } from '@dbstudio/core-ipc-codec';
 import { quoteIdentifier } from '@dbstudio/core-sql-ident';
 
 // 标识符转义已抽到零依赖的 core-sql-ident（原因见该包文件头）。
@@ -227,48 +227,6 @@ function readFields(fields: unknown): FieldMeta[] {
     sourceDatabase: f?.schema || null,
     sourceColumn: f?.orgName || null,
   }));
-}
-
-/** 二进制协议把单精度数提升为 JS 双精度。只接受能回读为同一 FLOAT 的显示值。 */
-function restoreFloat(value: number, decimals: number): number {
-  if (!Number.isFinite(value) || value === 0) return value;
-  if (decimals >= 0 && decimals <= 30) {
-    const fixed = Number(value.toFixed(decimals));
-    return Math.fround(fixed) === value ? fixed : value;
-  }
-  // 未指定小数位（31）。普通 FLOAT 有至少 6 位有效数字，次正规数则须从 1 位尝试。
-  if (Number.isInteger(value) && Math.abs(value) < 2 ** 24) return value;
-  const first = Math.abs(value) < 2 ** -126 ? 1 : 6;
-  for (let precision = first; precision <= 9; precision++) {
-    const candidate = Number(value.toPrecision(precision));
-    if (Math.fround(candidate) === value) return candidate;
-  }
-  return value;
-}
-
-/** 每批只检查一次字段。mysql2 的二进制时间解码会省掉整秒的小数部分和 TIME 尾零。 */
-function binaryRowFixer(fields: unknown) {
-  if (!Array.isArray(fields)) return;
-  const columns: { index: number; decimals: number; float: boolean }[] = [];
-  fields.forEach((field: import('mysql2').FieldPacket, index) => {
-    const type = field?.columnType ?? field?.type;
-    const decimals = field?.decimals;
-    const float = type === MYSQL_FIELD_TYPE.FLOAT;
-    const time = type === MYSQL_FIELD_TYPE.TIME || type === MYSQL_FIELD_TYPE.DATETIME || type === MYSQL_FIELD_TYPE.TIMESTAMP;
-    if (float || (time && decimals >= 1 && decimals <= 6)) columns.push({ index, decimals, float });
-  });
-  if (!columns.length) return;
-  return (row: unknown[]) => {
-    for (const { index, decimals, float } of columns) {
-      const value = row[index];
-      if (float) {
-        if (typeof value === 'number') row[index] = restoreFloat(value, decimals);
-      } else if (typeof value === 'string') {
-        const dot = value.indexOf('.');
-        row[index] = dot < 0 ? value + '.000000'.slice(0, decimals + 1) : value.padEnd(dot + decimals + 1, '0');
-      }
-    }
-  };
 }
 
 export interface MySqlModuleLike {
@@ -611,7 +569,7 @@ export class MySqlDriver {
 
     const fields = readFields(fieldsRaw);
     if (values.length && Array.isArray(rowsRaw)) {
-      const fix = binaryRowFixer(fieldsRaw);
+      const fix = mysqlBinaryRowFixer(fieldsRaw);
       if (fix) for (const row of rowsRaw) fix(row);
     }
 
@@ -654,9 +612,9 @@ export class MySqlDriver {
       const command = values.length ? raw.execute(sql, Array.from(values, this.executeValue)) : raw.query(sql, values);
       stream = command.stream({ highWaterMark: 32 });
       if (connectionError) stream.destroy(connectionError);
-      let fix: ReturnType<typeof binaryRowFixer>;
+      let fix: ReturnType<typeof mysqlBinaryRowFixer>;
       stream.on('fields', (fields: unknown) => {
-        if (values.length) fix = binaryRowFixer(fields);
+        if (values.length) fix = mysqlBinaryRowFixer(fields);
         observer.onFields(readFields(fields));
       });
       for await (const row of stream) {

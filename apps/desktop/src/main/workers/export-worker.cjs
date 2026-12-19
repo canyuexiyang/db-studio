@@ -385,7 +385,10 @@ async function main() {
         const c = await connectDb();
         await new Promise((resolve, reject) => {
           // 原生 execute 同样推送 fields/result/end，由 MySQL 识别并绑定占位符。
-          const stream = params?.length ? c.connection.execute(q, params) : c.connection.query(q);
+          const bound = !!params?.length;
+          const prepareRowFix = bound ? require('./ipc-codec-core.cjs').mysqlBinaryRowFixer : undefined;
+          const stream = bound ? c.connection.execute(q, params) : c.connection.query(q);
+          let fixRow;
           let failed = false;
           const fail = (error) => {
             failed = true;
@@ -397,6 +400,8 @@ async function main() {
           //    各格式表头都按 c.name 取值，直接塞字符串会全部退化成 NULL 文本。
           // 只在 outCols 为空时生效 —— 单表路径的列来自元数据，优先级更高。
           stream.on('fields', (fields) => {
+            // 仅 execute 使用二进制协议。按原始列精度准备一次，五种格式共用修正后的行。
+            fixRow = prepareRowFix?.(fields);
             if (!outCols.length && Array.isArray(fields)) {
               outCols = fields.map((f) => ({ name: String(f?.name ?? ''), dataType: String(f?.type ?? '') }));
               if (!headerDone && outCols.length) {
@@ -409,6 +414,7 @@ async function main() {
             .on('result', (row) => {
               if (failed) return;
               try {
+                fixRow?.(row);
                 handle.row(row);
                 rowsWritten++;
                 if (rowsWritten % batch === 0) {

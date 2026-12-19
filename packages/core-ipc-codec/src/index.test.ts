@@ -7,6 +7,7 @@ import {
   inferTypeCode,
   isNumericDataType,
   materialize,
+  mysqlBinaryRowFixer,
   safeToNumber,
   typeCodeName,
 } from './index.js';
@@ -15,6 +16,34 @@ function roundTrip(rows: unknown[][], fields: string[]) {
   const p = encodeColumnar(rows, fields);
   return { p, reader: new ColumnarReader(p) };
 }
+
+describe('MySQL 二进制结果精度', () => {
+  it('没有需还原的列时不创建逐行处理器', () => {
+    for (const fields of [undefined, [], [null], [
+      { type: 5, decimals: 31 }, { type: 11, decimals: 0 }, { type: 12, decimals: 7 },
+      { type: 10, decimals: 3 }, { type: 246, decimals: 6 },
+    ]]) expect(mysqlBinaryRowFixer(fields)).toBeUndefined();
+  });
+
+  it('读取一次列定义，保留零日期、已有微秒、非数值和非字符串类型', () => {
+    const fields = [{ type: 12, decimals: 6 }, { type: 11, decimals: 4 }, { type: 4, decimals: 31 }];
+    const fix = mysqlBinaryRowFixer(fields);
+    expect(fix).toBeTypeOf('function');
+    fields[0].decimals = 1;
+    const date = new Date(0);
+    const rows = [
+      ['0000-00-00 00:00:00', '-838:59:59.1', Math.fround(0.1234)],
+      ['2026-12-19 12:00:00.123456', null, '1.000000'],
+      [date, 42, -0],
+    ];
+    for (const row of rows) fix?.(row);
+    expect(rows).toEqual([
+      ['0000-00-00 00:00:00.000000', '-838:59:59.1000', 0.1234],
+      ['2026-12-19 12:00:00.123456', null, '1.000000'],
+      [date, 42, -0],
+    ]);
+  });
+});
 
 describe('类型推断', () => {
   it('全 NULL 列 → NULL 码（不占数据 buffer）', () => {

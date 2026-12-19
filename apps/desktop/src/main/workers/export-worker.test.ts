@@ -3,18 +3,20 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInThisContext } from 'node:vm';
+import ExcelJS from 'exceljs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as exportCore from '@dbstudio/core-export';
+import * as codec from '@dbstudio/core-ipc-codec';
 import * as sqlIdent from '@dbstudio/core-sql-ident';
 import * as fs from 'node:fs';
 
 const source = readFileSync(new URL('./export-worker.cjs', import.meta.url), 'utf8');
 const fields = [{ name: 'payload', type: 252 }];
 
-function rowsStream(rows: unknown[][]): EventEmitter {
+function rowsStream(rows: unknown[][], metadata: unknown[] = fields): EventEmitter {
   const stream = new EventEmitter();
   queueMicrotask(() => {
-    stream.emit('fields', fields);
+    stream.emit('fields', metadata);
     for (const row of rows) stream.emit('result', row);
     stream.emit('end');
   });
@@ -44,12 +46,14 @@ describe('导出 worker', () => {
     rmSync(directory, { recursive: true, force: true });
   });
 
-  async function runWorker(job: object, chunks?: readonly unknown[][][]): Promise<string> {
+  async function writeWorkerFile(job: object, chunks?: readonly unknown[][][]): Promise<void> {
     const parentPort = new EventEmitter();
     const run = runInThisContext(`(function(require, process) {\n${source}\n})`);
     const modules = new Map<string, unknown>([
       ['node:fs', fs],
+      ['exceljs', ExcelJS],
       ['./export-core.cjs', exportCore],
+      ['./ipc-codec-core.cjs', codec],
       ['./sql-ident-core.cjs', sqlIdent],
       ['./worker-connection.cjs', { connectWorker: async () => ({
         connection: { connection: { query: nativeQuery, execute }, query: metadataQuery },
@@ -77,8 +81,65 @@ describe('导出 worker', () => {
       }
     }
     expect(await done).toMatchObject({ type: 'done' });
+  }
+
+  async function runWorker(job: object, chunks?: readonly unknown[][][]): Promise<string> {
+    await writeWorkerFile(job, chunks);
     return readFileSync(outputPath, 'utf8');
   }
+
+  it.each(['csv', 'sql', 'json', 'markdown', 'xlsx'])('%s 有参重查恢复时间精度和单精度浮点数，结果与快照一致', async (format) => {
+    const readPrecision = vi.fn(() => 6);
+    const columns = [
+      { name: 'dt', type: 12, get decimals() { return readPrecision(); } },
+      { name: 'ts', columnType: 7, decimals: 3 },
+      { name: 't', type: 11, decimals: 5 },
+      { name: 'f', columnType: 4, decimals: 31 },
+      { name: 'd', type: 5, decimals: 31 },
+      { name: 'amount', type: 246, decimals: 6 },
+      { name: 'raw', type: 253, decimals: 6 },
+    ];
+    const dt = '2026-12-19 12:34:56';
+    const f = Math.fround(0.1234);
+    const tail = [f, '9007199254740993.123400', '00:00:00.1'];
+    const expected = [
+      [dt + '.000000', dt + '.100', '-102:02:03.12000', 0.1234, ...tail],
+      [dt + '.123456', null, '00:00:00.00000', null, ...tail],
+    ];
+    const raw = [
+      [dt, dt + '.1', '-102:02:03.12', f, ...tail],
+      [dt + '.123456', null, '00:00:00', null, ...tail],
+    ];
+    const sql = 'SELECT * FROM `base` WHERE `raw` = ?';
+    const params = ["x\\'tail\n"];
+    execute.mockImplementationOnce(() => rowsStream(raw, columns));
+    await writeWorkerFile({ format, sql, params, batchSize: 1 });
+    if (format === 'xlsx') {
+      const book = new ExcelJS.Workbook();
+      await book.xlsx.readFile(outputPath);
+      const sheet = book.worksheets[0];
+      expect(sheet.getRow(1).values).toEqual([, ...columns.map((c) => c.name)]);
+      expect(expected.map((row, i) => row.map((_, j) => sheet.getCell(i + 2, j + 1).value))).toEqual(expected);
+    } else {
+      const actual = readFileSync(outputPath, 'utf8');
+      const snapshot = await runWorker({ format, rows: expected, columns, batchSize: 1 });
+      expect(actual).toBe(snapshot);
+    }
+    expect(readPrecision).toHaveBeenCalledOnce();
+    expect(execute).toHaveBeenCalledExactlyOnceWith(sql, params);
+    expect(nativeQuery).not.toHaveBeenCalled();
+  });
+
+  it('快照和无参数重查不套用二进制解码规则', async () => {
+    const columns = [{ name: 't', type: 11, decimals: 6 }, { name: 'f', type: 4, decimals: 31 }];
+    const rows = [['00:00:00.12', Math.fround(0.1234)]];
+    const expected = '[{"t":"00:00:00.12","f":0.1234000027179718}]';
+    nativeQuery.mockImplementationOnce(() => rowsStream(rows, columns));
+    expect(await runWorker({ format: 'json', rows, columns })).toBe(expected);
+    expect(await runWorker({ format: 'json', sql: 'SELECT * FROM `base`', params: [] })).toBe(expected);
+    expect(nativeQuery).toHaveBeenCalledExactlyOnceWith('SELECT * FROM `base`');
+    expect(execute).not.toHaveBeenCalled();
+  });
 
   it('有占位参数的重查经 mysql2 execute 绑定，并以事件逐行写出', async () => {
     const sql = 'SELECT `x?` AS `payload` FROM `base` WHERE `payload` = ?';
