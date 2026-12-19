@@ -95,11 +95,9 @@ export function TableDesigner({
   const [tab, setTab] = useState<'columns' | 'indexes' | 'foreignKeys'>('columns');
   const [ddlView, setDdlView] = useState<'diff' | 'full'>('diff');
   const [saving, setSaving] = useState(false);
-  /** P1-12：结构化失败报告（在弹窗内常驻，直到用户关掉或再次保存） */
+  /** P1-12：重读失败时报告常驻，关闭设计器后才允许从新基线重试。 */
   const [failure, setFailure] = useState<AlterRunFailure | null>(null);
-  /** 失败后结构是否已重新拉取成功（false = 拉取也失败，要如实告诉用户） */
-  const [failureRefreshed, setFailureRefreshed] = useState(false);
-  const mustReopen = isEdit && failure !== null && !failureRefreshed;
+  const [reopenReason, setReopenReason] = useState<string>();
 
   // DDL 预览（diff 模式编辑表；新建表给完整 CREATE）
   const create = useMemo(() => buildCreateTable(database, design), [database, design]);
@@ -149,7 +147,7 @@ export function TableDesigner({
 
   // ---------- 保存 ----------
   async function save() {
-    if (mustReopen) return;
+    if (reopenReason) return;
     if (errors.length > 0) {
       onToast(`还有 ${errors.length} 个校验错误，先修正再保存`);
       return;
@@ -192,7 +190,7 @@ export function TableDesigner({
        * 重拉成功 = 基线换成真实结构，已执行的语句从 diff 里自然消失，
        * 用户再点保存只会执行剩下的 —— 这正是「防重复执行」的落点。
        * 重拉失败也不能装作没事：旧基线继续用就是重复执行风险，所以
-       * `failureRefreshed=false` 时锁定保存，用户重新打开设计器后再生成差异。
+       * 锁定保存的原因独立于报告，用户重新打开设计器后再生成差异。
        */
       const outcome = await runAlterStatements(statements, async (sql) => {
         const r = await backend.queryRun({ connId, sql, database });
@@ -202,19 +200,16 @@ export function TableDesigner({
 
       if (!outcome.ok) {
         const f = outcome.failure;
-        let refreshed = false;
         if (isEdit) {
           try {
             const bundle = await backend.schemaGetTable(connId, database, baseMeta?.name ?? existingTable.name, { scope: 'table' });
             setBaseMeta(bundle.table);
             setDesign(d => rebaseColumns(d, bundle.table));
-            refreshed = true;
           } catch {
-            refreshed = false;
+            setReopenReason('读取表结构失败，请重新打开表设计器。');
           }
         }
         setFailure(f);
-        setFailureRefreshed(refreshed);
         onToast(describeAlterFailure(f));
         // 结构确实变了（前 N 条已落库）→ 让上层刷新 schema / 树，别显示旧列
         if (f.executed > 0) onSaved();
@@ -305,15 +300,17 @@ export function TableDesigner({
                 <strong>
                   已执行 {failure.executed} 条，第 {failure.failedAt} 条失败（共 {failure.total} 条）
                 </strong>
-                <button
-                  type="button"
-                  className="designer-failure-close"
-                  onClick={() => setFailure(null)}
-                  title="收起这条报告（结构改动不会回滚）"
-                  data-testid="designer-failure-close"
-                >
-                  <IconX size={11} />
-                </button>
+                {!reopenReason && (
+                  <button
+                    type="button"
+                    className="designer-failure-close"
+                    onClick={() => setFailure(null)}
+                    title="收起这条报告（结构改动不会回滚）"
+                    data-testid="designer-failure-close"
+                  >
+                    <IconX size={11} />
+                  </button>
+                )}
               </div>
               <div className="designer-failure-sql">
                 <span>失败语句</span>
@@ -323,9 +320,9 @@ export function TableDesigner({
                 <span>{failure.message}</span>
               </div>
               <div className="designer-failure-note" data-testid="designer-failure-note">
-                {failureRefreshed
+                {reopenReason ?? (isEdit
                   ? `表结构已重新读取。前 ${failure.executed} 条已生效且不可回滚，再次保存只执行剩余 ${remainingAlterCount(failure)} 条。`
-                  : isEdit ? '未能重新读取表结构。请重新打开表设计器后再保存。' : '请检查错误后重试。'}
+                  : '请检查错误后重试。')}
               </div>
             </div>
           ) : null}
@@ -701,8 +698,9 @@ export function TableDesigner({
           <button onClick={onClose} disabled={saving} data-testid="designer-cancel">取消</button>
           <button
             className="primary"
-            onClick={() => void save()}
-            disabled={saving || mustReopen || errors.length > 0 || !hasChanges}
+            onClick={save}
+            disabled={saving || !!reopenReason || errors.length > 0 || !hasChanges}
+            title={reopenReason}
             data-testid="designer-save"
           >
             {saving ? '执行中…' : isEdit ? `保存（${alter.statements.length} 条变更）` : '创建表'}
