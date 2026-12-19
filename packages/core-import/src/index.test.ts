@@ -299,6 +299,41 @@ describe('buildInsertBatches', () => {
     expect(r.statements[2].rowCount).toBe(500);
   });
 
+  it('重试按原顺序拆批，未映射或缺失的列不占参数，预览与执行的行界一致', () => {
+    const columns = Array.from({ length: 255 }, (_, i) => C({ name: 'field' + i }));
+    const mapping = [null, ...columns.map((c) => c.name), 'missing'];
+    const rows = Array.from({ length: 260 }, (_, i) => ['跳过', ...columns.map(() => String(i)), '缺列']);
+    const retryRows = [...rows.keys()].filter((i) => i !== 2).reverse();
+    const plan = buildInsertBatches('db', 't', rows, mapping, columns, {
+      hasHeader: false, batchSize: 999, withPreview: true, retryRows: [...retryRows, 0, 1000],
+    });
+    expect(plan.statements.map((s) => s.rowCount)).toEqual([257, 2]);
+    expect(plan.statements.map((s) => s.params.length)).toEqual([65535, 510]);
+    expect(plan.statements[0].params.at(-1)).toBe('257');
+    expect(plan.statements[1].params[0]).toBe('258');
+    expect(plan.statements[1].params.at(-1)).toBe('259');
+    for (const statement of plan.statements) {
+      expect(statement.sql.split('?').length - 1).toBe(statement.params.length);
+      expect(statement.previewSql?.split('), (')).toHaveLength(statement.rowCount);
+    }
+  });
+
+  it('65536 个参数不能同批，小批长仍优先', () => {
+    const columns = Array.from({ length: 256 }, (_, i) => C({ name: 'field' + i }));
+    const mapping = columns.map((c) => c.name);
+    const rows = Array.from({ length: 256 }, () => mapping);
+    const plan = (batchSize?: number) => buildInsertBatches('db', 't', rows, mapping, columns,
+      { hasHeader: false, batchSize }).statements.map((s) => s.rowCount);
+    expect(plan()).toEqual([255, 1]);
+    expect(plan(128)).toEqual([128, 128]);
+  });
+
+  it('有效列为零或单行已超出绑定上限时拒绝生成语句', () => {
+    for (const mapping of [[null], ['missing'], Array<string>(65536).fill('c')]) {
+      expect(() => buildInsertBatches('db', 't', [['1']], mapping, [C()], { hasHeader: false })).toThrow(/导入列/);
+    }
+  });
+
   it('自增列显式给值也进列清单（导入语义：用户明确给了就写）', () => {
     const autoCols = [
       C({ name: 'id', dataType: 'bigint', autoIncrement: true, nullable: false }),

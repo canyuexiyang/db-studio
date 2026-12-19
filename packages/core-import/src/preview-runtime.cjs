@@ -233,6 +233,9 @@ function sqlLiteral(v) {
 
 function createImportBatchBuilder(database, tableName, mapping, columns, opts = {}) {
   const cols = usableColumns(mapping, columns);
+  // MySQL 每条预处理语句最多绑定 65535 个参数。只按实际写入的列计算，不能拆开一行。
+  if (!cols.length || cols.length > 65535) throw new Error('导入列数超出范围');
+  const batchSize = Math.min(Math.max(1, Math.floor(Number(opts.batchSize) || 1000)), Math.floor(65535 / cols.length));
   const colList = cols.map((c) => quoteIdentifier(c.col.name)).join(', ');
   const qualified = quoteQualified([database, tableName]);
   const rowTemplate = '(' + cols.map(() => '?').join(', ') + ')';
@@ -255,12 +258,11 @@ function createImportBatchBuilder(database, tableName, mapping, columns, opts = 
     }
     return statement;
   }
-  return { prepareRow: createRowPreparer(cols, opts), buildStatement };
+  return { prepareRow: createRowPreparer(cols, opts), buildStatement, batchSize };
 }
 
 function buildInsertBatches(database, tableName, rows, mapping, columns, opts = {}) {
-  const batchSize = Math.max(1, opts.batchSize || 1000);
-  const { prepareRow, buildStatement } = createImportBatchBuilder(database, tableName, mapping, columns, opts);
+  const { prepareRow, buildStatement, batchSize } = createImportBatchBuilder(database, tableName, mapping, columns, opts);
   const { validValues, invalidRows, invalidRowCount, totalRows } = prepareRows(rows, prepareRow, opts);
   const statements = [];
   for (let start = 0; start < validValues.length; start += batchSize) {

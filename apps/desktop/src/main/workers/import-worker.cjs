@@ -44,7 +44,6 @@ function send(msg) {
 
 async function importDelimited(job, startedAt, source, snapshot) {
   const { jobId, filePath, format, delimiter, encoding, database, tableName, mapping, columns, connection } = job;
-  const batchSize = Math.max(1, Math.trunc(job.batchSize || 1000));
   // 只需事先筛掉无效整数。超过 EOF 的下标自然不会被读到，无须为此预扫描文件。
   const retry = job.retryRows == null ? null : new Set(filterRetryRows(Infinity, job.retryRows));
   const hasHeader = job.hasHeader !== false;
@@ -77,9 +76,11 @@ async function importDelimited(job, startedAt, source, snapshot) {
     const statement = buildStatement(batch);
     if (!snapshot) assertUnchanged(source);
     try {
-      await connected.connection.query(statement.sql, statement.params);
+      await connected.connection.execute(statement.sql, statement.params);
     } catch (error) {
-      throw new Error(`已确认写入 ${rowsDone} 行，下一批插入失败：${error instanceof Error ? error.message : String(error)}`);
+      const failure = new Error(`已确认写入 ${rowsDone} 行，下一批插入失败：${error instanceof Error ? error.message : String(error)}`);
+      failure.code = error?.code;
+      throw failure;
     }
     rowsDone += batch.length;
     batches++;
@@ -89,7 +90,7 @@ async function importDelimited(job, startedAt, source, snapshot) {
   };
 
   try {
-    const { prepareRow, buildStatement } = createImportBatchBuilder(database, tableName, mapping, columns, job);
+    const { prepareRow, buildStatement, batchSize } = createImportBatchBuilder(database, tableName, mapping, columns, job);
     input = await openDelimitedReader(filePath, { source: snapshot ?? source, encoding: encoding ?? 'utf8',
       delimiter: delimiter || (format === 'tsv' ? '\t' : ',') });
     for await (const row of input.rows) {
@@ -168,7 +169,7 @@ async function importWorkbookOrJson(job, startedAt, source, snapshot) {
 
   const plan = buildInsertBatches(database, tableName, rows, mapping, columns, {
     hasHeader: effHeader,
-    batchSize: batchSize || 1000,
+    batchSize,
     retryRows,
     emptyAsNull,
     parsers,
@@ -201,7 +202,7 @@ async function importWorkbookOrJson(job, startedAt, source, snapshot) {
   let rowsDone = 0;
   try {
     for (const st of plan.statements) {
-      await conn.query(st.sql, st.params);
+      await conn.execute(st.sql, st.params);
       rowsDone += st.rowCount;
       send({
         type: 'progress',
@@ -216,6 +217,7 @@ async function importWorkbookOrJson(job, startedAt, source, snapshot) {
     send({
       type: 'error',
       jobId,
+      code: e?.code,
       message: `第 ${rowsDone} 行后插入失败：` + String((e && e.message) || e),
       rowsDone,
     });
