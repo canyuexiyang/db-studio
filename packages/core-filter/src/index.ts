@@ -14,7 +14,7 @@
  */
 
 import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
-import { mysqlTextLiteral } from '@dbstudio/core-export';
+import { mysqlTextLiteral, pgTextLiteral } from '@dbstudio/core-export';
 import { quoteIdentifier, quotePgIdentifier } from '@dbstudio/core-sql-ident';
 
 // ---------- 操作符 ----------
@@ -427,12 +427,6 @@ function pushFilterParam(params: unknown[], value: string | null, postgres: bool
   return params.push(value);
 }
 
-function valueLiteral(v: unknown): string {
-  if (v === null) return 'NULL';
-  if (typeof v === 'number') return String(v);
-  return `'${String(v).replace(/'/g, "''")}'`;
-}
-
 function mysqlCondition(c: FilterCondition, params: unknown[]) {
   const name = quoteIdentifier(c.column);
   const value = c.value ?? '';
@@ -518,7 +512,7 @@ function pgCondition(c: FilterCondition, options: PgFilterOptions, params: unkno
   };
   return {
     sql: build((entry) => `$${(options.startAt ?? 1) + pushFilterParam(params, entry, true) - 1}`),
-    preview: build(valueLiteral),
+    preview: build(pgTextLiteral),
   };
 }
 

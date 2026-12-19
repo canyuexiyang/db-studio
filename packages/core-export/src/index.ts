@@ -209,6 +209,17 @@ export function mysqlTextLiteral(text: string): string {
   return "_utf8mb4 X'" + new TextDecoder().decode(hex) + "'";
 }
 
+/** PostgreSQL 预览与剪贴板共用，保留文本原值并避免控制字符打断 SQL。 */
+export function pgTextLiteral(value: string): string {
+  if (/[\0\uD800-\uDFFF]/u.test(value)) throw new Error('PostgreSQL 文本包含 NUL 或不完整的 Unicode 字符');
+  const escaped = value.replaceAll("'", "''");
+  if (!/[\\\p{Cc}\u2028\u2029]/u.test(escaped)) return "'" + escaped + "'";
+  // 显式 E 字符串不依赖 standard_conforming_strings。反斜杠先双写，避免用户文本变为转义序列。
+  const text = escaped.replaceAll('\\', '\\\\').replace(/[\p{Cc}\u2028\u2029]/gu,
+    char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
+  return "E'" + text + "'";
+}
+
 /** xlsx 单元格上限（PRD Q6） */
 export const XLSX_MAX_CELL_CHARS = 32_767;
 

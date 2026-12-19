@@ -8,11 +8,39 @@ import {
   csvRow,
   makePgCsvCellWriter,
   mysqlTextLiteral,
+  pgTextLiteral,
   excelWriterOptions,
   markdownEscapeCell,
   toMarkdownTable,
   XLSX_MAX_CELL_CHARS,
 } from './index.js';
+
+describe('PostgreSQL 文本字面量不依赖 standard_conforming_strings', () => {
+  it('普通单引号双写，保留空串、真实替换字符、补充平面字符与前后空格', () => {
+    expect(pgTextLiteral('')).toBe("''");
+    expect(pgTextLiteral(" O'Neill�🌙 ")).toBe("' O''Neill�🌙 '");
+    expect(pgTextLiteral('NULL')).toBe("'NULL'");
+  });
+
+  it('真实控制字符与反斜杠开头的普通文本互不混淆', () => {
+    expect(pgTextLiteral("a\\n\\'b\n\t\r\\")).toBe(String.raw`E'a\\n\\''b\u000a\u0009\u000d\\'`);
+    for (const code of [...Array.from({ length: 159 }, (_, i) => i + 1), 0x2028, 0x2029]) {
+      const character = String.fromCodePoint(code);
+      if (code < 32 || code >= 127) {
+        expect(pgTextLiteral(character)).toBe("E'\\u" + code.toString(16).padStart(4, '0') + "'");
+      } else if (character === '\\') {
+        expect(pgTextLiteral(character)).toBe("E'\\\\'");
+      } else {
+        expect(pgTextLiteral(character)).toBe(character === "'" ? "''''" : "'" + character + "'");
+      }
+    }
+  });
+
+  it.each(['\0', '\ud800', '\udfff'])('拒绝不可表示的字符 %j，不泄露内容', value => {
+    expect(() => pgTextLiteral('机密' + value)).toThrow(/PostgreSQL/);
+    expect(() => pgTextLiteral('机密' + value)).not.toThrow(/机密/);
+  });
+});
 
 describe('MySQL 文本字面量在两种反斜杠模式下都能还原', () => {
   it('普通文本只双写单引号，保留空串、空格、问号和补充平面字符', () => {

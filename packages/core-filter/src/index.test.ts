@@ -545,6 +545,62 @@ describe('筛选参数不能静默丢失字符', () => {
   });
 });
 
+describe('PostgreSQL 预览同时适用于标准与非标准字符串模式', () => {
+  const column = col('status', {
+    postgres: { oid: 25, attributeNumber: 1, typeKind: 'b', generated: false, insertable: true, updatable: true },
+  });
+  const options = { dialect: 'postgresql' as const, columns: [column], startAt: 7 };
+
+  it.each([
+    ['contains', 'LIKE', '%', '%'], ['notContains', 'NOT LIKE', '%', '%'],
+    ['startsWith', 'LIKE', '', '%'], ['endsWith', 'LIKE', '%', ''],
+  ] as const)('%s 先按 LIKE 规则处理，再对预览文本转义', (operator, op, start, end) => {
+    const value = "O'_%\\\n";
+    const built = buildWhere(model([cond({ operator, value })]), options);
+    expect(built).toEqual({
+      sql: '"status" ' + op + ' $7',
+      params: [start + "O'\\_\\%\\\\\n" + end],
+      preview: 'WHERE "status" ' + op + " E'" + start + String.raw`O''\\_\\%\\\\\u000a` + end + "'",
+    });
+    expect(buildWhere(model([cond({ operator, value: "O'Reilly" })]), options).preview)
+      .toBe('WHERE "status" ' + op + " '" + start + "O''Reilly" + end + "'");
+  });
+
+  it.each([['eq', '='], ['ne', '<>'], ['lt', '<'], ['lte', '<='], ['gt', '>'], ['gte', '>=']] as const)(
+    '%s 保留路径、尾反斜杠、引号及混合控制字符的绑定', (operator, op) => {
+      const value = "a\\'尾\r\n\x1a\u0085\u2028\u2029\\";
+      expect(buildWhere(model([cond({ operator, value })]), options)).toEqual({
+        sql: '"status" ' + op + ' $7', params: [value],
+        preview: 'WHERE "status" ' + op + String.raw` E'a\\''尾\u000d\u000a\u001a\u0085\u2028\u2029\\'`,
+      });
+    },
+  );
+
+  it.each([['in', 'IN'], ['notIn', 'NOT IN']] as const)('%s 和区间逐值转义，保持占位顺序', (operator, op) => {
+    const values = ['', 'NULL', '\\N', 'x\\n', 'x\n', "O'Brien"];
+    const result = buildWhere(model([
+      cond({ id: 'a', operator: 'between', value: '首\t', value2: '尾' }),
+      cond({ id: 'b', operator, values }),
+    ]), options);
+    expect(result).toEqual({
+      sql: '("status" BETWEEN $7 AND $8 AND "status" ' + op + ' ($9, $10, $11, $12, $13, $14))',
+      params: ['首\t', '尾', ...values],
+      preview: String.raw`WHERE ("status" BETWEEN E'首\u0009' AND '尾' AND "status" ` + op +
+        String.raw` ('', 'NULL', E'\\N', E'x\\n', E'x\u000a', 'O''Brien'))`,
+    });
+  });
+
+  it('bytea 的显式十六进制和历史文本都只绑定一条反斜杠', () => {
+    const bytes = { ...options, columns: [{ ...column, postgres: { ...column.postgres!, oid: 17 } }] };
+    for (const value of ['', '00ff']) {
+      const filter = model([cond({ value, exactValue: 'hex' })]);
+      const expected = { sql: '"status" = $7', params: ['\\x' + value], preview: "WHERE \"status\" = E'\\\\x" + value + "'" };
+      expect(buildWhere(filter, bytes)).toEqual(expected);
+      expect(buildWhere(model([cond({ value: '\\x' + value, exactValue: 'literal' })]), bytes)).toEqual(expected);
+    }
+  });
+});
+
 describe('快捷筛选', () => {
   it.each([
     ['discount 10%', '%discount 10!%%'],
@@ -590,7 +646,7 @@ describe('快捷筛选', () => {
     expect(original).toEqual({
       sql: '"status" LIKE $3',
       params: ['%!\\%\\_\\\\%'],
-      preview: "WHERE \"status\" LIKE '%!\\%\\_\\\\%'",
+      preview: String.raw`WHERE "status" LIKE E'%!\\%\\_\\\\%'`,
     });
     expect(buildWhere(model([{ ...entry, exactValue: 'literal' }]), options)).toEqual(original);
   });
@@ -767,7 +823,7 @@ describe('MySQL 预览按完整绑定值生成，不依赖会话的反斜杠转�
     expect(result).toEqual({
       sql: '"status" LIKE $3',
       params: ["%O'\\_\\%\\\\%"],
-      preview: "WHERE \"status\" LIKE '%O''\\_\\%\\\\%'",
+      preview: String.raw`WHERE "status" LIKE E'%O''\\_\\%\\\\%'`,
     });
   });
 });

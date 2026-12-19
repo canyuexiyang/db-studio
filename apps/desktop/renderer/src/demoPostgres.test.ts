@@ -202,7 +202,7 @@ describe('PostgreSQL 单元格二进制快筛', () => {
       expect(plan.label).toBe('(二进制 ' + bytes.length + ' B)');
       const filter = model({ operator: 'eq', value: plan.value, exactValue: 'literal' });
       expect(buildWhere(filter, { dialect: 'postgresql', columns })).toMatchObject({
-        sql: '"bytes" = $1', params: [expected], preview: 'WHERE "bytes" = \'' + expected + '\'',
+        sql: '"bytes" = $1', params: [expected], preview: "WHERE \"bytes\" = E'\\" + expected + "'",
       });
       expect(ids(filter)).toEqual([equal]);
       const history = new DataNavigation();
@@ -211,7 +211,7 @@ describe('PostgreSQL 单元格二进制快筛', () => {
       const edited = model({ operator: 'ne', value: plan.value });
       history.record({ id: 'pg', sorts: [], filter: edited }, columns);
       expect(buildWhere(edited, { dialect: 'postgresql', columns })).toMatchObject({
-        sql: '"bytes" <> $1', params: [expected],
+        sql: '"bytes" <> $1', params: [expected], preview: "WHERE \"bytes\" <> E'\\" + expected + "'",
       });
       expect(ids(edited)).toEqual([unequal]);
       expect(history.restore(history.target(-1)!)).toBe(true);
@@ -263,7 +263,7 @@ describe('PostgreSQL 单元格二进制快筛', () => {
       const op = operator === 'eq' ? '=' : '<>';
       const built = buildWhere(filter, { dialect: 'postgresql', columns });
       expect(built).toEqual({
-        sql: '"bytes" ' + op + ' $1', params: [expected], preview: 'WHERE "bytes" ' + op + " '" + expected + "'",
+        sql: '"bytes" ' + op + ' $1', params: [expected], preview: 'WHERE "bytes" ' + op + " E'\\" + expected + "'",
       });
       history.record({ id: 'pg', sorts: [], filter }, columns);
       expect(history.current.filterLabel).toBe(built.preview);

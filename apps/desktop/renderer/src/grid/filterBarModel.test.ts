@@ -598,7 +598,7 @@ describe('PostgreSQL 条件条的方言与状态', () => {
     };
     expect(planFilterChips(input)).toMatchObject([
       { text: "\"note\" <> 'NULL'", draft: { kind: 'changed', text: "\"note\" <> ''" } },
-      { text: null, draft: { kind: 'new', text: "\"note\" LIKE '%O''Reilly\\_\\%%'" } },
+      { text: null, draft: { kind: 'new', text: String.raw`"note" LIKE E'%O''Reilly\\_\\%%'` } },
     ]);
     expect(planBarStatus(input)).toMatchObject({ effective: 1, draftDiff: 2, total: 2, tone: 'draft' });
     expect(planFilterChips({ applied })[0].text).toBe('`note` != NULL');

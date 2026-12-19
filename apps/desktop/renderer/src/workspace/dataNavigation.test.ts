@@ -75,7 +75,7 @@ describe('PostgreSQL 浏览历史与最近筛选', () => {
     history.record(tab, columns);
     columns[0].name = 'changed';
     history.record(view('B', 'NULL'));
-    const label = "WHERE (\"name\" <> 'NULL' AND \"name\" LIKE '%a''b\\_\\%%')";
+    const label = String.raw`WHERE ("name" <> 'NULL' AND "name" LIKE E'%a''b\\_\\%%')`;
     const [mysql, pg] = history.entries();
     expect(mysql.summary).toBe('WHERE `name` = NULL');
     expect(pg.summary).toBe(label + ' · name ↓');

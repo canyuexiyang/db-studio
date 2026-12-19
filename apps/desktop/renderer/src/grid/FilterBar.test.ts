@@ -296,7 +296,7 @@ it('PostgreSQL 表的已应用条件与草稿都使用原方言，列失效时�
   const draft = model(cond({ id: 'a', column: 'note', operator: 'contains', value: "a'b%" }));
   const html = render({ postgres: true, columns, applied, draft, previewLabel: '' });
   expect(html).toContain("\"note\" <> 'NULL'");
-  expect(html).toContain("草稿：\"note\" LIKE '%a''b\\%%'");
+  expect(html).toContain(String.raw`草稿："note" LIKE E'%a''b\\%%'`);
   expect(html).not.toContain('`note`');
   const stale = render({ postgres: true, columns: [], applied, previewLabel: '' });
   expect(stale).toContain('筛选条件无效');

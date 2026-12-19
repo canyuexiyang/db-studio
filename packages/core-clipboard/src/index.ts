@@ -19,7 +19,7 @@
  */
 
 import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
-import { mysqlTextLiteral } from '@dbstudio/core-export';
+import { mysqlTextLiteral, pgTextLiteral } from '@dbstudio/core-export';
 import { IdentifierError, quoteIdentifier, quotePgIdentifier, quoteQualified } from '@dbstudio/core-sql-ident';
 
 // ---------- 值 → 文本（复制侧） ----------
@@ -102,12 +102,7 @@ export function pgConditionLiteral(value: CellValue, column: PgConditionColumn =
     ? /^(?:smallint|integer|bigint|int[248]|numeric|decimal)(?:\([\d, ]+\))?$/i.test(dataType)
     : [20, 21, 23, 1700].includes(oid);
   if (numeric && /^[+-]?\d+(?:\.\d+)?$/.test(value)) return value;
-  const escaped = value.replaceAll("'", "''");
-  if (!/[\\\p{Cc}\u2028\u2029]/u.test(escaped)) return "'" + escaped + "'";
-  // 显式 E 字符串不依赖 standard_conforming_strings。反斜杠先双写，避免用户文本变为转义序列。
-  const text = escaped.replaceAll('\\', '\\\\').replace(/[\p{Cc}\u2028\u2029]/gu,
-    char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
-  return "E'" + text + "'";
+  return pgTextLiteral(value);
 }
 
 export type CopyFormat = 'tsv' | 'csv' | 'json' | 'markdown' | 'insert' | 'update';
