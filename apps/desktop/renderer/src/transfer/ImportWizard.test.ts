@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { renderImportNextButton, renderImportSqlPreview } from './ImportWizard';
+import { importSample, renderImportNextButton, renderImportSqlPreview } from './ImportWizard';
 
 function nextButton(mappedCount: number, reparsing = false, step: 2 | 3 = 2, allInvalid = false) {
   return renderToStaticMarkup(renderImportNextButton(step, mappedCount, reparsing, allInvalid, () => undefined));
@@ -33,6 +33,46 @@ describe('导入向导 SQL 预览', () => {
 });
 
 describe('导入向导的下一步', () => {
+  it('空文件和空对象没有可映射列，空字段、空白和 JSON null 仍是有效结构', () => {
+    for (const format of ['csv', 'tsv', 'xlsx'] as const) {
+      expect(importSample({ format, rows: [], delimiter: ',' })).toBeNull();
+      expect(importSample({ format, rows: [[''], ['  ']], delimiter: ',' }))
+        .toEqual({ headers: [''], rows: [[''], ['  ']], json: false });
+    }
+    expect(importSample({ format: 'json', rows: [[], []], delimiter: ',' })).toBeNull();
+    expect(importSample({ format: 'json', rows: [['note'], [null]], delimiter: ',' }))
+      .toEqual({ headers: ['note'], rows: [[null]], json: true });
+  });
+
+  it.each([2, 3] as const)('第 %i 步的零行预览不通过，取消表头后单行文件恢复', step => {
+    const rows = [['note']];
+    const button = (hasHeader: boolean, pending = false) => renderToStaticMarkup(renderImportNextButton(
+      step, 1, pending, false, () => undefined, rows.length - Number(hasHeader), hasHeader,
+    ));
+    expect(button(true)).toContain('disabled=""');
+    expect(button(true)).toMatch(/title="预览[^"]*数据行[^"]*表头[^"]*"/);
+    expect(button(true)).not.toContain('文件为空');
+    expect(button(false)).not.toContain('disabled');
+    expect(button(false)).not.toContain('title=');
+    if (step === 2) expect(button(true, true)).toContain('正在重新解析文件');
+    expect(importSample({ format: 'csv', rows, delimiter: ',' })?.rows).toEqual(rows);
+  });
+
+  it('JSON 伪表头单独存在时仍禁用，不引导用户去找不存在的表头复选框', () => {
+    const sample = importSample({ format: 'json', rows: [['note']], delimiter: ',' })!;
+    const view = renderToStaticMarkup(renderImportNextButton(2, 1, false, false, () => undefined, sample.rows.length, false));
+    expect(view).toContain('disabled=""');
+    expect(view).toContain('数据行');
+    expect(view).not.toContain('表头');
+  });
+
+  it('预览样本中有行但全部失败时仍保留原错误分类，不推断整个文件为空', () => {
+    const view = renderToStaticMarkup(renderImportNextButton(3, 1, false, true, () => undefined, 49, true));
+    expect(view).toContain('disabled=""');
+    expect(view).toContain('预览行全部校验失败');
+    expect(view).not.toContain('没有数据');
+  });
+
   it('全部跳过时说明需要映射列，选回任一列后清除禁用态和原因', () => {
     const disabled = nextButton(0);
     expect(disabled).toContain('data-testid="import-next-3"');
