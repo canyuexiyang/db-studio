@@ -3059,6 +3059,8 @@ pre.detail-ddl {
 
 /* 导入向导 */
 
+.import-modal > footer button:disabled { opacity: 0.42; cursor: default; }
+
 .modal.import-modal > header {
   flex-direction: column;
   align-items: flex-start;
