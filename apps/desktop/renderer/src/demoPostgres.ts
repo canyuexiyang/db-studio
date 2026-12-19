@@ -1,5 +1,5 @@
 import type { ConnectionConfig } from '@dbstudio/core-connection';
-import { filterValueError, isConditionActive, operatorsForColumn, type FilterCondition, type FilterGroup, type LogicOp } from '@dbstudio/core-filter';
+import { buildWhere, filterValueError, isConditionActive, type FilterCondition, type FilterGroup, type LogicOp } from '@dbstudio/core-filter';
 import { encodeColumnar, TypeCode, type CellValue } from '@dbstudio/core-ipc-codec';
 import { buildMutationPlan, type EditWithLocate, type MutationPlan, type SqlStatement } from '@dbstudio/core-mutation';
 import type { PgColumn, PgRelation } from '@dbstudio/core-schema-cache';
@@ -16,6 +16,7 @@ import type {
 
 const SCHEMAS = ['public', 'audit'];
 const TABLE = 'orders';
+const PROBE_LIMIT = 2;
 export const DEMO_PG_VERSION = 'PostgreSQL 16（演示数据）';
 
 const columns: PgColumn[] = (
@@ -132,31 +133,23 @@ function orderedPredicate<T>(
 }
 
 function prepareGroup(group: FilterGroup) {
-  const conditions = group.conditions.filter(isConditionActive).map(item => {
+  const conditions = (group.conditions ?? []).filter(isConditionActive).map(item => {
     const index = columns.findIndex(col => col.name === item.column);
     if (index < 0) throw new Error('演示表中找不到筛选列');
     const oid = columns[index].postgres.oid;
     let test: (cell: CellValue) => boolean;
-    if (oid === 17) {
-      if (!operatorsForColumn(columns[index], 'postgresql').includes(item.operator)) {
-        throw new Error('PostgreSQL 演示 bytea 筛选操作无效');
-      }
+    if (item.operator === 'isNull' || item.operator === 'isNotNull') {
+      test = cell => matches(cell, item);
+    } else if (oid === 17) {
       // 与正式绑定一致，显式十六进制只转换单值，清单项各自按 bytea 文本解析。
-      const hex = item.exactValue === 'hex';
-      if (hex && !/^(?:[0-9a-f]{2})*$/i.test(item.value ?? '')) throw new Error('PostgreSQL 演示 bytea 输入无效');
-      const criterion = hex ? { ...item, value: '\\x' + (item.value ?? '') } : item;
-      test = item.operator === 'isNull' || item.operator === 'isNotNull'
-        ? cell => matches(cell, item)
-        : orderedPredicate(criterion, parseDemoBytea, compareBytes, byteaCell);
-    } else if ((oid === 23 || oid === 1700) && item.operator !== 'isNull' && item.operator !== 'isNotNull') {
+      const criterion = item.exactValue === 'hex' ? { ...item, value: '\\x' + (item.value ?? '') } : item;
+      test = orderedPredicate(criterion, parseDemoBytea, compareBytes, byteaCell);
+    } else if (oid === 23 || oid === 1700) {
       test = orderedPredicate(item, text => parseDemoNumber(text, oid), compareDemoNumbers);
-    } else if (oid === 1184 || oid === 3802) {
-      if (item.exactValue === 'hex' || !operatorsForColumn(columns[index], 'postgresql').includes(item.operator)) {
-        throw new Error(oid === 1184 ? 'PostgreSQL 演示时间戳筛选无效，请检查条件' : 'PostgreSQL 演示 jsonb 筛选无效，请检查条件');
-      }
-      if (item.operator === 'isNull' || item.operator === 'isNotNull') test = cell => matches(cell, item);
-      else if (oid === 1184) test = orderedPredicate(item, parseDemoTimestamp, compareDemoTimestamps);
-      else test = orderedPredicate(item, parseDemoJsonb, compareDemoJsonb);
+    } else if (oid === 1184) {
+      test = orderedPredicate(item, parseDemoTimestamp, compareDemoTimestamps);
+    } else if (oid === 3802) {
+      test = orderedPredicate(item, parseDemoJsonb, compareDemoJsonb);
     } else if (oid === 25 && ['gt', 'gte', 'lt', 'lte', 'between'].includes(item.operator)) {
       // 与排序共用 UTF-8 字节序。查询边界只编码一次，避免按 UTF-16 比较补充平面字符。
       const utf8 = new TextEncoder();
@@ -167,6 +160,40 @@ function prepareGroup(group: FilterGroup) {
     return { index, test, logic: item.logic ?? group.logic };
   });
   return { join: group.join, joinAllPrevious: group.joinAllPrevious, conditions };
+}
+
+function prepareFilter(filter: NonNullable<PgOpenTableRequest['filter']>) {
+  // 先预解析类型，保留具体的输入错误，再用正式编译器统一检查操作符、绑定与实际使用的连接符。
+  const groups = (filter.groups ?? []).map(prepareGroup);
+  try {
+    return buildWhere(filter, { dialect: 'postgresql', columns }).sql ? groups : null;
+  } catch {
+    throw new Error('PostgreSQL 演示筛选无效，请检查列、操作符、输入值和连接符');
+  }
+}
+
+function integerKey(value: unknown): number {
+  if (typeof value !== 'string' && typeof value !== 'bigint' && !Number.isSafeInteger(value)) {
+    throw new Error('主键值无法无损绑定');
+  }
+  // int4 已校验范围且最多十位，补回解析时去掉的末尾零。负零也统一为整数 0。
+  const { rank, digits, point } = parseDemoNumber(String(value), 23);
+  return rank * Number(digits.padEnd(point, '0'));
+}
+
+function originalKey({ probe, offset, orderBy, filter, limit }: PgOpenTableRequest): number {
+  if (offset !== undefined || orderBy !== undefined || filter !== undefined || (limit !== undefined && limit !== PROBE_LIMIT)) {
+    throw new Error('按键回读只接受完整定位键，不能混用筛选、排序或分页');
+  }
+  if (!probe || !Array.isArray(probe.columns) || !Array.isArray(probe.values)
+      || probe.columns.length !== 1 || probe.columns[0] !== 'id' || probe.values.length !== 1) {
+    throw new Error('演示回读需要完整的原始主键 id，请刷新表结构');
+  }
+  try {
+    return integerKey(probe.values[0]);
+  } catch {
+    throw new Error('演示回读的原始主键无效，请检查 integer 类型和范围');
+  }
 }
 
 function sameValue(a: unknown, b: unknown): boolean {
@@ -272,9 +299,7 @@ function planPrimaryKeys(request: GridRequest, rows: CellValue[][]) {
   function reserve(value: unknown, rowId: string | null) {
     let id: number;
     try {
-      // int4 已校验范围且最多十位，补回解析时去掉的末尾零。负零也统一为整数 0。
-      const { rank, digits, point } = parseDemoNumber(String(value), 23);
-      id = rank * Number(digits.padEnd(point, '0'));
+      id = integerKey(value);
     } catch {
       return { rowId, column: 'id', reason: '主键不符合 integer 格式或超出范围' };
     }
@@ -350,22 +375,25 @@ export function postgresDemo(connection: (id: string) => ConnectionConfig | unde
     const rows = rowsFor(req.connId, req.target);
     const { database, schema } = req.target;
     let view = rows;
-    if (req.probe) {
-      const { columns, values } = req.probe;
-      if (columns.length !== 1 || columns[0] !== 'id' || values.length !== 1 || values[0] == null) {
-        throw new Error('演示回读需要原始主键 id');
+    let estimatedRows: number | null = rows.length;
+    const probing = req.probe !== undefined;
+    if (probing) {
+      const id = originalKey(req);
+      view = rows.filter(row => row[0] === id);
+      estimatedRows = null;
+    } else {
+      const groups = req.filter == null ? null : prepareFilter(req.filter);
+      if (groups) {
+        view = rows.filter(row => combine(groups, group => group.join, group =>
+          combine(group.conditions, item => item.logic, item => item.test(row[item.index])),
+          group => group.joinAllPrevious === true,
+        ) ?? true);
+        estimatedRows = null;
       }
-      view = view.filter((row) => String(row[0]) === String(values[0]));
-    } else if (req.filter) {
-      const groups = req.filter.groups.map(prepareGroup);
-      view = view.filter(row => combine(groups, group => group.join, group =>
-        combine(group.conditions, item => item.logic, item => item.test(row[item.index])),
-        group => group.joinAllPrevious === true,
-      ) ?? true);
+      view = orderRows(view, req.orderBy);
     }
-    if (!req.probe) view = orderRows(view, req.orderBy);
-    const offset = req.probe || !Number.isSafeInteger(req.offset) ? 0 : Math.max(0, req.offset!);
-    const limit = req.probe ? 2 : Number.isSafeInteger(req.limit) ? Math.max(0, Math.min(200_000, req.limit!)) : 3000;
+    const offset = probing || !Number.isSafeInteger(req.offset) ? 0 : Math.max(0, req.offset!);
+    const limit = probing ? PROBE_LIMIT : Number.isSafeInteger(req.limit) ? Math.max(0, Math.min(200_000, req.limit!)) : 3000;
     const payload = encodeColumnar(view.slice(offset, offset + limit), columns.map((column) => ({
       name: column.name, typeCode: TypeCode.NULL, sourceDatabase: database, sourceTable: TABLE,
       sourceSchema: schema, sourceColumn: column.name,
@@ -373,7 +401,7 @@ export function postgresDemo(connection: (id: string) => ConnectionConfig | unde
     return {
       ...outcome(database, req.queryId ?? null, payload), hasMore: view.length > offset + limit,
       source: { database, table: TABLE, schema }, snapshotQueryId: crypto.randomUUID(), capturedAt: Date.now(),
-      estimatedRows: req.filter ? null : rows.length, stableOrder: true, table: toPgTableMeta(relation(schema, rows.length)),
+      estimatedRows, stableOrder: true, table: toPgTableMeta(relation(schema, rows.length)),
     };
   };
   return {

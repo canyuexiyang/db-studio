@@ -272,6 +272,101 @@ describe('PostgreSQL 演示写入的列类型和整批保护', () => {
   });
 });
 
+describe('PostgreSQL 演示原键回读、分页和估算', () => {
+  const probe = (value: unknown) => ({ columns: ['id'], values: [value] });
+  const eq = { column: 'id', operator: 'eq', value: '1' };
+  function setup() {
+    const config = defaultConnectionConfig({ type: 'postgresql', id: 'pg', user: 'demo', readOnly: false });
+    const demo = postgresDemo(() => config);
+    const connId = config.id;
+    const target = { database: 'demo', schema: 'public', table: 'orders' };
+    demo.connect(connId);
+    // 模拟 IPC 边界的异常载荷，覆盖 TS 调用方通常传不进来的 null 和非数组。
+    const open = (input: Record<string, unknown>) => {
+      const result = demo.openTable({ connId, target, ...input });
+      const view = new ColumnarReader(result.payload);
+      return { ids: Array.from({ length: view.rowCount }, (_, i) => view.decodeCell(i, 0)),
+        hasMore: result.hasMore, estimatedRows: result.estimatedRows, stableOrder: result.stableOrder };
+    };
+    const empty = () => {
+      const plan = demo.prepare({
+        mode: 'grid', connId, target, edits: [], inserts: [],
+        deletes: [1, 2, 3].map(id => ({ rowId: String(id), locate: 'pk', locateValues: [id] })),
+      });
+      expect(demo.confirm(plan.planId!).committed).toBe(true);
+    };
+    return { open, empty };
+  }
+
+  it('原键按 int4 比较，接受等价进制、显式正号和安全整数，未命中也不估算', () => {
+    const { open } = setup();
+    for (const value of [2, 2n, '\t+002\n', '0_2', '0b10', '0o2', '0x_2']) {
+      expect(open({ probe: probe(value) })).toEqual({ ids: [2], hasMore: false, estimatedRows: null, stableOrder: true });
+      expect(open({ probe: probe(value), limit: 2 }).ids).toEqual([2]);
+    }
+    for (const value of ['-0', -2147483648, '0x7fff_ffff', 42n]) {
+      expect(open({ probe: probe(value) })).toEqual({ ids: [], hasMore: false, estimatedRows: null, stableOrder: true });
+    }
+  });
+
+  it('回读拒绝不完整的键、不可绑定的类型和任何无关请求参数，不回落到全表', () => {
+    const { open, empty } = setup();
+    const malformed = [
+      null, false, 0, [], {}, { columns: ['note'], values: [1] }, { columns: ['id', 'id'], values: [1, 1] },
+      { columns: ['id'], values: [1, 2] }, { columns: { 0: 'id', length: 1 }, values: [1] },
+      { columns: ['id'], values: { 0: 1, length: 1 } },
+      ...[null, undefined, false, true, NaN, 1.2, Number.MAX_SAFE_INTEGER + 1, 2147483648n, -2147483649,
+        '', '2.0', '1e0', '隐私', '\0', '\ud800', [1], {}, Uint8Array.of(0, 0, 0, 2)].map(probe),
+    ];
+    for (const extra of [{ offset: 0 }, { offset: -1 }, { offset: null }, { limit: 0 }, { limit: 1 }, { limit: null },
+      { orderBy: [] }, { orderBy: null }, { filter: null }, { filter: { groups: [] } }]) {
+      expect(() => open({ probe: probe(1), ...extra })).toThrow(/回读/);
+    }
+    for (const clear of [false, true]) {
+      if (clear) empty();
+      for (const key of malformed) expect(() => open({ probe: key })).toThrow(/^(?!.*隐私).*回读/);
+    }
+  });
+
+  it('无有效 WHERE 才返回全表估算，分页不改变估算或稳定排序', () => {
+    const { open, empty } = setup();
+    for (const filter of [null, {}, { groups: [] }, { groups: [{}] }, { groups: [{ conditions: null }] },
+      { groups: [{ conditions: [{ ...eq, enabled: false }, { ...eq, column: '' }, { ...eq, operator: 'between' }] }] }]) {
+      expect(open({ filter, offset: 1, limit: 1 })).toEqual({ ids: [2], hasMore: true, estimatedRows: 3, stableOrder: true });
+    }
+    expect(open({ offset: -1, limit: 0 })).toEqual({ ids: [], hasMore: true, estimatedRows: 3, stableOrder: true });
+    expect(open({ offset: 1.25, limit: NaN }).ids).toEqual([1, 2, 3]);
+    expect(open({ offset: 2, limit: 1 })).toEqual({ ids: [3], hasMore: false, estimatedRows: 3, stableOrder: true });
+    const filter = { groups: [{ conditions: [eq] }] };
+    expect(open({ filter, offset: 1 })).toEqual({ ids: [], hasMore: false, estimatedRows: null, stableOrder: true });
+    empty();
+    expect(open({ filter }).estimatedRows).toBeNull();
+    expect(open({ filter: { groups: [] } }).estimatedRows).toBe(0);
+  });
+
+  it('只有参与 SQL 的条件与连接符需要校验，空表也拒绝不合法输入', () => {
+    const { open, empty } = setup();
+    for (const criterion of [
+      ...['id', 'amount', 'created_at', 'data', 'note'].map(column => ({ ...eq, column, value: '00', exactValue: 'hex' })),
+      { ...eq, column: 'note', operator: 'unknown' }, { ...eq, column: 'amount', operator: 'contains' },
+      { ...eq, column: 'note', value: '隐私\0' }, { ...eq, column: 'note', operator: 'in', values: ['文字', '\ud800'] },
+    ]) {
+      expect(() => open({ filter: { groups: [{ conditions: [criterion] }] } })).toThrow(/^(?!.*隐私).+/);
+      const filter = { groups: [{ conditions: [{ ...criterion, enabled: false }] }] };
+      expect(open({ filter }).estimatedRows).toBe(3);
+    }
+    const second = { ...eq, value: '2' };
+    const first = { conditions: [eq], join: 'unused' };
+    expect(open({ filter: { groups: [first, { conditions: [second], join: 'OR' }] } }).ids).toEqual([1, 2]);
+    for (const groups of [
+      [{ conditions: [eq, second], logic: 'xor' }], [{ conditions: [eq, { ...second, logic: 'and' }] }],
+      [first, { join: '', conditions: [second] }],
+    ]) expect(() => open({ filter: { groups } })).toThrow(/筛选无效/);
+    empty();
+    expect(() => open({ filter: { groups: [{ conditions: [{ ...eq, operator: 'unknown' }] }] } })).toThrow();
+  });
+});
+
 describe('PostgreSQL 演示表的排序与分页', () => {
   const asc = (column: string) => ({ column, direction: 'ASC' as const });
   const desc = (column: string) => ({ column, direction: 'DESC' as const });
