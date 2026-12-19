@@ -474,6 +474,64 @@ describe('PostgreSQL 演示表的排序与分页', () => {
     }
   });
 
+  it.each([
+    ['1970-01-01America/New_York', '1970-01-01 05:00Z'],
+    ['1970-01-01 00:00 Africa/Monrovia', '1970-01-01 00:44:30Z'],
+    ['20261214T090203.123456ASIA/SHANGHAI', '2026-12-14 01:02:03.123456Z'],
+    ['2026-12-14 06:47:03.123456\tasia/kathmandu', '2026-12-14 01:02:03.123456Z'],
+    ['2024-02-29 24:00 America/Argentina/Buenos_Aires', '2024-03-01 03:00Z'],
+    ['2024-02-29 23:59:59.9999995 Etc/GMT+5', '2024-03-01 05:00Z'],
+    ['9999-12-31 23:59:59.999999 Etc/UTC', '9999-12-31 23:59:59.999999Z'],
+    ['2018-03-11 02:30:00.000001 America/New_York', '2018-03-11 07:30:00.000001Z'],
+    ['2018-11-04 01:30:00.000001 America/New_York', '2018-11-04 06:30:00.000001Z'],
+    ['2024-03-10 02:59:59.9999995 America/New_York', '2024-03-10 08:00Z'],
+    ['2024-03-10 02:59:60 America/New_York', '2024-03-10 07:00Z'],
+    ['2024-11-03 00:59:59.9999995 America/New_York', '2024-11-03 05:00Z'],
+    ['2024-11-03 00:59:60.111111 America/New_York', '2024-11-03 06:00:00.111111Z'],
+    ['2024-10-06 02:15 Australia/Lord_Howe', '2024-10-05 15:45Z'],
+    ['2024-04-07 01:45 Australia/Lord_Howe', '2024-04-06 15:15Z'],
+    ['2024-10-27 01:30 Europe/Dublin', '2024-10-27 01:30Z'],
+    ['2024-09-29 03:00 Pacific/Chatham', '2024-09-28 14:15Z'],
+    ['1986-01-01 00:10 Asia/Kathmandu', '1985-12-31 18:40Z'],
+    ['2011-12-30 12:34:56.000001 Pacific/Apia', '2011-12-30 22:34:56.000001Z'],
+    ['2011-12-30 23:59:59.9999995 Pacific/Apia', '2011-12-31 10:00Z'],
+    ['2011-12-30 24:00 Pacific/Apia', '2011-12-30 10:00Z'],
+  ])('地区时间按 PostgreSQL 16 的跳变与微秒规则转换 %s', (text, utc) => {
+    expect(parseDemoTimestamp(text)).toBe(parseDemoTimestamp(utc));
+  });
+
+  it('地区时间参与单值、区间、清单与分页排序，保留微秒和 SQL 空值', () => {
+    const local = '2026-12-13 20:02:03.123456 America/New_York';
+    const open = setup([
+      { id: 4, created_at: local },
+      { id: 5, created_at: '2026-12-14 09:02:03.123457 Asia/Shanghai' },
+    ]);
+    const match = (criterion: Omit<FilterCondition, 'id' | 'column'>) => open({
+      filter: appendFilterGroups(null, [{ conditions: [{ ...criterion, column: 'created_at' }] }]),
+    }).ids;
+    expect(match({ operator: 'eq', value: local })).toEqual([1, 4]);
+    expect(match({ operator: 'gt', value: local })).toEqual([5]);
+    expect(match({ operator: 'between', value: local, value2: '2026-12-14 02:02:03.123457 Europe/Berlin' })).toEqual([1, 4, 5]);
+    expect(match({ operator: 'in', values: [local, 'epoch'] })).toEqual([1, 4]);
+    expect(match({ operator: 'notIn', values: [local] })).toEqual([5]);
+    expect(open({ orderBy: [asc('created_at')], offset: 1, limit: 2 })).toEqual({ ids: [4, 5], hasMore: true });
+    expect(() => match({ operator: 'in', values: [local, '2024-01-01 Asia/Unknown'] })).toThrow(/时间戳无效/);
+  });
+
+  it('地区时区限定在演示支持的年份，超界时可改用明确偏移', () => {
+    for (const year of [1969, 10000]) {
+      expect(() => parseDemoTimestamp(year + '-12-31 America/New_York')).toThrow(/1970.*9999.*偏移/);
+      expect(parseDemoTimestamp(year + '-12-31 -05')).toBe(parseDemoTimestamp(year + '-12-31 05:00Z'));
+    }
+  });
+
+  it('拒绝未知、歧义、POSIX 和非法地区名，不回显输入', () => {
+    for (const zone of ['CST', 'EST5EDT', 'SystemV/EST5EDT', 'GMT+8', 'right/Etc/UTC', 'Etc/Unknown',
+      'Europe/', 'Asia//Shanghai', 'Asia/Shanghai+08', 'Asia/Ｓhanghai', 'America/Private', '/Asia/Shanghai']) {
+      expect(() => parseDemoTimestamp('2024-01-01 12:00 ' + zone)).toThrow(/^PostgreSQL 演示时间戳无效，请检查日期、时间和时区$/);
+    }
+  });
+
   it.each(['\u00a0', '\u2007', '\u3000', '\ufeff'])('时间戳拒绝非 ASCII 空白 %#', space => {
     for (const text of [
       space + '2026-12-13' + space, '2026-12-14' + space + '12:00:00',

@@ -33,6 +33,35 @@ function offsetSeconds(zone: string): number {
   return (parts[1] === '-' ? -1 : 1) * (hours * 3600 + minutes * 60 + seconds);
 }
 
+const formatters = new Map<string, Intl.DateTimeFormat>();
+
+function regionOffset(zone: string, year: number, localSeconds: number): number {
+  // 仅接收带斜线的地区名。拒绝 POSIX 规则、歧义简称和系统时区文件路径。
+  if (!/^[a-z]+(?:\/[a-z0-9_+-]+)+$/i.test(zone) || /^(?:systemv|posix|right)\//i.test(zone)) invalid();
+  if (year < 1970 || year > 9999) {
+    throw new Error('PostgreSQL 演示地区时区仅支持 1970 至 9999 年，请改用数字时区偏移');
+  }
+  const key = zone.toLowerCase();
+  let formatter = formatters.get(key);
+  if (!formatter) {
+    try {
+      formatter = new Intl.DateTimeFormat('en-US', { timeZone: key, timeZoneName: 'longOffset' });
+    } catch {
+      return invalid();
+    }
+    if (formatters.size >= 64) formatters.delete(formatters.keys().next().value!);
+    formatters.set(key, formatter);
+  }
+  const offsetAt = (utcSeconds: number) => {
+    const part = formatter.formatToParts(utcSeconds * 1000).find(p => p.type === 'timeZoneName');
+    if (!part?.value.startsWith('GMT')) return invalid();
+    return offsetSeconds(part.value.slice(3));
+  };
+  // 跳变的分界点为「跳变瞬间 + 跳后偏移」。先取次日偏移反推 UTC，再查该瞬间的实际偏移，
+  // 缺口会落到跳前，重叠会落到跳后。不假设拨钟一小时，也适用于整日跳过。
+  return offsetAt(localSeconds - offsetAt(localSeconds + 86_400));
+}
+
 function fractionMicros(fraction: string): number {
   // PostgreSQL 16 将小数秒转成双精度后乘一百万，恰好半微秒时舍入到偶数。
   const scaled = Number('0' + fraction) * 1_000_000;
@@ -40,7 +69,7 @@ function fractionMicros(fraction: string): number {
   return scaled - floor === 0.5 ? floor + floor % 2 : Math.round(scaled);
 }
 
-/** 演示仅解析 ISO 年月日、时分秒、固定偏移量与特殊常量。无时区按 UTC，不受本机设置影响。 */
+/** 演示支持 ISO 年月日、时分秒、固定偏移、地区时区与特殊常量。无时区按 UTC。 */
 export function parseDemoTimestamp(text: string): bigint {
   // 先限定演示支持的 ASCII 输入，避免 trim 和 \s 将不换行空格、全角空格或 BOM 误当成分隔符。
   if (/[^\x09-\x0d\x20-\x7e]/.test(text)) invalid();
@@ -61,17 +90,19 @@ export function parseDemoTimestamp(text: string): bigint {
   const dateSize = date[0].length + 1;
   const timeSize = time ? time[0].trimStart().length + 1 + (/^t/i.test(tail) ? 1 : 0) : 0;
   if (dateSize + timeSize + (zone ? zone.length + 1 : 0) + (bc ? 3 : 0) > 153) invalid();
-  let micros = 0;
+  let wholeSeconds = 0, micros = 0;
   if (time) {
     let hours = Number(time[1]), minutes = Number(time[2]), seconds = Number(time[3] ?? 0);
     // 两段时间后跟小数时，PostgreSQL 将其解释为分、秒。
     if (!time[3] && time[4]) [hours, minutes, seconds] = [0, hours, minutes];
     if (hours > 24 || minutes > 59 || seconds > 60) invalid();
-    micros = (hours * 3600 + minutes * 60 + seconds) * 1_000_000 + fractionMicros(time[4] ?? '');
+    // 与 PostgreSQL 一样，用输入的整秒判断时区。秒 60 会进位，小数舍入进位不参与选择偏移。
+    wholeSeconds = hours * 3600 + minutes * 60 + seconds;
+    micros = wholeSeconds * 1_000_000 + fractionMicros(time[4] ?? '');
     // 允许 24:00、秒 60 与舍入进位，但本地时刻不能晚于次日零点。
     if (micros > 86_400_000_000) invalid();
   }
-  const offset = offsetSeconds(zone);
+  const offset = zone.includes('/') ? regionOffset(zone, year, days * 86_400 + wholeSeconds) : offsetSeconds(zone);
   // 日内微秒可安全使用整数，合并日期时必须用 bigint，范围则在折算 UTC 后检查。
   const instant = BigInt(days) * microsPerDay + BigInt(micros - offset * 1_000_000);
   if (instant < earliest || instant >= end) invalid();
