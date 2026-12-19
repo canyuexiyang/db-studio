@@ -25,6 +25,7 @@ import {
   enumOptionActual,
   enumNullReason,
   enumOptionValue,
+  hasEnumChoices,
   inlineEditorSeed,
   shouldCommitEditorText,
   isCalendarDate,
@@ -419,6 +420,67 @@ describe('T36 格内下拉和 SQL 表达式互不借用输入', () => {
 });
 
 describe('T36 resolveColumnTypeInfo', () => {
+  const pgLabels = ['unpaid', '', 'NULL', 'null', 'v:3', 'x:null', 'paid', 'a,b', ' 甲 ', 'A"b', 'a\nb', '😀'];
+
+  it('PG 任意格式类型名使用显式标签的真实值及顺序，不猜测类型名', () => {
+    for (const dataType of ['pay_state', 'billing."Pay State"', '"枚举"', '"status""code"', '"set"', '"timestamp"']) {
+      for (const col of [
+        { dataType, enumValues: pgLabels },
+        { dataType, postgres: { typeKind: 'e', enumValues: pgLabels } },
+        { dataType, enumValues: pgLabels, postgres: { typeKind: 'e' } },
+      ]) {
+        const info = resolveColumnTypeInfo(col);
+        expect(info.kind).toBe('enum');
+        expect(info.enumValues).toEqual(pgLabels);
+        expect(hasEnumChoices(info)).toBe(true);
+        expect(buildEnumOptions(info.enumValues, true).map(o => o.actual)).toEqual([...pgLabels, null]);
+        expect(inlineEditorSeed(info, 'literal', 'NULL', 'x')).toEqual({ text: '', changed: false, enumValue: 'NULL' });
+        expect(shouldCommitEditorText(info, 'literal', false, true)).toBe(false);
+      }
+    }
+  });
+
+  it('同名普通列和缺失、空标签不造下拉，PG 目录的非枚举类型不能由名字冒充', () => {
+    for (const enumValues of [undefined, [], null]) {
+      const dataType = 'billing."Pay State"';
+      expect(resolveColumnTypeInfo({ dataType, enumValues }).kind).toBe('unknown');
+      const pg = resolveColumnTypeInfo({ dataType, postgres: { typeKind: 'e', enumValues } });
+      expect(hasEnumChoices(pg)).toBe(false);
+      expect(pg.enumValues).toBeNull();
+    }
+    for (const dataType of ['pay_state', "enum('wrong')", 'text']) {
+      const info = resolveColumnTypeInfo({ dataType, postgres: { typeKind: 'b' }, enumValues: ['wrong'] });
+      expect(info.kind).toBe(dataType === 'text' ? 'text' : 'unknown');
+      expect(info.enumValues).toBeNull();
+    }
+  });
+
+  it('PG 目录中的枚举可与 SET 同名，MySQL SET 即使有显式选项也不变成 ENUM', () => {
+    const pg = resolveColumnTypeInfo({ dataType: 'set', postgres: { typeKind: 'e', enumValues: [''] } });
+    expect(pg.kind).toBe('enum');
+    expect(pg.enumValues).toEqual(['']);
+    const mysql = textCtx({ dataType: "SET('red','blue')", enumValues: ['red', 'blue'], nullable: false });
+    expect(resolveColumnTypeInfo(mysql).kind).toBe('set');
+    expect(hasEnumChoices(resolveColumnTypeInfo(mysql))).toBe(false);
+    expect(menuStateOf('null', mysql).enabled).toBe(true);
+  });
+
+  it('PG 自定义枚举的空值与空串互不影响，也不解禁只读连接或只读列', () => {
+    for (const extra of [{ enumValues: pgLabels }, { postgres: { typeKind: 'e', enumValues: pgLabels } }]) {
+      const ctx = { ...textCtx({ dataType: 'billing."Pay State"', nullable: false }), ...extra };
+      expect(menuStateOf('null', ctx)).toEqual({ enabled: false, reason: expect.stringContaining('NOT NULL') });
+      expect(resolveValueEdit('null', ctx)).toBeNull();
+      expect(resolveValueEdit('empty-string', ctx)).toEqual({ kind: 'commit', value: '', valueKind: 'literal' });
+      expect(resolveValueEdit('null', { ...ctx, nullable: true })).toEqual({ kind: 'commit', value: null, valueKind: 'literal' });
+      for (const lock of [{ editable: false }, { readOnly: true }]) {
+        const locked = { ...ctx, nullable: true, ...lock };
+        expect(resolveValueEdit('null', locked)).toBeNull();
+        expect(resolveValueEdit('empty-string', locked)).toBeNull();
+        expect(resolveValueEdit('edit', locked)).toBeNull();
+      }
+    }
+  });
+
   it('enum / set / datetime / date / time / 数值 / json / binary / text 分类正确', () => {
     expect(infoOf("enum('a')").kind).toBe('enum');
     expect(infoOf("set('a')").kind).toBe('set');

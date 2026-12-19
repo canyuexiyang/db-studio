@@ -57,6 +57,19 @@ function tag(html: string, testid: string): string {
 }
 
 describe('T25 浮层：ENUM 非法定义值不许经「好」写入', () => {
+  it('PG 模式限定类型名仍渲染枚举下拉，文字 NULL 和空串是合法成员，拒绝列表外值', () => {
+    const dataType = 'billing."Pay State"';
+    const info = resolveColumnTypeInfo({ dataType, postgres: { typeKind: 'e', enumValues: ['new', '', 'NULL'] } });
+    const base = { dataType, info, nullable: false };
+    const html = render({ ...base, initialValue: 'NULL' });
+    expect(html).toContain('data-testid="ce-enum-select"');
+    expect(html).toMatch(/<option[^>]*value="v:2"[^>]*selected/);
+    expect(html).toMatch(/<option[^>]*value="x:null"[^>]*disabled[^>]*NOT NULL/);
+    expect(tag(html, 'ce-value-editor-ok')).not.toContain('disabled');
+    expect(tag(render({ ...base, initialValue: '' }), 'ce-value-editor-ok')).not.toContain('disabled');
+    expect(tag(render({ ...base, initialValue: 'bad' }), 'ce-value-editor-ok')).toContain('不是本列定义的枚举值');
+  });
+
   it('已有表达式切回下拉只显示占位，不隐式选中 SQL NULL、空串或文字 NULL', () => {
     const html = renderToStaticMarkup(h(EnumCellEditor, {
       values: ['', 'NULL', 'paid'], value: undefined, nullable: true, autoFocus: true, onChange: () => {},

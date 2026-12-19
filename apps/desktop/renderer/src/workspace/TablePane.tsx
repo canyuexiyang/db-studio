@@ -372,7 +372,7 @@ export function TablePane({
         width: c.postgres?.oid === 1700 ? 230 : c.postgres?.oid === 20 ? 200 : c.name === 'id' ? 90 : 150,
         isPrimaryKey: c.isPrimaryKey,
         nullable: c.nullable,
-        enumValues: c.postgres?.enumValues?.slice(),
+        postgres: c.postgres,
         readOnly: !canWritePgCell(table, index, false),
         insertReadOnly: !canWritePgCell(table, index, true),
         // C4：列注释进表头 tooltip（名称 · 类型 · 注释）

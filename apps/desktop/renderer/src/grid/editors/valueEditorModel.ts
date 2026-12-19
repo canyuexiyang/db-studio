@@ -184,20 +184,20 @@ export interface ColumnTypeLike {
   dataType: string;
   /** T36：宿主若直接给了枚举定义值则优先用它；null/undefined/空数组 = 退回解析 dataType */
   enumValues?: readonly string[] | null;
+  /** PostgreSQL 类型名称可带模式与引号，按目录中的类型类别和原始标签判定。 */
+  postgres?: { typeKind: string; enumValues?: readonly string[] | null };
 }
 
-/**
- * 判定列类型族 + 取出 ENUM/SET 定义值。
- *
- * 取值优先级：`enumValues`（宿主显式透传）> 解析 `dataType` 串。
- * 宿主没给 `enumValues` 时**不是错误** —— datatype 串里通常就有。
- */
+/** PG 目录优先。扁平列可显式传标签，MySQL ENUM/SET 还可从 COLUMN_TYPE 解析。 */
 export function resolveColumnTypeInfo(col: ColumnTypeLike): ColumnTypeInfo {
   const base = columnTypeBase(col.dataType);
-  if (base === 'enum' || base === 'set') {
-    const explicit = col.enumValues && col.enumValues.length > 0 ? col.enumValues : null;
-    const parsed = explicit ?? parseEnumValues(col.dataType);
-    return { kind: base === 'enum' ? 'enum' : 'set', base, enumValues: parsed };
+  const explicit = col.enumValues?.length ? col.enumValues : null;
+  if (col.postgres?.typeKind === 'e') {
+    const labels = col.postgres.enumValues;
+    return { kind: 'enum', base, enumValues: labels?.length ? labels : explicit };
+  }
+  if (!col.postgres && (explicit || base === 'enum' || base === 'set')) {
+    return { kind: base === 'set' ? 'set' : 'enum', base, enumValues: explicit ?? parseEnumValues(col.dataType) };
   }
   if (base === 'datetime' || base === 'timestamp') return { kind: 'datetime', base, enumValues: null };
   if (base === 'date') return { kind: 'date', base, enumValues: null };
@@ -251,7 +251,7 @@ export interface MenuItemState {
  * 🔴 `isInsertRow` 是 T25 的关键：它决定「使用默认值」走 INSERT 省略列
  *    还是 `UPDATE … SET col = DEFAULT`（见 resolveValueEdit）。
  */
-export interface CellEditContext {
+export interface CellEditContext extends ColumnTypeLike {
   /** 表可编辑（有主键/唯一键定位）—— 判定权在 core-mutation.isEditable，不自判 */
   editable: boolean;
   /** 连接级只读 */
@@ -260,12 +260,8 @@ export interface CellEditContext {
   isInsertRow: boolean;
   /** 列名；'' = 右键落在行号列（没有作用对象） */
   column: string;
-  /** MySQL 类型原文（如 `enum('a','b')`） */
-  dataType: string;
   /** 本格是否有待提交改动 */
   cellDirty: boolean;
-  /** ENUM/SET 定义值（已由 resolveColumnTypeInfo 解析好） */
-  enumValues?: readonly string[] | null;
   /**
    * 列是否可空。**undefined = 未知** —— 渲染层拿不到 nullable 元数据时
    * 不因此禁用「设为 NULL」，由数据库在执行时决定（预览里能看到真实 SQL）。
@@ -301,11 +297,10 @@ export function canEditValue(ctx: CellEditContext): MenuItemState {
 export function acceptsEmptyString(ctx: CellEditContext): MenuItemState {
   const gate = canEditValue(ctx);
   if (!gate.enabled) return gate;
-  const kind = ctx.enumValues && ctx.enumValues.length > 0 ? 'enum' : resolveColumnTypeInfo(ctx).kind;
+  const { kind, enumValues: values } = resolveColumnTypeInfo(ctx);
   switch (kind) {
     case 'enum':
     case 'set': {
-      const values = ctx.enumValues ?? null;
       if (!values || values.length === 0) {
         return { enabled: false, reason: '拿不到本列的 ENUM/SET 定义值，无法确认空串是否合法' };
       }
@@ -380,7 +375,7 @@ export function menuStateOf(action: CellValueAction, ctx: CellEditContext): Menu
     case 'null': {
       const gate = canEditValue(ctx);
       if (!gate.enabled) return gate;
-      const reason = enumNullReason(columnTypeBase(ctx.dataType), ctx.nullable);
+      const reason = enumNullReason(resolveColumnTypeInfo(ctx).kind, ctx.nullable);
       return reason ? { enabled: false, reason } : OK;
     }
     case 'default':

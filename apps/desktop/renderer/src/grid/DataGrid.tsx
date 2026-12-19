@@ -129,6 +129,7 @@ import {
   type CellEditContext,
   type CellValueAction,
   type ColumnTypeInfo,
+  type ColumnTypeLike,
   type MenuItemState,
 } from './editors/valueEditorModel';
 
@@ -170,6 +171,8 @@ export interface GridColumn {
    *（`enum('a','b')`）；两处都拿不到 → ENUM 入口禁用并给原因（红线 6：不造假下拉）。
    */
   enumValues?: string[] | null;
+  /** PG 类型类别和标签同时传入，不能靠格式化后的类型名猜测。 */
+  postgres?: ColumnTypeLike['postgres'];
   /**
    * T25/T36：列是否可空。**可选** —— 未知时「设为 NULL」保持可用，由数据库执行时判定。
    */
@@ -2414,6 +2417,7 @@ export function DataGrid(props: DataGridProps) {
         dataType: c?.dataType ?? '',
         cellDirty: source.isDirty(row, col),
         enumValues: info.enumValues,
+        postgres: c?.postgres,
         nullable: c?.nullable ?? null,
         defaultValue: c?.defaultValue,
       };
