@@ -66,6 +66,9 @@ export function SavePreviewModal({
     [needsGate, gateInput, requireText],
   );
   const canSubmit = !submitting && gateMatched && statements.length > 0 && rejected.length === 0;
+  const busyTitle = submitting ? '正在提交改动，请稍候' : undefined;
+  const confirmTitle = busyTitle ?? (rejected.length ? '请先取消预演并修正被拒绝的改动'
+    : !statements.length ? '没有需要提交的改动' : !gateMatched ? '请输入正确的表名才能提交' : undefined);
   const shown = expandAll ? statements : statements.slice(0, 3);
   /**
    * V10：含 SQL 表达式的语句条数。
@@ -89,10 +92,11 @@ export function SavePreviewModal({
 
   return (
     <div className="modal-mask" data-testid="save-preview-mask" onMouseDown={submitting ? undefined : onCancel}>
-      <div className="modal" onMouseDown={(e) => e.stopPropagation()}>
+      <div className="modal save-preview-modal" onMouseDown={(e) => e.stopPropagation()}>
         <header>
-          {rejected.length ? '暂缓执行' : '即将执行'} {statements.length} 条语句
-          {rejected.length > 0 ? `（${rejected.length} 处被拒绝）` : ''}
+          {rejected.length ? (
+            <>保存预演未通过（{rejected.length} 处被拒绝）{statements.length ? ` · ${statements.length} 条语句仅供核对` : ''}</>
+          ) : statements.length ? `即将执行 ${statements.length} 条语句` : '保存预演'}
         </header>
         <div className="body">
           {context ? <p>{context}</p> : null}
@@ -193,9 +197,8 @@ export function SavePreviewModal({
             </div>
           ) : null}
 
-          {statements.length === 0 ? (
-            <p>没有需要提交的改动。</p>
-          ) : (
+          {!statements.length && !rejected.length ? <p>没有需要提交的改动。</p> : null}
+          {statements.length > 0 ? (
             <>
               {shown.map((s, i) => {
                 // T06/R07：占位符数应与绑定参数一致（含 SQL 表达式的语句除外 ——
@@ -227,7 +230,7 @@ export function SavePreviewModal({
                 </button>
               ) : null}
             </>
-          )}
+          ) : null}
         </div>
         <footer>
           {needsGate ? (
@@ -243,11 +246,12 @@ export function SavePreviewModal({
               }}
             />
           ) : null}
-          <button onClick={onCancel} disabled={submitting}>取消</button>
+          <button onClick={onCancel} disabled={submitting} title={busyTitle}>取消</button>
           <button
             className={needsGate ? 'primary danger-primary' : 'primary'}
             onClick={onConfirm}
             disabled={!canSubmit}
+            title={confirmTitle}
             data-testid="preview-confirm"
           >
             {submitting ? '正在提交…' : rejected.length ? '请先修正改动' : needsGate ? '确认执行（不可恢复）' : '确认执行'}

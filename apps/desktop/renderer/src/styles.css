@@ -699,6 +699,7 @@ body.resizing { cursor: col-resize; user-select: none; -webkit-user-select: none
 }
 
 .modal footer button:hover:not(:disabled) { background: var(--bg-alt); }
+.save-preview-modal > footer button:disabled { opacity: 0.42; cursor: default; }
 .modal footer button.primary {
   background: var(--accent);
   border-color: var(--accent);
