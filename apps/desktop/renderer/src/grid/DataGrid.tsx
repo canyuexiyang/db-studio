@@ -75,6 +75,7 @@ import {
   rowsFromSelection,
   serializeCopy,
   cellToDisplay,
+  copyCellText,
   IN_LIST_LIMIT,
   COPY_CELL_LIMIT,
   COPY_COLUMN_CELL_LIMIT,
@@ -1497,7 +1498,7 @@ export function DataGrid(props: DataGridProps) {
       return text;
     }
     const names = res.columnIndexes.map((i) => columns[i]?.name ?? `列${i + 1}`);
-    return serializeCopy({ format, columns: names, rows: res.rows, database, table: tableName, includeHeader });
+    return serializeCopy({ format, columns: names, rows: res.rows, database, table: tableName, includeHeader, preserveNullLiterals: true });
   }, [source, columns, database, tableName, queryInsert]);
 
   /**
@@ -3515,7 +3516,7 @@ export function DataGrid(props: DataGridProps) {
           }}
           onCopyCell={() => {
             const v = source.value(ctxMenu.row, ctxMenu.col);
-            void navigator.clipboard?.writeText(cellToDisplay(v)).catch(() => undefined);
+            void navigator.clipboard?.writeText(copyCellText(v)).catch(() => undefined);
             closeCtxAndFocus();
           }}
           onCopySelection={(format, includeHeader) => {

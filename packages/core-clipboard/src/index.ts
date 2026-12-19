@@ -231,11 +231,28 @@ export const COPY_FORMAT_LABELS: Record<CopyFormat, string> = {
   update: 'UPDATE 语句',
 };
 
+/** NULL 不区分大小写，\N 只认大写 N，避免将文字 \n 识别为空值。 */
+function isNullMarker(text: string): boolean {
+  const key = text.trim();
+  return key === '\\N' || (key.length === 4 && key.toUpperCase() === 'NULL');
+}
+
+function needsLiteralQuotes(value: CellValue): boolean {
+  return typeof value === 'string' && (value === '' || isNullMarker(value));
+}
+
+/** 右键「复制该值」保留原文，仅保护与空值混淆的字符串。 */
+export function copyCellText(value: CellValue): string {
+  return needsLiteralQuotes(value) ? `"${value}"` : cellToDisplay(value);
+}
+
 /** 单列 TSV 没有制表符可供识别，需保护逗号。单列空串也要与空剪贴板和行尾换行区分。 */
-function escapeDelimited(s: string, delimiter: string, singleColumn: boolean): string {
+function escapeDelimited(value: CellValue, delimiter: string, singleColumn: boolean, preserveNullLiterals: boolean): string {
+  const s = cellToDisplay(value);
   // 字面表格也要显式引用，避免粘贴时把单元格内部的行当成网格记录。
   const quoteComma = (singleColumn || delimiter === ',') && s.includes(',');
-  if (/[\t"\r\n]/.test(s) || quoteComma || (singleColumn && !s) || mayStartHtmlTable(s)) {
+  if (/[\t"\r\n]/.test(s) || quoteComma || (singleColumn && !s) || mayStartHtmlTable(s)
+      || (preserveNullLiterals && needsLiteralQuotes(value))) {
     return `"${s.replace(/"/g, '""')}"`;
   }
   return s;
@@ -271,6 +288,8 @@ export interface CopyOptions {
    * 第一行数据粘进去，是一处真实的往返不一致）。
    */
   includeHeader?: boolean;
+  /** 网格回贴时用双引号区分空串、文字 NULL、文字 \N 和 SQL NULL。仅对 TSV/CSV 生效。 */
+  preserveNullLiterals?: boolean;
 }
 
 /**
@@ -302,7 +321,7 @@ export function serializeCopy(o: CopyOptions): string {
     case 'tsv':
     case 'csv': {
       const d = o.format === 'tsv' ? '\t' : ',';
-      const encode = (v: CellValue) => escapeDelimited(cellToDisplay(v), d, cols.length === 1);
+      const encode = (v: CellValue) => escapeDelimited(v, d, cols.length === 1, o.preserveNullLiterals === true);
       /**
        * 默认不带表头（见 CopyOptions.includeHeader 的取舍说明）。
        * 首行直接是数据 —— 复制出去粘进 Excel/聊天窗就是纯值。
@@ -575,6 +594,8 @@ export interface ParsedTable {
   rows: string[][];
   rowCount: number;
   colCount: number;
+  /** 按源行记录明确引用的空串和空值标记所在列。其他字段无需额外存储。 */
+  quotedLiterals?: ReadonlyMap<number, ReadonlySet<number>>;
   /** 引用字段损坏时拒绝整批粘贴，不返回部分解析结果。 */
   error?: string;
 }
@@ -607,12 +628,15 @@ function readClipboard(text: string): ParsedTable {
 
   const body = text.slice(0, end);
   const source = delimitedSource(body);
-  const rows = splitRows(body, source === 'tsv' ? '\t' : ',');
+  const quotedLiterals = new Map<number, Set<number>>();
+  const rows = splitRows(body, source === 'tsv' ? '\t' : ',', quotedLiterals);
   if (!rows) {
     return { source, rows: [], rowCount: 0, colCount: 0, error: '剪贴板字段引号未闭合或结束位置有误，请检查后重新粘贴' };
   }
   const colCount = rows.reduce((m, r) => Math.max(m, r.length), 0);
-  return { source, rows, rowCount: rows.length, colCount };
+  const parsed: ParsedTable = { source, rows, rowCount: rows.length, colCount };
+  if (quotedLiterals.size) parsed.quotedLiterals = quotedLiterals;
+  return parsed;
 }
 
 /** 从字段首引号向后找闭引号，跳过内部双写的引号。 */
@@ -637,7 +661,7 @@ function delimitedSource(body: string): 'tsv' | 'csv' {
   return source;
 }
 
-function splitRows(body: string, delimiter: string): string[][] | null {
+function splitRows(body: string, delimiter: string, quotedLiterals: Map<number, Set<number>>): string[][] | null {
   const rows: string[][] = [];
   let row: string[] = [];
   let i = 0;
@@ -646,7 +670,16 @@ function splitRows(body: string, delimiter: string): string[][] | null {
     if (body[start] === '"') {
       const end = quotedEnd(body, start);
       if (end === -1) return null;
-      row.push(body.slice(start + 1, end).replace(/""/g, '"'));
+      const value = body.slice(start + 1, end).replace(/""/g, '"');
+      if (needsLiteralQuotes(value)) {
+        let columns = quotedLiterals.get(rows.length);
+        if (!columns) {
+          columns = new Set();
+          quotedLiterals.set(rows.length, columns);
+        }
+        columns.add(row.length);
+      }
+      row.push(value);
       i = end + 1;
     } else {
       while (i < body.length && body[i] !== delimiter && body[i] !== '\r' && body[i] !== '\n') i++;
@@ -722,8 +755,7 @@ export function validateCellText(raw: string, col: ColumnMeta): string | null {
     return col.nullable ? null : `列 ${col.name} 不允许为 NULL（NOT NULL），但值为空`;
   }
   // 剪贴板用 NULL 和 \N 表达空值。手动编辑入口已经按各自约定解析，不能再转换一次。
-  const isNullLiteral = text.trim().toUpperCase() === 'NULL' || text.trim() === '\\N';
-  return validateCellValue(isNullLiteral ? null : text, col);
+  return validateCellValue(isNullMarker(text) ? null : text, col);
 }
 
 /** 按编辑器传来的实际值校验。空字符串是文本，只有 null 才是 SQL NULL。 */
@@ -798,7 +830,7 @@ export interface PasteCell {
   row: number;
   col: number;
   column: string;
-  /** 写入值：NULL 字面量为 null，其余为原文字符串（由 mutation 归一化） */
+  /** 未引用的空值标记为 null，其余为原文字符串（由 mutation 归一化） */
   value: string | null;
   /** 是否为追加的新行 */
   isNewRow: boolean;
@@ -910,20 +942,20 @@ export function buildPastePlan(
   for (let r = 0; r < parsed.rowCount; r++) {
     const targetRow = startRow + r;
     const isNewRow = targetRow >= loadedRows;
+    const quoted = parsed.quotedLiterals?.get(r);
     for (let c = 0; c < usableCols; c++) {
       const colIndex = displayColumns ? displayColumns[startCol + c] : startCol + c;
       const meta = target.columns[colIndex];
       if (!meta) continue;
 
       const raw = parsed.rows[r][c] ?? '';
-      const isNull = raw.trim().toUpperCase() === 'NULL' || raw.trim() === '\\N';
-      const value = isNull ? null : raw;
-
-      const reason = validateCellText(raw, meta);
+      const literal = quoted?.has(c);
+      const reason = literal ? validateCellValue(raw, meta) : validateCellText(raw, meta);
       if (reason) {
         issues.push({ row: targetRow, col: colIndex, column: meta.name, raw, reason });
         continue;
       }
+      const value = !literal && isNullMarker(raw) ? null : raw;
       cells.push({ row: targetRow, col: colIndex, column: meta.name, value, isNewRow });
     }
   }

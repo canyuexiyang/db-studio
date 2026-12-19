@@ -1,8 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import {
   cellToDisplay,
+  copyCellText,
   serializeCopy,
   parseClipboard,
+  buildPastePlan,
   validateCellText,
   validateCellValue,
   planPasteFromText,
@@ -577,6 +579,68 @@ describe('类型校验', () => {
     expect(enumValues("enum('a','b')")).toEqual(['a', 'b']);
     expect(charMaxLength('varchar(64)')).toBe(64);
     expect(charMaxLength('text')).toBeNull();
+  });
+});
+
+describe('粘贴区分明确引用的文字与 SQL NULL', () => {
+  const target = { startRow: 0, startCol: 0, loadedRows: 1, columns: [col('memo')], editable: true };
+
+  it.each(['tsv', 'csv'] as const)('%s 网格复制为可能与空值混淆的字符串加引号，真正空值仍输出裸标记', format => {
+    const row = [null, 'NULL', '  nUll\n', '\\N', '\u00a0\\N ', '', ' ', '\\n', '普通'];
+    const columns = row.map((_, i) => `c${i}`);
+    const text = serializeCopy({ format, columns, rows: [row, row], preserveNullLiterals: true });
+    const line = ['NULL', '"NULL"', '"  nUll\n"', '"\\N"', '"\u00a0\\N "', '""', ' ', '\\n', '普通'].join(format === 'csv' ? ',' : '\t');
+    expect(text).toBe(line + '\n' + line);
+    const all = { ...target, columns: columns.map(name => col(name)) };
+    const parsed = parseClipboard(text);
+    expect(parsed.rows).toEqual([row.map(cellToDisplay), row.map(cellToDisplay)]);
+    const plan = buildPastePlan(parsed, all);
+    expect(planPasteFromText(text, all)).toEqual(plan);
+    expect(plan.issues).toEqual([]);
+    expect(plan.cells.map(c => c.value)).toEqual([...row, ...row]);
+    const mutation = toMutationInput(plan);
+    expect(mutation.updates[0].edits.map(e => e.newValue)).toEqual(row);
+    expect(mutation.inserts[0].values).toEqual(Object.fromEntries(columns.map((c, i) => [c, row[i]])));
+  });
+
+  it('右键单独复制值时保护空串及标记，其余文本仍按原文复制', () => {
+    for (const text of ['NULL', ' nuLl ', '\\N', ' \r\\N\t', '']) {
+      expect(copyCellText(text)).toBe(`"${text}"`);
+    }
+    for (const text of ['\\n', ' NULL!', '普通', 'a,b', 'x\ny\t"z"']) expect(copyCellText(text)).toBe(text);
+    expect(copyCellText(null)).toBe('NULL');
+    expect(copyCellText(0)).toBe('0');
+  });
+
+  it('旧复制 API、未引用标记和 HTML 单元格仍按原规则处理', () => {
+    const options = { format: 'tsv' as const, columns: ['a'], rows: [['NULL'], ['\\N'], [' null '], [null]] };
+    for (const preserveNullLiterals of [undefined, false]) {
+      const text = serializeCopy({ ...options, preserveNullLiterals });
+      expect(text).toBe('NULL\n\\N\n null \nNULL');
+      expect(planPasteFromText(text, target).cells.map(c => c.value)).toEqual([null, null, null, null]);
+    }
+    expect(planPasteFromText('<tr><td>NULL</td></tr>', target).cells[0].value).toBeNull();
+    expect(planPasteFromText('<tr><td>&quot;NULL&quot;</td></tr>', target).cells[0].value).toBe('"NULL"');
+  });
+
+  it('非空文本接受显式空串和标记，裸空字段、缺列及裸标记仍报错，列重排不改变引用坐标', () => {
+    const text = '""\tNULL\n\t"\\N"\n" null "\n\\N\t""';
+    const all = { ...target, columns: [col('a', { nullable: false }), col('b', { nullable: false })],
+      startCol: 1, columnIndexes: [1, 0] };
+    const plan = planPasteFromText(text, all);
+    expect(buildPastePlan(parseClipboard(text), all)).toEqual(plan);
+    expect(plan.cells.map(c => [c.row, c.column, c.value])).toEqual([[0, 'b', ''], [1, 'a', '\\N'], [2, 'b', ' null '], [3, 'a', '']]);
+    expect(plan.issues.map(c => [c.row, c.column, c.raw])).toEqual([[0, 'a', 'NULL'], [1, 'b', ''], [2, 'a', ''], [3, 'b', '\\N']]);
+    expect(plan.issues.every(c => c.reason.includes('NOT NULL'))).toBe(true);
+  });
+
+  it('明确引用不绕开数字和长度规则，非法文字不得传给修改计划', () => {
+    const numeric = { ...target, columns: [col('n', { dataType: 'int', nullable: true })] };
+    const plan = planPasteFromText('""\n"NULL"\n"\\N"\n"123"\nNULL', numeric);
+    expect(plan.cells.map(c => c.value)).toEqual(['123', null]);
+    expect(plan.issues.map(c => c.raw)).toEqual(['', 'NULL', '\\N']);
+    expect(plan.issues.every(c => c.reason.includes('不是合法数值'))).toBe(true);
+    expect(planPasteFromText('"NULL"', { ...target, columns: [col('v', { dataType: 'varchar(3)' })] }).issues[0].reason).toContain('超长');
   });
 });
 
