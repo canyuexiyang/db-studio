@@ -412,6 +412,8 @@ export interface MysqlFilterOptions {
   dialect: 'mysql';
   /** 仅用于有明确视图元数据时生成可复制的预览，不改变执行参数。 */
   view?: boolean;
+  /** 表格查询、计数和重查导出共用的正则参数形式，默认仍用普通占位符。 */
+  regexpBinding?: 'concat';
 }
 
 /** 按 Unicode 码点匹配，只拦截未配对的代理项，避免 UTF-8 编码时被替换为 U+FFFD。 */
@@ -456,7 +458,8 @@ function mysqlViewText(value: string): string {
   return 'CHAR(' + chunks.join(',') + ' USING utf8mb4)';
 }
 
-function mysqlCondition(c: FilterCondition, params: unknown[], literal: (value: string) => string) {
+function mysqlCondition(c: FilterCondition, params: unknown[], options?: MysqlFilterOptions) {
+  const literal = options?.view ? mysqlViewText : mysqlTextLiteral;
   const name = quoteIdentifier(c.column);
   const value = c.value ?? '';
   // SQL 与预览共用同一个条件结构。直接替换 SQL 里的问号会误改带问号的列名。
@@ -498,7 +501,8 @@ function mysqlCondition(c: FilterCondition, params: unknown[], literal: (value: 
   return {
     sql: build((entry) => {
       pushFilterParam(params, entry, false);
-      return '?';
+      // 只读 AST 无法解析 REGEXP ?。单参数 CONCAT 保持原始绑定，不改预览或其他操作符。
+      return c.operator === 'regexp' && options?.regexpBinding === 'concat' ? 'CONCAT(?)' : '?';
     }),
     preview: build(entry => entry === null ? 'NULL' : literal(entry)),
   };
@@ -553,7 +557,7 @@ function pgCondition(c: FilterCondition, options: PgFilterOptions, params: unkno
  */
 export function buildWhere(model: FilterModel, options?: PgFilterOptions | MysqlFilterOptions): BuiltWhere {
   const pg = options?.dialect === 'postgresql' ? options : undefined;
-  const literal = options?.dialect === 'mysql' && options.view ? mysqlViewText : mysqlTextLiteral;
+  const mysql = options?.dialect === 'mysql' ? options : undefined;
   if (pg?.startAt !== undefined && (!Number.isSafeInteger(pg.startAt) || pg.startAt < 1)) {
     throw new Error('PostgreSQL 筛选的起始参数序号无效');
   }
@@ -573,7 +577,7 @@ export function buildWhere(model: FilterModel, options?: PgFilterOptions | Mysql
       const c = g.conditions[ci];
       if (!c.column || !isConditionActive(c)) continue;
 
-      const { sql, preview } = pg ? pgCondition(c, pg, params) : mysqlCondition(c, params, literal);
+      const { sql, preview } = pg ? pgCondition(c, pg, params) : mysqlCondition(c, params, mysql);
       if (!sql || !preview) continue;
 
       if (innerSql.length > 0) {
@@ -652,7 +656,7 @@ export function quickFiltersForColumn(col: ColumnMeta): FilterOperator[] {
  * 返回 null 表示无有效条件（调用方直接不加 WHERE）。
  */
 export function toOpenTableFilter(model: FilterModel, options?: PgFilterOptions): { where: string; params: unknown[] } | null {
-  const built = buildWhere(model, options);
+  const built = buildWhere(model, options ?? { dialect: 'mysql', regexpBinding: 'concat' });
   if (!built.sql) return null;
   return { where: built.sql, params: built.params };
 }

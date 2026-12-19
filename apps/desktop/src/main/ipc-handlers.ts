@@ -63,7 +63,7 @@ import { MongoWorkspaceError } from './mongo-errors.js';
 import { getGlassState, setGlassEnabled, darwinMajor } from './window.js';
 import { buildColumnIndex } from '@dbstudio/core-schema-cache';
 import { checkReadOnly } from '@dbstudio/core-sql-guard';
-import { buildWhere } from '@dbstudio/core-filter';
+import { toOpenTableFilter } from '@dbstudio/core-filter';
 import { quoteQualified } from '@dbstudio/core-sql-ident';
 import { ColumnarReader } from '@dbstudio/core-ipc-codec';
 import type { CountTableRequest } from '../shared/ipc-channels.js';
@@ -551,10 +551,10 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
       )) {
         throw Object.assign(new Error('筛选逻辑无效'), { code: ERROR_CODES.VALIDATION });
       }
-      const where = filter ? buildWhere(filter) : null;
+      const built = filter ? toOpenTableFilter(filter) : null;
       const table = quoteQualified([req.database, req.table]);
-      const sql = `SELECT COUNT(*) FROM ${table}` + (where?.sql ? ` WHERE ${where.sql}` : '');
-      const out = await sessions.runQuery(req.connId, sql, where?.params, { queryId: req.queryId });
+      const sql = `SELECT COUNT(*) FROM ${table}` + (built ? ` WHERE ${built.where}` : '');
+      const out = await sessions.runQuery(req.connId, sql, built?.params, { queryId: req.queryId });
       if (out.cancelled) return null;
       const count = new ColumnarReader(out.payload).decodeCell(0, 0);
       if (count === null || !/^\d+$/.test(String(count))) throw new Error('数据库未返回有效行数');

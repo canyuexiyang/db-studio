@@ -738,6 +738,40 @@ describe('快捷筛选', () => {
     expect(quickFiltersForColumn(col('n', { dataType: 'int' }))).toEqual(['eq', 'isNull', 'isNotNull']);
   });
 
+  it('MySQL 表查询只包装正则参数，问号列名、分组、其他绑定和可读预览不变', () => {
+    const pattern = '^utf8mb[34]$';
+    const filter = model([
+      cond({ column: 'a?`b', operator: 'regexp', value: pattern }),
+      cond({ column: 'REGEXP ?', operator: 'eq', value: '?' }),
+      cond({ operator: 'regexp', value: 'NULL', logic: 'OR' }),
+      cond({ operator: 'regexp', enabled: false, value: 'ignored' }),
+    ]);
+    const params = [pattern, '?', 'NULL'];
+    const ordinary = {
+      sql: '(`a?``b` REGEXP ? AND `REGEXP ?` = ? OR `status` REGEXP ?)',
+      preview: "WHERE (`a?``b` REGEXP '^utf8mb[34]$' AND `REGEXP ?` = '?' OR `status` REGEXP 'NULL')",
+      params,
+    };
+    expect(buildWhere(filter)).toEqual(ordinary);
+    expect(buildWhere(filter, { dialect: 'mysql', view: true })).toEqual(ordinary);
+    expect(toOpenTableFilter(filter)).toEqual({
+      where: '(`a?``b` REGEXP CONCAT(?) AND `REGEXP ?` = ? OR `status` REGEXP CONCAT(?))',
+      params,
+    });
+  });
+
+  it('正则原文不进入执行 SQL，保留 Unicode 校验和 PostgreSQL 操作符限制', () => {
+    const value = "^(O'Reilly|\\\\|中文\\?)$";
+    const filter = model([cond({ operator: 'regexp', value })]);
+    expect(toOpenTableFilter(filter)).toEqual({ where: '`status` REGEXP CONCAT(?)', params: [value] });
+    expect(() => toOpenTableFilter(model([cond({ operator: 'regexp', value: '\ud800' })]))).toThrow(/Unicode/);
+    const pg = { dialect: 'postgresql' as const, startAt: 4, columns: [col('status', {
+      postgres: { oid: 25, attributeNumber: 1, typeKind: 'b', generated: false, insertable: true, updatable: true },
+    })] };
+    expect(() => toOpenTableFilter(filter, pg)).toThrow(/不支持/);
+    expect(toOpenTableFilter(model([cond({ value })]), pg)).toEqual({ where: '"status" = $4', params: [value] });
+  });
+
   it('toOpenTableFilter：无有效条件返回 null', () => {
     expect(toOpenTableFilter({ groups: [] })).toBeNull();
     expect(toOpenTableFilter(model([cond()]))).toEqual({ where: '`status` = ?', params: ['paid'] });

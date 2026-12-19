@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { toOpenTableFilter } from '@dbstudio/core-filter';
+import { checkReadOnly } from '@dbstudio/core-sql-guard';
 import {
   describeColumnScope,
   describeScopeOptions,
@@ -204,6 +205,18 @@ describe('resolveExport · 三种范围 + 仅可见列', () => {
     expect(r.source).toBe('requery');
     expect(r.sql).toBe('SELECT * FROM `order_db`.`orders` WHERE `id` > 10');
     expect(r.rows).toBeNull();
+  });
+
+  it.each([false, true])('正则筛选的导出重查经过只读守卫（仅可见列 = %s）', onlyVisibleColumns => {
+    const value = '^utf8mb[34]$';
+    const filter = toOpenTableFilter({ groups: [{ id: 'test', logic: 'AND', conditions: [
+      { id: 'name', column: 'name', operator: 'regexp', value },
+    ] }] });
+    const result = resolveExport({ scope: 'matched', database: 'd', tableName: 't', filter,
+      columns: COLUMNS, visibleColumns: ['id'], onlyVisibleColumns });
+    expect(checkReadOnly(result.sql!, 'mysql')).toMatchObject({ allowed: true, statementTypes: ['select'] });
+    expect(result.sql).toBe('SELECT ' + (onlyVisibleColumns ? '`id`' : '*') + ' FROM `d`.`t` WHERE `name` REGEXP CONCAT(?)');
+    expect(result.params).toEqual([value]);
   });
 
   it.each([false, true])('全部匹配传递筛选值及占位顺序（仅可见列 = %s）', (onlyVisibleColumns) => {
