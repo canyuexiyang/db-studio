@@ -27,7 +27,6 @@ import {
   typeDefaultLength,
   typeSupportsLength,
   typeSupportsScale,
-  validateDesign,
   buildCreateTable,
   buildAlterStatements,
   runAlterStatements,
@@ -101,11 +100,9 @@ export function TableDesigner({
   const [failureRefreshed, setFailureRefreshed] = useState(false);
   const mustReopen = isEdit && failure !== null && !failureRefreshed;
 
-  const issues = useMemo(() => validateDesign(design), [design]);
-  const errors = issues.filter((i) => i.level === 'error');
-
   // DDL 预览（diff 模式编辑表；新建表给完整 CREATE）
   const create = useMemo(() => buildCreateTable(database, design), [database, design]);
+  const errors = create.issues;
   const alter = useMemo(
     () =>
       isEdit && baseMeta
@@ -114,39 +111,29 @@ export function TableDesigner({
     [isEdit, database, baseMeta, design],
   );
 
-  // ---------- 列编辑 ----------
-  const updateColumn = useCallback((key: string, patch: Partial<DesignColumn>) => {
-    setDesign((d) => ({
-      ...d,
-      columns: d.columns.map((c) => (c.key === key ? { ...c, ...patch } : c)),
-    }));
-  }, []);
+  // 三个分区都用稳定的行 key 增删改，补丁类型跟随各自的模型。
+  function editRows<K extends 'columns' | 'indexes' | 'foreignKeys'>(field: K, empty: () => TableDesign[K][number]) {
+    return {
+      add: () => setDesign(d => ({ ...d, [field]: [...d[field], empty()] })),
+      remove: (key: string) => setDesign(d => ({ ...d, [field]: d[field].filter(row => row.key !== key) })),
+      update: (key: string, patch: Partial<TableDesign[K][number]>) => setDesign(d => ({
+        ...d, [field]: d[field].map(row => row.key === key ? { ...row, ...patch } : row),
+      })),
+    };
+  }
+  const { add: addColumn, remove: removeColumn, update: updateColumn } = editRows('columns', emptyColumn);
+  const { add: addIndex, remove: removeIndex, update: updateIndex } = editRows('indexes', emptyIndex);
+  const { add: addFk, remove: removeFk, update: updateFk } = editRows('foreignKeys', emptyForeignKey);
 
-  const changeColumnType = useCallback((key: string, type: string) => {
-    setDesign((d) => ({
-      ...d,
-      columns: d.columns.map((c) =>
-        c.key === key
-          ? {
-              ...c,
-              type,
-              length: typeDefaultLength(type),
-              scale: '',
-              // 切到非整数类型时清掉自增（校验会拦，这里主动清更友好）
-              autoIncrement: /^(tinyint|smallint|mediumint|int|bigint)$/.test(type) ? c.autoIncrement : false,
-            }
-          : c,
-      ),
-    }));
-  }, []);
-
-  const addColumn = useCallback(() => {
-    setDesign((d) => ({ ...d, columns: [...d.columns, emptyColumn()] }));
-  }, []);
-
-  const removeColumn = useCallback((key: string) => {
-    setDesign((d) => ({ ...d, columns: d.columns.filter((c) => c.key !== key) }));
-  }, []);
+  function changeColumnType(c: DesignColumn, type: string) {
+    updateColumn(c.key, {
+      type,
+      memberType: undefined,
+      length: typeDefaultLength(type),
+      scale: '',
+      autoIncrement: c.autoIncrement && /^(tinyint|smallint|mediumint|int|bigint)$/.test(type),
+    });
+  }
 
   const moveColumn = useCallback((key: string, dir: -1 | 1) => {
     setDesign((d) => {
@@ -157,32 +144,6 @@ export function TableDesigner({
       [cols[idx], cols[target]] = [cols[target], cols[idx]];
       return { ...d, columns: cols };
     });
-  }, []);
-
-  // ---------- 索引编辑 ----------
-  const addIndex = useCallback(() => {
-    setDesign((d) => ({ ...d, indexes: [...d.indexes, emptyIndex()] }));
-  }, []);
-
-  const updateIndex = useCallback((key: string, patch: Record<string, unknown>) => {
-    setDesign((d) => ({ ...d, indexes: d.indexes.map((i) => (i.key === key ? { ...i, ...patch } : i)) }));
-  }, []);
-
-  const removeIndex = useCallback((key: string) => {
-    setDesign((d) => ({ ...d, indexes: d.indexes.filter((i) => i.key !== key) }));
-  }, []);
-
-  // ---------- 外键编辑 ----------
-  const addFk = useCallback(() => {
-    setDesign((d) => ({ ...d, foreignKeys: [...d.foreignKeys, emptyForeignKey()] }));
-  }, []);
-
-  const updateFk = useCallback((key: string, patch: Record<string, unknown>) => {
-    setDesign((d) => ({ ...d, foreignKeys: d.foreignKeys.map((f) => (f.key === key ? { ...f, ...patch } : f)) }));
-  }, []);
-
-  const removeFk = useCallback((key: string) => {
-    setDesign((d) => ({ ...d, foreignKeys: d.foreignKeys.filter((f) => f.key !== key) }));
   }, []);
 
   // ---------- 保存 ----------
@@ -427,7 +388,7 @@ export function TableDesigner({
                         />
                       </td>
                       <td>
-                        <select value={c.type} disabled={saving} onChange={(e) => changeColumnType(c.key, e.target.value)}>
+                        <select value={c.type} disabled={saving} onChange={(e) => changeColumnType(c, e.target.value)}>
                           {TYPE_GROUPS.map((g) => (
                             <optgroup key={g.group} label={g.group}>
                               {g.types.map((t) => (
@@ -457,7 +418,7 @@ export function TableDesigner({
                         <input
                           type="checkbox"
                           checked={c.unsigned}
-                          disabled={saving}
+                          disabled={saving || !!c.memberType}
                           onChange={(e) => updateColumn(c.key, { unsigned: e.target.checked })}
                         />
                       </td>

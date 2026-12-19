@@ -28,6 +28,8 @@ export interface DesignColumn {
   name: string;
   /** 基础类型，如 int / varchar / decimal */
   type: string;
+  /** 仅从原表读取的 ENUM / SET 声明，保留引号和成员间隔。生成前必须完整校验。 */
+  memberType?: string;
   /** 长度（varchar(N) 的 N） */
   length: string;
   /** 小数位（decimal(M,D) 的 D） */
@@ -112,8 +114,8 @@ export const TYPE_GROUPS: { group: string; types: { name: string; hasLength: boo
       { name: 'longtext', hasLength: false, hasScale: false },
       { name: 'binary', hasLength: true, hasScale: false },
       { name: 'varbinary', hasLength: true, hasScale: false },
-      { name: 'enum', hasLength: true, hasScale: false },
-      { name: 'set', hasLength: true, hasScale: false },
+      { name: 'enum', hasLength: false, hasScale: false },
+      { name: 'set', hasLength: false, hasScale: false },
     ],
   },
   {
@@ -147,14 +149,16 @@ export const TYPE_GROUPS: { group: string; types: { name: string; hasLength: boo
   },
 ];
 
+const TYPES = new Map(TYPE_GROUPS.flatMap(g => g.types).map(t => [t.name, t]));
+
 /** 该类型是否支持长度参数（决定 UI 是否显示长度框） */
 export function typeSupportsLength(type: string): boolean {
-  return TYPE_GROUPS.flatMap((g) => g.types).find((t) => t.name === type)?.hasLength ?? false;
+  return TYPES.get(type)?.hasLength ?? false;
 }
 
 /** 该类型是否支持小数位 */
 export function typeSupportsScale(type: string): boolean {
-  return TYPE_GROUPS.flatMap((g) => g.types).find((t) => t.name === type)?.hasScale ?? false;
+  return TYPES.get(type)?.hasScale ?? false;
 }
 
 // ---------- 工厂 ----------
@@ -247,99 +251,122 @@ export interface DesignIssue {
   message: string;
 }
 
+const MEMBER_TYPE = /^(enum|set)$/;
+
+/** 逐项消耗单引号成员，双写引号是唯一转义。反斜杠依赖 sql_mode，不能安全复用。 */
+function invalidMembers(c: DesignColumn): boolean {
+  if (!MEMBER_TYPE.test(c.type)) return false;
+  const declaration = c.memberType ?? '';
+  const head = /^(enum|set)[ \t\r\n]*\(/.exec(declaration);
+  if (!head || head[1] !== c.type || c.unsigned || c.length || c.scale) return true;
+  const item = /[ \t\r\n]*'((?:[^'\\\0\p{Cs}]|'')*)'[ \t\r\n]*([,)])/uy;
+  item.lastIndex = head[0].length;
+  const set = c.type === 'set';
+  for (let left = set ? 64 : 65535; left > 0; left--) {
+    const match = item.exec(declaration);
+    if (!match || (set && match[1].includes(','))) return true;
+    if (match[2] === ')') return item.lastIndex !== declaration.length;
+  }
+  return true;
+}
+
 export function validateDesign(d: TableDesign): DesignIssue[] {
   const issues: DesignIssue[] = [];
+  function issue(field: string, message: string, level: DesignIssue['level'] = 'error') {
+    issues.push({ level, field, message });
+  }
 
   if (!d.tableName.trim()) {
-    issues.push({ level: 'error', field: 'tableName', message: '表名不能为空' });
+    issue('tableName', '表名不能为空');
   } else if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(d.tableName.trim())) {
-    issues.push({ level: 'error', field: 'tableName', message: '表名只能含字母、数字、下划线，且以字母或下划线开头' });
+    issue('tableName', '表名只能含字母、数字、下划线，且以字母或下划线开头');
   }
 
   if (d.columns.length === 0) {
-    issues.push({ level: 'error', field: 'columns', message: '至少需要一列' });
+    issue('columns', '至少需要一列');
   }
 
   const seen = new Set<string>();
-  const pkCols: string[] = [];
   for (const c of d.columns) {
+    const field = `col:${c.key}`;
     if (!c.name.trim()) {
-      issues.push({ level: 'error', field: `col:${c.key}`, message: '字段名不能为空' });
+      issue(field, '字段名不能为空');
     } else if (seen.has(c.name.trim().toLowerCase())) {
-      issues.push({ level: 'error', field: `col:${c.key}`, message: `字段名「${c.name}」重复` });
+      issue(field, `字段名「${c.name}」重复`);
     } else {
       seen.add(c.name.trim().toLowerCase());
     }
 
     if (!c.type) {
-      issues.push({ level: 'error', field: `col:${c.key}`, message: '字段类型不能为空' });
+      issue(field, '字段类型不能为空');
+    } else if (invalidMembers(c)) {
+      issue(field, `字段 ${c.name} 的成员清单无效或不支持，请用 SQL 编辑器处理`);
     }
 
     if (c.length && !/^\d+$/.test(c.length)) {
-      issues.push({ level: 'error', field: `col:${c.key}`, message: `字段 ${c.name} 的长度必须是数字` });
+      issue(field, `字段 ${c.name} 的长度必须是数字`);
     }
     if (c.scale && !/^\d+$/.test(c.scale)) {
-      issues.push({ level: 'error', field: `col:${c.key}`, message: `字段 ${c.name} 的小数位必须是数字` });
+      issue(field, `字段 ${c.name} 的小数位必须是数字`);
     }
     if (c.length && c.scale && Number(c.scale) > Number(c.length)) {
-      issues.push({ level: 'error', field: `col:${c.key}`, message: `字段 ${c.name} 的小数位不能超过长度` });
+      issue(field, `字段 ${c.name} 的小数位不能超过长度`);
     }
 
     if (c.autoIncrement && !c.isPrimaryKey && !d.columns.some((x) => x.isPrimaryKey)) {
       // MySQL 允许非主键自增（需有索引），但设计器简化：提示即可
-      issues.push({ level: 'warning', field: `col:${c.key}`, message: `自增字段 ${c.name} 建议设为主键` });
+      issue(field, `自增字段 ${c.name} 建议设为主键`, 'warning');
     }
     if (c.autoIncrement && !/^(tinyint|smallint|mediumint|int|bigint)$/.test(c.type)) {
-      issues.push({ level: 'error', field: `col:${c.key}`, message: `字段 ${c.name}：只有整数类型可以自增` });
+      issue(field, `字段 ${c.name}：只有整数类型可以自增`);
     }
 
-    if (c.isPrimaryKey) {
-      pkCols.push(c.name.trim());
-      if (c.nullable) {
-        issues.push({ level: 'error', field: `col:${c.key}`, message: `主键字段 ${c.name} 不能为 NULL` });
-      }
+    if (c.isPrimaryKey && c.nullable) {
+      issue(field, `主键字段 ${c.name} 不能为 NULL`);
     }
   }
 
   if (d.columns.filter((c) => c.autoIncrement).length > 1) {
-    issues.push({ level: 'error', field: 'columns', message: '一张表只能有一个自增字段' });
+    issue('columns', '一张表只能有一个自增字段');
   }
 
   // 索引：名字可空（自动生成），但列必须存在
   for (const idx of d.indexes) {
+    const field = `idx:${idx.key}`;
     if (idx.columns.length === 0) {
-      issues.push({ level: 'error', field: `idx:${idx.key}`, message: '索引至少要选一个字段' });
+      issue(field, '索引至少要选一个字段');
     }
     for (const ic of idx.columns) {
       if (!seen.has(ic.column.trim().toLowerCase())) {
-        issues.push({ level: 'error', field: `idx:${idx.key}`, message: `索引引用了不存在的字段「${ic.column}」` });
+        issue(field, `索引引用了不存在的字段「${ic.column}」`);
       }
       if (ic.prefixLength && !/^\d+$/.test(ic.prefixLength)) {
-        issues.push({ level: 'error', field: `idx:${idx.key}`, message: `索引前缀长度必须是数字` });
+        issue(field, `索引前缀长度必须是数字`);
       }
     }
   }
 
   // 外键：列/引用列数量要一致，且引用了存在的字段
   for (const fk of d.foreignKeys) {
+    const field = `fk:${fk.key}`;
     if (fk.columns.length === 0) {
-      issues.push({ level: 'error', field: `fk:${fk.key}`, message: '外键至少要选一个字段' });
+      issue(field, '外键至少要选一个字段');
     }
     if (!fk.refTable.trim()) {
-      issues.push({ level: 'error', field: `fk:${fk.key}`, message: '外键引用表不能为空' });
+      issue(field, '外键引用表不能为空');
     }
     if (fk.columns.length !== fk.refColumns.length) {
-      issues.push({ level: 'error', field: `fk:${fk.key}`, message: '外键字段与引用字段数量必须一致' });
+      issue(field, '外键字段与引用字段数量必须一致');
     }
     for (const c of fk.columns) {
       if (!seen.has(c.trim().toLowerCase())) {
-        issues.push({ level: 'error', field: `fk:${fk.key}`, message: `外键引用了不存在的字段「${c}」` });
+        issue(field, `外键引用了不存在的字段「${c}」`);
       }
     }
     if ((fk.onDelete === 'SET NULL' || fk.onUpdate === 'SET NULL')) {
       const nullableOk = fk.columns.every((c) => d.columns.find((x) => x.name.trim().toLowerCase() === c.trim().toLowerCase())?.nullable);
       if (!nullableOk) {
-        issues.push({ level: 'warning', field: `fk:${fk.key}`, message: 'SET NULL 行为要求外键字段允许 NULL' });
+        issue(field, 'SET NULL 行为要求外键字段允许 NULL', 'warning');
       }
     }
   }
@@ -354,6 +381,7 @@ const NUMERIC_TYPES = /^(tinyint|smallint|mediumint|int|integer|bigint|decimal|n
 const VALUE_FUNCS = /^(NOW\(\)|CURRENT_TIMESTAMP(?:\(\))?|NULL|UUID\(\)|RAND\(\))$/i;
 
 function columnType(c: DesignColumn): string {
+  if (MEMBER_TYPE.test(c.type)) return c.memberType!;
   let t = c.type;
   const hasLen = typeSupportsLength(c.type);
   if (hasLen && c.length) {
@@ -376,18 +404,12 @@ function columnDefault(c: DesignColumn): string {
   return ` DEFAULT '${v.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
 }
 
-function columnCharset(c: DesignColumn): string {
-  const parts: string[] = [];
-  if (c.charset) parts.push(`CHARACTER SET ${c.charset}`);
-  if (c.collation) parts.push(`COLLATE ${c.collation}`);
-  return parts.length ? ' ' + parts.join(' ') : '';
-}
-
 function columnDef(c: DesignColumn): string {
   // 顺序按 MySQL 语法：类型 → 字符集/排序规则 → NULL → 默认 → 自增 → 注释
   // 🔴 CHARACTER SET 必须在 NULL/NOT NULL 之前（真库实测：反了是 ER_PARSE_ERROR）
   let s = `  ${quoteIdentifier(c.name)} ${columnType(c)}`;
-  s += columnCharset(c);
+  if (c.charset) s += ` CHARACTER SET ${c.charset}`;
+  if (c.collation) s += ` COLLATE ${c.collation}`;
   s += c.nullable ? ' NULL' : ' NOT NULL';
   s += columnDefault(c);
   if (c.autoIncrement) s += ' AUTO_INCREMENT';
@@ -397,7 +419,7 @@ function columnDef(c: DesignColumn): string {
 
 // ---------- DDL 生成：索引 / 外键 ----------
 
-function indexDef(idx: DesignIndex): string | null {
+function indexDef(idx: DesignIndex, includeComment = true): string | null {
   if (idx.columns.length === 0) return null;
   const parts = idx.columns.map((ic) => {
     const name = quoteIdentifier(ic.column);
@@ -405,7 +427,7 @@ function indexDef(idx: DesignIndex): string | null {
   });
   const name = idx.name.trim() || autoIndexName(idx);
   const kind = idx.kind === 'unique' ? 'UNIQUE ' : idx.kind === 'fulltext' ? 'FULLTEXT ' : idx.kind === 'spatial' ? 'SPATIAL ' : '';
-  return `  ${kind}INDEX ${quoteIdentifier(name)} (${parts.join(', ')})${idx.comment ? ` COMMENT '${idx.comment.replace(/'/g, "''")}'` : ''}`;
+  return `  ${kind}INDEX ${quoteIdentifier(name)} (${parts.join(', ')})${includeComment && idx.comment ? ` COMMENT '${idx.comment.replace(/'/g, "''")}'` : ''}`;
 }
 
 /** 自动生成索引名（未命名时）：idx_<col1>_<col2>（复合取前两个） */
@@ -487,6 +509,7 @@ export function buildAlterStatements(
   original: { columns: { name: string; dataType: string; nullable: boolean; defaultValue: string | null; comment: string | null; isPrimaryKey: boolean; autoIncrement: boolean; charset: string | null; collation: string | null }[] },
   design: TableDesign,
 ): AlterDiff {
+  if (design.columns.some(invalidMembers)) return { statements: [], summary: [] };
   const stmts: string[] = [];
   const summary: string[] = [];
   const qualified = quoteQualified([database, tableName]);
@@ -553,21 +576,17 @@ export function buildAlterStatements(
   // 索引：v1 只生成「新增索引」（原有索引的删除需要索引元数据支持，v1 设计器
   // 新建索引保存后刷新 schema；删除索引走 SQL 编辑器）
   for (const idx of design.indexes) {
-    if (idx.columns.length === 0) continue;
-    const name = idx.name.trim() || autoIndexName(idx);
-    const kind = idx.kind === 'unique' ? 'UNIQUE ' : idx.kind === 'fulltext' ? 'FULLTEXT ' : idx.kind === 'spatial' ? 'SPATIAL ' : '';
-    const cols = idx.columns
-      .map((ic) => (ic.prefixLength ? `${quoteIdentifier(ic.column)}(${ic.prefixLength})` : quoteIdentifier(ic.column)))
-      .join(', ');
-    stmts.push(`ALTER TABLE ${qualified} ADD ${kind}INDEX ${quoteIdentifier(name)} (${cols})`);
-    summary.push(`新增索引 ${name}`);
+    const def = indexDef(idx, false);
+    if (!def) continue;
+    stmts.push(`ALTER TABLE ${qualified} ADD ${def.trim()}`);
+    summary.push(`新增索引 ${idx.name.trim() || autoIndexName(idx)}`);
   }
 
   // 外键：同上，v1 只生成新增
   for (const fk of design.foreignKeys) {
     const def = fkDef(fk, database);
     if (def) {
-      stmts.push(`ALTER TABLE ${qualified} ADD ${def.trim().replace(/^  /, '')}`);
+      stmts.push(`ALTER TABLE ${qualified} ADD ${def.trim()}`);
       summary.push(`新增外键 ${fk.name.trim() || fk.columns[0]}`);
     }
   }
@@ -675,13 +694,15 @@ export function designFromTableMeta(tableName: string, meta: {
 }): TableDesign {
   const columns: DesignColumn[] = meta.columns.map((c) => {
     const parsed = parseDataType(c.dataType);
+    const members = MEMBER_TYPE.test(parsed.base);
     return {
       key: nextKey('col'),
       name: c.name,
       type: parsed.base,
+      memberType: members ? c.dataType.trim().replace(/^[a-z]+/i, parsed.base) : undefined,
       length: parsed.length,
       scale: parsed.scale,
-      unsigned: /unsigned/i.test(c.dataType),
+      unsigned: !members && /unsigned/i.test(c.dataType),
       nullable: c.nullable,
       defaultValue: c.defaultValue,
       autoIncrement: c.autoIncrement,

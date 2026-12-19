@@ -247,6 +247,83 @@ describe('buildAlterStatements', () => {
       diff.statements.some((s) => s.includes('ADD CONSTRAINT') && s.includes('FOREIGN KEY (`id`) REFERENCES `db`.`users`')),
     ).toBe(true);
   });
+
+  it('复合索引保留前缀与类型，仅建表预览附索引注释', () => {
+    const d = baseDesign();
+    d.indexes.push({ ...emptyIndex(), kind: 'unique', comment: "it's", columns: [
+      { column: 'name', prefixLength: '16' }, { column: 'id', prefixLength: '' },
+    ] });
+    const index = 'UNIQUE INDEX `idx_name_id` (`name`(16), `id`)';
+    expect(buildCreateTable('db', d).sql).toContain(index + " COMMENT 'it''s'");
+    expect(buildAlterStatements('db', 't', original, d).statements).toEqual(['ALTER TABLE `db`.`t` ADD ' + index]);
+  });
+});
+
+describe('已有 ENUM 和 SET 的成员只读保真', () => {
+  function design(dataType: string) {
+    const column = { name: 'choice', dataType, nullable: true, defaultValue: null, comment: null,
+      isPrimaryKey: false, isUnique: false, autoIncrement: false, charset: null, collation: null };
+    const meta = { comment: null, engine: 'InnoDB', collation: null,
+      columns: [column, { ...column, name: 'note', dataType: 'varchar(72)' }] };
+    const d = designFromTableMeta('orders', meta);
+    return { d, alter: () => buildAlterStatements('db', 'orders', meta, d), create: () => buildCreateTable('db', d) };
+  }
+
+  it.each([
+    "enum('paid','unpaid','refunded')",
+    "ENUM('Yes','No','NULL','x,y','','unsigned',' ⏰  ⛱️','O''Brien','''()''')",
+    "set('Manager','Signed','UNSIGNED','a  b','a\tb','X''Y','𠮷')",
+    "SeT ( '首项' ,  '末项' )",
+  ])('未改不产生语句，修改注释只保留目标列与完整声明 %s', dataType => {
+    const { d, alter, create } = design(dataType);
+    const choice = d.columns[0];
+    const declaration = dataType.replace(/^[a-z]+/i, word => word.toLowerCase());
+    const definition = '`choice` ' + declaration + ' NULL';
+    expect(choice.unsigned).toBe(false);
+    expect(validateDesign(d)).toEqual([]);
+    expect(create().sql).toContain(definition);
+    expect(alter()).toEqual({ statements: [], summary: [] });
+    d.columns[1].comment = '只改备注列';
+    expect(alter().statements).toEqual(["ALTER TABLE `db`.`orders` MODIFY `note` varchar(72) NULL COMMENT '只改备注列'"]);
+    d.columns[1].comment = '';
+    choice.comment = '只改选择列';
+    expect(alter()).toEqual({ statements: [`ALTER TABLE \`db\`.\`orders\` MODIFY ${definition} COMMENT '只改选择列'`],
+      summary: ['修改字段 choice'] });
+  });
+
+  it.each(['enum', 'set'])('%s 缺失、截断、尾随语法或模式不明时整份设计禁止生成', kind => {
+    for (const list of ['', '()', '( )', '(4)', '(a)', '("a")', "('x',)", "('x','y)", "('x' 'y')",
+      "('x') unsigned", "('x') DEFAULT 'extra'", "('x') /* extra */", "('x',, 'y')", "('a\\b')",
+      "('a\0b')", "('a\ud800b')", "('x''y') extra", "('单引号''未闭合)"]) {
+      const { d, create, alter } = design(kind + list);
+      d.columns[1].comment = '不能产生部分语句';
+      expect(validateDesign(d).some(i => i.level === 'error' && i.message.includes('成员')), list).toBe(true);
+      expect(create().sql).toBeNull();
+      expect(alter().statements).toEqual([]);
+    }
+    expect(typeSupportsLength(kind)).toBe(false);
+  });
+
+  it.each([['set', 64], ['enum', 65_535]] as const)('%s 接受 %i 项，再多一项拒绝', (kind, max) => {
+    const values = Array.from({ length: max }, (_, i) => `'v${i}'`).join(',');
+    const legal = design(`${kind}(${values})`);
+    expect(legal.create().sql).toContain(`${kind}(${values})`);
+    expect(legal.alter().statements).toEqual([]);
+    const over = design(`${kind}(${values},'extra')`);
+    over.d.columns[0].comment = 'changed';
+    expect(over.create().sql).toBeNull();
+    expect(over.alter().statements).toEqual([]);
+  });
+
+  it('切换类型不会借用旧清单，SET 不接受含逗号的成员', () => {
+    const { d, create, alter } = design("enum('x','y')");
+    d.columns[0].type = 'set';
+    expect(create().sql).toBeNull();
+    expect(alter().statements).toEqual([]);
+    d.columns[0].type = 'text';
+    expect(alter().statements).toEqual(['ALTER TABLE `db`.`orders` MODIFY `choice` text NULL']);
+    expect(design("set('x,y')").create().sql).toBeNull();
+  });
 });
 
 describe('designFromTableMeta / parseDataType', () => {
