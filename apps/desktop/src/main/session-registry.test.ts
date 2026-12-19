@@ -516,6 +516,22 @@ describe('🔴 只读拦截（唯一安全层）', () => {
     expect(out.rowCount).toBe(1);
   });
 
+  it('只读连接的 JSON 计划仅流式转发一次原文，返回结果不绑定源表', async () => {
+    const sql = "EXPLAIN FORMAT=JSON SELECT /* 原文 */ id FROM users WHERE name='a;b'";
+    const streamed = vi.fn(async (_sql: string, _params: unknown[], stream: QueryRowObserver) => {
+      stream.onFields([{ name: 'EXPLAIN', type: 253 }]);
+      stream.onRow(['{"query_block":{"select_id":1}}']);
+    });
+    Object.assign(driver, { queryRows: streamed });
+    await expect(registry.runQuery('c1', sql)).resolves.toMatchObject({
+      rowCount: 1, statementKind: 'select', source: null, cancelled: false,
+    });
+    await expect(registry.runQuery('c1', sql + ' FOR UPDATE')).rejects.toMatchObject({ code: 'READ_ONLY' });
+    expect(streamed).toHaveBeenCalledOnce();
+    expect(streamed).toHaveBeenCalledWith(sql, [], expect.any(Object));
+    expect(driver.calls.some(c => c.sql.includes('EXPLAIN'))).toBe(false);
+  });
+
   it('🔴 DELETE 被拦（即使 UI 没置灰）', async () => {
     await expect(registry.runQuery('c1', 'DELETE FROM t')).rejects.toMatchObject({
       code: 'READ_ONLY',
