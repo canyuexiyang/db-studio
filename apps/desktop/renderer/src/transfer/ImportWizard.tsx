@@ -53,6 +53,18 @@ type ImportProgress = Pick<ImportMsg, 'bytesRead' | 'totalBytes'> & { rowsDone: 
 
 type ImportFileFormat = 'csv' | 'tsv' | 'xlsx' | 'json';
 
+export function renderImportSqlPreview(previewCount: number, sqlPreview: string) {
+  return (
+    <div className="import-sql-wrap" data-testid="import-sql-preview">
+      <div className="import-sql-note">
+        预览前 {Math.min(20, previewCount)} 行，导入时按相同规则分批写入。
+        <label><input type="checkbox" />换行</label>
+      </div>
+      <pre className="import-sql">{sqlPreview || '未映射列或全部行校验失败'}</pre>
+    </div>
+  );
+}
+
 export function renderImportNextButton(
   step: 2 | 3, mappedCount: number, reparsing: boolean, allInvalid: boolean, setStep: (next: 3 | 4) => void,
 ) {
@@ -442,7 +454,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
                   json 也吃编码（旧系统导出的 JSON 常带 BOM）；xlsx 自带编码，隐藏。
                 */}
                 {fileFormat !== 'xlsx' ? (
-                  <label className="ce-check import-enc" title="文本编码：GBK 是中文旧系统导出的常见编码">
+                  <label className="ce-check import-enc" title="旧版中文系统常用 GBK">
                     编码
                     <select
                       value={encoding}
@@ -456,7 +468,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
                   </label>
                 ) : null}
                 {streaming ? (
-                  <label className="ce-check import-delim" title="字段分隔符（探测错了就改这里）">
+                  <label className="ce-check import-delim" title="手动修正分隔符">
                     分隔符
                     <select
                       value={delimiter}
@@ -521,7 +533,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
                         <select
                           value={parsers[i] ?? 'auto'}
                           onChange={(e) => changeParsers(i, e.target.value as ImportParseAs)}
-                          title="只做无歧义归一化：数字去千分位、日期统一 - 分隔、布尔转 1/0"
+                          title="数字去千分位，日期用 - 分隔，布尔转 1/0"
                           data-testid={`import-parse-${i}`}
                         >
                           <option value="auto">自动</option>
@@ -592,14 +604,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
                   </button>
                 </div>
               </div>
-              {previewMode === 'sql' ? (
-                <div className="import-sql-wrap" data-testid="import-sql-preview">
-                  <div className="import-sql-note">
-                    预览前 {Math.min(20, previewCount)} 行；实际执行由 worker 按同一语义分批生成。
-                  </div>
-                  <pre className="import-sql">{sqlPreview || '（没有可预览的 SQL：列映射为空或全部行校验失败）'}</pre>
-                </div>
-              ) : (
+              {previewMode === 'sql' ? renderImportSqlPreview(previewCount, sqlPreview) : (
               <div className="import-preview-grid" data-testid="import-preview">
                 <table>
                   <thead>
@@ -686,7 +691,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
                           className="xf-retry"
                           onClick={() => void startImport(retryRows)}
                           data-testid="import-retry"
-                          title="只重新导入这些失败行（其余行不再处理）"
+                          title="仅重试失败行"
                         >
                           重试失败行（{retryRows.length}）
                         </button>
@@ -695,7 +700,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
                         className="xf-retry"
                         onClick={() => void exportIssuesCsv()}
                         data-testid="import-issues-csv"
-                        title="把失败明细存成 CSV（带 UTF-8 BOM，Excel 直接打开不乱码）"
+                        title="导出含 UTF-8 BOM 的 CSV，便于 Excel 打开"
                       >
                         <IconExport /> 导出失败明细 CSV（{result.invalidDetail.length}）
                       </button>

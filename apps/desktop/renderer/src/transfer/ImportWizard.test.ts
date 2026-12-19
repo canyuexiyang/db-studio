@@ -1,11 +1,36 @@
 import { readFileSync } from 'node:fs';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { renderImportNextButton } from './ImportWizard';
+import { renderImportNextButton, renderImportSqlPreview } from './ImportWizard';
 
 function nextButton(mappedCount: number, reparsing = false, step: 2 | 3 = 2, allInvalid = false) {
   return renderToStaticMarkup(renderImportNextButton(step, mappedCount, reparsing, allInvalid, () => undefined));
 }
+
+describe('导入向导 SQL 预览', () => {
+  it('换行由未选中的原生复选框控制，长串、空格和硬换行原样放入代码块', () => {
+    const sql = 'INSERT INTO t VALUES (  1,  2  );\n  SELECT ' + 'a'.repeat(3005) + '  ;';
+    const preview = renderToStaticMarkup(renderImportSqlPreview(51, sql));
+    expect(preview).toContain('data-testid="import-sql-preview"');
+    expect(preview).toContain('预览前 20 行');
+    expect(preview).toMatch(/<label><input type="checkbox"\s*\/>换行<\/label>/);
+    expect(preview).not.toContain('checked');
+    expect(preview).toContain('<pre class="import-sql">' + sql + '</pre>');
+  });
+
+  it('默认保留横向滚动，仅显式开启时对本区域的长词断行，两种状态均可纵向滚动', () => {
+    const css = readFileSync(new URL('../styles.css', import.meta.url), 'utf8');
+    const base = css.match(/^pre\.import-sql\s*\{([^}]*)\}/m)?.[1];
+    expect(base).toMatch(/white-space:\s*pre;/);
+    expect(base).toMatch(/max-height:\s*240px;/);
+    expect(base).toMatch(/overflow:\s*auto;/);
+    const wrapped = css.match(/^\.import-sql-note:has\(input:checked\)\s*\+\s*pre\.import-sql\s*\{([^}]*)\}/m)?.[1];
+    expect(wrapped).toMatch(/white-space:\s*pre-wrap;/);
+    expect(wrapped).toMatch(/word-break:\s*normal;/);
+    expect(wrapped).toMatch(/overflow-wrap:\s*anywhere;/);
+    expect(wrapped).not.toMatch(/(?:max-height|overflow|user-select):/);
+  });
+});
 
 describe('导入向导的下一步', () => {
   it('全部跳过时说明需要映射列，选回任一列后清除禁用态和原因', () => {
