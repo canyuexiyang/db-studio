@@ -317,6 +317,71 @@ describe('MySQL 演示用户反查订单', () => {
   });
 });
 
+describe('MySQL 演示订单明细的外键候选值', () => {
+  const target = { connId: 'c1', database: 'order_db', table: 'order', valueColumn: 'order_no', displayColumn: null };
+  const lookup = (keyword?: string | null, limit?: number) =>
+    backend.schemaGetReferencedValues({ ...target, keyword, limit });
+  const item = (value: string) => ({ value, label: value });
+
+  it('按文本顺序跨越六、七、八位，标签和回填值都是实际订单号', async () => {
+    const first = ['NO100000', 'NO1000000', 'NO10000000', 'NO10000001', 'NO10000002', 'NO10000003'];
+    for (const kw of [undefined, null, '', '  ', 'n', 'o', 'No', '\t nO100 \n', 'O10']) {
+      expect(await lookup(kw, 6)).toEqual({ items: first.map(item), truncated: true });
+    }
+    for (const value of [...first, 'NO999999', 'NO9999999', 'NO12549999']) {
+      expect((await lookup(value, 1)).items).toEqual([item(value)]);
+      const found = await open({ where: '`order_no` = ?', whereParams: [value] });
+      expect(found.reader.decodeCell(0, 1)).toBe(value);
+    }
+  });
+
+  it('保留默认 200、上下限与精确截断判断，边界命中不重复', async () => {
+    for (const [requested, cap] of [[undefined, 200], [-7, 1], [0, 1], [3.9, 3], [500, 500], [501, 500]] as const) {
+      const page = await lookup('', requested);
+      expect(page.items).toHaveLength(cap);
+      expect(page.truncated).toBe(true);
+      const values = page.items.map(row => row.value);
+      expect(values).toEqual([...new Set(values)].sort());
+    }
+    const expected = ['NO1254999', ...Array.from({ length: 10 }, (_, d) => 'NO1254999' + d)];
+    expect(await lookup('no1254999', 10)).toEqual({ items: expected.slice(0, 10).map(item), truncated: true });
+    expect(await lookup('no1254999', 11)).toEqual({ items: expected.map(item), truncated: false });
+    expect(await lookup('12549999')).toEqual({ items: [item('NO12549999')], truncated: false });
+  });
+
+  it('中间与末尾匹配按字面量搜索，通配符、越界和畸形输入均不返回候选', async () => {
+    expect(await lookup('0000000')).toEqual({ items: [item('NO10000000')], truncated: false });
+    expect(await lookup('005', 3)).toEqual({
+      items: ['NO10000005', 'NO1000005', 'NO10000050'].map(item), truncated: true,
+    });
+    for (const kw of ['%', '_', '\\', 'NO12550000', 'NO000001', '100000000', 'NO 1', '1NO', '空', '9'.repeat(100_000)]) {
+      expect(await lookup(kw)).toEqual({ items: [], truncated: false });
+    }
+    expect(await lookup('NO', Number.NaN)).toEqual({ items: [], truncated: false });
+    expect(await lookup(['NO'] as unknown as string)).toEqual({ items: [], truncated: false });
+  });
+
+  it('连续检索稀少的七位片段和无匹配的八位纯数字，不遍历千万条订单', async () => {
+    // 七位片段最多只需在两端之一加一位。独立列出全部合法拼法作参照。
+    for (let i = 0; i < 128; i++) {
+      const digits = String((i * 97_351) % 10_000_000).padStart(7, '0');
+      const all = new Set([digits]);
+      for (let n = 0; n < 10; n++) {
+        all.add(n + digits);
+        all.add(digits + n);
+      }
+      const expected = [...all].filter(s => s[0] !== '0' && Number(s) < 12_550_000).sort().map(s => item('NO' + s));
+      expect(await lookup(digits)).toEqual({ items: expected, truncated: false });
+      expect(await lookup('9' + digits)).toEqual({ items: [], truncated: false });
+    }
+  });
+
+  it('原用户候选不改用订单号', async () => {
+    expect(await backend.schemaGetReferencedValues({ ...target, table: 'user', valueColumn: 'id', keyword: '1799' }))
+      .toEqual({ items: [{ value: '1799', label: '用户 1799' }], truncated: false });
+  });
+});
+
 describe('MySQL 演示订单与明细按订单号双向定位', () => {
   it('从明细第七行跳到订单、从降序首单反查明细，均按界面生成的单项条件定位', async () => {
     const detail = await open({ table: 'order_item', offset: 6, limit: 1 });

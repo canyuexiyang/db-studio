@@ -91,6 +91,7 @@ import {
   DEMO_WIDE_TABLE_NAME,
   demoIdOffset,
   demoIdRange,
+  demoOrderCandidates,
   demoOrderOffset,
   buildDemoPayload,
   buildDemoWidePayload,
@@ -767,7 +768,7 @@ const demoBackend: Backend = {
   /**
    * V9：demo 外键。
    *
-   * 只给 `order` 表配 `user_id → user.id`（demo 数据里 user_id 真实存在，
+   * 明细按订单号关联订单，订单按 `user_id → user.id`（demo 数据里 user_id 真实存在，
    * 值域 1000~1899）。刻意不给每张表都配：e2e 要能断言
    * 「有外键的表画链接、没有的表不画」两种形态。
    */
@@ -804,19 +805,25 @@ const demoBackend: Backend = {
   },
 
   /**
-   * V9：demo 候选值。与 buildDemoPayload 的 user_id 生成规则同源
-   * （`1000 + (r % 900)`），所以选出来的值在表里真实存在。
+   * V9：demo 候选值。与 buildDemoPayload 的订单号和用户编号生成规则同源。
    */
   schemaGetReferencedValues: async (req) => {
-    const total = DEMO_ORDER_USERS.count;
     const limit = Math.max(1, Math.min(500, Math.floor(req.limit ?? 200)));
+    if (!Number.isFinite(limit) || (req.keyword != null && typeof req.keyword !== 'string')) {
+      return { items: [], truncated: false };
+    }
     const kw = (req.keyword ?? '').trim();
-    const items: { value: unknown; label: string }[] = [];
-    for (let i = 0; i < total && items.length <= limit; i++) {
-      const id = DEMO_ORDER_USERS.first + i;
-      const label = `用户 ${id}`;
-      if (kw && !String(id).includes(kw) && !label.includes(kw)) continue;
-      items.push({ value: String(id), label });
+    let items: { value: string; label: string }[];
+    if (req.database === 'order_db' && req.table === 'order' && req.valueColumn === 'order_no') {
+      items = demoOrderCandidates(demoRowCount(req.database, req.table), kw, limit + 1);
+    } else {
+      items = [];
+      for (let i = 0; i < DEMO_ORDER_USERS.count && items.length <= limit; i++) {
+        const id = DEMO_ORDER_USERS.first + i;
+        const label = `用户 ${id}`;
+        if (kw && !String(id).includes(kw) && !label.includes(kw)) continue;
+        items.push({ value: String(id), label });
+      }
     }
     const truncated = items.length > limit;
     return { items: truncated ? items.slice(0, limit) : items, truncated };

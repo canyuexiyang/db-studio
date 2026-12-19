@@ -119,6 +119,32 @@ export function demoOrderOffset(value: unknown, rows: number): number | null {
   return offset >= 0 && offset < rows ? offset : null;
 }
 
+/** 订单号按文本排序。先访问短号，再按 0..9 追加一位，只收集需要的候选。 */
+export function demoOrderCandidates(rows: number, keyword: string, count: number) {
+  const items: { value: string; label: string }[] = [];
+  const last = ORDER_NO_BASE + rows - 1;
+  if (keyword.length > String(last).length + 2) return items;
+  const term = keyword.toUpperCase();
+
+  // 后面只能再接数字。枚举关键词可拆成的「已匹配头部 + 待补数字」，
+  // 包括空头部（关键词整个落在后续位）。保留位数，不能把 005 当成一位。
+  const endings: { head: string; scale: number; tail: number }[] = [];
+  for (let i = term.length - 1; i >= 0 && /[0-9]/.test(term[i]); i--) {
+    endings.push({ head: term.slice(0, i), scale: 10 ** (term.length - i), tail: Number(term.slice(i)) });
+  }
+  function visit(n: number) {
+    const value = 'NO' + n;
+    const found = value.includes(term);
+    if (found && n >= ORDER_NO_BASE) items.push({ value, label: value });
+    if (n * 10 > last || items.length >= count) return;
+    // 若紧接着补齐关键词就越界，插入更多数字只会更大，整支无需展开。
+    if (!found && !endings.some(e => value.endsWith(e.head) && n * e.scale + e.tail <= last)) return;
+    for (let d = 0; d < 10 && n * 10 + d <= last && items.length < count; d++) visit(n * 10 + d);
+  }
+  for (let d = 1; d <= 9 && items.length < count; d++) visit(d);
+  return items;
+}
+
 /** 造 rows。刻意让部分行为 NULL，用来验证 NULL 与空串的视觉区分 */
 export function buildDemoPayload(n: number, offset = 0, step = 1) {
   const rows: unknown[][] = new Array(n);
