@@ -15,7 +15,7 @@
  *  - 取消 = kill worker（真取消）；已插入的批次不回滚（D3 语义，UI 提示）
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Backend } from '../backend';
 import type { ImportDoneResult, ImportPeekResult } from '../../../src/shared/ipc-channels.js';
 import type { TableMeta, ColumnMeta } from '@dbstudio/core-schema-cache';
@@ -94,7 +94,7 @@ export function renderImportNextButton(
   );
 }
 
-export function ImportWizard({ backend, connId, database, table, initialFilePath, onClose, onToast, onImported, tasks }: ImportWizardProps) {
+export function ImportWizard({ backend, connId, database, table, initialFilePath, onClose: close, onToast, onImported, tasks }: ImportWizardProps) {
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [filePath, setFilePath] = useState<string | null>(null);
   const [fileFormat, setFileFormat] = useState<ImportFileFormat>('csv');
@@ -109,7 +109,10 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
   const [detectedEncoding, setDetectedEncoding] = useState<'utf8' | 'gbk' | null>(null);
   /** 文件带 UTF-8 BOM（提示用：BOM 会让首列表头多一个看不见的字符） */
   const [bom, setBom] = useState(false);
-  /** 改编码/分隔符后的重新解析中（按钮禁用，避免连点） */
+  /** 选文件和重读共用序号，旧响应不得覆盖更新的选择或提前解除等待状态。 */
+  const previewRequest = useRef(0);
+  const mounted = useRef(true);
+  const lastDrop = useRef<string | null>(null);
   const [reparsing, setReparsing] = useState(false);
   // undefined 表示尚未采样，null 表示没有可映射的列。
   const [sample, setSample] = useState<ReturnType<typeof importSample>>();
@@ -169,89 +172,80 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
     setNotes(suggestion.notes);
   }, [table.columns]);
 
-  const applySample = useCallback((peek: ImportPeekResult) => {
-    const next = importSample(peek);
-    setSample(next);
-    if (!next) {
-      setFilePath(null);
-      setStep(1);
-    }
-    return next;
-  }, []);
-
-  /** 0.10.0 P2-09：把「选路径」与「读路径」拆开，拖入文件复用同一段解析 */
-  const loadPath = useCallback(async (path: string) => {
+  async function loadPath(path: string | null = null, changes?: { encoding?: 'utf8' | 'gbk'; delimiter?: string }) {
+    const request = ++previewRequest.current;
+    const current = () => mounted.current && request === previewRequest.current;
+    setReparsing(true);
     try {
-      const peek = await backend.importPeek(path, 50);
-      const next = applySample(peek);
-      if (!next) return;
+      path ??= await backend.importPickPath();
+      if (!path || !current()) return;
+      // 取消选取保留已有映射。路径确认后先撤下旧样本，等待期间仍可改选其他文件。
+      if (!changes) {
+        setFilePath(null);
+        setSample(undefined);
+        setStep(1);
+      }
+      const options = changes && { encoding: changes.encoding ?? encoding, delimiter: (changes.delimiter ?? delimiter) || null };
+      const peek = await backend.importPeek(path, 50, options);
+      if (!current()) return;
+      const next = importSample(peek);
+      setSample(next);
+      if (!next) {
+        setFilePath(null);
+        setStep(1);
+        return;
+      }
       const { headers, json } = next;
       setFilePath(path);
       setFileFormat(peek.format);
       setDelimiter(peek.delimiter);
-      // P1-10：探测值只负责**预选**，用户随时可以改成别的
-      setEncoding(peek.encoding ?? 'utf8');
-      setDetectedEncoding(peek.encoding ?? null);
+      setEncoding(peek.encoding ?? options?.encoding ?? 'utf8');
       setBom(peek.bom ?? false);
-      setHasHeader(!json);
-      setEmptyAsNull(!json);
-      autoMap(headers);
-      setParsers(headers.map(() => 'auto'));
+      if (!changes) {
+        setDetectedEncoding(peek.encoding ?? null);
+        setHasHeader(!json);
+        setEmptyAsNull(!json);
+      }
+      // 分隔符改变字段边界，基于新列重新映射。仅改编码时保留仍可见的手工选择。
+      if (!changes || peek.delimiter !== delimiter) {
+        autoMap(changes && !hasHeader ? headers.map((_, i) => `列 ${i + 1}`) : headers);
+        setParsers(headers.map(() => 'auto'));
+      } else {
+        setMapping(previous => headers.map((_, i) => previous[i] ?? null));
+      }
       setStep(2);
     } catch (e) {
-      setSample(undefined);
-      setStep(1);
-      onToast(`读取文件失败：${e instanceof Error ? e.message : String(e)}`);
+      if (!current()) return;
+      onToast(`${changes ? '重新解析' : '读取文件'}失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      if (current()) setReparsing(false);
     }
-  }, [backend, autoMap, applySample, onToast]);
+  }
 
-  const pickFile = useCallback(async () => {
-    try {
-      const path = await backend.importPickPath();
-      if (!path) return; // 用户取消
-      await loadPath(path);
-    } catch (e) {
-      onToast(`读取文件失败：${e instanceof Error ? e.message : String(e)}`);
-    }
-  }, [backend, loadPath, onToast]);
+  function onClose() {
+    previewRequest.current++;
+    close();
+  }
 
-  /** 拖入文件：只在首次挂载/路径变化时自动读一次，不覆盖用户已选好的其他文件 */
-  const initialLoadedRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (!initialFilePath || initialLoadedRef.current === initialFilePath) return;
-    initialLoadedRef.current = initialFilePath;
-    void loadPath(initialFilePath);
-  }, [initialFilePath, loadPath]);
-
-  // ---------- Step 2：列映射 ----------
-  /** 分隔符改变字段边界，基于新列重新映射。仅改编码时保留仍可见的手工选择。 */
-  const reparse = useCallback(
-    async (next: { encoding?: 'utf8' | 'gbk'; delimiter?: string }) => {
-      if (!filePath) return;
-      const enc = next.encoding ?? encoding;
-      const delim = next.delimiter ?? delimiter;
-      setReparsing(true);
-      try {
-        const peek = await backend.importPeek(filePath, 50, { encoding: enc, delimiter: delim || null });
-        const columns = applySample(peek)?.headers;
-        if (!columns) return;
-        setEncoding(peek.encoding ?? enc);
-        setDelimiter(peek.delimiter);
-        if (peek.delimiter !== delimiter) {
-          autoMap(hasHeader ? columns : columns.map((_, i) => `列 ${i + 1}`));
-          setParsers(columns.map(() => 'auto'));
-        } else {
-          setMapping((previous) => columns.map((_, i) => previous[i] ?? null));
-        }
-        setBom(peek.bom ?? false);
-      } catch (e) {
-        onToast(`重新解析失败：${e instanceof Error ? e.message : String(e)}`);
-      } finally {
+  // StrictMode 可能在读取开始后重放挂载。只按拖入路径变化发请求，卸载期间不接收结果。
+  useLayoutEffect(() => {
+    mounted.current = true;
+    const path = initialFilePath ?? null;
+    if (path !== lastDrop.current) {
+      lastDrop.current = path;
+      if (path && phase === 'idle') void loadPath(path);
+      else {
+        previewRequest.current++;
         setReparsing(false);
       }
-    },
-    [backend, filePath, encoding, delimiter, hasHeader, autoMap, applySample, onToast],
-  );
+    }
+    return () => { mounted.current = false; };
+  }, [initialFilePath]);
+
+  // ---------- Step 2：列映射 ----------
+  function reparse(changes: { encoding?: 'utf8' | 'gbk'; delimiter?: string }) {
+    if (filePath) void loadPath(filePath, changes);
+  }
 
   const fileHeaders = useMemo(() => {
     if (!sample) return [];
@@ -453,7 +447,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
                 支持 CSV / TSV / Excel (.xlsx) / JSON（对象数组）。导入模式为<b>追加 INSERT</b>：
                 只新增行，不修改或删除已有数据。错误行不会写入，导入完成后可查看明细并重试。
               </p>
-              <button className="primary" onClick={() => void pickFile()} data-testid="import-pick-file">
+              <button className="primary" onClick={() => void loadPath()} data-testid="import-pick-file">
                 选择文件…
               </button>
               {sample === null ? <p className="export-hint" role="status"><b className="bad">预览中没有可映射的列，请重新选择文件。</b></p> : null}
@@ -741,7 +735,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
 
         <footer>
           {step <= 2 ? <button onClick={onClose}>取消</button> : null}
-          {step === 2 && noData && !reparsing ? <button onClick={() => void pickFile()}>重新选择文件…</button> : null}
+          {step === 2 && noData && !reparsing ? <button onClick={() => void loadPath()}>重新选择文件…</button> : null}
           {step === 3 ? <button onClick={() => setStep(2)}>上一步</button> : null}
           {step === 2 || step === 3 ? renderImportNextButton(
             step, mappedCount, reparsing, invalidRowCount > 0 && invalidRowCount === previewCount, setStep, previewCount, previewHeader, sample?.byteLimit,
