@@ -4,7 +4,7 @@ import { ColumnarReader } from '@dbstudio/core-ipc-codec';
 import { buildWhere, type FilterCondition, type FilterModel } from '@dbstudio/core-filter';
 import { postgresDemo } from './demoPostgres';
 import { DataNavigation } from './workspace/dataNavigation';
-import { appendFilterGroups, buildInGroups, planCellFilterValue, planInValues, splitInInput } from './grid/filterBarModel';
+import { appendFilterGroups, buildInGroups, planCellFilterValue, planColumnQuickFilter, planInValues, splitInInput } from './grid/filterBarModel';
 import { HEX_PREVIEW_BYTES } from './detail/hex';
 
 describe('PostgreSQL 浏览器演示', () => {
@@ -184,6 +184,44 @@ describe('PostgreSQL 演示筛选遵守 AND、OR 优先级与括号', () => {
       { id: 'b', logic: 'AND', join: 'OR', conditions: [eq(2)] },
       { id: 'c', logic: 'AND', conditions: [eq(3)] },
     ])).toEqual({ sql: '"id" = $1 OR "id" = $2 AND "id" = $3', ids: [1] });
+  });
+
+  it('未标记组保留原有优先级，跨组快筛约束所有 OR 分支并可反复切换连接方式', () => {
+    const original: FilterModel = { groups: [
+      { id: 'a', logic: 'AND', conditions: [eq(1)] },
+      { id: 'b', logic: 'AND', join: 'AND', conditions: [eq(2)] },
+    ] };
+    const model = planColumnQuickFilter(original, 'note', 'in', "'',NULL").build('apply')!;
+    expect(evaluate(model.groups).ids).toEqual([]);
+    model.groups[1].join = 'OR';
+    expect(evaluate(model.groups)).toEqual({
+      sql: '("id" = $1 OR "id" = $2) AND ("note" IN ($3) OR "note" IS NULL)', ids: [2],
+    });
+    model.groups[2].join = 'OR';
+    expect(evaluate(model.groups).ids).toEqual([1, 2, 3]);
+    model.groups[2].join = 'AND';
+    expect(evaluate(model.groups).ids).toEqual([2]);
+    delete model.groups[2].joinAllPrevious;
+    expect(evaluate(model.groups)).toEqual({
+      sql: '"id" = $1 OR "id" = $2 AND ("note" IN ($3) OR "note" IS NULL)', ids: [1, 2],
+    });
+  });
+
+  it('快筛后追加手工 OR 再快筛，只在新出现的 OR 外补括号', () => {
+    const original: FilterModel = { groups: [
+      { id: 'a', logic: 'AND', conditions: [eq(1)] },
+      { id: 'b', logic: 'AND', join: 'OR', conditions: [eq(2)] },
+    ] };
+    const first = planColumnQuickFilter(original, 'note', 'eq', "''").build('apply')!;
+    const extra = appendFilterGroups(first, [{ join: 'OR', conditions: [{ column: 'id', operator: 'eq', value: '3' }] }]);
+    const final = planColumnQuickFilter(extra, 'note', 'isNull', '').build('apply')!;
+    expect(evaluate(final.groups)).toEqual({
+      sql: '(("id" = $1 OR "id" = $2) AND "note" = $3 OR "id" = $4) AND "note" IS NULL', ids: [3],
+    });
+    final.groups[2].conditions[0].enabled = false;
+    expect(evaluate(final.groups)).toEqual({
+      sql: '("id" = $1 OR "id" = $2 OR "id" = $3) AND "note" IS NULL', ids: [3],
+    });
   });
 
   it('多个交错 AND 与 OR 保留每个 OR 分支，SQL NULL 只被 IS NULL 命中', () => {

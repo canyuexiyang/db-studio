@@ -3,6 +3,8 @@
  * 覆盖：增删改查、重名拒绝、上限、名称校验、搜索、存储异常降级、脏数据逐条丢弃。
  */
 import { describe, it, expect } from 'vitest';
+import { buildWhere } from '@dbstudio/core-filter';
+import { planColumnQuickFilter } from '../grid/filterBarModel';
 import {
   createSavedFilterStore,
   listSavedFilters,
@@ -53,6 +55,18 @@ function mkModel(column = 'age', value = '18'): SavedFilter['model'] {
 const EMPTY_MODEL: SavedFilter['model'] = { groups: [{ id: 'g1', logic: 'AND', conditions: [] }] };
 
 describe('saveFilter / listSavedFilters', () => {
+  it('跨组 OR 后追加快筛，保存方案重新读取保留原分组和整体连接范围', () => {
+    const base = mkModel('age', '18');
+    base.groups.push({ id: 'g2', logic: 'AND', join: 'OR', conditions: [{ id: 'c2', column: 'status', operator: 'isNull' }] });
+    const draft = planColumnQuickFilter(base, 'age', 'eq', '30').build('draft')!;
+    const storage = makeStorage();
+    expect(saveFilter(createSavedFilterStore(storage), KEY, '组合', draft).ok).toBe(true);
+    const restored = listSavedFilters(createSavedFilterStore(storage), KEY)[0].model;
+    expect(restored).toEqual(draft);
+    expect(buildWhere(restored)).toMatchObject({
+      sql: '(`age` > ? OR `status` IS NULL) AND `age` = ?', params: ['18', '30'],
+    });
+  });
   it('空存储时列表为空', () => {
     expect(listSavedFilters(createSavedFilterStore(makeStorage()), KEY)).toEqual([]);
   });

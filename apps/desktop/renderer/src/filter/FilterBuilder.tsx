@@ -303,14 +303,14 @@ export function FilterBuilder({ model, onChange, columns, connId, database, tabl
             <div className="fb-group-join">
               <LogicChips
                 value={g.join ?? 'AND'}
-                titlePrefix="与上一组的连接方式"
+                titlePrefix={g.joinAllPrevious === true ? '与前面整体的连接方式' : '与上一组的连接方式'}
                 onChange={(v) =>
                   onChange({
                     groups: model.groups.map((x) => (x.id === g.id ? { ...x, join: v } : x)),
                   })
                 }
               />
-              <span className="fb-group-index">条件组 {gi + 1}</span>
+              <span className="fb-group-index">条件组 {gi + 1}{g.joinAllPrevious === true ? ' · 连接前面整体' : ''}</span>
             </div>
           ) : model.groups.length > 1 ? (
             <div className="fb-group-join">

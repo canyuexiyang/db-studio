@@ -674,16 +674,37 @@ describe('单元格和列头快筛只在现有结果上追加 AND 条件组', ()
     cond({ id: 'c3', column: 'note', operator: 'ne', value: 'NULL', exactValue: 'literal' }),
     cond({ id: 'c3', column: 'note', enabled: false }),
     cond({ id: 'c3', column: 'note', operator: 'between', value2: '' }),
-  ])('两组间有 OR 时拒绝追加，覆盖启用、停用和未完成条件 %j', criterion => {
+  ])('组间 OR 可追加，启用、停用和未完成条件恢复后仍限定前面整体 %j', criterion => {
     const or: FilterModel = { groups: [
       ...base.groups,
       { id: 'g2', logic: 'AND', join: 'OR', conditions: [criterion] },
     ] };
     const before = structuredClone(or);
-    expect(planQuickFilterAppend(or)).toMatchObject({ ok: false, reason: expect.stringMatching(/OR.*顶部.*完整筛选器/) });
+    const plan = planQuickFilterAppend(or);
+    if (!plan.ok) throw new Error(plan.reason);
+    const next = plan.append(pending);
+    expect(next.groups).toHaveLength(3);
+    expect(next.groups.slice(0, 2)).toEqual(before.groups);
+    expect(next.groups[2].joinAllPrevious).toBe(true);
+    const restored = structuredClone(next);
+    Object.assign(restored.groups[1].conditions[0], { enabled: true, value2: '2' });
+    for (const model of [next, restored]) {
+      const active = model === restored || criterion.operator === 'ne';
+      for (const dialect of [undefined, pg]) {
+        const prior = buildWhere({ groups: model.groups.slice(0, 2) }, dialect);
+        const suffix = dialect ? '"note" = $' + (prior.params.length + 1) : '`note` = ?';
+        expect(buildWhere(model, dialect)).toEqual({
+          sql: (active ? '(' + prior.sql + ')' : prior.sql) + ' AND ' + suffix,
+          preview: 'WHERE ' + (active ? '(' + prior.preview.slice(6) + ')' : prior.preview.slice(6)) +
+            ' AND ' + (dialect ? '"note"' : '`note`') + " = 'NULL'",
+          params: [...prior.params, 'NULL'],
+        });
+      }
+    }
     expect(or).toEqual(before);
-    expect(planQuickFilterAppend(removeConditionFromModel(or, 'c3').model).ok).toBe(true);
-    expect(planQuickFilterAppend(before).ok).toBe(false);
+    expect(removeConditionFromModel(next, 'c4').model).toEqual(before);
+    expect(buildWhere(removeConditionFromModel(next, 'c3').model, pg).sql).toBe('("id" = $1 OR "id" = $2) AND "note" = $3');
+    expect(planQuickFilterAppend(before).ok).toBe(true);
   });
 
   it('忽略空组和首个组的 join，保留已选列停用值与行内连接方式', () => {
@@ -705,7 +726,12 @@ describe('单元格和列头快筛只在现有结果上追加 AND 条件组', ()
     expect(next.groups).toHaveLength(2);
     expect(next.groups[0]).toEqual(group);
     expect(buildWhere(next).params).toEqual(['NULL']);
-    expect(planQuickFilterAppend({ groups: [group, { ...base.groups[0], join: 'OR' }] }).ok).toBe(false);
+    const withDisabled = planQuickFilterAppend({ groups: [group, { ...base.groups[0], join: 'OR' }] });
+    if (!withDisabled.ok) throw new Error(withDisabled.reason);
+    const joined = withDisabled.append(pending);
+    expect(buildWhere(joined, pg).sql).toBe('("id" = $1 OR "id" = $2) AND "note" = $3');
+    joined.groups[0].conditions[1] = { ...group.conditions[1], value2: '2' };
+    expect(buildWhere(joined, pg).sql).toBe('("id" BETWEEN $1 AND $2 OR ("id" = $3 OR "id" = $4)) AND "note" = $5');
   });
 
   it('首个快筛不带空占位，通用追加函数仍允许显式组间 OR', () => {
@@ -717,6 +743,66 @@ describe('单元格和列头快筛只在现有结果上追加 AND 条件组', ()
     const quick = planQuickFilterAppend(base);
     if (!quick.ok) throw new Error(quick.reason);
     expect(buildWhere(quick.append(explicit)).sql).toContain(') AND ');
+  });
+
+  it('损坏的组间连接方式仍必须说明原因并拒绝两个入口', () => {
+    const bad = appendFilterGroups(base, pending);
+    bad.groups[1].join = 'INVALID' as 'OR';
+    expect(planQuickFilterAppend(bad)).toMatchObject({ ok: false, reason: expect.stringMatching(/连接.*完整筛选器/) });
+    const plan = planColumnQuickFilter(bad, 'id', 'eq', '2');
+    expect(plan.applyReason).toContain('连接');
+    expect(plan.build('draft')).toBeNull();
+    expect(plan.build('apply')).toBeNull();
+  });
+
+  it('连续快筛、停用和删除中间快筛都约束前面整体，条件和括号不膨胀', () => {
+    const original = appendFilterGroups(model(cond({ id: 'c1', column: 'id' })), [
+      { join: 'OR', conditions: [{ column: 'id', operator: 'eq', value: '2' }] },
+    ]);
+    let next = original;
+    for (let i = 0; i < 100; i++) {
+      const plan = planQuickFilterAppend(next);
+      if (!plan.ok) throw new Error(plan.reason);
+      next = plan.append(pending);
+    }
+    expect(next.groups).toHaveLength(102);
+    expect(next.groups.slice(2).every(g => g.joinAllPrevious)).toBe(true);
+    const built = buildWhere(next, pg);
+    expect(built.params).toEqual(['1', '2', ...Array(100).fill('NULL')]);
+    expect(built.sql.match(/\(/g)).toHaveLength(1);
+    expect(built.sql).toMatch(/^\("id" = \$1 OR "id" = \$2\) AND "note" = \$3/);
+    expect(built.sql).toMatch(/AND "note" = \$102$/);
+    next.groups[2].conditions[0].enabled = false;
+    const without = removeConditionFromModel(next, 'c3').model;
+    expect(buildWhere(next, pg)).toEqual(buildWhere(without, pg));
+    expect(buildWhere(without).sql).toBe('(`id` = ? OR `id` = ?)' + ' AND `note` = ?'.repeat(99));
+    expect(original.groups).toHaveLength(2);
+  });
+
+  it('混合手工 AND/OR 优先级、正反向清单和 NULL 由实际命中行验证', () => {
+    const source = appendFilterGroups(model(cond({ id: 'c1', column: 'id' })), [
+      { join: 'OR', conditions: [{ column: 'id', operator: 'eq', value: '2' }] },
+      { join: 'AND', conditions: [{ column: 'note', operator: 'isNotNull' }] },
+    ]);
+    const db = new DatabaseSync(':memory:');
+    try {
+      for (const op of ['in', 'notIn'] as const) {
+        const plan = planColumnQuickFilter(source, 'note', op, "'',NULL");
+        const applied = plan.build('apply')!;
+        expect(applied).toEqual(plan.build('draft'));
+        const { sql, params } = buildWhere(applied);
+        expect(sql).toBe('(`id` = ? OR `id` = ? AND `note` IS NOT NULL) AND (`note` ' +
+          (op === 'in' ? 'IN (?) OR `note` IS NULL)' : 'NOT IN (?) AND `note` IS NOT NULL)'));
+        expect(params).toEqual(['1', '2', '']);
+        const stmt = db.prepare("WITH t(id,note) AS (VALUES ('1','a'),('2',''),('2',NULL),('3',NULL)) SELECT id FROM t WHERE " + sql);
+        expect(stmt.all(...params as string[]).map(row => row.id)).toEqual(op === 'in' ? ['2'] : ['1']);
+        expect(buildWhere(applied, { ...pg, startAt: 4 })).toMatchObject({
+          sql: '("id" = $4 OR "id" = $5 AND "note" IS NOT NULL) AND ("note" ' +
+            (op === 'in' ? 'IN ($6) OR "note" IS NULL)' : 'NOT IN ($6) AND "note" IS NOT NULL)'),
+          params,
+        });
+      }
+    } finally { db.close(); }
   });
 });
 
@@ -768,7 +854,7 @@ describe('列头快筛转入完整筛选草稿', () => {
     expect(draft.groups[0]).toEqual(base.groups[0]);
   });
 
-  it('非法输入或组间 OR 不得生成草稿，超限只允许明确告知后的原快筛', () => {
+  it('非法输入和超限仍拦截，组间 OR 可预选空条件并在填写后约束前面整体', () => {
     for (const [op, raw] of [['contains', 'NULL'], ['gt', "''"], ['in', ' , , ']] as const) {
       const invalid = planColumnQuickFilter(base, 'note', op, raw);
       expect(invalid.draftReason).not.toBe('');
@@ -776,9 +862,13 @@ describe('列头快筛转入完整筛选草稿', () => {
       expect(invalid.build('apply')).toBeNull();
     }
     const or = appendFilterGroups(base, [{ join: 'OR', conditions: [{ column: 'note', operator: 'isNull' }] }]);
-    const blocked = planColumnQuickFilter(or, 'note', 'eq', '');
-    expect(blocked.draftReason).toMatch(/OR.*顶部.*完整筛选器/);
-    expect(blocked.build('draft')).toBeNull();
+    const blank = planColumnQuickFilter(or, 'note', 'eq', '');
+    expect(blank.draftReason).toBe('');
+    expect(blank.build('apply')).toBeNull();
+    const draft = blank.build('draft')!;
+    expect(buildWhere(draft, pg)).toEqual(buildWhere(or, pg));
+    draft.groups[2].conditions[0].value = 'ready';
+    expect(buildWhere(draft, pg)).toMatchObject({ sql: '("id" = $1 OR "note" IS NULL) AND "note" = $2', params: ['42', 'ready'] });
     const values = Array.from({ length: QUICK_IN_LIMIT }, (_, i) => String(i)).join(',');
     expect(planColumnQuickFilter(null, 'id', 'in', values).build('draft')).not.toBeNull();
     const tooMany = planColumnQuickFilter(null, 'id', 'in', values + ',other');

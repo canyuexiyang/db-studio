@@ -82,6 +82,7 @@ function combine<T>(
   items: readonly T[],
   join: (item: T) => LogicOp | undefined,
   evaluate: (item: T) => boolean | undefined,
+  joinAllPrevious?: (item: T) => boolean,
 ): boolean | undefined {
   let previous = false;
   let current: boolean | undefined;
@@ -92,6 +93,10 @@ function combine<T>(
     else if (join(item) === 'OR') {
       previous ||= current;
       current = hit;
+    } else if (joinAllPrevious?.(item)) {
+      // 快筛 AND 作用于之前所有 OR 分支，不能只限制最后一个分支。
+      current = (previous || current) && hit;
+      previous = false;
     } else current &&= hit;
   }
   return previous || current;
@@ -134,7 +139,7 @@ function prepareGroup(group: FilterGroup) {
       : (cell: CellValue) => matches(cell, item);
     return { index, test, logic: item.logic ?? group.logic };
   });
-  return { join: group.join, conditions };
+  return { join: group.join, joinAllPrevious: group.joinAllPrevious, conditions };
 }
 
 function sameValue(a: unknown, b: unknown): boolean {
@@ -211,6 +216,7 @@ export function postgresDemo(connection: (id: string) => ConnectionConfig | unde
       const groups = req.filter.groups.map(prepareGroup);
       view = view.filter(row => combine(groups, group => group.join, group =>
         combine(group.conditions, item => item.logic, item => item.test(row[item.index])),
+        group => group.joinAllPrevious === true,
       ) ?? true);
     }
     if (!req.probe && req.orderBy?.length) view.sort((left, right) => {

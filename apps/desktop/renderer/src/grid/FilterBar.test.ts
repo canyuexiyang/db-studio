@@ -272,31 +272,33 @@ it('PostgreSQL 表的已应用条件与草稿都使用原方言，列失效时�
 });
 
 describe('列头快筛遇到组间 OR', () => {
-  it.each(['single', 'in'] as const)('%s 模式立即提示完整筛选入口并禁用应用', mode => {
+  it.each(['single', 'in'] as const)('%s 模式空输入禁用直接应用，允许预选条件进入完整筛选器', mode => {
     const applied: FilterModel = { groups: [
       { id: 'g1', logic: 'AND', conditions: [cond({ id: 'c1', column: 'id' })] },
       { id: 'g2', logic: 'AND', join: 'OR', conditions: [cond({ id: 'c2', column: 'id', value: '2' })] },
     ] };
-    const html = render({ applied, quick: { column: 'status', mode } });
+    const html = render({ applied, quick: { column: 'status', mode }, onOpenBuilder: () => undefined });
     expect(tag(html, 'fb-qf-apply')).toContain('disabled');
-    expect(tag(html, 'fb-qf-apply')).toMatch(/OR.*顶部.*完整筛选器/);
-    expect(block(html, 'fb-qf-reason', 'div')).toMatch(/OR.*顶部.*完整筛选器/);
+    expect(tag(html, 'fb-qf-apply')).toContain('请输入');
+    expect(block(html, 'fb-qf-reason', 'div')).toContain('请输入');
+    expect(tag(html, 'fb-qf-builder')).not.toContain('disabled');
+    expect(tag(html, 'fb-qf-builder')).toContain('草稿');
     expect(tag(html, mode === 'in' ? 'fb-qf-values' : 'fb-qf-value', mode === 'in' ? 'textarea' : 'input')).not.toContain('disabled');
   });
 });
 
-it('有宿主时，组间 OR、列缺失或正在加载不能转入失效草稿', () => {
+it('有宿主时组间 OR 可转入草稿，列缺失或正在加载仍不得转入失效草稿', () => {
   const quick = { column: 'id', mode: 'single' } as const;
   const onOpenBuilder = () => undefined;
   const applied = model(cond({ id: 'c1', column: 'id' }));
   applied.groups.push({ id: 'g2', join: 'OR', logic: 'AND', conditions: [cond({ id: 'c2', column: 'status' })] });
+  expect(tag(render({ applied, quick, onOpenBuilder }), 'fb-qf-builder')).not.toContain('disabled');
   for (const [patch, reason] of [
-    [{ applied }, /OR.*顶部.*完整筛选器/],
     [{ columns: [] }, /列/],
     [{ builderColumns: [] }, /完整筛选器中没有这一列/],
     [{ loading: true }, /加载/],
   ] as const) {
-    const button = tag(render({ ...patch, quick, onOpenBuilder }), 'fb-qf-builder');
+    const button = tag(render({ applied, ...patch, quick, onOpenBuilder }), 'fb-qf-builder');
     expect(button).toContain('disabled');
     expect(button).toMatch(reason);
   }

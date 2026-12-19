@@ -2,7 +2,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { buildWhere, parseListInput, type FilterCondition, type FilterModel } from '@dbstudio/core-filter';
-import { appendFilterGroups, buildInGroups, planInValues, splitInInput } from '../grid/filterBarModel';
+import { appendFilterGroups, buildInGroups, planColumnQuickFilter, planInValues, splitInInput } from '../grid/filterBarModel';
 import type { ColumnMeta } from '@dbstudio/core-schema-cache';
 import { FilterBuilder, listInputValue, setGroupLogic } from './FilterBuilder';
 import { DataNavigation } from '../workspace/dataNavigation';
@@ -19,6 +19,26 @@ function render(model: FilterModel) {
 }
 
 describe('完整筛选器的组内连接方式', () => {
+  it('跨组快筛清楚标出整体连接范围，手工组仍使用默认优先级，历史可完整恢复', () => {
+    const base = appendFilterGroups(null, [
+      { conditions: [{ column: 'status', operator: 'eq', value: 'new' }] },
+      { join: 'OR', conditions: [{ column: 'status', operator: 'eq', value: 'paid' }] },
+    ]);
+    const draft = planColumnQuickFilter(base, 'status', 'notIn', 'test,NULL').build('draft')!;
+    const { html, selected } = render(draft);
+    expect(selected).toEqual(['OR', 'AND', 'AND', 'AND']);
+    expect(html).toContain('与上一组的连接方式');
+    expect(html).toContain('与前面整体的连接方式');
+    expect(html).toContain('条件组 3 · 连接前面整体');
+    const history = new DataNavigation();
+    history.record({ id: 't', filter: draft, sorts: [] });
+    history.record({ id: 't', filter: base, sorts: [] });
+    expect(history.restore(history.target(-1)!)).toBe(true);
+    const expected = "WHERE (`status` = 'new' OR `status` = 'paid') AND (`status` NOT IN ('test') AND `status` IS NOT NULL)";
+    expect(history.current.filterLabel).toBe(expected);
+    expect(history.filters('t')[1].label).toBe(expected);
+    expect(buildWhere(history.current.filter!).preview).toBe(expected);
+  });
   it.each([[false, 'OR'], [true, 'AND']] as const)('列头快筛排除为 %s 时，行内与组内都显示 %s', (negated, logic) => {
     const model = quickFilter(negated);
     const before = structuredClone(model);

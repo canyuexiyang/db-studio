@@ -217,6 +217,8 @@ export interface FilterGroup {
   conditions: FilterCondition[];
   /** 与前一个分组之间的连接符。首个分组的此字段被忽略 */
   join?: LogicOp;
+  /** 快筛与前面全部生效组的整体结果连接。未标记的手工组仍遵守 SQL 运算优先级。 */
+  joinAllPrevious?: boolean;
 }
 
 export interface FilterModel {
@@ -520,6 +522,8 @@ export function buildWhere(model: FilterModel, options?: PgFilterOptions): Built
   const params: unknown[] = [];
   const previewParts: string[] = [];
   const sqlParts: string[] = [];
+  let topLevelOr = false;
+  let openingParens = 0;
 
   const groups = model?.groups ?? [];
   for (let gi = 0; gi < groups.length; gi++) {
@@ -558,6 +562,15 @@ export function buildWhere(model: FilterModel, options?: PgFilterOptions): Built
     if (sqlParts.length > 0) {
       const join = g.join ?? 'AND';
       if (options && join !== 'AND' && join !== 'OR') throw new Error('PostgreSQL 筛选分组的连接符无效');
+      if (join === 'OR') topLevelOr = true;
+      else if (g.joinAllPrevious === true && topLevelOr) {
+        // 只有 AND 会抢先于前面的 OR。左括号都位于表达式开头，最后统一补齐，
+        // 避免重复拼接整段 SQL，也让后续连续快筛共用已有括号。
+        openingParens++;
+        sqlParts[sqlParts.length - 1] += ')';
+        previewParts[previewParts.length - 1] += ')';
+        topLevelOr = false;
+      }
       sqlParts.push(join);
       previewParts.push(join);
     }
@@ -565,9 +578,10 @@ export function buildWhere(model: FilterModel, options?: PgFilterOptions): Built
     previewParts.push(needsParens ? `(${joinedPreview})` : joinedPreview);
   }
 
-  const preview = previewParts.join(' ');
+  const prefix = '('.repeat(openingParens);
+  const preview = prefix + previewParts.join(' ');
   return {
-    sql: sqlParts.join(' '),
+    sql: prefix + sqlParts.join(' '),
     params,
     preview: preview ? `WHERE ${preview}` : '',
   };

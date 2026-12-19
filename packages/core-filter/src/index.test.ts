@@ -24,6 +24,7 @@ import {
   isRangeOperator,
   isListOperator,
   OPERATOR_LABELS,
+  type FilterModel,
 } from './index.js';
 import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
 
@@ -375,6 +376,30 @@ describe('WHERE 生成', () => {
     });
     expect(b.sql).toBe('(`status` = ? AND `amount` > ?) OR (`channel` = ? OR `channel` = ?)');
     expect(b.params).toEqual(['paid', '100', 'web', 'app']);
+  });
+
+  it('仅生效的整体 AND 分组收束顶层 OR，手工旧模型维持原有优先级', () => {
+    const old: FilterModel = { groups: ['a', 'b', 'c'].map((value, index) => ({
+      id: 'g' + value, logic: 'AND', join: index === 1 ? 'OR' : 'AND',
+      conditions: [cond({ id: 'c' + value, value })],
+    })) };
+    expect(buildWhere(old).sql).toBe('`status` = ? OR `status` = ? AND `status` = ?');
+    const added: FilterModel = { groups: [...old.groups, {
+      id: 'gd', logic: 'AND', joinAllPrevious: true, conditions: [cond({ id: 'cd', value: 'd' })],
+    }] };
+    const expected = {
+      sql: '(`status` = ? OR `status` = ? AND `status` = ?) AND `status` = ?',
+      preview: "WHERE (`status` = 'a' OR `status` = 'b' AND `status` = 'c') AND `status` = 'd'",
+      params: ['a', 'b', 'c', 'd'],
+    };
+    expect(buildWhere(added)).toEqual(expected);
+    expect(buildWhere(stripPlaceholderConditions(added)!)).toEqual(expected);
+    added.groups[3].conditions[0].enabled = false;
+    expect(buildWhere(added)).toEqual(buildWhere(old));
+    for (const group of added.groups) group.conditions[0].enabled = false;
+    expect(buildWhere(added)).toEqual({ sql: '', preview: '', params: [] });
+    added.groups[3].conditions[0].enabled = true;
+    expect(buildWhere(added)).toEqual({ sql: '`status` = ?', preview: "WHERE `status` = 'd'", params: ['d'] });
   });
 
   it('LIKE 系列把 % 拼进参数而非拼进 SQL', () => {

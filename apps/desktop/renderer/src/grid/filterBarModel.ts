@@ -288,6 +288,8 @@ export interface PendingFilterGroup {
   logic?: LogicOp;
   /** 与上一组的连接方式（首组忽略） */
   join?: LogicOp;
+  /** 新增组是否与全部已有条件的整体结果连接 */
+  joinAllPrevious?: boolean;
   /** 条件（id 由 appendFilterGroups 统一发放，避免与既有 id 撞车） */
   conditions: Omit<FilterCondition, 'id'>[];
 }
@@ -313,23 +315,25 @@ export function appendFilterGroups(base: FilterModel | null, pending: PendingFil
     });
     const id = nextId('g', groupIds);
     groupIds = [...groupIds, id];
-    built.push({ id, logic: p.logic ?? 'AND', join: p.join, conditions });
+    const group: FilterGroup = { id, logic: p.logic ?? 'AND', join: p.join, conditions };
+    if (p.joinAllPrevious && (kept.length || built.length)) group.joinAllPrevious = true;
+    built.push(group);
   }
   return { groups: [...kept, ...built] };
 }
 
-/** 快筛只能缩小当前结果。一层分组无法在组间 OR 外再套括号，不能只约束最后一组。 */
+/** 每个快筛组独立约束前面整体，删除中间快筛或启用旧条件时仍按此规则计算。 */
 export function planQuickFilterAppend(base: FilterModel | null) {
   // 仅移除未选列的占位行。停用或未填完的条件仍可能启用，须按原组保留。
   const current = stripPlaceholderConditions(base);
-  if (current?.groups.some((group, index) => index > 0 && group.join === 'OR')) {
-    return { ok: false as const, reason: '条件组之间使用了 OR，快筛无法同时约束所有组。请从顶部的完整筛选器调整条件。' };
+  if (current?.groups.some(group => group.join !== undefined && group.join !== 'AND' && group.join !== 'OR')) {
+    return { ok: false as const, reason: '组间连接方式无效，请在完整筛选器中调整后再试。' };
   }
   return {
     ok: true as const,
     append(groups: PendingFilterGroup[]) {
       // 保留每组内部的连接方式。新增组与已有条件一律使用默认的 AND 连接。
-      return appendFilterGroups(current, groups.map(({ logic, conditions }) => ({ logic, conditions })));
+      return appendFilterGroups(current, groups.map(({ logic, conditions }) => ({ logic, conditions, joinAllPrevious: true })));
     },
   };
 }
