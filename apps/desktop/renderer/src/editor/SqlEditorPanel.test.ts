@@ -31,6 +31,31 @@ function find(view: unknown, testId: string): Control | undefined {
 
 afterEach(() => { hooks.state = []; vi.useRealTimers(); });
 
+it('MySQL 运行全部或选区不单发注释，光标落在尾注时不执行上一条', async () => {
+  vi.useFakeTimers();
+  const sql = 'SELECT 11; --\t sample; SELECT 99;\nSELECT 22; /* 尾注 */';
+  const onRun = vi.fn<SqlEditorPanelProps['onRun']>(async () => ({
+    payload: encodeColumnar([[1]], ['n']), elapsedMs: 2, rowCount: 1,
+    cancelled: false, truncated: false, queryId: null,
+  }));
+  async function run(mode: 'all' | 'selection', from: number, to = from) {
+    hooks.index = 0;
+    onRun.mockClear();
+    const handle = { getDoc: () => sql, selection: () => ({ from, to }) };
+    vi.mocked(useRef).mockReturnValueOnce({ current: null }).mockReturnValueOnce({ current: handle });
+    const panel = SqlEditorPanel({ connId: 'mysql', database: 'demo', databases: [], onRun, onCancel: vi.fn() });
+    find(panel, 'sql-run-' + mode)!.onClick();
+    await vi.advanceTimersByTimeAsync(0);
+    return onRun.mock.calls.map(([req]) => req.sql);
+  }
+  const second = '--\t sample; SELECT 99;\nSELECT 22';
+  expect(await run('all', sql.length)).toEqual(['SELECT 11', second]);
+  expect(await run('selection', sql.indexOf('--'), sql.length)).toEqual([second]);
+  expect(await run('selection', sql.indexOf('22'))).toEqual([second]);
+  expect(await run('selection', sql.indexOf('/*'), sql.length)).toEqual([]);
+  expect(await run('selection', sql.length)).toEqual([]);
+});
+
 it.each([false, true])('PG 校验失败角标与本次记录一致（已有成功记录 %s）', async previous => {
   vi.useFakeTimers();
   let sql = 'SELECT 8*7';

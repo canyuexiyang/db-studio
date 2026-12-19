@@ -9,9 +9,9 @@
  *    复合词如 'GROUP BY'、'IS NOT NULL'），这份服务于格式化与高亮（只要能认出
  *    子句起始词 + 少数几个常量词）。两者不必一致，也不必同步。
  *
- * 状态机沿用 index.ts:44 splitStatements 的边界处理：四种字符串上下文
+ * 状态机沿用 index.ts 中 splitStatements 的边界处理：四种字符串上下文
  * （单引号 / 双引号内反斜杠转义生效；反引号内**不**处理反斜杠，只能靠 `` 加倍）
- * + 两种注释上下文（`-- ` 后必须跟空白，MySQL 方言；`#`；`/* * /`）。
+ * + 两种注释上下文（MySQL 的 `--` 后跟空白、控制字符或文末；`#`；`/* * /`）。
  * 这是最容易造成**数据语义损坏**的地方：`SELECT 'a b'` 的空格绝不能当分词点，
  * `WHERE note = '-- x'` 里的 `--` 不是注释，`WHERE s = 'a;b'` 的分号不切语句。
  *
@@ -23,6 +23,8 @@
  *
  * 零依赖：不 import 任何 npm 包，纯字符串逻辑。
  */
+
+import { startsDashComment } from './mysqlComment';
 
 export type SqlTokenKind =
   | 'whitespace'
@@ -74,7 +76,7 @@ const MULTI_OPS = ['<=>', '<>', '!=', '<=', '>=', '||', '&&', '<<', '>>', '->>',
 const SINGLE_OPS = '+-*/%=<>&|^~!';
 const PUNCT = '(),;.';
 
-/** MySQL 的空白集合（`--` 后面必须跟这些之一才算注释） */
+/** 普通 SQL 空白，双减号注释另需识别控制字符。 */
 function isWs(c: string | undefined): boolean {
   return c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f' || c === '\v';
 }
@@ -196,9 +198,7 @@ export function tokenizeSql(sql: string): SqlToken[] {
     }
 
     // ---- 2. 注释（两种上下文）----
-    // MySQL 要求 `--` 后跟空白才算注释；index.ts:80 只认空格，这里放宽到任意
-    // 空白（含行尾），更符合 MySQL 实际行为，且是 index.ts 规则的超集。
-    if (c === '-' && next === '-' && (s[i + 2] === undefined || isWs(s[i + 2]))) {
+    if (startsDashComment(s, i)) {
       let j = i + 2;
       while (j < len && s[j] !== '\n') j++;
       push('comment', i, j);

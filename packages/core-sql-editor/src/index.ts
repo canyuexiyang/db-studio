@@ -17,6 +17,7 @@
  */
 
 import type { DatabaseMeta } from '@dbstudio/core-schema-cache';
+import { startsDashComment } from './mysqlComment';
 import { scanPgSql } from './postgresql';
 
 export { scanPgSql } from './postgresql';
@@ -49,9 +50,26 @@ type CharKind = 'normal' | 'single' | 'double' | 'backtick' | 'line-comment' | '
 export function splitStatements(sql: string, dialect: SqlDialect = 'mysql'): SqlStatementSpan[] {
   if (dialect === 'postgresql') return splitPgStatements(sql ?? '');
   const out: SqlStatementSpan[] = [];
-  const s = sql ?? '';
+  scanMysqlStatements(sql ?? '', span => {
+    if (span) out.push(span);
+    return false;
+  });
+  return out;
+}
+
+/**
+ * 只扫描一次。独立普通注释以 null 占住原位置，光标命中它时不能回退重跑相邻语句。
+ * 回调返回 true 可提前停止，不必为光标定位收集整篇语句。
+ */
+function scanMysqlStatements(s: string, visit: (span: SqlStatementSpan | null, end: number) => boolean): void {
   let start = 0;
   let kind: CharKind = 'normal';
+  let hasContent = false;
+  let hasComment = false;
+  function finish(end: number, terminated: boolean): boolean {
+    if (!hasContent && !hasComment) return false;
+    return visit(hasContent ? makeSpan(s, start, end, terminated) : null, end);
+  }
 
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
@@ -80,31 +98,44 @@ export function splitStatements(sql: string, dialect: SqlDialect = 'mysql'): Sql
         }
         break;
       default:
-        if (c === "'") kind = 'single';
-        else if (c === '"') kind = 'double';
-        else if (c === '`') kind = 'backtick';
-        else if (c === '-' && next === '-' && s[i + 2] === ' ') {
+        if (c === '#' || startsDashComment(s, i)) {
+          hasComment = true;
           kind = 'line-comment';
-          i++; // 跳过第二个 '-'，让 i++ 落在空格上
-        } else if (c === '#') kind = 'line-comment';
-        else if (c === '/' && next === '*') {
+          if (c === '-') i++;
+        } else if (c === '/' && next === '*') {
+          hasComment = true;
+          // 保留 MySQL 和 MariaDB 可执行版本注释，/*+ ... */ 仅是优化器提示。
+          if (s[i + 2] === '!' || s.startsWith('M!', i + 2) || s.startsWith('m!', i + 2)) hasContent = true;
           kind = 'block-comment';
           i++;
         } else if (c === ';') {
-          // 连续分号会产生空段，makeSpan 返回 null —— 不能 push 进去，
-          // 否则下游 .map(s => s.text) 直接炸
-          const span = makeSpan(s, start, i, true);
-          if (span) out.push(span);
+          if (finish(i, true)) return;
           start = i + 1;
+          hasContent = hasComment = false;
+        } else {
+          hasContent ||= c.trim() !== '';
+          if (c === "'") kind = 'single';
+          else if (c === '"') kind = 'double';
+          else if (c === '`') kind = 'backtick';
         }
         break;
     }
   }
 
-  // 收尾：最后一段即使没分号也要收（用户正在敲的那条）
-  const tail = makeSpan(s, start, s.length, false);
-  if (tail) out.push(tail);
-  return out;
+  // 未闭合的注释保留原文，不能吞掉语法错误或允许历史 SQL 追加在其中。
+  if (kind === 'block-comment') hasContent = true;
+  finish(s.length, false);
+}
+
+/** 未给光标时找第一条可执行语句，否则沿用空白处取后一条、篇尾取最后一条的规则。 */
+function mysqlStatement(s: string, pos?: number): SqlStatementSpan | null {
+  let hit: SqlStatementSpan | null = null;
+  scanMysqlStatements(s, (span, end) => {
+    if (pos === undefined && !span) return false;
+    hit = span;
+    return pos === undefined || pos <= (span?.to ?? end);
+  });
+  return hit;
 }
 
 function splitPgStatements(sql: string): SqlStatementSpan[] {
@@ -142,6 +173,7 @@ function makeSpan(s: string, from: number, to: number, terminated: boolean): Sql
 
 /** 光标/选区落在这条语句里（含边界） */
 export function statementAt(sql: string, pos: number, dialect: SqlDialect = 'mysql'): SqlStatementSpan | null {
+  if (dialect === 'mysql') return mysqlStatement(sql ?? '', pos);
   const spans = splitStatements(sql ?? '', dialect);
   if (spans.length === 0) return null;
   for (const s of spans) {
@@ -173,7 +205,13 @@ export function resolveExecution(
   const s = sql ?? '';
   if (selection && selection.to > selection.from) {
     const picked = s.slice(selection.from, selection.to).trim();
+    // 显式选区只按选中原文判断。空白、空语句或普通注释不能回退到光标执行。
+    if (dialect === 'mysql' && !mysqlStatement(picked)) return null;
     if (picked) return { sql: picked, fromSelection: true };
+  }
+  if (dialect === 'mysql') {
+    const hit = mysqlStatement(s, selection?.from);
+    return hit ? { sql: hit.text, fromSelection: false } : null;
   }
   const spans = splitStatements(s, dialect);
   if (spans.length === 0) return null;
