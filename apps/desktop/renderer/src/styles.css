@@ -3237,6 +3237,9 @@ pre.import-sql { margin: 0; padding: 8px 10px; max-height: 240px; overflow: auto
   gap: var(--sp-4);
 }
 
+/* 小窗由正文滚动，避免字段列表和 DDL 外框被压缩后挡住内部滚动区。 */
+.designer-body > * { flex-shrink: 0; }
+
 .designer-meta {
   display: flex;
   gap: var(--sp-5);
@@ -7945,7 +7948,8 @@ pre.detail-ddl {
 
 .modal {
   width: min(760px, calc(100vw - 48px));
-  max-height: calc(100vh - 96px);
+  /* body 放大时 vh 也会放大，弹窗还须容纳在固定遮罩的内边距之间。 */
+  max-height: min(100%, calc(100vh - 96px));
   border: var(--hairline) solid var(--border);
   border-radius: var(--r-lg);
   background: var(--bg-elevated);
@@ -8486,7 +8490,7 @@ button.es-card:hover {
 .modal.password-modal { width: 420px; }
 .modal.export-modal { width: 560px; }
 .modal.script-modal { width: 560px; }
-.modal.designer-modal { width: min(880px, calc(100vw - 48px)); max-height: 82vh; }
+.modal.designer-modal { width: min(880px, calc(100vw - 48px)); max-height: min(100%, 82vh); }
 .modal.danger-modal { width: 560px; }
 .modal.tab-dirty-modal { width: min(560px, calc(100vw - 48px)); }
 
@@ -8882,7 +8886,7 @@ button.es-card:hover {
 
 .pending-changes-modal {
   width: min(760px, calc(100vw - 2 * var(--sp-5)));
-  max-height: calc(100vh - 88px);
+  max-height: min(100%, calc(100vh - 88px));
   background: var(--bg-elevated);
   font-size: var(--fs-base);
 }
@@ -8994,7 +8998,7 @@ button.es-card:hover {
 .pending-changes-modal footer button { min-height: 28px; }
 
 @media (max-width: 540px) {
-  .pending-changes-mask > .pending-changes-modal { max-height: calc(100vh - 2 * var(--sp-5)); }
+  .pending-changes-mask > .pending-changes-modal { max-height: min(100%, calc(100vh - 2 * var(--sp-5))); }
   .pending-changes-modal header,
   .pending-changes-modal footer,
   .pending-changes-modal .pending-changes-body { padding-inline: var(--sp-5); }
