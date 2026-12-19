@@ -1,7 +1,7 @@
 import { tokenizeSql } from '@dbstudio/core-sql-editor/tokens';
 
 type Node = Record<string, unknown>;
-function isNode(value: unknown): value is Node {
+export function isNode(value: unknown): value is Node {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
@@ -23,7 +23,7 @@ function readFunction(name: unknown): boolean {
 }
 
 /** 遍历整个树，包括 WITH、标量/派生子查询和 UNION 的 _next 分支。 */
-function safeSelect(root: unknown): root is Node {
+export function safeSelect(root: unknown, filterEscapes?: ReadonlySet<object>): root is Node {
   if (!isNode(root) || root.type !== 'select') return false;
   const pending: unknown[] = [root];
   while (pending.length) {
@@ -33,7 +33,8 @@ function safeSelect(root: unknown): root is Node {
       continue;
     }
     if (!isNode(node)) continue;
-    if (node.type != null && !readTypes.has(String(node.type))) return false;
+    if (node.type != null && !readTypes.has(String(node.type)) &&
+        !(node.type === 'ESCAPE' && filterEscapes?.has(node))) return false;
     if (node.type === 'select') {
       // 普通 SELECT 也有 into，解析器用 {position: null} 表示未指定目标。
       if (!isNode(node.into) || node.into.position !== null || Object.keys(node.into).length !== 1 ||

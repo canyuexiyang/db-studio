@@ -516,6 +516,21 @@ describe('🔴 只读拦截（唯一安全层）', () => {
     expect(out.rowCount).toBe(1);
   });
 
+  it.each(["_utf8mb4 X'785c61'", 'CHAR(7887969 USING utf8mb4)'])('只读筛选预览只转发一次原文，不推断源表 %s', async value => {
+    const sql = 'SELECT * FROM users WHERE name != ' + value;
+    const streamed = vi.fn(async (_sql: string, _params: unknown[], stream: QueryRowObserver) => {
+      stream.onFields([{ name: 'name', type: 253 }]);
+      stream.onRow(['sample']);
+    });
+    Object.assign(driver, { queryRows: streamed });
+    await expect(registry.runQuery('c1', sql)).resolves.toMatchObject({
+      rowCount: 1, statementKind: 'select', source: null, cancelled: false,
+    });
+    await expect(registry.runQuery('c1', sql + ' FOR UPDATE')).rejects.toMatchObject({ code: 'READ_ONLY' });
+    expect(streamed.mock.calls).toEqual([[sql, [], expect.any(Object)]]);
+    expect(driver.calls.some(c => c.sql.includes('users'))).toBe(false);
+  });
+
   it('只读连接的 JSON 计划仅流式转发一次原文，返回结果不绑定源表', async () => {
     const sql = "EXPLAIN FORMAT=JSON SELECT /* 原文 */ id FROM users WHERE name='a;b'";
     const streamed = vi.fn(async (_sql: string, _params: unknown[], stream: QueryRowObserver) => {

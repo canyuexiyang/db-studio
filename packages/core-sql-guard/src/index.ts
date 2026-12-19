@@ -17,6 +17,7 @@
 
 import pkg from 'node-sql-parser';
 import { jsonExplainSelect } from './mysql-explain';
+import { mysqlFilterSelect } from './mysql-filter';
 import {
   checkPgMutation, checkPgReadOnly, extractPgSingleTable, pgStatementKind, type PgReadOnlyOptions, type PgSqlTarget,
 } from './postgresql';
@@ -150,12 +151,16 @@ function parseStatements(sql: string, dialect: Dialect): { asts: any[] } | { err
   }
 }
 
-/** JSON 计划仅补充只读判定与结果分类，不向写入口或源表检测暴露内部 SELECT。 */
+/** 仅补充只读判定与结果分类，不向写入口或源表检测暴露解析副本。 */
 function parseMysqlRead(sql: string): ReturnType<typeof parseStatements> {
   const parsed = parseStatements(sql, 'mysql');
   if ('error' in parsed && /\bEXPLAIN\b/i.test(sql)) {
     const expr = jsonExplainSelect(sql, body => parser.astify(body, { database: 'MySQL' }));
     if (expr) return { asts: [{ type: 'explain', expr }] };
+  }
+  if ('error' in parsed && /(?:_utf8mb4|char\()/i.test(sql)) {
+    const select = mysqlFilterSelect(sql, body => parser.astify(body, { database: 'MySQL' }));
+    if (select) return { asts: [select] };
   }
   return parsed;
 }
