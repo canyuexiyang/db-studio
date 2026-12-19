@@ -21,12 +21,14 @@ import {
   QUICK_IN_LIMIT,
   appendFilterGroups,
   buildInGroups,
+  cellFilterNotice,
   columnFilterCapability,
   conditionText,
   describeInPlan,
   isEmptyStringToken,
   isNullToken,
   planBarStatus,
+  planCellFilterValue,
   planFilterChips,
   planInValues,
   planQuickFilterAppend,
@@ -60,6 +62,61 @@ function model(...conditions: FilterCondition[]): FilterModel {
 }
 
 // ---------- 值解析：NULL / 空串 / 空片段 ----------
+
+describe('单元格快筛提示', () => {
+  function notice(value: string | Uint8Array | null, op: 'eq' | 'ne' | 'contains' = 'eq', column = 'note') {
+    const plan = planCellFilterValue(value);
+    if (!plan.ok) throw new Error(plan.reason);
+    return cellFilterNotice(column, op, plan.label);
+  }
+
+  it('空串、引号原文、文字 NULL、制表符与数据库 NULL 不混淆', () => {
+    for (const [value, label] of [
+      ['', "''"], ["''", "\"''\""], ['NULL', '"NULL"'], ['"NULL"', '"\\"NULL\\""'],
+      ['\t', '"\\t"'], ['\\t', '\\t'], ['a\r\nb', '"a\\r\\nb"'], [' ', '" "'],
+    ]) {
+      expect(planCellFilterValue(value)).toEqual({ ok: true, value, label });
+      expect(notice(value).text).toBe('筛选：note = ' + label);
+    }
+    expect(notice(null).text).toBe('筛选：note 为 NULL');
+    expect(notice(null, 'ne').text).toBe('筛选：note 不为 NULL');
+  });
+
+  it('列名与值分别截短，保留补充码点、转义边界和真实绑定值', () => {
+    const column = '客户\n' + '航'.repeat(53) + 'ID_END';
+    const raw = '大💬\r\n一\t' + '🍊'.repeat(88) + 'DEF_END';
+    const plan = planCellFilterValue(raw);
+    if (!plan.ok) throw new Error(plan.reason);
+    expect(plan.value).toBe(raw);
+    expect(plan.label).not.toContain('DEF_END');
+    const { text } = cellFilterNotice(column, 'eq', plan.label);
+    expect(text).toContain('"客户\\n航');
+    expect(text).toContain('… = "大💬\\r\\n一\\t🍊');
+    expect(text).toMatch(/🍊"…$/u);
+    expect(text).not.toMatch(/[\p{Cc}\p{Cs}]|ID_END|DEF_END/u);
+    const where = buildWhere(model(cond({ id: 'c', column, value: plan.value!, exactValue: 'literal' })));
+    expect(where.params).toEqual([raw]);
+    expect(where.sql).toContain(column);
+  });
+
+  it.each(['\0', '\u0080', '\u2028', '\u2029', '\u202e', ' ', '💬', 'a🍊'])(
+    '多次重复的 %j 也不会使提示溢出或留下残缺的码点', token => {
+      const long = token.repeat(4096);
+      const { text } = notice(long, 'contains', long);
+      expect(text.length).toBeLessThan(100);
+      expect(text).not.toMatch(/[\p{Cc}\p{Cs}\u2028\u2029\u202e]/u);
+      expect(text).toMatch(/… 包含 .*…$/u);
+    },
+  );
+
+  it('常用短文案、二进制字节数不变，提示语气不受原文中的错误字样影响', () => {
+    expect(notice('paid')).toEqual({ text: '筛选：note = paid', tone: 'ok' });
+    expect(notice('150%_', 'contains').text).toBe('筛选：note 包含 150%_');
+    expect(notice('错误：失败', 'ne')).toEqual({ text: '筛选：note ≠ 错误：失败', tone: 'ok' });
+    expect(notice(new Uint8Array([0, 255])).text).toBe('筛选：note = (二进制 2 B)');
+    expect(notice('(二进制 2 B)').text).toBe('筛选：note = "(二进制 2 B)"');
+  });
+});
 
 describe('splitInInput：NULL 与空串严格区分', () => {
   it('字面量 NULL 被摘出来单独记（不进 IN 列表）', () => {

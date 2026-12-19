@@ -107,7 +107,7 @@ import {
   type FilterCondition,
   type FilterModel,
 } from '@dbstudio/core-filter';
-import { planCellFilterValue, planQuickFilterAppend, type CellFilterInput } from './grid/filterBarModel';
+import { cellFilterNotice, planCellFilterValue, planQuickFilterAppend, type CellFilterInput } from './grid/filterBarModel';
 import {
   buildMutationPlan,
   buildDuplicateRowPlan,
@@ -2303,7 +2303,8 @@ export function App() {
         { connId: tab.connId, database: tab.database, tableName: tab.tableName, table: tab.table },
         { keepSort: true, sorts: tab.sorts, filter: next },
       );
-      setToast(value === null ? `筛选：${column} 为 NULL` : `筛选：${column} ${op === 'eq' ? '=' : op === 'ne' ? '≠' : '包含'} ${label}`);
+      const notice = cellFilterNotice(column, op, label);
+      setToast(notice.text, notice.tone);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [ws, loadTable],

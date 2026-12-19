@@ -18,6 +18,7 @@
  */
 
 import { cellToDisplay, IN_LIST_LIMIT } from '@dbstudio/core-clipboard';
+import { formatChangeValue, quoteChangeText } from '@dbstudio/core-mutation';
 import {
   OPERATOR_LABELS,
   effectiveConditionCount,
@@ -48,10 +49,30 @@ export type CellFilterInput = string | null | Uint8Array;
 /** 单个完整 bytea 快筛值的预算，独立于详情面板的 HEX 预览长度。 */
 const QUICK_BYTEA_LIMIT = 64 * 1024;
 
+/** 先限长再格式化，不展开整段大文本。按码点缩短原文，避免切开代理对或转义串。 */
+function noticePart(text: string, limit: number): string {
+  // 每个码点最多占两个 UTF-16 单元。
+  const head = Array.from(text.slice(0, 2 * limit)).slice(0, limit);
+  for (;;) {
+    const part = head.join('');
+    const shown = /^\(二进制(?: \d+ B)?\)$/.test(part) ? quoteChangeText(part) : formatChangeValue(part);
+    if (shown.length <= limit) return shown + (part.length < text.length ? '…' : '');
+    head.length = Math.floor(head.length / 2);
+  }
+}
+
+/** 文案仅供提示，原值里即便有“错误”“失败”等字样，也不应变成常驻错误。 */
+export function cellFilterNotice(column: string, op: 'eq' | 'ne' | 'contains', label: string | null) {
+  const action = label === null
+    ? (op === 'ne' ? '不为 NULL' : '为 NULL')
+    : (op === 'eq' ? '= ' : op === 'ne' ? '≠ ' : '包含 ') + label;
+  return { text: '筛选：' + noticePart(column, 28) + ' ' + action, tone: 'ok' as const };
+}
+
 /** 只有点击 PostgreSQL 二进制快筛时才展开字节。提示仍用长度摘要。 */
 export function planCellFilterValue(input: CellFilterInput, bytea = false) {
   if (!(input instanceof Uint8Array)) {
-    const label = bytea && input !== null ? '(二进制)' : input;
+    const label = input === null ? null : bytea ? '(二进制)' : noticePart(input, 44);
     return { ok: true as const, value: input, label };
   }
   // 输入框和历史都必须能完整回读，截断后的值会错误匹配另一行。
