@@ -21,7 +21,7 @@
 
 const { quoteIdentifier, quoteQualified, joinIdentifiers } = require('./sql-ident-core.cjs');
 const { connectWorker } = require('./worker-connection.cjs');
-const { makeCsvCellWriter, makePgCsvCellWriter, markdownCellText, excelWriterOptions } = require('./export-core.cjs');
+const { makeCsvCellWriter, makePgCsvCellWriter, markdownCellText, excelWriterOptions, mysqlTextLiteral } = require('./export-core.cjs');
 const parentPort = process.parentPort;
 
 function send(msg) {
@@ -34,14 +34,13 @@ function send(msg) {
 
 const BOM = '\uFEFF';
 
-/** SQL 字面量转义（与历史行为一致：反斜杠/单引号翻倍） */
+/** 仅文本复用筛选预览和复制 SQL 的转义规则，其他类型保留原有表示。 */
 function sqlEsc(v) {
   if (v === null || v === undefined) return 'NULL';
   if (typeof v === 'number') return String(v);
   if (v instanceof Uint8Array) return `X'${Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('hex')}'`;
   if (v instanceof Date) return `'${v.toISOString()}'`;
-  const s = String(v);
-  return `'${s.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
+  return mysqlTextLiteral(String(v));
 }
 
 async function main() {

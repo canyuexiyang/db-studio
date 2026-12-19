@@ -89,6 +89,59 @@ describe('导出 worker', () => {
     expect(csv).toBe("payload\n引号'和?\n");
   });
 
+  it.each(['snapshot', 'table', 'database'])('%s 导出 SQL 的文本与反斜杠模式无关，保留类型和分批', async (scope) => {
+    const rows = [
+      ["O'Reilly"], ['C:\\a\\b'], ["x\\'tail\n"],
+      ['\0\x1a\t\r\n'], ['中文\\🌙'], ['\x7f\x85\u2028\u2029'],
+      [null], [''], [new Date('2026-12-19T00:00:00.123Z')],
+      [-1.25], ['9007199254740993'], [Uint8Array.of(0, 255)],
+      [new Uint8Array()],
+    ];
+    if (scope !== 'snapshot') nativeQuery.mockImplementationOnce(() => rowsStream(rows));
+    const sql = await runWorker({
+      format: 'sql', scope, batchSize: 3, columns: [{ name: 'payload', dataType: 'text' }],
+      rows: scope === 'snapshot' ? rows : undefined,
+    });
+    const target = scope === 'database' ? '`base`' : '`db`.`base`';
+    const prefix = 'INSERT INTO ' + target + ' (`payload`) VALUES\n';
+    const inserts = [
+      "('O''Reilly'),\n(_utf8mb4 X'433a5c615c62'),\n(_utf8mb4 X'785c277461696c0a')",
+      "(_utf8mb4 X'001a090d0a'),\n(_utf8mb4 X'e4b8ade696875cf09f8c99'),\n(_utf8mb4 X'7fc285e280a8e280a9')",
+      "(NULL),\n(''),\n('2026-12-19T00:00:00.123Z')",
+      "(-1.25),\n('9007199254740993'),\n(X'00ff')",
+      "(X'')",
+    ].map((values) => prefix + values + ';\n').join('');
+    if (scope === 'database') {
+      expect(sql).toContain('SET FOREIGN_KEY_CHECKS=0;\n');
+      expect(sql.slice(sql.indexOf('INSERT INTO'))).toBe(inserts + '\nSET FOREIGN_KEY_CHECKS=1;\n');
+    } else {
+      expect(sql).toBe(inserts);
+    }
+    if (scope === 'snapshot') expect(nativeQuery).not.toHaveBeenCalled();
+    else expect(nativeQuery).toHaveBeenCalledExactlyOnceWith('SELECT * FROM `db`.`base`');
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('分块快照不重查，准确区分字面的反斜杠 n 和换行', async () => {
+    const sql = await runWorker({
+      format: 'sql', snapshotRowCount: 2, columns: [{ name: 'payload', dataType: 'text' }],
+    }, [[['a\\nb']], [['a\nb']]]);
+    expect(sql).toBe("INSERT INTO `db`.`base` (`payload`) VALUES\n(_utf8mb4 X'615c6e62'),\n(_utf8mb4 X'610a62');\n");
+    expect(nativeQuery).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('参数重查仍绑定原值，只有 SQL 输出生成文本字面量', async () => {
+    const sql = 'SELECT `payload` FROM `base` WHERE `payload` = ?';
+    const params = ["x\\'tail\n"];
+    const output = await runWorker({ format: 'sql', sql, params });
+    expect(execute).toHaveBeenCalledExactlyOnceWith(sql, params);
+    expect(nativeQuery).not.toHaveBeenCalled();
+    expect(output).toBe("INSERT INTO `db`.`base` (`payload`) VALUES\n(_utf8mb4 X'785c277461696c0a');\n");
+    const csv = await runWorker({ format: 'csv', sql, params });
+    expect(csv).toBe("payload\n\"x\\'tail\n\"\n");
+  });
+
   it('快照保留 Buffer、视图 Uint8Array、空二进制和 NULL', async () => {
     const bytes = Uint8Array.from([0x99, 0xff, 0x00, 0x88]);
     const sql = await runWorker({
