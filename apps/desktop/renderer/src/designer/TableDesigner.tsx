@@ -65,6 +65,14 @@ const TAB_LABELS: { key: 'columns' | 'indexes' | 'foreignKeys'; label: string }[
   { key: 'foreignKeys', label: '外键' },
 ];
 
+function option(name: string) {
+  return <option key={name} value={name}>{name}</option>;
+}
+
+function namedOption(item: { name: string }) {
+  return option(item.name);
+}
+
 export function TableDesigner({
   backend,
   connId,
@@ -186,9 +194,9 @@ export function TableDesigner({
         const f = outcome.failure;
         if (isEdit) {
           try {
-            const bundle = await backend.schemaGetTable(connId, database, targetTable, { scope: 'table' });
-            setBaseMeta(bundle.table);
-            setDesign(d => rebaseColumns(d, bundle.table));
+            const { table } = await backend.schemaGetTable(connId, database, targetTable, { scope: 'table' });
+            setBaseMeta(table);
+            setDesign(d => rebaseColumns(d, table, f));
           } catch {
             setReopenReason('读取表结构失败，请重新打开表设计器。');
           }
@@ -247,9 +255,7 @@ export function TableDesigner({
                 disabled={saving}
                 onChange={(e) => setDesign((d) => ({ ...d, engine: e.target.value }))}
               >
-                {['InnoDB', 'MyISAM', 'MEMORY'].map((e) => (
-                  <option key={e}>{e}</option>
-                ))}
+                {['InnoDB', 'MyISAM', 'MEMORY'].map(option)}
               </select>
             </label>
             <label className="ce-field">
@@ -280,9 +286,7 @@ export function TableDesigner({
           {failure ? (
             <div className="designer-failure" data-testid="designer-failure">
               <div className="designer-failure-head">
-                <strong>
-                  已执行 {failure.executed} 条，第 {failure.failedAt} 条失败（共 {failure.total} 条）
-                </strong>
+                <strong>{describeAlterFailure(failure, false)}</strong>
                 {!reopenReason && (
                   <button
                     type="button"
@@ -304,8 +308,8 @@ export function TableDesigner({
               </div>
               <div className="designer-failure-note" data-testid="designer-failure-note">
                 {reopenReason ?? (isEdit
-                  ? `表结构已重新读取。前 ${failure.executed} 条已生效且不可回滚，再次保存只执行剩余 ${remainingAlterCount(failure)} 条。`
-                  : '请检查错误后重试。')}
+                  ? `表结构已重读，已执行项不可回滚。剩余 ${remainingAlterCount(failure)} 条可重试。`
+                  : '请修正后重试。')}
               </div>
             </div>
           ) : null}
@@ -360,9 +364,7 @@ export function TableDesigner({
                         <select value={c.type} disabled={saving} onChange={(e) => changeColumnType(c, e.target.value)}>
                           {TYPE_GROUPS.map((g) => (
                             <optgroup key={g.group} label={g.group}>
-                              {g.types.map((t) => (
-                                <option key={t.name} value={t.name}>{t.name}</option>
-                              ))}
+                              {g.types.map(namedOption)}
                             </optgroup>
                           ))}
                         </select>
@@ -481,27 +483,17 @@ export function TableDesigner({
                         <select
                           value={ic.column}
                           disabled={saving}
-                          onChange={(e) => {
-                            const columns = [...idx.columns];
-                            columns[ci] = { ...ic, column: e.target.value };
-                            updateIndex(idx.key, { columns });
-                          }}
+                          onChange={e => updateIndex(idx.key, { columns: idx.columns.with(ci, { ...ic, column: e.target.value }) })}
                         >
                           <option value="">（选字段）</option>
-                          {colNames.map((n) => (
-                            <option key={n} value={n}>{n}</option>
-                          ))}
+                          {colNames.map(option)}
                         </select>
                         <input
                           value={ic.prefixLength}
                           placeholder="前缀"
                           disabled={saving}
                           style={{ width: 64 }}
-                          onChange={(e) => {
-                            const columns = [...idx.columns];
-                            columns[ci] = { ...ic, prefixLength: e.target.value };
-                            updateIndex(idx.key, { columns });
-                          }}
+                          onChange={e => updateIndex(idx.key, { columns: idx.columns.with(ci, { ...ic, prefixLength: e.target.value }) })}
                         />
                         <button
                           disabled={saving}
@@ -525,7 +517,7 @@ export function TableDesigner({
               <button className="designer-add" onClick={addIndex} disabled={saving} data-testid="designer-add-index">
                 ＋ 添加索引
               </button>
-              <p className="designer-hint">保存时创建新增索引。删除已有索引请用 SQL 编辑器。</p>
+              <p className="designer-hint">仅可新增索引。删除请用 SQL 编辑器。</p>
             </div>
           ) : null}
 
@@ -554,16 +546,10 @@ export function TableDesigner({
                           key={ci}
                           value={c}
                           disabled={saving}
-                          onChange={(e) => {
-                            const columns = [...fk.columns];
-                            columns[ci] = e.target.value;
-                            updateFk(fk.key, { columns });
-                          }}
+                          onChange={e => updateFk(fk.key, { columns: fk.columns.with(ci, e.target.value) })}
                         >
                           <option value="">（选字段）</option>
-                          {colNames.map((n) => (
-                            <option key={n} value={n}>{n}</option>
-                          ))}
+                          {colNames.map(option)}
                         </select>
                       ))}
                       <button
@@ -580,9 +566,7 @@ export function TableDesigner({
                         disabled={saving}
                         onChange={(e) => updateFk(fk.key, { refDatabase: e.target.value, refTable: '', refColumns: [] })}
                       >
-                        {(databases.length > 0 ? databases.map((d) => d.name) : [database]).map((n) => (
-                          <option key={n} value={n}>{n}</option>
-                        ))}
+                        {databases.length ? databases.map(namedOption) : option(database)}
                       </select>
                       <select
                         value={fk.refTable}
@@ -590,9 +574,7 @@ export function TableDesigner({
                         onChange={(e) => updateFk(fk.key, { refTable: e.target.value, refColumns: [] })}
                       >
                         <option value="">（选表）</option>
-                        {(refDbMeta?.tables ?? []).map((t) => (
-                          <option key={t.name} value={t.name}>{t.name}</option>
-                        ))}
+                        {refDbMeta?.tables.map(namedOption)}
                       </select>
                     </div>
                     <div className="designer-fk-row">
@@ -602,16 +584,10 @@ export function TableDesigner({
                           key={ci}
                           value={c}
                           disabled={saving}
-                          onChange={(e) => {
-                            const refColumns = [...fk.refColumns];
-                            refColumns[ci] = e.target.value;
-                            updateFk(fk.key, { refColumns });
-                          }}
+                          onChange={e => updateFk(fk.key, { refColumns: fk.refColumns.with(ci, e.target.value) })}
                         >
                           <option value="">（选字段）</option>
-                          {(refTableMeta?.columns ?? []).map((c2) => (
-                            <option key={c2.name} value={c2.name}>{c2.name}</option>
-                          ))}
+                          {refTableMeta?.columns.map(namedOption)}
                         </select>
                       ))}
                       <button
@@ -628,18 +604,14 @@ export function TableDesigner({
                         disabled={saving}
                         onChange={(e) => updateFk(fk.key, { onDelete: e.target.value as FkAction })}
                       >
-                        {FK_ACTIONS.map((a) => (
-                          <option key={a}>{a}</option>
-                        ))}
+                        {FK_ACTIONS.map(option)}
                       </select>
                       <select
                         value={fk.onUpdate}
                         disabled={saving}
                         onChange={(e) => updateFk(fk.key, { onUpdate: e.target.value as FkAction })}
                       >
-                        {FK_ACTIONS.map((a) => (
-                          <option key={a}>{a}</option>
-                        ))}
+                        {FK_ACTIONS.map(option)}
                       </select>
                     </div>
                   </div>

@@ -255,6 +255,77 @@ describe('buildAlterStatements', () => {
     expect(buildAlterStatements('db', 't', fresh, next).statements).toEqual(['ALTER TABLE `db`.`t` ADD COLUMN `pending2` int NULL']);
   });
 
+  function designWithKeys() {
+    const d = baseDesign();
+    for (const name of ['id', 'name']) {
+      d.indexes.push({ ...emptyIndex(), columns: [{ column: name, prefixLength: '' }] });
+      d.foreignKeys.push({ ...emptyForeignKey(), columns: [name], refTable: 'other', refColumns: [name] });
+    }
+    return d;
+  }
+
+  async function interrupt(sql: string[], executed: number) {
+    const result = await runAlterStatements(sql, async (_, i) => {
+      if (i === executed) throw Error('模拟中断');
+    });
+    if (result.ok) throw Error('缺少中断');
+    return result.failure;
+  }
+
+  it.each([0, 1, 2, 3, 4, 5, 6])('新增列及复合主键、索引和外键成功 %i 条后，重读仅保留剩余差异', async executed => {
+    const d = designWithKeys();
+    d.columns.push(col({ name: 'code', type: 'varchar', length: '32', nullable: false, isPrimaryKey: true }));
+    const sql = buildAlterStatements('db', 't', original, d);
+    expect(sql.statements.map(s => s.slice('ALTER TABLE `db`.`t` '.length))).toEqual([
+      'ADD COLUMN `code` varchar(32) NOT NULL', 'DROP PRIMARY KEY', 'ADD PRIMARY KEY (`id`, `code`)',
+      'ADD INDEX `idx_id` (`id`)', 'ADD INDEX `idx_name` (`name`)',
+      'ADD CONSTRAINT `fk_id` FOREIGN KEY (`id`) REFERENCES `db`.`other` (`id`) ON DELETE NO ACTION ON UPDATE NO ACTION',
+      'ADD CONSTRAINT `fk_name` FOREIGN KEY (`name`) REFERENCES `db`.`other` (`name`) ON DELETE NO ACTION ON UPDATE NO ACTION',
+    ]);
+    const fresh = { name: 't', columns: [
+      ...original.columns.map(c => c.name === 'id' && executed === 2 ? { ...c, isPrimaryKey: false } : c),
+      ...(executed ? [{ ...original.columns[1], name: 'code', dataType: 'varchar(32)',
+        isPrimaryKey: executed >= 3, charset: 'utf8mb4', collation: 'utf8mb4_general_ci' }] : []),
+    ] };
+    const next = rebaseColumns(d, fresh, await interrupt(sql.statements, executed));
+    expect(next.columns[3]).toMatchObject({ key: d.columns[3].key, isPrimaryKey: true, charset: executed ? 'utf8mb4' : '',
+      collation: executed ? 'utf8mb4_general_ci' : '' });
+    expect(next.columns[3].originalName).toBe(executed ? 'code' : undefined);
+    expect(next.indexes).toEqual(d.indexes.slice(Math.max(0, executed - 3)));
+    expect(next.foreignKeys).toEqual(d.foreignKeys.slice(Math.max(0, executed - 5)));
+    const preview = buildDesignPreview('db', next, fresh);
+    expect(preview.create.issues).toEqual([]);
+    expect(preview.alter.statements).toEqual(sql.statements.slice(executed));
+    expect(preview.alter.summary).toEqual(sql.summary.slice(executed));
+    expect(d.indexes).toHaveLength(2);
+    expect(d.foreignKeys).toHaveLength(2);
+  });
+
+  it('第二次失败从本次计划继续，保留失败的外键，不重试已成功的索引与外键', async () => {
+    let d = designWithKeys();
+    const diff = () => buildAlterStatements('db', 't', original, d).statements;
+    const full = diff();
+    for (const executed of [1, 2]) {
+      const pending = diff();
+      d = rebaseColumns(d, original, await interrupt(pending, executed));
+      expect(diff()).toEqual(pending.slice(executed));
+    }
+    expect(diff()).toEqual(full.slice(3));
+    expect(d.foreignKeys.map(fk => fk.columns)).toEqual([['name']]);
+  });
+
+  it('重读结果出现未执行的同名字段也不替换设计值或绑定原名', async () => {
+    const d = baseDesign();
+    d.columns.push(col({ name: 'a' }), col({ name: 'b', comment: '仍在编辑', length: '36' }));
+    const sql = buildAlterStatements('db', 't', original, d).statements;
+    const fresh = { columns: [...original.columns, ...['a', 'b'].map(name => ({ ...original.columns[1], name,
+      charset: 'utf8mb4', collation: 'utf8mb4_bin' }))] };
+    const next = rebaseColumns(d, fresh, await interrupt(sql, 1));
+    expect(next.columns[3].originalName).toBe('a');
+    expect(next.columns[4]).toEqual(d.columns[4]);
+    expect(next.columns[4].originalName).toBeUndefined();
+  });
+
   it('新增字段 → ADD COLUMN', () => {
     const d = baseDesign();
     d.columns.push(col({ name: 'remark', type: 'varchar', length: '255', nullable: true }));

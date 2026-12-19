@@ -249,11 +249,24 @@ export interface DesignIssue {
 
 const MEMBER_TYPE = /^(enum|set)$/;
 
-/** 部分执行后，只将重新读取到的新增列纳入改名保护，未执行列仍可命名。 */
-export function rebaseColumns(d: TableDesign, meta: { columns: { name: string }[] }): TableDesign {
-  const names = new Set(meta.columns.map(c => c.name));
-  return { ...d, columns: d.columns.map(c =>
-    c.originalName === undefined && names.has(c.name) ? { ...c, originalName: c.name } : c) };
+/** 仅在重读成功后更新草稿。alterDiff 首先逐条加列，最后逐条加索引、外键。 */
+export function rebaseColumns(d: TableDesign, meta: { columns: {
+  name: string; charset?: string | null; collation?: string | null;
+}[] }, failure?: AlterRunFailure): TableDesign {
+  const fresh = new Map(meta.columns.map(c => [c.name, c]));
+  let added = failure?.executed ?? Infinity;
+  const columns = d.columns.map(c => {
+    if (c.originalName || added-- <= 0) return c;
+    const row = fresh.get(c.name);
+    // 仅补上新列实际继承的字符集和排序规则。主键另有语句，不能被回读覆盖。
+    return row ? { ...c, originalName: c.name,
+      charset: c.charset || row.charset || '', collation: c.collation || row.collation || '' } : c;
+  });
+  // 原表元数据没有索引或外键清单。依据本批未执行的尾部保留失败项和后续项。
+  const remaining = failure ? remainingAlterCount(failure) : Infinity;
+  const offset = d.foreignKeys.length - remaining;
+  return { ...d, columns, indexes: d.indexes.slice(Math.max(0, d.indexes.length + offset)),
+    foreignKeys: d.foreignKeys.slice(Math.max(0, offset)) };
 }
 
 /** 已落表的名字可能含前导空格，新增行仍沿用原有的去空白规则。 */
@@ -486,9 +499,8 @@ export function buildCreateTable(database: string, d: TableDesign, base?: (Origi
   const issues = validateDesign(d, base ? targets(database, base.name, base) : [database]).filter(i => i.level === 'error');
   if (issues.length > 0) return { sql: null, issues };
 
-  const parts: string[] = [];
+  const parts = d.columns.map(columnDef);
   const pk = d.columns.filter((c) => c.isPrimaryKey);
-  for (const c of d.columns) parts.push(columnDef(c));
   if (pk.length > 0) {
     parts.push(`  PRIMARY KEY (${pk.map((c) => quoteIdentifier(c.name)).join(', ')})`);
   }
@@ -585,17 +597,11 @@ function alterDiff(database: string, tableName: string, original: OriginalTable,
     const o = origByName.get(columnKey(c));
     if (!o) continue; // 新列已走 ADD
 
-    const newType = columnType(c);
-    const typeChanged = normalizeType(o.dataType) !== normalizeType(newType);
-    const nullChanged = o.nullable !== c.nullable;
+    const change = (normalizeType(o.dataType) !== normalizeType(columnType(c)) ? '（类型）' : '') +
+      (o.nullable !== c.nullable ? '（可空）' : '') + (o.autoIncrement !== c.autoIncrement ? '（自增）' : '');
     const defaultChanged = String(o.defaultValue ?? '') !== String(c.defaultValue ?? '');
-    const commentChanged = (o.comment ?? '') !== c.comment;
-    const autoIncChanged = o.autoIncrement !== c.autoIncrement;
-    const charsetChanged = (o.charset ?? '') !== c.charset || (o.collation ?? '') !== c.collation;
-
-    if (typeChanged || nullChanged || defaultChanged || commentChanged || autoIncChanged || charsetChanged) {
-      append(`MODIFY ${columnDef(c).trim()}`,
-        `修改字段 ${c.name}${typeChanged ? '（类型）' : ''}${nullChanged ? '（可空）' : ''}${autoIncChanged ? '（自增）' : ''}`);
+    if (change || defaultChanged || (['comment', 'charset', 'collation'] as const).some(k => (o[k] ?? '') !== c[k])) {
+      append(`MODIFY ${columnDef(c).trim()}`, `修改字段 ${c.name}${change}`);
     }
   }
 
@@ -696,8 +702,9 @@ export async function runAlterStatements(
  * 措辞刻意区分「已执行」与「失败于」：前者告诉用户库里**已经改了**什么，
  * 后者告诉他卡在哪 —— 只报错误消息的做法（旧实现）会让人以为整批都没生效。
  */
-export function describeAlterFailure(f: AlterRunFailure): string {
-  return `已执行 ${f.executed} 条，第 ${f.failedAt} 条失败（共 ${f.total} 条）：${f.message}`;
+export function describeAlterFailure(f: AlterRunFailure, details = true): string {
+  const status = `已执行 ${f.executed} 条，第 ${f.failedAt} 条失败（共 ${f.total} 条）`;
+  return details ? status + '：' + f.message : status;
 }
 
 /** 失败后还剩多少条待执行（重建 diff 后应等于这个数） */

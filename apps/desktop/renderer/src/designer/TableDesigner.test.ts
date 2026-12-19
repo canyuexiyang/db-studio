@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { isValidElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, it, vi } from 'vitest';
+import { emptyForeignKey, emptyIndex, type TableDesign } from '@dbstudio/core-table-designer';
 import { TableDesigner, type TableDesignerProps } from './TableDesigner';
 
 // 让真实设计器的按钮和保存回调跨渲染共享状态。数据库及确认框只用内存替身。
@@ -212,6 +213,50 @@ it.each(['新建表', '添加列', '删除列', '删除主键'])('%s 将真实 S
   expect(req.targetTable).toBe(targetTable);
   expect(req.requireText ?? null).toBe(mode.startsWith('删除') ? targetTable : null);
   expect(queryRun).not.toHaveBeenCalled();
+});
+
+it.each([true, false])('部分执行后重读成功 %s，确认范围和剩余索引外键保持一致', async refreshed => {
+  hooks.slots = [];
+  const table = { name: 'orders', kind: 'table', estimatedRows: null, engine: 'InnoDB', collation: null,
+    comment: null, columns: ['id', 'num'].map(name => ({ name, dataType: 'int', nullable: false,
+      defaultValue: null, comment: null, isPrimaryKey: false, isUnique: false, autoIncrement: false, charset: null, collation: null })) } as const;
+  const queryRun = vi.fn().mockResolvedValueOnce({}).mockRejectedValueOnce(Error('模拟中断'))
+    .mockResolvedValueOnce({}).mockResolvedValueOnce({ cancelled: true });
+  const schemaGetTable = vi.fn(async () => {
+    if (!refreshed) throw Error('无法重读');
+    return { table };
+  });
+  const confirmDanger = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(true).mockResolvedValue(false);
+  const props: TableDesignerProps = {
+    backend: { queryRun, schemaGetTable } as unknown as TableDesignerProps['backend'], database: 'demo', connId: 'test',
+    databases: [], readOnly: false, onClose: vi.fn(), onSaved: vi.fn(), onToast: vi.fn(), existingTable: table, confirmDanger,
+  };
+  const get = (name: string) => {
+    hooks.i = 0;
+    return find(TableDesigner(props), name)!;
+  };
+  get('designer-save');
+  const draft = hooks.slots[0] as TableDesign;
+  for (const column of ['id', 'num']) {
+    draft.indexes.push({ ...emptyIndex(), columns: [{ column, prefixLength: '' }] });
+    draft.foreignKeys.push({ ...emptyForeignKey(), columns: [column], refTable: 'customers', refColumns: [column] });
+  }
+  await get('designer-save').onClick();
+  const first = confirmDanger.mock.calls[0][0].statements;
+  expect(first).toHaveLength(4);
+  const pending = () => hooks.slots[0] as TableDesign;
+  expect(pending().indexes).toEqual(draft.indexes.slice(refreshed ? 1 : 0));
+  expect(get('designer-save').disabled).toBe(!refreshed);
+  await get('designer-save').onClick();
+  if (refreshed) {
+    expect(confirmDanger.mock.calls[1][0].statements).toEqual(first.slice(1));
+    expect(pending().indexes).toEqual([]);
+    expect(pending().foreignKeys).toEqual(draft.foreignKeys);
+    await get('designer-save').onClick();
+    expect(confirmDanger.mock.calls[2][0].statements).toEqual(first.slice(2));
+  } else expect(confirmDanger).toHaveBeenCalledOnce();
+  expect(queryRun).toHaveBeenCalledTimes(refreshed ? 4 : 2);
+  expect(schemaGetTable).toHaveBeenCalledTimes(refreshed ? 2 : 1);
 });
 
 it.each(['重读失败', '重读成功', '新建表'] as const)('%s 时区分阻塞错误与可收起报告', async mode => {
