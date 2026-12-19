@@ -26,7 +26,7 @@ function find(node: unknown, name: string): Control | undefined {
   if (Array.isArray(node)) return node.map(child => find(child, name)).find(Boolean);
   if (!isValidElement<Control>(node)) return;
   const p = node.props;
-  if (p['data-testid'] === name || p.children === name || (Array.isArray(p.children) && p.children[0] === name)) return p;
+  if (p['data-testid'] === name || p.title === name || p.children === name || (Array.isArray(p.children) && p.children[0] === name)) return p;
   return find(p.children, name);
 }
 
@@ -90,6 +90,43 @@ it('新建表名超长或字段含 NUL 时保留输入，改正后恢复正常�
     expect(renderToStaticMarkup(render())).toContain('CREATE TABLE');
     expect(control('designer-save').disabled).toBe(false);
   }
+});
+
+it.each(['新建表', '添加列', '删除列', '删除主键'])('%s 将真实 SQL 目标交给确认框，取消不执行', async mode => {
+  hooks.slots = [];
+  const creating = mode === '新建表';
+  const targetTable = creating ? 'sample_data' : ' partner';
+  const confirmDanger = vi.fn().mockResolvedValue(false);
+  const queryRun = vi.fn();
+  const props: TableDesignerProps = {
+    backend: { queryRun } as unknown as TableDesignerProps['backend'], database: 'demo', connId: 'test', databases: [],
+    existingTable: creating ? null : {
+      name: targetTable, kind: 'table', estimatedRows: null, engine: 'InnoDB', collation: null, comment: null,
+      columns: ['code', 'id'].map(name => ({
+        name, dataType: 'int', nullable: false, defaultValue: null, comment: null, isUnique: false,
+        isPrimaryKey: mode === '删除主键' && name === 'code', autoIncrement: false, charset: null, collation: null,
+      })),
+    },
+    onClose: vi.fn(), onToast: vi.fn(), onSaved: vi.fn(), confirmDanger,
+  };
+  const get = (name: string) => {
+    hooks.i = 0;
+    return find(TableDesigner(props), name)!;
+  };
+  if (creating) get('designer-table-name').onChange({ target: { value: '  sample_data  ' } });
+  else if (mode === '添加列') {
+    get('designer-add-column').onClick();
+    get('col-name-2').onChange({ target: { value: 'extra' } });
+  } else get('删除字段').onClick();
+  expect(get('designer-save').disabled).toBe(false);
+  await get('designer-save').onClick();
+  expect(confirmDanger).toHaveBeenCalledOnce();
+  const req = confirmDanger.mock.calls[0][0];
+  expect(req.statements[0]).toContain(creating ? 'CREATE TABLE `demo`.`sample_data`' : 'ALTER TABLE `demo`.` partner`');
+  if (mode === '删除主键') expect(req.statements.join(';')).toContain('DROP PRIMARY KEY');
+  expect(req.targetTable).toBe(targetTable);
+  expect(req.requireText ?? null).toBe(mode.startsWith('删除') ? targetTable : null);
+  expect(queryRun).not.toHaveBeenCalled();
 });
 
 it.each(['重读失败', '重读成功', '新建表'] as const)('%s 时区分阻塞错误与可收起报告', async mode => {

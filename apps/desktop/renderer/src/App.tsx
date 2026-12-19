@@ -275,7 +275,7 @@ const TableDesigner = lazy(() =>
 );
 
 // 危险确认与未保存守卫必须在触发的同一帧接管焦点，避免加载间隙的重复按键。
-import { DangerConfirmModal, type DangerConfirmRequest } from './danger/DangerConfirmModal';
+import { DangerConfirmModal, resolveDangerRequest, type DangerConfirmRequest } from './danger/DangerConfirmModal';
 import { DirtyReloadModal, type DirtyGuardDecision } from './grid/DirtyReloadModal';
 
 /**
@@ -1115,15 +1115,11 @@ export function App() {
    *
    * 两条升第三层（手动输入表名/库名）的路径：
    *  1. req.requireText 已有值（DROP DATABASE / 设计器删列 / 无 WHERE 的 DELETE）
-   *  2. **本次目标连接**是生产环境（红色标签，colorTag === 'red'）
+   *  2. 明确提供了目标表名且**本次目标连接**是生产环境（红色标签，colorTag === 'red'）
    */
   const confirmDanger = useCallback(
     (targetConnId: string | null, req: DangerConfirmRequest): Promise<boolean> => {
-      const isProduction =
-        !!targetConnId && connections.find((c) => c.id === targetConnId)?.colorTag === 'red';
-      const finalReq: DangerConfirmRequest = isProduction
-        ? { ...req, requireText: req.requireText ?? req.title.match(/表\s+(\S+)/)?.[1] ?? null }
-        : req;
+      const finalReq = resolveDangerRequest(targetConnId, connections, req);
       return new Promise((resolve) => {
         dangerResolveRef.current = resolve;
         setDangerRequest(finalReq);
@@ -7214,12 +7210,8 @@ if (table.kind === 'table') {
             confirmDanger={async opts => {
               if (!canDesign(designer) || await ensureConnection(designerConnId) !== 'ready') return false;
               return confirmDanger(designerConnId, {
-                title: opts.title,
-                statements: opts.statements,
+                ...opts,
                 reason: '表结构变更将立即生效，删除的列/主键数据无法自动恢复',
-                requireText: opts.statements.some((s) => /DROP (COLUMN|PRIMARY KEY)/i.test(s))
-                  ? (designer.table?.name ?? designer.database)
-                  : null,
               });
             }}
             onSaved={() => {

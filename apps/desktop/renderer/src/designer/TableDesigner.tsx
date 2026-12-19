@@ -16,6 +16,7 @@
 import { useMemo, useState } from 'react';
 import { useEscapeClose } from '../ui/useEscapeClose';
 import type { Backend } from '../backend';
+import type { DangerConfirmRequest } from '../danger/DangerConfirmModal';
 import { IconX } from '../ui/icons';
 import type { TableMeta, DatabaseMeta } from '@dbstudio/core-schema-cache';
 import {
@@ -53,8 +54,8 @@ export interface TableDesignerProps {
   onToast: (msg: string) => void;
   /** 保存成功后（刷新 schema / 树） */
   onSaved: () => void;
-  /** 危险操作确认弹窗（P0-3 提供；未接时退化成 window.confirm 的兜底实现） */
-  confirmDanger?: (opts: { title: string; statements: string[]; requireText?: string }) => Promise<boolean>;
+  /** 必须提供本次 DDL 的真实目标，交由宿主按连接提升确认级别。 */
+  confirmDanger: (opts: DangerConfirmRequest & { targetTable: string }) => Promise<boolean>;
 }
 
 const TAB_LABELS: { key: 'columns' | 'indexes' | 'foreignKeys'; label: string }[] = [
@@ -148,29 +149,18 @@ export function TableDesigner({
       return;
     }
 
-    let statements: string[] = [];
-    let title = '';
-
-    if (!isEdit) {
-      if (!create.sql) return;
-      statements = [create.sql];
-      title = `在 ${database} 中创建表 ${design.tableName}？`;
-    } else {
-      if (alter.statements.length === 0) {
-        onToast('没有结构改动');
-        return;
-      }
-      statements = alter.statements;
-      const hasDrop = statements.some((s) => /DROP (COLUMN|PRIMARY KEY)/i.test(s));
-      title = hasDrop
-        ? `修改表 ${existingTable.name} 包含删除操作（不可自动回滚），确认执行？`
-        : `修改表 ${existingTable.name}：将执行 ${statements.length} 条变更？`;
-    }
-
-    // 危险语句必须逐条过目（P0-3 的分层确认：含 DROP → 强确认）
-    const ok = confirmDanger
-      ? await confirmDanger({ title, statements, requireText: undefined })
-      : window.confirm(`${title}\n\n${statements.join('\n')}`);
+    if (!create.sql) return;
+    // 与预览生成的目标一致：ALTER 用当前基线原名，CREATE 用去掉首尾空白的新表名。
+    const targetTable = baseMeta?.name ?? design.tableName.trim();
+    const statements = isEdit ? alter.statements : [create.sql];
+    if (!statements.length) return onToast('没有结构改动');
+    const hasDrop = statements.some(s => /DROP (COLUMN|PRIMARY KEY)/i.test(s));
+    const title = !isEdit
+      ? `在 ${database} 中创建表 ${targetTable}？`
+      : hasDrop
+        ? `修改表 ${targetTable} 包含删除操作（不可自动回滚），确认执行？`
+        : `修改表 ${targetTable}：将执行 ${statements.length} 条变更？`;
+    const ok = await confirmDanger({ title, statements, targetTable, requireText: hasDrop ? targetTable : null });
     if (!ok) return;
 
     setSaving(true);
