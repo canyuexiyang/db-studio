@@ -1,12 +1,12 @@
 import type { Backend } from '../backend';
+import type { ExportResult } from '@dbstudio/core-export';
 
 export type TransferKind = 'export' | 'import' | 'script';
 export type TransferStatus = 'starting' | 'scanning' | 'confirm' | 'running' | 'done' | 'partial' | 'failed' | 'cancelled';
 
-export interface TransferEvent {
+export interface TransferEvent extends Partial<ExportResult> {
   jobId: string;
   type: 'scan' | 'progress' | 'done' | 'error' | 'cancelled';
-  rowsWritten?: number;
   rowsDone?: number;
   rowsRead?: number;
   totalRows?: number;
@@ -22,15 +22,18 @@ export interface TransferEvent {
   aborted?: boolean;
   message?: string;
   lastError?: string | null;
-  bytes?: number;
   bytesRead?: number;
   totalBytes?: number;
-  elapsedMs?: number;
   fatal?: boolean;
   invalidDetailsTruncated?: boolean;
   errorsTruncated?: boolean;
   invalidDetail?: readonly { fileRow: number; column?: string; reason: string; reasonCode?: string }[];
   errors?: readonly { no: number; message: string; errno?: number }[];
+}
+
+export function xlsxCorrectionText({ count, cells }: NonNullable<ExportResult['xlsxCorrections']>): string {
+  const sample = count > cells.length ? `（仅列前 ${cells.length} 个）` : '';
+  return `请核对 ${count} 个单元格，已清理非法字符或截断超长文本${sample}。${cells.join('、')}`;
 }
 
 export interface TransferTask {

@@ -93,7 +93,7 @@ export interface ExportJob {
 /** Worker → 主进程的消息 */
 export type ExportMessage =
   | { type: 'progress'; jobId: string; rowsWritten: number; elapsedMs: number }
-  | { type: 'done'; jobId: string; rowsWritten: number; elapsedMs: number; bytes: number }
+  | ({ type: 'done'; jobId: string } & ExportResult)
   | { type: 'error'; jobId: string; message: string; fatal: boolean }
   | { type: 'cancelled'; jobId: string; rowsWritten: number };
 
@@ -101,6 +101,8 @@ export interface ExportResult {
   rowsWritten: number;
   elapsedMs: number;
   bytes: number;
+  /** 仅在 XLSX 清理或截断文本时发送。按实际单元格计数，坐标最多保留前三个。 */
+  xlsxCorrections?: { count: number; cells: readonly string[] };
 }
 
 /**
@@ -136,7 +138,8 @@ export class ExportTask {
   onDone(cb: (r: ExportResult) => void): void {
     this.child?.on('message', (msg: any) => {
       if (msg?.type === 'done' && msg.jobId === this.jobId) {
-        cb({ rowsWritten: msg.rowsWritten, elapsedMs: msg.elapsedMs, bytes: msg.bytes });
+        const { rowsWritten, elapsedMs, bytes, xlsxCorrections } = msg;
+        cb({ rowsWritten, elapsedMs, bytes, ...(xlsxCorrections && { xlsxCorrections }) });
       }
     });
   }
@@ -226,8 +229,8 @@ export const XLSX_DATA_ROWS_PER_SHEET = 1_000_000;
 /** xlsx 单元格上限（PRD Q6） */
 export const XLSX_MAX_CELL_CHARS = 32_767;
 
-/** XML 1.0 非法控制字符 —— 不清会让 xlsx 损坏打不开（PRD Q6） */
-const ILLEGAL_XML_CHARS = /[\x00-\x08\x0B\x0C\x0E-\x1F]/g;
+// XML 1.0 非法字符及 ExcelJS 写盘时会移除的 DEL。u 模式只匹配孤立的代理项。
+const INVALID_XLSX_CHARS = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\uD800-\uDFFF\uFFFE\uFFFF]/gu;
 
 /**
  * 单元格值清洗（PRD Q6 的 B 方案：截断 + 非法字符清理）。
@@ -251,9 +254,11 @@ export function sanitizeCell(
   if (value instanceof Date) return { value, truncated: false };
 
   const s = String(value);
-  const cleaned = s.replace(ILLEGAL_XML_CHARS, '');
+  const cleaned = s.replace(INVALID_XLSX_CHARS, '');
   if (cleaned.length > XLSX_MAX_CELL_CHARS) {
-    return { value: cleaned.slice(0, XLSX_MAX_CELL_CHARS), truncated: true };
+    const last = cleaned.charCodeAt(XLSX_MAX_CELL_CHARS - 1);
+    const end = last >= 0xd800 && last <= 0xdbff ? XLSX_MAX_CELL_CHARS - 1 : XLSX_MAX_CELL_CHARS;
+    return { value: cleaned.slice(0, end), truncated: true };
   }
   return { value: cleaned, truncated: cleaned !== s };
 }

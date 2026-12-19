@@ -2,7 +2,7 @@ import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { Backend } from '../backend';
 import { IconClock } from '../ui/icons';
 import { useEscapeClose } from '../ui/useEscapeClose';
-import { createTransferTasks, isTransferActive, scriptDispositionText, TRANSFER_KIND, TRANSFER_STATUS, type TransferTask, type TransferTasks } from './transferTasks';
+import { createTransferTasks, isTransferActive, scriptDispositionText, xlsxCorrectionText, TRANSFER_KIND, TRANSFER_STATUS, type TransferTask, type TransferTasks } from './transferTasks';
 
 export function useTransferTasks(backend: Backend): TransferTasks {
   const [tasks] = useState(() => createTransferTasks(backend));
@@ -37,6 +37,7 @@ export function TransferTaskCenter({ tasks, onClose }: { tasks: TransferTasks; o
                 ) : null}
               </div>
               <p>{progressText(job)}</p>
+              {job.event?.xlsxCorrections ? <p>{xlsxCorrectionText(job.event.xlsxCorrections)}</p> : null}
               {job.kind === 'script' && job.event && (job.status === 'done' || job.status === 'partial' || job.status === 'failed' || job.status === 'cancelled') ?
                 <p>{scriptDispositionText(job.event)}。{job.status === 'cancelled' || job.event.fatal ? '中断时尚未收到回执的语句，请到数据库核对。' : ''}</p> : null}
               {job.event ? <TaskIssues task={job} tasks={tasks} /> : null}

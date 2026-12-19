@@ -22,7 +22,8 @@
 const { quoteIdentifier, quoteQualified, joinIdentifiers } = require('./sql-ident-core.cjs');
 const { connectWorker } = require('./worker-connection.cjs');
 const {
-  makeCsvCellWriter, makePgCsvCellWriter, makeMarkdownCellWriter, excelWriterOptions, XLSX_DATA_ROWS_PER_SHEET, mysqlTextLiteral,
+  makeCsvCellWriter, makePgCsvCellWriter, makeMarkdownCellWriter, mysqlTextLiteral,
+  excelWriterOptions, XLSX_DATA_ROWS_PER_SHEET, sanitizeCell, columnName,
 } = require('./export-core.cjs');
 const parentPort = process.parentPort;
 
@@ -68,6 +69,7 @@ async function main() {
 
   const startedAt = Date.now();
   let rowsWritten = 0;
+  let xlsxCorrections;
   const batch = Math.max(1, batchSize || 1000);
 
   const fs = require('node:fs');
@@ -251,7 +253,24 @@ async function main() {
         let sheetIndex = 1;
         let sheetRows = 0;
         let ws = wb.addWorksheet('Sheet1');
-        const header = () => ws.addRow(outCols.map((c) => c.name)).commit();
+        // 仅有修正时复制当前行。坐标按实际工作表计算，重复表头也分别计入。
+        const writeRow = (values, rowNumber) => {
+          let row = values;
+          for (let i = 0; i < values.length; i++) {
+            if (typeof values[i] !== 'string') continue;
+            const cell = sanitizeCell(values[i]);
+            if (!cell.truncated) continue;
+            if (row === values) row = values.slice();
+            row[i] = cell.value;
+            xlsxCorrections ??= { count: 0, cells: [] };
+            xlsxCorrections.count++;
+            if (xlsxCorrections.cells.length < 3) {
+              xlsxCorrections.cells.push(`Sheet${sheetIndex}!${columnName(i)}${rowNumber}`);
+            }
+          }
+          ws.addRow(row).commit();
+        };
+        const header = () => writeRow(outCols.map((c) => c.name), 1);
         handle = {
           header,
           row: (vals) => {
@@ -262,7 +281,7 @@ async function main() {
               sheetRows = 0;
               header();
             }
-            ws.addRow(vals).commit();
+            writeRow(vals, sheetRows + 2);
             sheetRows++;
           },
           finish: async () => {
@@ -449,7 +468,8 @@ async function main() {
     }
 
     const bytes = fs.existsSync(outputPath) ? fs.statSync(outputPath).size : 0;
-    send({ type: 'done', jobId, rowsWritten, elapsedMs: Date.now() - startedAt, bytes });
+    send({ type: 'done', jobId, rowsWritten, elapsedMs: Date.now() - startedAt, bytes,
+      ...(xlsxCorrections && { xlsxCorrections }) });
   } catch (e) {
     // 半截文件必须清理（PRD §八：取消/失败不留打不开的文件）；先把 fd 收干净再删
     closeAllFds();

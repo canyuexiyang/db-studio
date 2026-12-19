@@ -94,6 +94,52 @@ describe('导出 worker', () => {
     expect(exportCore.XLSX_DATA_ROWS_PER_SHEET).toBe(1_000_000);
   });
 
+  it.each(['snapshot', 'chunks', 'query'])('XLSX %s 清理非法文本并按物理位置报告前三格，不暴露单元格内容', async path => {
+    const core = { ...exportCore, XLSX_DATA_ROWS_PER_SHEET: 1 };
+    const columns = Array.from({ length: 27 }, (_, i) => ({ name: i ? '列' + i : '备注\ufffe', type: 253 }));
+    const rows = Array.from({ length: 2 }, () => Array<unknown>(27).fill(null));
+    const date = new Date('2026-12-19T07:08:09.123Z');
+    rows[0].splice(0, 5, '18446744073709551615', '2026-12-19 07:08:09.123456', date, false, 42);
+    const prefix = '长'.repeat(32_766);
+    rows[0][26] = '\x00' + prefix + '𠀀私密文本';
+    rows[1][0] = '\udfff保留\t\n𠀀\ud800';
+    rows[1][26] = '末尾\uffff';
+    const job = { format: 'xlsx', columns };
+    let done: unknown;
+    if (path === 'chunks') {
+      done = await writeWorkerFile({ ...job, snapshotRowCount: 2 }, [[rows[0]], [rows[1]]], core);
+    } else if (path === 'query') {
+      execute.mockImplementationOnce(() => rowsStream(rows, columns));
+      done = await writeWorkerFile({ format: 'xlsx', sql: 'SELECT * FROM base WHERE id > ?', params: ['0'] }, undefined, core);
+    } else {
+      done = await writeWorkerFile({ ...job, rows }, undefined, core);
+    }
+    const book = new ExcelJS.Workbook();
+    await book.xlsx.readFile(outputPath);
+    const [first, second] = book.worksheets;
+    expect(first.getCell('A1').value).toBe('备注');
+    expect(first.getRow(2).values).toEqual([, ...rows[0].slice(0, 5), ...Array(21).fill(undefined), prefix]);
+    expect(first.getCell('C2').value).toEqual(date);
+    expect(second.getCell('A1').value).toBe('备注');
+    expect(second.getCell('A2').value).toBe('保留\t\n𠀀');
+    expect(second.getCell('AA2').value).toBe('末尾');
+    expect(done).toMatchObject({
+      rowsWritten: 2, xlsxCorrections: { count: 5, cells: ['Sheet1!A1', 'Sheet1!AA2', 'Sheet2!A1'] },
+    });
+    expect(JSON.stringify(done)).not.toMatch(/备注|私密文本|保留|长|末尾/);
+    expect(rows[0][26]).toBe('\x00' + prefix + '𠀀私密文本');
+    expect(columns[0].name).toBe('备注\ufffe');
+  });
+
+  it('仅含表头的 XLSX 也返回修正提示，不影响其他格式', async () => {
+    const job = { columns: [{ name: '空\uffff表' }], rows: [] };
+    expect(await writeWorkerFile({ ...job, format: 'xlsx' })).toMatchObject({
+      rowsWritten: 0, xlsxCorrections: { count: 1, cells: ['Sheet1!A1'] },
+    });
+    expect(await writeWorkerFile({ ...job, format: 'csv' })).not.toHaveProperty('xlsxCorrections');
+    expect(readFileSync(outputPath, 'utf8')).toBe('空\uffff表\n');
+  });
+
   it.each([
     ['snapshot', 0], ['snapshot', 2], ['snapshot', 3], ['snapshot', 4],
     ['chunks', 5], ['table', 3], ['query', 0], ['query', 5],
@@ -118,6 +164,7 @@ describe('导出 worker', () => {
       terminal = await writeWorkerFile(job, undefined, core);
     }
     expect(terminal).toMatchObject({ rowsWritten: count });
+    expect(terminal).not.toHaveProperty('xlsxCorrections');
     expect(nativeQuery).toHaveBeenCalledTimes(path === 'table' ? 1 : 0);
     expect(execute).toHaveBeenCalledTimes(path === 'query' ? 1 : 0);
     const book = new ExcelJS.Workbook();

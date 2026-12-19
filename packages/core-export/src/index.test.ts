@@ -60,6 +60,20 @@ describe('MySQL 文本字面量在两种反斜杠模式下都能还原', () => {
 });
 
 describe('sanitizeCell（PRD Q6：超长文本与非法字符）', () => {
+  it('剔除 XML 禁用字符和孤立代理项，保留合法补充平面、空白和替换字符', () => {
+    const valid = '字\t\n\r�\u{10000}\u{1fffe}\u{10ffff}';
+    expect(sanitizeCell(valid)).toEqual({ value: valid, truncated: false });
+    expect(sanitizeCell('a\x7fb')).toEqual({ value: 'ab', truncated: true });
+    expect(sanitizeCell('\ud800' + valid + '\udfff\ufffe\uffff')).toEqual({ value: valid, truncated: true });
+  });
+
+  it('先清理再按 UTF-16 容量截断，末尾仅余一个单元时不保留半个补充字符', () => {
+    const prefix = '长'.repeat(32_765);
+    expect(sanitizeCell(prefix + '𠀀')).toEqual({ value: prefix + '𠀀', truncated: false });
+    expect(sanitizeCell('\uffff' + prefix + '𠀀x')).toEqual({ value: prefix + '𠀀', truncated: true });
+    expect(sanitizeCell(prefix + '文𠀀x')).toEqual({ value: prefix + '文', truncated: true });
+  });
+
   it('超长文本截断到 32767 并标记 truncated', () => {
     const long = 'x'.repeat(XLSX_MAX_CELL_CHARS + 500);
     const r = sanitizeCell(long);
@@ -295,6 +309,15 @@ describe('ExportTask — 取消是真取消', () => {
   it('未 attach 时 cancel 安全返回 false', () => {
     const t = new ExportTask('job-x', '/tmp/x');
     expect(t.cancel()).toBe(false);
+  });
+
+  it('完成回执保留 XLSX 修正计数和有限坐标', () => {
+    const { t, child } = makeTask();
+    const result = { rowsWritten: 1, elapsedMs: 9, bytes: 6000, xlsxCorrections: { count: 1, cells: ['Sheet1!B2'] } };
+    let done: unknown;
+    t.onDone(value => { done = value; });
+    child.emit('message', { type: 'done', jobId: 'job-1', ...result });
+    expect(done).toEqual(result);
   });
 
   it('进度/完成/错误回调按 jobId 过滤', () => {
