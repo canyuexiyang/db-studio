@@ -873,6 +873,8 @@ export interface ExportSnapshotBatch {
 
 export type ImportPeekResult = {
   delimiter: string;
+  /** 仅 CSV / TSV 预览先达到字节上限时返回，rows 中只包含完整记录。 */
+  byteLimit?: number;
   /** P1-10：实际用来解码的编码（探测结果或用户改过的值），向导下拉框据此预选 */
   encoding?: 'utf8' | 'gbk';
   /** 文件是否带 UTF-8 BOM（提示用：BOM 会让表头多一个看不见的字符） */

@@ -58,12 +58,13 @@ export function importSample(peek: ImportPeekResult) {
   const headers = peek.rows[0];
   if (!headers?.length) return null;
   const json = peek.format === 'json';
-  return { headers, rows: json ? peek.rows.slice(1) : peek.rows, json };
+  return { headers, rows: json ? peek.rows.slice(1) : peek.rows, json, byteLimit: peek.byteLimit };
 }
 
-function emptySampleNotice(count: number, hasHeader: boolean) {
-  // 大文件还可能在采样字节上限之后有记录，不能据此断言整份文件为空。
-  if (count === 0) return '预览中没有完整数据行。' +
+function emptySampleNotice(count: number, hasHeader: boolean, byteLimit?: number) {
+  if (count !== 0) return;
+  if (byteLimit) return `预览已达 ${byteLimit / 1024 / 1024} MiB 上限，未读到完整数据行。请缩短过长的记录后重新选择文件。`;
+  return '预览中没有完整数据行。' +
     (hasHeader ? '若首行是数据，请取消勾选「首行是表头」。' : '请重新选择文件。');
 }
 
@@ -81,10 +82,10 @@ export function renderImportSqlPreview(previewCount: number, sqlPreview: string)
 
 export function renderImportNextButton(
   step: 2 | 3, mappedCount: number, reparsing: boolean, allInvalid: boolean, setStep: (next: 3 | 4) => void,
-  previewCount = 1, hasHeader = false,
+  previewCount = 1, hasHeader = false, byteLimit?: number,
 ) {
   const next = step === 2 ? 3 : 4;
-  const title = reparsing ? '正在重新解析文件' : emptySampleNotice(previewCount, hasHeader) ??
+  const title = reparsing ? '正在重新解析文件' : emptySampleNotice(previewCount, hasHeader, byteLimit) ??
     (step === 2 ? mappedCount ? undefined : '请至少映射一列' : allInvalid ? '预览行全部校验失败' : undefined);
   return (
     <button key={step} className="primary" disabled={!!title} title={title} onClick={() => setStep(next)} data-testid={`import-next-${next}`}>
@@ -291,7 +292,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
   const previewHeader = !json && hasHeader;
   const headerRows = Number(previewHeader);
   const previewCount = Math.max(0, previewRows.length - headerRows);
-  const noData = emptySampleNotice(previewCount, previewHeader);
+  const noData = emptySampleNotice(previewCount, previewHeader, sample?.byteLimit);
   const mappedCount = mapping.filter((m) => m !== null).length;
   const { issues, invalidRowCount } = useMemo(() => validatePreview(
     previewRows, mapping, table.columns, previewHeader, { emptyAsNull, parsers, json },
@@ -743,7 +744,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
           {step === 2 && noData && !reparsing ? <button onClick={() => void pickFile()}>重新选择文件…</button> : null}
           {step === 3 ? <button onClick={() => setStep(2)}>上一步</button> : null}
           {step === 2 || step === 3 ? renderImportNextButton(
-            step, mappedCount, reparsing, invalidRowCount > 0 && invalidRowCount === previewCount, setStep, previewCount, previewHeader,
+            step, mappedCount, reparsing, invalidRowCount > 0 && invalidRowCount === previewCount, setStep, previewCount, previewHeader, sample?.byteLimit,
           ) : null}
           {step === 4 ? (
             phase === 'running' ? (

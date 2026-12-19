@@ -33,6 +33,25 @@ describe('导入向导 SQL 预览', () => {
 });
 
 describe('导入向导的下一步', () => {
+  it.each(['csv', 'tsv'] as const)('%s 预览达到字节上限，按完整数据行判断能否继续', format => {
+    const rows = [['note']];
+    const peek = { format, rows, delimiter: ',', byteLimit: 4 * 1024 * 1024 };
+    const button = (sample: NonNullable<ReturnType<typeof importSample>>, header: boolean, pending = false) =>
+      renderToStaticMarkup(renderImportNextButton(2, 1, pending, false, () => undefined,
+        sample.rows.length - Number(header), header, sample.byteLimit));
+    const capped = importSample(peek)!;
+    const disabled = button(capped, true);
+    expect(disabled).toContain('disabled=""');
+    expect(disabled).toMatch(/title="[^"]*4 MiB[^"]*完整数据行[^"]*重新选择文件[^"]*"/);
+    expect(disabled).not.toMatch(/取消勾选|文件为空/);
+    expect(button(capped, true, true)).toContain('正在重新解析文件');
+    expect(button(capped, false)).not.toMatch(/disabled|title=/);
+    expect(button(importSample({ ...peek, rows: [...rows, ['一行']] })!, true)).not.toMatch(/disabled|title=/);
+    const reread = importSample({ format, rows, delimiter: ';', encoding: 'gbk' })!;
+    expect(button(reread, true)).toContain('首行是表头');
+    expect(button(reread, true)).not.toContain('MiB');
+  });
+
   it('空文件和空对象没有可映射列，空字段、空白和 JSON null 仍是有效结构', () => {
     for (const format of ['csv', 'tsv', 'xlsx'] as const) {
       expect(importSample({ format, rows: [], delimiter: ',' })).toBeNull();

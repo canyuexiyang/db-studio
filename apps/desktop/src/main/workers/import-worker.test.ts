@@ -37,7 +37,7 @@ interface WorkerResult {
   invalidRows?: number;
   invalidDetail?: { fileRow: number; column: string }[];
   invalidDetailsTruncated?: boolean;
-  preview?: { rows: (string | null)[][]; encoding?: string; delimiter?: string; bom?: boolean };
+  preview?: { rows: (string | null)[][]; encoding?: string; delimiter?: string; bom?: boolean; byteLimit?: number };
   rowsRead?: number;
   totalRows?: number;
   bytesRead?: number;
@@ -116,6 +116,51 @@ function readPreview(filePath: string, maxRows = 50) {
 
 const integer = (name: string): Column => ({ name, dataType: 'bigint', nullable: false });
 const text = (name: string): Column => ({ name, dataType: 'text', nullable: true });
+
+describe('CSV / TSV 预览区分字节上限、行数上限与文件末尾', () => {
+  const limit = 4 * 1024 * 1024;
+  const long = '😀'.repeat(limit / 4);
+
+  it.each([['csv', ','], ['tsv', '\t']])('%s 引号内有换行且跨越字节上限时只交付表头', async (format, delimiter) => {
+    const filePath = createFile('cut.' + format, `id${delimiter}note\r\n1${delimiter}"甲\r\n${long}"\r\n`);
+    const { preview } = await readPreview(filePath);
+    expect(preview?.rows).toEqual([['id', 'note']]);
+    expect(preview).toMatchObject({ format, delimiter, byteLimit: limit });
+    const header = await readPreview(createFile('header.' + format, `id${delimiter}note\r\n`));
+    expect(header.preview?.rows).toEqual(preview?.rows);
+    expect(header.preview).not.toHaveProperty('byteLimit');
+  });
+
+  it('截断行之前的完整记录仍可预览，先取够行数时不标记字节上限', async () => {
+    const filePath = createFile('enough.csv', `id,note\n1,"甲\n乙"\n2,${long}\n`);
+    const complete = [['id', 'note'], ['1', '甲\n乙']];
+    const capped = await readPreview(filePath);
+    expect(capped.preview?.rows).toEqual(complete);
+    expect(capped.preview?.byteLimit).toBe(limit);
+    const enough = await readPreview(filePath, 2);
+    expect(enough.preview?.rows).toEqual(complete);
+    expect(enough.preview).not.toHaveProperty('byteLimit');
+  });
+
+  it('最后一个读取块已到字节上限，但解析先取够行数', async () => {
+    const filePath = createFile('last-block.csv', `id,note\n1,${long.slice(0, -100)}\n2,${'a'.repeat(300)}`);
+    const { preview } = await readPreview(filePath, 2);
+    expect(preview?.rows).toHaveLength(2);
+    expect(preview?.rows[1][1]).toHaveLength(long.length - 100);
+    expect(preview).not.toHaveProperty('byteLimit');
+  });
+
+  it('恰好 4 MiB 的文件末行没有换行也完整，首条记录超出上限时明确说明如何重选', async () => {
+    const filePath = createFile('exact.csv', 'id,x\n1,a' + long.slice(0, -4));
+    const { preview } = await readPreview(filePath);
+    expect(preview?.rows).toHaveLength(2);
+    expect(preview?.rows[1][1]).toHaveLength(long.length - 3);
+    expect(preview).not.toHaveProperty('byteLimit');
+    const none = await readPreview(createFile('over.csv', long + 'x'));
+    expect(none.preview).toBeUndefined();
+    expect(none.error).toMatch(/4 MiB.*没有完整.*重新选择/);
+  });
+});
 
 describe('导入 worker 保真与失败行回执', () => {
   it.each(['csv', 'json'] as const)('%s 枚举值原文入参，不接收拆开的片段', async format => {
@@ -423,6 +468,7 @@ describe('导入 worker 保真与失败行回执', () => {
     const expected = ['9007199254740993', '', null, 'NULL', '\\N', '  ', '{"n":9007199254740993,"dec":0.1234567890123456789}'];
     const preview = await readPreview(filePath);
     const { result, execute } = runImport({ filePath, format: 'json', hasHeader: false, columns });
+    expect(preview.preview).not.toHaveProperty('byteLimit');
     expect(await result).toMatchObject({ type: 'done', rowsDone: 1, invalidRows: 0 });
     expect(execute.mock.calls[0]?.[1]).toEqual(expected);
     expect(preview.preview?.rows).toEqual([columns.map((column) => column.name), expected]);
@@ -454,6 +500,7 @@ describe('导入 worker 保真与失败行回执', () => {
     try {
       expect(new Date('2026-12-14T03:04:05.123Z').getHours()).toBe(11);
       const preview = await readPreview(filePath, 2);
+      expect(preview.preview).not.toHaveProperty('byteLimit');
       const { result, execute } = runImport({
         filePath, format: 'xlsx', hasHeader: true,
         columns: [{ name: 'when', dataType: 'datetime(6)', nullable: false }],

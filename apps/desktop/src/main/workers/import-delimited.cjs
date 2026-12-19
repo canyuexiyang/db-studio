@@ -82,4 +82,4 @@ async function openDelimitedReader(filePath, {
   }
 }
 
-module.exports = { openDelimitedReader };
+module.exports = { openDelimitedReader, PREVIEW_BYTES };
