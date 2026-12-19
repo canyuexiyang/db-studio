@@ -97,6 +97,51 @@ function charMaxLength(dataType) {
 }
 
 const DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?)?$/;
+const TIME_RE = /^-?(\d{1,3}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?$/;
+
+function validCalendarDate(year, month, day) {
+  if (year < 1000 || month < 1 || month > 12 || day < 1) return false;
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const days = month === 2 ? (leap ? 29 : 28) : [4, 6, 9, 11].includes(month) ? 30 : 31;
+  return day <= days;
+}
+
+/** 日期按公历逐项检查，不能用本地 Date 的夏令时和自动进位推断服务器日期。 */
+function mysqlTemporalReason(value, col, type) {
+  if (type === 'year') {
+    if (/^\d{4}$/.test(value) && (value === '0000' || (value >= '1901' && value <= '2155'))) return null;
+    return `列 ${col.name} 是 YEAR，请输入 0000 或 1901 至 2155 的四位年份`;
+  }
+
+  const duration = type === 'time';
+  const match = (duration ? TIME_RE : DATETIME_RE).exec(value);
+  if (!match) return `列 ${col.name} 是 ${type}，输入的值不是合法日期时间`;
+  if (!duration && !validCalendarDate(Number(match[1]), Number(match[2]), Number(match[3]))) {
+    return `列 ${col.name} 的日期不存在，请检查年月日`;
+  }
+  const index = duration ? 1 : 4;
+  const hour = Number(match[index] ?? 0);
+  const minute = Number(match[index + 1] ?? 0);
+  const second = Number(match[index + 2] ?? 0);
+  const fraction = match[index + 3] ?? '';
+  if (minute > 59 || second > 59) return `列 ${col.name} 的分钟和秒必须在 00 至 59 之间`;
+  if (duration) {
+    if (hour > 838 || (hour === 838 && minute === 59 && second === 59 && /[1-9]/.test(fraction))) {
+      return `列 ${col.name} 的时长超出 -838:59:59 至 838:59:59 的范围`;
+    }
+  } else if (hour > 23) return `列 ${col.name} 的小时必须在 00 至 23 之间`;
+
+  // Excel 的日期单元格也可能附上零点。非零时间不能写入 DATE 而静默丢失。
+  if (type === 'date' && (hour || minute || second || /[1-9]/.test(fraction))) {
+    return `列 ${col.name} 是 DATE，请只填写年月日`;
+  }
+  // MySQL 未声明小数秒位数时为 0。保留无损的末尾零，拒绝需要舍入的输入。
+  if (fraction) {
+    const precision = Number(/\(\s*(\d+)\s*\)/.exec(col.dataType)?.[1] ?? 0);
+    if (/[1-9]/.test(fraction.slice(precision))) return `列 ${col.name} 的小数秒最多保留 ${precision} 位`;
+  }
+  return null;
+}
 
 /**
  * 只校验实际值，不解释 NULL 标记或改写输入。导入时还需核对归一化前的原文，
@@ -134,8 +179,15 @@ function validateValue(text, col, source, raw = text) {
   }
 
   if (isTemporalType(col.dataType)) {
-    if (/^(NOW\(\)|CURRENT_TIMESTAMP(?:\(\))?)$/i.test(text.trim())) return null;
-    const m = DATETIME_RE.exec(text.trim());
+    const value = text.trim();
+    // 网格沿用表达式输入约定。导入一律绑定原文，不会执行输入的函数。
+    if (source === 'grid' && /^(NOW\(\)|CURRENT_TIMESTAMP(?:\(\))?)$/i.test(value)) return null;
+    if (!col.postgres) {
+      const reason = mysqlTemporalReason(value, col, type);
+      return reason ? { reasonCode: 'datetime', reason } : null;
+    }
+    // PostgreSQL 沿用原有的日期格式与范围。
+    const m = DATETIME_RE.exec(value);
     if (!m) return { reasonCode: 'datetime', reason: `列 ${col.name} 是 ${type}，但值 "${text}" 不是合法日期时间` };
     const [, y, mo, d, h, mi, s] = m;
     const dt = new Date(Number(y), Number(mo) - 1, Number(d), Number(h || 0), Number(mi || 0), Number(s || 0));

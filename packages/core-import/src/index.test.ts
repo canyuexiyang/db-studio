@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { createRequire } from 'node:module';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import { mysqlTextLiteral } from '@dbstudio/core-export';
 import {
   parseDelimited,
@@ -141,6 +143,46 @@ describe('MySQL 定点数的预演与绑定', () => {
     expect(plan.statements[0].params).toEqual(ok);
     expect(plan.invalidRowCount).toBe(3);
     expect(plan.invalidRows.every(issue => issue.reason.length < 130)).toBe(true);
+  });
+});
+
+describe('MySQL 各日期时间类型的预演与写入', () => {
+  it('无须系统时钟或本地时区也能校验部分地区曾跳过的公历日期', () => {
+    const module = { exports: {} };
+    runInNewContext(readFileSync(new URL('./cell-validation.cjs', import.meta.url), 'utf8'), { module, Date: undefined });
+    const { validateValue } = module.exports as typeof import('./cell-validation.cjs');
+    for (const source of ['grid', 'import'] as const) {
+      for (const date of ['2011-12-30', '1993-08-21', '1994-12-31']) {
+        expect(validateValue(date, C({ dataType: 'date' }), source)).toBeNull();
+        expect(validateValue(date + ' 02:30:00.123456', C({ dataType: 'datetime(6)' }), source)).toBeNull();
+      }
+    }
+  });
+
+  it.each([
+    ['time(6)', ['00:00', '09:45', '-12:34:56.000003', '102:01:02.12000', '838:59:59.000000', '-838:59:59'],
+      ['2026-01-02', '99:60:00', '01:20:60', '839:00:00', '-839:00:00', '838:59:59.000001', '-838:59:59.01', '01:02:03.0000001']],
+    ['YEAR(4)', ['0000', '1901', '2026', '2155'], ['1900', '2156', '-3000', '2026-12-19', '0', '99']],
+    ['date', ['1000-01-01', '1200-02-29', '2000-02-29', '2024-02-29 00:00:00', '9999-12-31'],
+      ['0999-12-31', '1700-02-29', '1900-02-29', '2100-02-29', '2026-11-31', '2026-01-01 00:00:01']],
+    ['DATETIME(6)', ['2000-01-02', '2024-02-29T00:00:01', '2026-12-19 13:05:09.123456', '9999-12-31 23:59:59.999999'],
+      ['2024-02-30', '2026-12-19 13:60:00', '2026-12-19 10:15:60', '2026-12-19 24:00:00', '2026-12-19 00:00:00.1234567']],
+    ['timestamp(6)', ['2024-02-29', '2026-12-19 09:00:00.000123'], ['2025-02-29', '2026-12-19 02:60:00', '2026-12-19 12:00:60']],
+    ['time(3)', ['02:01:01.123000'], ['02:01:01.123001']],
+    ['datetime(2)', ['2026-12-19 15:10:00.120000'], ['2026-12-19 15:10:00.120100']],
+    ['timestamp(0)', ['2026-12-19 15:10:00.000000'], ['2026-12-19 15:10:00.100000']],
+  ] as const)('%s 独立判界并拒绝绑定文本中的函数表达式', (dataType, good, bad) => {
+    const cols = [C({ dataType })];
+    const invalid = [...bad, 'NOW()', 'current_timestamp', 'CURRENT_TIMESTAMP()'];
+    const rows = [...good, ...invalid].map(value => [value]);
+    const opts = { hasHeader: false, json: true, withPreview: true };
+    const pre = validatePreview(rows, ['c'], cols, false, opts);
+    const plan = buildInsertBatches('db', 't', rows, ['c'], cols, opts);
+    expect(plan.statements.flatMap(s => s.params)).toEqual(good);
+    expect(plan.invalidRows).toEqual(pre.issues);
+    expect(pre.invalidRowCount).toBe(invalid.length);
+    expect(plan.invalidRows).toMatchObject(invalid.map((_, index) => ({ fileRow: good.length + index + 1, reasonCode: 'datetime' })));
+    expect(runtime.buildInsertBatches('db', 't', rows, ['c'], cols, opts)).toEqual(plan);
   });
 });
 

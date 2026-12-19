@@ -118,6 +118,23 @@ const integer = (name: string): Column => ({ name, dataType: 'bigint', nullable:
 const text = (name: string): Column => ({ name, dataType: 'text', nullable: true });
 
 describe('导入 worker 保真与失败行回执', () => {
+  it.each(['csv', 'json'] as const)('%s 日期时间列不把绑定文字当函数，保留跨天时长和闰日', async format => {
+    const rows = [['-838:59:59', '0000', '2000-02-29'], ['839:00:00', '2156', '2026-12-19 11:59:60'],
+      ['NOW()', '2026', 'CURRENT_TIMESTAMP'], ['101:10:10.000003', '2155', '2024-02-29T01:02:03.123456']];
+    const filePath = createFile('temporal.' + format, format === 'csv'
+      ? rows.map(row => row.join(',')).join('\n')
+      : JSON.stringify(rows.map(([t, y, d]) => ({ t, y, d }))));
+    const columns = ['t', 'y', 'd'].map((name, i) => ({ ...text(name), dataType: ['time(6)', 'year', 'datetime(6)'][i] }));
+    const { result, execute, query, close } = runImport({ filePath, format, hasHeader: false, columns });
+    expect(await result).toMatchObject({ type: 'done', rowsDone: 2, invalidRows: 2, invalidDetail: [
+      { fileRow: 2, column: 't' }, { fileRow: 2, column: 'y' }, { fileRow: 2, column: 'd' },
+      { fileRow: 3, column: 't' }, { fileRow: 3, column: 'd' },
+    ] });
+    expect(execute.mock.calls.flatMap(call => call[1])).toEqual([...rows[0], ...rows[3]]);
+    expect(query).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['csv', 'json'] as const)('%s 定点数有损时跳过整行，精确参数按原顺序提交', async format => {
     const rows = [['1', '000999.9900'], ['2', '1.001'], ['3', '1000'], ['4', '-0.001'], ['5', '-0.00']];
     const filePath = createFile('fixed.' + format, format === 'csv'

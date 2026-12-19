@@ -498,6 +498,28 @@ describe('仅识别占据整个剪贴板的 HTML 表格', () => {
 });
 
 describe('类型校验', () => {
+  it('粘贴按列校验 TIME、YEAR 和日历时间，保留原文与网格已有的函数输入约定', () => {
+    const columns = ['time(6)', 'year', 'date', 'datetime(6)', 'timestamp(6)'].map(type => col(type, { dataType: type }));
+    const target = { startRow: 0, startCol: 0, loadedRows: 1, columns, editable: true };
+    const good = ['-838:59:59', '0000', '2000-02-29', '2026-12-19T23:59:59.999999', '2024-02-29 00:00'];
+    const bad = ['839:00:00', '2156', '1900-02-29', '2026-12-19 11:60:00', '2026-12-19 12:59:60'];
+    const plan = planPasteFromText(good.join('\t') + '\n' + bad.join('\t'), target);
+    expect(plan.cells.map(cell => cell.value)).toEqual(good);
+    expect(plan.issues.map(issue => issue.raw)).toEqual(bad);
+    for (const column of columns) {
+      for (const expression of ['NOW()', 'current_timestamp', 'CURRENT_TIMESTAMP()']) {
+        expect(validateCellText(expression, column)).toBeNull();
+      }
+      expect(validateCellValue(null, column)).toBeNull();
+    }
+  });
+
+  it('PostgreSQL 日期列不使用 MySQL 年份和小数秒范围', () => {
+    const postgres = { oid: 1082, attributeNumber: 1, typeKind: 'b', generated: false, insertable: true, updatable: true };
+    expect(validateCellValue('0900-01-01', col('d', { dataType: 'date', postgres }))).toBeNull();
+    expect(validateCellValue('2026-01-01 01:02:03.123456', col('d', { dataType: 'timestamp', postgres }))).toBeNull();
+  });
+
   it('定点数只扣除整数前导零和小数末尾零，不能静默截断或舍入', () => {
     const dataType = 'NuMeRiC(5, 2) unsigned zerofill';
     const column = col('price', { dataType });
