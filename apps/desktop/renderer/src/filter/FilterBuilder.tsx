@@ -43,6 +43,7 @@ import {
   needsValue,
   isRangeOperator,
   isListOperator,
+  isConditionActive,
   isConditionComplete,
   suggestMultiSelect,
   enumOptions,
@@ -78,6 +79,8 @@ import { isModalEscape } from '../ui/modalFocus';
 
 export interface FilterBuilderProps {
   model: FilterModel;
+  /** 仅从已生效条件文字进入时，首次挂载定位到该条的值。 */
+  initialConditionId?: string;
   /** 宿主有应用按钮时，传入同一份草稿的编译结果。 */
   preview?: OpenTablePreview;
   onChange: (next: FilterModel) => void;
@@ -184,7 +187,14 @@ function GroupLogic({ group, onChange }: { group: FilterGroup; onChange: (v: Log
   );
 }
 
-export function FilterBuilder({ model, preview: supplied, onChange, columns, connId, database, table, schema, onToast }: FilterBuilderProps) {
+export function filterFocusTarget(model: FilterModel, id?: string): { id: string; selector: string } | null {
+  if (id === undefined) return null;
+  const matches = model.groups.flatMap(g => g.conditions).filter(c => c.id === id);
+  if (matches.length !== 1 || !isConditionActive(matches[0])) return null;
+  return { id, selector: needsValue(matches[0].operator) ? '.fb-value input, .fb-value select' : 'select.fb-op' };
+}
+
+export function FilterBuilder({ model, initialConditionId, preview: supplied, onChange, columns, connId, database, table, schema, onToast }: FilterBuilderProps) {
   const preview = useMemo(() => supplied ?? openTableSqlPreview(model, schema !== undefined ? columns : undefined),
     [supplied, model, columns, schema]);
   /**
@@ -207,21 +217,17 @@ export function FilterBuilder({ model, preview: supplied, onChange, columns, con
   );
   const skippedCount = Math.max(0, total - effective - disabledCount);
 
-  /**
-   * 新增条件后把焦点送到它的字段下拉（缺陷 4「点击过多」的直接对策）。
-   * 用条件 id 标记目标行，渲染完成后由 effect 查 DOM 聚焦 ——
-   * setState 之后立刻查会拿到旧 DOM（新节点还没挂载）。
-   */
-  const [focusColOf, setFocusColOf] = useState<string | null>(null);
+  // 初次编辑定位到值，新加条件定位到列。消费一次后不随草稿或最近方案变化而抢焦点。
+  const [focusTarget, setFocusTarget] = useState(() => filterFocusTarget(model, initialConditionId));
   const rootRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
-    if (!focusColOf) return;
-    const el = rootRef.current?.querySelector<HTMLSelectElement>(
-      `[data-cond-id="${focusColOf}"] select.fb-col`,
-    );
-    el?.focus();
-    setFocusColOf(null);
-  }, [focusColOf]);
+    if (!focusTarget || !rootRef.current) return;
+    // 条件 id 可来自已保存的方案，只比对属性，不插入选择器。
+    const row = Array.from(rootRef.current.querySelectorAll<HTMLElement>('.filter-cond'))
+      .find(el => el.dataset.condId === focusTarget.id);
+    row?.querySelector<HTMLElement>(focusTarget.selector)?.focus();
+    setFocusTarget(null);
+  }, [focusTarget]);
 
   const patchCondition = useCallback(
     (groupId: string, condId: string, patch: Partial<FilterCondition>) => {
@@ -264,7 +270,7 @@ export function FilterBuilder({ model, preview: supplied, onChange, columns, con
               },
         ),
       });
-      setFocusColOf(id);
+      setFocusTarget({ id, selector: 'select.fb-col' });
     },
     [model, onChange, columns, allCondIds],
   );
@@ -300,7 +306,7 @@ export function FilterBuilder({ model, preview: supplied, onChange, columns, con
         },
       ],
     });
-    setFocusColOf(id);
+    setFocusTarget({ id, selector: 'select.fb-col' });
   }, [model, onChange, columns, allCondIds]);
 
   const reset = useCallback(() => onChange(emptyFilter()), [onChange]);

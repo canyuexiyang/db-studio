@@ -59,7 +59,7 @@ export interface FilterBarProps {
   /** 快筛浮层的应用：把追加后的完整模型交给宿主（追加 AND、去重/NULL/上限规则都在 model 里） */
   onApplyModel: (next: FilterModel, note: string) => void;
   /** 仅打开完整模型草稿，不触发查询。宿主发现表已变化时可返回 false。 */
-  onOpenBuilder?: ((draft: FilterModel) => void | boolean) | null;
+  onOpenBuilder?: ((draft: FilterModel, conditionId?: string) => void | boolean) | null;
   builderColumns?: readonly ColumnMeta[];
   builderBlocked?: string;
   /** 快筛浮层的受控开关（列头菜单传入列名 + 模式）；null = 关闭 */
@@ -100,6 +100,15 @@ export function FilterBar({
     return { chips, status: planBarStatus(input, chips) };
   }, [applied, draft, loading, postgres, columns, mysqlView]);
 
+  // 直接复用弹窗草稿入口。快筛浮层、未应用的草稿或尚未完成的重查都不能成为编辑来源。
+  const edit = applied && onOpenBuilder && !builderBlocked && !draft && !quick && status.tone === 'ok' && status.effective > 0
+    ? (button: HTMLButtonElement, id?: string) => {
+        // 鼠标点击按钮在部分平台不会自动聚焦。让通用弹窗机制可以在取消后回到原按钮。
+        button.focus({ preventScroll: true });
+        onOpenBuilder(applied, id);
+      }
+    : null;
+
   return (
     <div className="filter-bar" data-testid="fb-bar" data-tone={status.tone}>
       <span className="fbbar-icon" title="已生效的筛选条件（服务端筛选）" aria-hidden="true">
@@ -118,7 +127,7 @@ export function FilterBar({
           aria-label="筛选条件"
           tabIndex={chips.length > 1 ? 0 : undefined}
         >
-          {chips.map((c) => (
+          {chips.map((c, index) => (
             <span
               key={c.id}
               className="fbbar-chip"
@@ -135,6 +144,14 @@ export function FilterBar({
                 <span className="fbbar-chip-text incomplete" data-testid="fb-bar-chip-text" title="这条还没填完，不会进入 WHERE">
                   未填完
                 </span>
+              ) : edit && c.text ? (
+                <button
+                  type="button" className="fbbar-chip-text" data-testid="fb-bar-chip-text"
+                  aria-label={`编辑第 ${index + 1} 条筛选条件`} title={c.text}
+                  onClick={event => edit(event.currentTarget, c.id)}
+                >
+                  {c.text}
+                </button>
               ) : (
                 <span className="fbbar-chip-text" data-testid="fb-bar-chip-text" title={c.text ?? undefined}>
                   {c.text ?? '—'}
@@ -173,9 +190,19 @@ export function FilterBar({
       ) : null}
 
       {/* 既有结构保留：scripts/e2e-ui.mjs 断言 .filter-bar .preview 的文案 */}
-      <span className="preview" data-testid="fb-bar-preview" title={previewLabel}>
-        {previewLabel}
-      </span>
+      {edit && previewLabel ? (
+        <button
+          type="button" className="preview" data-testid="fb-bar-preview"
+          aria-label="编辑全部筛选条件" title={previewLabel}
+          onClick={event => edit(event.currentTarget)}
+        >
+          {previewLabel}
+        </button>
+      ) : (
+        <span className="preview" data-testid="fb-bar-preview" title={previewLabel}>
+          {previewLabel}
+        </span>
+      )}
 
       <button
         type="button"

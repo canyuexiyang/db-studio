@@ -7578,6 +7578,30 @@ button.es-card:hover {
   font-size: var(--fs-sm);
 }
 
+/* 编辑入口沿用条件文字和 SQL 预览的宽度与省略规则。 */
+.filter-bar button.fbbar-chip-text,
+.filter-bar button.preview {
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  text-align: left;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  cursor: pointer;
+}
+
+.filter-bar button.fbbar-chip-text {
+  height: 100%;
+  color: inherit;
+}
+
+.filter-bar button.fbbar-chip-text:focus-visible,
+.filter-bar button.preview:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
 .filter-bar > button[data-testid='fb-bar-clear'] {
   flex: 0 0 auto;
   height: 24px;

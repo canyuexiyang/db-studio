@@ -91,7 +91,7 @@ export interface TablePaneHandlers {
    * T24：「在完整筛选器中编辑」—— 宿主打开既有筛选构建器并预选该列。
    * 未接 = 该入口在浮层里禁用并写明原因（不许出现点了没反应的按钮）。
    */
-  onOpenFilterBuilder?: (tab: TableTabState, draft: FilterModel) => boolean;
+  onOpenFilterBuilder?: (tab: TableTabState, draft: FilterModel, conditionId?: string) => boolean;
   /**
    * V1：⌘V 粘贴多行。anchor = 网格焦点单元格（从这格按列对齐）。App 侧读剪贴板 →
    * planPasteFromText → 脏单元格；不可编辑表在此给明确提示（不允许静默失效）。
@@ -438,7 +438,7 @@ export function TablePane({
   );
 
   const handleOpenBuilder = useCallback(
-    (draft: FilterModel) => handlers.onOpenFilterBuilder?.(tab, draft),
+    (draft: FilterModel, conditionId?: string) => handlers.onOpenFilterBuilder?.(tab, draft, conditionId),
     [handlers, tab],
   );
 

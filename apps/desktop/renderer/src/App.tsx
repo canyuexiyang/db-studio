@@ -1044,15 +1044,16 @@ export function App() {
    *       草稿只在弹窗生命周期内存在，取消即丢弃。
    */
   const [filterDraft, setFilterDraft] = useState<FilterModel | null>(null);
-  const [filterTabId, setFilterTabId] = useState<string | null>(null);
-  const beginFilterDraft = useCallback((tabId: string, draft: FilterModel) => {
-    setFilterTabId(tabId);
+  const [filterOrigin, setFilterOrigin] = useState<{ tabId: string; conditionId?: string } | null>(null);
+  const filterTabId = filterOrigin?.tabId ?? null;
+  const beginFilterDraft = useCallback((tabId: string, draft: FilterModel, conditionId?: string) => {
+    setFilterOrigin({ tabId, conditionId });
     setFilterDraft(draft);
   }, []);
 
   /** 取消、遮罩、Esc 或切换表标签都丢弃当前草稿。 */
   const closeFilter = useCallback(() => {
-    setFilterTabId(null);
+    setFilterOrigin(null);
     setFilterDraft(null);
   }, []);
   useEffect(() => {
@@ -3382,15 +3383,16 @@ export function App() {
           { keepSort: true, sorts: t.sorts, filter: next },
         );
       },
-      onOpenFilterBuilder: (tab, draft) => {
+      onOpenFilterBuilder: (tab, draft, conditionId) => {
+        if (filterTabId) return false;
         const current = ws.getTable(tab.id);
         if (!current || activeTableIdRef.current !== tab.id || current.loading || current.staleSchema ||
             current.filter !== tab.filter || current.table !== tab.table || current.payload !== tab.payload ||
             (current.pg && pgCatalogRef.current[current.connId]?.activeDatabase !== current.database)) {
-          setToast('当前表或筛选条件已变化，请重新打开列头快筛');
+          setToast('当前表或筛选条件已变化，请重新打开筛选器');
           return false;
         }
-        beginFilterDraft(tab.id, draft);
+        beginFilterDraft(tab.id, draft, conditionId);
         return true;
       },
       // V1：⌘V 粘贴（从网格焦点格落点对齐）
@@ -3416,7 +3418,7 @@ export function App() {
       },
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [beginFilterDraft, pgCatalogRef, setToast, onSortChange, onRequestSave, openTab, sources, ws, onDuplicateRow, onAddBlankRow, onQuickFilter, onPasteRows, onDeleteRows, onBatchEdit, onBatchDiscard, onFindReferencingRows, onFollowForeignKey, onLookupForeignKeyValues, readOnlyConns, registerExportSnapshot],
+    [beginFilterDraft, filterTabId, pgCatalogRef, setToast, onSortChange, onRequestSave, openTab, sources, ws, onDuplicateRow, onAddBlankRow, onQuickFilter, onPasteRows, onDeleteRows, onBatchEdit, onBatchDiscard, onFindReferencingRows, onFollowForeignKey, onLookupForeignKeyValues, readOnlyConns, registerExportSnapshot],
   );
 
   const onCellModalCommitDraft = useCallback((text: string | null) => {
@@ -6989,6 +6991,7 @@ if (table.kind === 'table') {
               )}
               <FilterBuilder
                 model={filterDraft}
+                initialConditionId={filterOrigin?.conditionId}
                 onChange={setFilterDraft}
                 columns={draftColumns}
                 preview={draftPreview}

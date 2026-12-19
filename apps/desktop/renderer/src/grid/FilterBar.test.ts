@@ -91,6 +91,47 @@ function block(html: string, testid: string, tagName = 'select'): string {
 }
 
 describe('T26 条件条：已生效徽标', () => {
+  it('已生效条件与 WHERE 都提供原生编辑按钮，删除和清空独立可用，全文不截断', () => {
+    const value = '方案'.repeat(980);
+    const clause = "`status` = '" + value + "'";
+    const applied = model(cond({ id: 'c1', column: 'status', value }));
+    const html = render({ applied, previewLabel: 'WHERE ' + clause, onOpenBuilder: () => true });
+    for (const [id, text] of [['fb-bar-chip-text', clause], ['fb-bar-preview', 'WHERE ' + clause]]) {
+      const button = block(html, id, 'button');
+      expect(button).toContain('type="button"');
+      expect(button).toContain('aria-label="编辑');
+      expect(button).toContain('title="' + text + '">' + text + '</button>');
+      expect(button).not.toMatch(/disabled|primary|fb-bar-chip-del|fb-bar-clear/);
+    }
+    expect(tag(html, 'fb-bar-chip-del')).toContain('aria-label="删除条件 c1"');
+    expect(tag(html, 'fb-bar-clear')).not.toContain('disabled');
+    expect(html.match(/<button /g)).toHaveLength(4);
+  });
+
+  it('只有已生效条件可编辑，停用和未填完的条件都不能误触', () => {
+    const applied = model(cond({ id: 'paused', column: 'id', enabled: false }),
+      cond({ id: 'editing', column: 'status', value: undefined }), cond({ id: 'active', column: 'id' }));
+    const html = render({ applied, onOpenBuilder: () => true, previewLabel: "WHERE `id` = '1'" });
+    expect(html).not.toContain('data-cond-id="paused"');
+    expect(html).toContain('>未填完</span>');
+    expect(html.match(/<button[^>]+data-testid="fb-bar-chip-text"/g)).toHaveLength(1);
+    expect(html).toContain(">`id` = '1'</button>");
+  });
+
+  it('草稿、重查、列头浮层、已阻塞、空筛选或未接宿主时均无编辑按钮', () => {
+    const active = model(cond({ id: 'c1', column: 'status', value: 'active' }));
+    for (const state of [
+      { draft: active }, { draft: model() }, { loading: true }, { quick: { column: 'id', mode: 'single' as const } },
+      { builderBlocked: '已切表' }, { applied: null }, { onOpenBuilder: null },
+      { applied: model(cond({ id: 'c1', column: 'status', value: undefined })) },
+      { postgres: true, columns: [], applied: active },
+    ]) {
+      const html = render({ onOpenBuilder: () => true, ...state });
+      expect(html).not.toMatch(/<button[^>]+data-testid="fb-bar-(chip-text|preview)"/);
+      expect(html).toContain('data-testid="fb-bar-preview"');
+    }
+  });
+
   it('MySQL 视图的已生效徽标、草稿与完整 SQL 使用同一预览规则', () => {
     const applied = model(cond({ id: 'c', column: 'status', value: "a'b" }));
     const draft = model(cond({ id: 'c', column: 'status', value: 'x\\y' }));

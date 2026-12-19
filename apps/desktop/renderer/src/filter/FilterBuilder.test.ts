@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { buildWhere, parseListInput, type FilterCondition, type FilterModel } from '@dbstudio/core-filter';
 import { appendFilterGroups, buildInGroups, planColumnQuickFilter, planInValues, splitInInput } from '../grid/filterBarModel';
 import type { ColumnMeta } from '@dbstudio/core-schema-cache';
-import { editFilterCondition, editLineInput, FilterBuilder, lineInputValue, listInputValue, setGroupLogic } from './FilterBuilder';
+import { editFilterCondition, editLineInput, FilterBuilder, filterFocusTarget, lineInputValue, listInputValue, setGroupLogic } from './FilterBuilder';
 import { DataNavigation } from '../workspace/dataNavigation';
 import { openTableSqlPreview } from './preview';
 
@@ -18,6 +18,32 @@ function render(model: FilterModel) {
   const selected = [...html.matchAll(/<button[^>]+class="on" aria-pressed="true"[^>]*>(AND|OR)<\/button>/g)];
   return { html, selected: selected.map((match) => match[1]) };
 }
+
+describe('条件条重新编辑的焦点', () => {
+  const model = quickFilter();
+  const [first, second] = model.groups[0].conditions;
+  const special = '条件"] #x';
+  model.groups.push({ id: 'g2', logic: 'AND', conditions: [
+    { id: special, column: 'id', operator: 'between', value: '1', value2: '2' },
+    { id: 'same-col', column: 'id', operator: 'eq', value: '1' },
+    { id: 'draft', column: 'id', operator: 'eq' },
+    { id: 'off', column: 'id', operator: 'isNotNull', enabled: false },
+    { id: 'not-null', column: 'id', operator: 'isNotNull' },
+  ] });
+
+  it('按标识查找，不按同列名或条件顺序猜测，区间首值、清单和枚举都聚焦值区', () => {
+    for (const id of [first.id, special, 'same-col']) {
+      expect(filterFocusTarget(model, id)).toEqual({ id, selector: '.fb-value input, .fb-value select' });
+    }
+    for (const id of [second.id, 'not-null']) {
+      expect(filterFocusTarget(model, id)).toEqual({ id, selector: 'select.fb-op' });
+    }
+  });
+
+  it('整组打开、已删除、未填完或停用条件不抢焦点', () => {
+    for (const id of [undefined, 'removed', 'draft', 'off']) expect(filterFocusTarget(model, id)).toBeNull();
+  });
+});
 
 describe('完整筛选器的组内连接方式', () => {
   it('跨组快筛清楚标出整体连接范围，手工组仍使用默认优先级，历史可完整恢复', () => {
