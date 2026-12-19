@@ -392,9 +392,7 @@ function createStatementSplitter(onStatement) {
             i += delimiter.length;
             continue;
           }
-          bufAppend(c);
-          i++;
-          continue;
+          // 仅前缀相同不能消耗当前字符，例如分隔符为 // 时，/* 仍应开启块注释。
         }
 
         if (c === '-' || c === '/') {

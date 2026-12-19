@@ -871,6 +871,44 @@ describe('createStatementSplitter', () => {
     ]);
   });
 
+  it.each([
+    ['//', '/*', '*/'], ['///', '/*', '*/'], ['//;', '/*', '*/'],
+    ['-!-', '-- ', ''], ['-!-', '--\f', ''], ['##!', '#', ''],
+  ])('分隔符 %s 与注释 %s 仅首字符相同，任意切点均不能产出注释内语句', (delimiter, start, end) => {
+    const second = "SELECT '" + delimiter + "' AS value";
+    const sql = ['DELIMITER ' + delimiter, 'SELECT 1' + delimiter,
+      start + ' 说明 ' + delimiter + ' SELECT 99' + delimiter + end,
+      second + delimiter, 'DELIMITER ;', 'SELECT 3;'].join('\r\n');
+    const expected = [['SELECT 1', 2], [second, 4], ['SELECT 3', 6]];
+    expect(splitScript(sql, 1)).toEqual(expected);
+    for (let cut = 0; cut <= sql.length; cut++) {
+      const out: [string, number][] = [];
+      const splitter = runtimeSplit((text, line) => out.push([text, line]));
+      splitter.push(sql.slice(0, cut));
+      splitter.push(sql.slice(cut));
+      splitter.flush();
+      expect(out, '切点 ' + cut).toEqual(expected);
+      expect(splitter.delimiter).toBe(';');
+    }
+  });
+
+  it('以斜线开头的分隔符保留提示、版本注释、除法与普通注释前后的词元边界', () => {
+    const hint = "SELECT /*+ SET_VAR(a='//') */ 12/3";
+    const version = "/*!80000 SELECT '//' */";
+    const sql = ['DELIMITER //', hint + '//', version + '//', 'SELECT/* 忽略 // */4//', 'SELECT 5/'].join('\n');
+    for (const size of [1, 2, 3, 11, sql.length]) {
+      expect(splitScript(sql, size)).toEqual([[hint, 2], [version, 3], ['SELECT 4', 4], ['SELECT 5/', 5]]);
+    }
+  });
+
+  it.each(['--', '##', '/*', ';;', '$$'])('完整分隔符 %s 优先匹配，字符串和重置后原分号不受影响', delimiter => {
+    const first = "SELECT '" + delimiter + "'";
+    const sql = ['DELIMITER ' + delimiter, first + delimiter + ' SELECT 2' + delimiter, 'DELIMITER ;', 'SELECT 2--1;'].join('\n');
+    for (const size of [1, 2, 5, sql.length]) {
+      expect(splitScript(sql, size)).toEqual([[first, 2], ['SELECT 2', 2], ['SELECT 2--1', 4]]);
+    }
+  });
+
   it('字符串转义：双写引号与反斜杠转义；反引号内只有双写转义', () => {
     expect(splitScript("SELECT 'x''y';", 1)).toEqual([["SELECT 'x''y'", 1]]);
     expect(splitScript("SELECT 'a\\'b;c';", 1)).toEqual([["SELECT 'a\\'b;c'", 1]]);

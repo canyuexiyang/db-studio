@@ -84,6 +84,20 @@ function runScript(sql: string, options: {
 describe('SQL 脚本 worker 的执行边界', () => {
   const insert = (table: string, id: number) => `INSERT INTO ${table} (id) VALUES (${id})`;
 
+  it.each([['//', '/*', '*/'], ['-!-', '--\f', ''], ['##!', '#', '']])(
+    '分隔符 %s 与注释 %s 起点在读取块末尾相遇，扫描和执行均只有三条语句', async (delimiter, start, end) => {
+      const head = 'DELIMITER ' + delimiter + '\nSELECT 1' + delimiter + '\n';
+      const note = start + ' 说明 ' + delimiter + ' SELECT 99' + delimiter + ' ' + end;
+      const sql = head.padEnd(256 * 1024 - 1) + note + '\nSELECT 2' + delimiter + '\nDELIMITER ;\nSELECT 3;';
+      const { result, query, messages } = runScript(sql);
+      expect(await result).toMatchObject({ type: 'done', executed: 3, failed: 0 });
+      expect(messages.find(({ type }) => type === 'scan')?.stats).toMatchObject({
+        statements: 3, session: 3, dml: 0, ddl: 0, hasDropDatabase: false,
+      });
+      expect(query.mock.calls.map(([statement]) => statement)).toEqual(['SELECT 1', 'SELECT 2', 'SELECT 3']);
+    },
+  );
+
   it.each([1, 2])('双减号第 %i 个字符落在 256 KiB 块末时，扫描和执行均跳过注释中的 SQL', async count => {
     const sql = 'SELECT 2 AS n'.padEnd(256 * 1024 - count) + '--\f note; SELECT 90; \n;\nSELECT 3;--';
     const { result, query, messages } = runScript(sql);
