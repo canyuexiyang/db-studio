@@ -36,6 +36,32 @@ describe('displayValue / buildDiff', () => {
     expect(displayValue(new Uint8Array([1, 2, 3]))).toBe('<二进制 3 字节>');
   });
 
+  it('原值与现值按实际字节比较，相同长度不能掩盖冲突，视图外字节不影响结果', () => {
+    const original = Uint8Array.of(9, 0, 255, 8).subarray(1, 3);
+    const check = (v: unknown) => buildDiff([{ column: 'b', original, next: null }], { b: v })[0];
+    expect(check(Uint8Array.of(0, 255, 4).subarray(0, 2)).drifted).toBe(false);
+    expect(check(Uint8Array.of(0, 254))).toEqual({
+      column: 'b', original: '<二进制 2 字节>', next: 'NULL', current: '<二进制 2 字节>', drifted: true,
+    });
+    expect(check(Uint8Array.of(0)).drifted).toBe(true);
+    expect(check('<二进制 2 字节>')).toMatchObject({ current: '"<二进制 2 字节>"', drifted: true });
+    expect(check('0,255').drifted).toBe(true);
+  });
+
+  it('区分空值标记、文字、缩进和换行，不误标数字表示及缺失的列', () => {
+    const check = (original: unknown, v: unknown) => buildDiff([{ column: 'a', original, next: 'a\tb' }], { a: v })[0];
+    expect(check(null, 'NULL')).toEqual({ column: 'a', original: 'NULL', next: '"a\\tb"', current: '"NULL"', drifted: true });
+    expect(check('NULL', null).drifted).toBe(true);
+    expect(check('a\nb', 'a\\nb')).toMatchObject({ original: '"a\\nb"', current: 'a\\nb', drifted: true });
+    expect(check('a b', 'a  b')).toMatchObject({ original: 'a b', current: '"a\\u0020\\u0020b"', drifted: true });
+    expect(check(1, '1').drifted).toBe(false);
+    expect(check(1, '01').drifted).toBe(true);
+    expect(check(9007199254740993n, '9007199254740993').drifted).toBe(false);
+    expect(check('9007199254740992', '9007199254740993').drifted).toBe(true);
+    expect(check(new Date(0), '1970-01-01T00:00:00.000Z').drifted).toBe(false);
+    expect(buildDiff([{ column: 'toString', original: 1, next: 2 }], {})[0]).toMatchObject({ drifted: false, current: null });
+  });
+
   it('标出「库中现值 ≠ 原值」的列（冲突根因）', () => {
     const diff = buildDiff(
       [

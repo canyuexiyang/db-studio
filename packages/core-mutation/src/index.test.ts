@@ -608,6 +608,40 @@ describe('T21 提交预览「旧值 → 新值」摘要', () => {
     expect(formatChangeValue('2026-09-01 15:04:05')).toBe('2026-09-01 15:04:05');
   });
 
+  it('摘要中 SQL NULL、空串、字面标记、转义文字和折叠空白都可区分', () => {
+    const texts = ['NULL', '"NULL"', "''", '（新增）', '（新增行）', '—', '（已变化）', '<二进制 3 字节>',
+      ' ', '  ', ' a', 'a ', 'a  b', 'a\tb', 'a\nb', 'a\rb', 'a\r\nb', '"a\\nb"', '\0', '\u0085', '\u2028',
+      '\u00a0', '\u3000', '\ufeff', '\ud800'];
+    const labels = [formatChangeValue(null), formatChangeValue(''), formatChangeValue(Uint8Array.of(1, 2, 3))];
+    for (const text of texts) {
+      const visible = formatChangeValue(text).replace(/[ \r\n\t]+/g, ' ').trim();
+      expect(visible).not.toMatch(/[\p{Cc}\u2028\u2029]/u);
+      expect(JSON.parse(visible)).toBe(text);
+      labels.push(visible);
+    }
+    expect(new Set(labels).size).toBe(labels.length);
+    for (const text of ["O'Reilly", 'a b', 'a\\nb', '{"k":1}', '中文🦋', '9007199254740993']) {
+      expect(formatChangeValue(text)).toBe(text);
+    }
+  });
+
+  it('文字主键与改动只转义一层，SQL 表达式仍显示输入原文', () => {
+    const result = buildChangeSummary({
+      database: 'db', table: 'orders', kind: 'update', locateColumns: ['key'], locateValues: ['NULL'],
+      changes: [
+        { column: 'a', oldValue: null, newValue: 'NULL' },
+        { column: 'b', oldValue: '', newValue: "''" },
+        { column: 'c', oldValue: 'a  b', newValue: 'NULL', valueKind: 'sql-expr' },
+      ],
+    });
+    expect(result.locateText).toBe('`key` = "NULL"');
+    expect(result.changes).toEqual([
+      { column: 'a', oldText: 'NULL', newText: '"NULL"' },
+      { column: 'b', oldText: "''", newText: '"\'\'"' },
+      { column: 'c', oldText: '"a\\u0020\\u0020b"', newText: 'NULL', valueKind: 'sql-expr' },
+    ]);
+  });
+
   it('buildChangeSummary 是纯函数：复合定位键逐列 AND 展示', () => {
     const s = buildChangeSummary({
       kind: 'delete',

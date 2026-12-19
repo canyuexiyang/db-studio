@@ -1,4 +1,4 @@
-import { locateColumns, type BlankRowEdit } from '@dbstudio/core-mutation';
+import { locateColumns, quoteChangeText, type BlankRowEdit } from '@dbstudio/core-mutation';
 import { validateCellValue, type PastePlan } from '@dbstudio/core-clipboard';
 import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
 import type { CellValue } from '@dbstudio/core-ipc-codec';
@@ -107,7 +107,9 @@ export function collectPendingChanges(
       if (row.kind === 'insert' || !keys.length) continue;
       row.identity = keys.map(({ name, col }) => {
         const value = source.raw(row.row, col);
-        return `${name} = ${value === null ? 'NULL' : JSON.stringify(displayValue(value))}`;
+        const text = typeof value === 'string' ? quoteChangeText(value)
+          : value === null || value instanceof Uint8Array ? displayValue(value) : JSON.stringify(displayValue(value));
+        return `${name} = ${text}`;
       }).join(' · ');
     }
     const name = tab.table.postgres ? `${tab.table.postgres.schema}.${tab.tableName}` : tab.tableName;
@@ -167,7 +169,7 @@ export function formatPendingChangeValue(
   valueKind: CellValueKind = 'literal',
 ): { label?: string; text?: string } {
   if (value === undefined) return { label: '无原值' };
-  if (valueKind === 'sql-expr') return { label: 'SQL 表达式', text: displayValue(value) };
+  if (valueKind === 'sql-expr') return { label: 'SQL 表达式', text: typeof value === 'string' ? value : displayValue(value) };
   if (value === null) return { label: 'NULL' };
   if (value === '') return { label: '空字符串' };
   if (value === 'NULL') return { label: '字符串', text: value };

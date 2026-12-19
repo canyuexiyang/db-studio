@@ -394,6 +394,22 @@ describe('粘贴问题保留原始坐标和值，修正前阻止整批保存', (
   });
 });
 
+it('原始文字主键只引用一次，特殊草稿保真，表达式保持原文', () => {
+  const table = tableTab('t');
+  if (table.kind !== 'table') throw new Error();
+  table.table.columns = [{ name: 'id', isPrimaryKey: true }] as typeof table.table.columns;
+  const values = ['NULL', 'a  b', 'a\nb', '"NULL"', '', '普通文本'];
+  const source = new GridDataSource(encodeColumnar(values.map(value => [value]), ['id']));
+  values.forEach((_, row) => source.setDirty(row, 0, '待提交'));
+  const changes = collectPendingChanges([table], new Map([['t', source]]), id => id);
+  const rows = changes.connections[0].databases[0].tables[0].rows;
+  expect(rows.map(row => row.identity)).toEqual([
+    'id = "NULL"', 'id = "a\\u0020\\u0020b"', 'id = "a\\nb"', 'id = "\\"NULL\\""', 'id = ""', 'id = "普通文本"',
+  ]);
+  expect(formatPendingChangeValue('a\tb')).toEqual({ text: '"a\\tb"' });
+  expect(formatPendingChangeValue('NULL', 'sql-expr')).toEqual({ label: 'SQL 表达式', text: 'NULL' });
+});
+
 it('修改行按原定位键标记身份，编辑主键也不能把新值当成旧条件', () => {
   const table = tableTab('t');
   if (table.kind !== 'table') throw new Error();

@@ -10,6 +10,7 @@
  */
 
 import { quoteIdentifier, quoteQualified } from '@dbstudio/core-sql-ident';
+import { formatChangeValue } from '@dbstudio/core-mutation';
 
 export interface RowProbe {
   sql: string;
@@ -37,10 +38,19 @@ export function buildRowProbeSql(
 
 /** 展示用的值串（NULL 必须与空串区分 —— 红线 6） */
 export function displayValue(v: unknown): string {
-  if (v === null || v === undefined) return 'NULL';
-  if (v instanceof Uint8Array) return `<二进制 ${v.length} 字节>`;
-  if (v instanceof Date) return v.toISOString();
-  return String(v);
+  return v === '' ? '' : formatChangeValue(v);
+}
+
+// 同长度的二进制有相同摘要，必须逐字节比较视图本身。数字、日期允许驱动按等价文本返回。
+function sameProbeValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a == null || b == null) return a == null && b == null;
+  if (a instanceof Uint8Array || b instanceof Uint8Array) {
+    if (!(a instanceof Uint8Array && b instanceof Uint8Array) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+  return (a instanceof Date ? a.toISOString() : String(a)) === (b instanceof Date ? b.toISOString() : String(b));
 }
 
 export interface DiffCell {
@@ -63,13 +73,13 @@ export function buildDiff(
   return pending.map((p) => {
     const orig = displayValue(p.original);
     const hasCurrent = current !== null && Object.prototype.hasOwnProperty.call(current, p.column);
-    const cur = hasCurrent ? displayValue(current![p.column]) : null;
+    const value = hasCurrent ? current[p.column] : undefined;
     return {
       column: p.column,
       original: orig,
       next: displayValue(p.next),
-      current: cur,
-      drifted: cur !== null && cur !== orig,
+      current: hasCurrent ? displayValue(value) : null,
+      drifted: hasCurrent && !sameProbeValue(p.original, value),
     };
   });
 }
