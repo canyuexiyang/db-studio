@@ -253,15 +253,16 @@ async function main() {
         let sheetIndex = 1;
         let sheetRows = 0;
         let ws = wb.addWorksheet('Sheet1');
-        // 仅有修正时复制当前行。坐标按实际工作表计算，重复表头也分别计入。
+        // 仅当文本修正或二进制转码时复制当前行，重复表头按实际位置计数。
         const writeRow = (values, rowNumber) => {
           let row = values;
           for (let i = 0; i < values.length; i++) {
-            if (typeof values[i] !== 'string') continue;
+            if (typeof values[i] !== 'string' && !(values[i] instanceof Uint8Array)) continue;
             const cell = sanitizeCell(values[i]);
-            if (!cell.truncated) continue;
+            if (cell.value === values[i]) continue;
             if (row === values) row = values.slice();
             row[i] = cell.value;
+            if (!cell.truncated) continue;
             xlsxCorrections ??= { count: 0, cells: [] };
             xlsxCorrections.count++;
             if (xlsxCorrections.cells.length < 3) {
@@ -333,7 +334,9 @@ async function main() {
             const obj = Object.create(null);
             outCols.forEach((c, i) => {
               const v = vals[i];
-              obj[c.name] = v instanceof Date ? v.toISOString() : v ?? null;
+              // 快照字节沿用 mysql2 Buffer 的 JSON 格式，只映射当前视图，不复制底层缓冲区。
+              if (v instanceof Uint8Array) obj[c.name] = Buffer.from(v.buffer, v.byteOffset, v.byteLength);
+              else obj[c.name] = v instanceof Date ? v.toISOString() : v ?? null;
             });
             fs.writeSync(fd, (first ? '' : ',') + JSON.stringify(obj));
             first = false;

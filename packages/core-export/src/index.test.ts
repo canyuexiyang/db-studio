@@ -13,6 +13,7 @@ import {
   excelWriterOptions,
   markdownEscapeCell,
   markdownCellText,
+  makeMarkdownCellWriter,
   toMarkdownTable,
   XLSX_MAX_CELL_CHARS,
 } from './index.js';
@@ -202,6 +203,35 @@ describe('csvRow（RFC 4180）', () => {
   it('含逗号的 SQL 片段加引号包裹（不会被 CSV 解析器拆列）', () => {
     const evil = "1, 'x'); DROP TABLE t; --";
     expect(csvRow([evil])).toBe("\"1, 'x'); DROP TABLE t; --\"");
+  });
+});
+
+describe('二进制导出按有效视图保留字节', () => {
+  it.each(['Buffer', 'Uint8Array'])('%s 的 CSV、Markdown、Excel 统一为小写十六进制，空字节独立于空串和 NULL', type => {
+    const bytes = [0x56, 0, 255, 10, 128, 34, 124, 0x67];
+    const view = (type === 'Buffer' ? Buffer.from(bytes) : Uint8Array.from(bytes)).subarray(1, 7);
+    const empty = view.subarray(3, 3);
+    const values = [view, empty, null, '', '0xFF'];
+    const cells = ['0x00ff0a80227c', '0x', '空', '', '0xFF'];
+    expect(csvRow(values)).toBe('0x00ff0a80227c,0x,,,0xFF');
+    expect(values.map(makeCsvCellWriter('x', '空'))).toEqual(['"0x00ff0a80227c"', '"0x"', '空', '', '"0xFF"']);
+    expect(values.map(makeMarkdownCellWriter('空'))).toEqual(cells);
+    expect(values.map(value => markdownCellText(value, '空'))).toEqual(cells);
+    expect(toMarkdownTable([{ name: '甲' }, { name: '乙' }], [[view, empty]])).toBe(
+      '| 甲 | 乙 |\n| --- | --- |\n| 0x00ff0a80227c | 0x |');
+    expect(sanitizeCell(view)).toEqual({ value: cells[0], truncated: false });
+    expect(sanitizeCell(empty)).toEqual({ value: '0x', truncated: false });
+    expect(values.map(makePgCsvCellWriter('x'))).toEqual(['"\\x00ff0a80227c"', '"\\x"', '\\N', '', '"0xFF"']);
+  });
+
+  it.each([16_381, 16_382, 16_383, 1_048_576])('Excel %i 字节只保留前 16,382 个完整字节，按实际情况提示', size => {
+    const storage = new Uint8Array(size + 9).fill(0x7e);
+    const view = storage.subarray(3, size + 3);
+    view[0] = 0;
+    view[Math.min(size, 16_382) - 1] = 0xff;
+    expect(sanitizeCell(view)).toEqual({
+      value: '0x00' + '7e'.repeat(Math.min(size, 16_382) - 2) + 'ff', truncated: size > 16_382,
+    });
   });
 });
 

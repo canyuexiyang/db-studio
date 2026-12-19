@@ -90,6 +90,81 @@ describe('导出 worker', () => {
     return readFileSync(outputPath, 'utf8');
   }
 
+  it.each(['csv', 'markdown', 'json', 'xlsx'])('%s 普通及分批快照、重查统一保留完整二进制、空字节和 NULL', async format => {
+    const columns = ['id', 'payload', 'empty_bytes', 'missing', 'stamp'].map(name => ({ name }));
+    const job = { format, columns, options: { delimiter: 'x' } };
+    const source = Buffer.from([0xee, 0, 255, 128, 34, 44, 124, 10, 0xdd]);
+    const buffer = source.subarray(1, 8);
+    const view = new Uint8Array(source.buffer, source.byteOffset + 1, 7);
+    const id = '9007199254740993';
+    const stamp = '2026-12-19 11:12:13.123456';
+    const makeRow = (bytes: Uint8Array) => [id, bytes, bytes.subarray(3, 3), null, stamp];
+    const expected = [id, '0x00ff80222c7c0a', '0x', null, stamp];
+    const snapshot = [makeRow(view), makeRow(view)];
+    const queried = [makeRow(buffer), makeRow(buffer)];
+    for (const route of ['snapshot', 'batch', 'table', 'query']) {
+      let result: unknown;
+      if (route === 'snapshot') result = await writeWorkerFile({ ...job, rows: snapshot });
+      if (route === 'batch') result = await writeWorkerFile({ ...job, snapshotRowCount: 2 }, [[snapshot[0]], [snapshot[1]]]);
+      if (route === 'table') {
+        nativeQuery.mockImplementationOnce(() => rowsStream(queried, columns));
+        result = await writeWorkerFile(job);
+      }
+      if (route === 'query') {
+        execute.mockImplementationOnce(() => rowsStream(queried, columns));
+        result = await writeWorkerFile({ format, options: job.options, sql: 'SELECT * FROM base WHERE id = ?', params: [id] });
+      }
+      expect(result).toMatchObject({ rowsWritten: 2 });
+      expect(result).not.toHaveProperty('xlsxCorrections');
+      if (format === 'xlsx') {
+        const book = new ExcelJS.Workbook();
+        await book.xlsx.readFile(outputPath);
+        for (const row of [2, 3]) {
+          expect(columns.map((_, i) => book.worksheets[0].getCell(row, i + 1).value), route).toEqual(expected);
+        }
+        continue;
+      }
+      const content = readFileSync(outputPath, 'utf8');
+      if (format === 'csv') {
+        expect(content, route).toBe('idxpayloadxempty_bytesxmissingxstamp\n' +
+          (id + 'x"0x00ff80222c7c0a"x"0x"x\\Nx' + stamp + '\n').repeat(2));
+      } else if (format === 'markdown') {
+        expect(content, route).toBe('| id | payload | empty_bytes | missing | stamp |\n| --- | --- | --- | --- | --- |\n' +
+          ('| ' + id + ' | 0x00ff80222c7c0a | 0x | \\N | ' + stamp + ' |\n').repeat(2));
+      } else {
+        expect(JSON.parse(content), route).toEqual(Array(2).fill({
+          id, payload: { type: 'Buffer', data: [0, 255, 128, 34, 44, 124, 10] },
+          empty_bytes: { type: 'Buffer', data: [] }, missing: null, stamp,
+        }));
+      }
+    }
+    expect(nativeQuery).toHaveBeenCalledOnce();
+    expect(execute).toHaveBeenCalledOnce();
+    expect(snapshot[0][1]).toBe(view);
+    expect(queried[0][1]).toBe(buffer);
+  });
+
+  it('整库 Markdown 重查也只导出视图中的字节', async () => {
+    nativeQuery.mockImplementationOnce(() => rowsStream([[Buffer.from([9, 0, 255, 8]).subarray(1, 3)], [Buffer.alloc(0)], [null]]));
+    expect(await runWorker({ format: 'markdown', scope: 'database' })).toBe(
+      '## base\n\n| payload |\n| --- |\n| 0x00ff |\n| 0x |\n| \\N |\n\n');
+  });
+
+  it('XLSX 在字节边界截断，跨表仅统计确实丢失尾部字节或清理非法字符的单元格', async () => {
+    const core = { ...exportCore, XLSX_DATA_ROWS_PER_SHEET: 1 };
+    const columns = [{ name: 'raw' }, { name: 'notes' }];
+    const data = Buffer.alloc(16_390, 0xab);
+    data[16_383] = 0x7f;
+    const result = await writeWorkerFile({
+      format: 'xlsx', columns, rows: [[data.subarray(2, 16_384), '清理\ufffe'], [data.subarray(2, 16_385), '普通']],
+    }, undefined, core);
+    expect(result).toMatchObject({ xlsxCorrections: { count: 2, cells: ['Sheet1!B2', 'Sheet2!A2'] } });
+    const book = new ExcelJS.Workbook();
+    await book.xlsx.readFile(outputPath);
+    expect(book.worksheets).toHaveLength(2);
+    for (const sheet of book.worksheets) expect(sheet.getCell('A2').value).toBe('0x' + 'ab'.repeat(16_381) + '7f');
+  });
+
   it('XLSX 每张工作表默认容纳 100 万条数据，另保留表头', () => {
     expect(exportCore.XLSX_DATA_ROWS_PER_SHEET).toBe(1_000_000);
   });
