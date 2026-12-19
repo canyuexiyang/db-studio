@@ -217,7 +217,18 @@ function usableColumns(mapping, columns) {
 function sqlLiteral(v) {
   if (v === null || v === undefined) return 'NULL';
   if (typeof v === 'number') return String(v);
-  return "'" + String(v).replace(/\\/g, '\\\\').replace(/'/g, "''") + "'";
+  // 本模块须在浏览器和独立 CJS 中加载，不能依赖构建后的 worker 路径。
+  // 与 core-export.mysqlTextLiteral 逐项对照，避免预览依赖反斜杠模式。
+  const text = String(v);
+  if (!/[\\\p{Cc}\u2028\u2029]/u.test(text)) return "'" + text.replaceAll("'", "''") + "'";
+  const bytes = new TextEncoder().encode(text);
+  const hex = new Uint8Array(bytes.length * 2);
+  const digits = '0123456789abcdef';
+  for (let i = 0; i < bytes.length; i++) {
+    hex[i * 2] = digits.charCodeAt(bytes[i] >> 4);
+    hex[i * 2 + 1] = digits.charCodeAt(bytes[i] & 15);
+  }
+  return "_utf8mb4 X'" + new TextDecoder().decode(hex) + "'";
 }
 
 function createImportBatchBuilder(database, tableName, mapping, columns, opts = {}) {

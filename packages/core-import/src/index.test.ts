@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { createRequire } from 'node:module';
+import { mysqlTextLiteral } from '@dbstudio/core-export';
 import {
   parseDelimited,
   createDelimitedParser,
@@ -234,6 +235,49 @@ describe('buildInsertBatches', () => {
     ];
     const r = buildInsertBatches('db', 't', rows, ['id', 'name'], cols, { hasHeader: true, withPreview: true });
     expect(r.statements[0].previewSql).toBe("INSERT INTO `db`.`t` (`id`, `name`) VALUES ('1', 'o''brien');");
+  });
+
+  it('JSON 预览区分 NULL、空串与文本标记，路径和控制符仅在预览时编码', () => {
+    const values = [null, '', 'NULL', '\\N', "O'Reilly", 'C:\\a\\b', "x\\'?", 'A\r\nB', 'p\0q', '中\\🌙'];
+    const rows = values.map((v) => [v]);
+    const opts = { hasHeader: false, json: true };
+    const preview = buildInsertBatches('db', 't', rows, ['c'], [C()], { ...opts, withPreview: true });
+    const execution = buildInsertBatches('db', 't', rows, ['c'], [C()], opts);
+    const expected = {
+      sql: 'INSERT INTO `db`.`t` (`c`) VALUES ' + values.map(() => '(?)').join(', '),
+      params: values, rowCount: values.length,
+    };
+    expect(execution.statements).toEqual([expected]);
+    expect(preview.statements).toEqual([{
+      ...expected,
+      previewSql: "INSERT INTO `db`.`t` (`c`) VALUES (NULL), (''), ('NULL'), (_utf8mb4 X'5c4e'), ('O''Reilly'), " +
+        "(_utf8mb4 X'433a5c615c62'), (_utf8mb4 X'785c273f'), (_utf8mb4 X'410d0a42'), " +
+        "(_utf8mb4 X'700071'), (_utf8mb4 X'e4b8ad5cf09f8c99');",
+    }]);
+  });
+
+  it.each([true, false])('CSV 按空值设置 %s 保留空字段规则，区分 NULL 标记与其他反斜杠文本', (emptyAsNull) => {
+    const rows = [['c'], [''], [' NULL '], ['\\N'], ['\\n'], ['A\nB']];
+    const plan = buildInsertBatches('db', 't', rows, ['c'], [C()], { emptyAsNull, withPreview: true });
+    expect(plan.statements).toEqual([{
+      sql: 'INSERT INTO `db`.`t` (`c`) VALUES (?), (?), (?), (?), (?)',
+      params: [emptyAsNull ? null : '', null, null, '\\n', 'A\nB'], rowCount: 5,
+      previewSql: 'INSERT INTO `db`.`t` (`c`) VALUES (' + (emptyAsNull ? 'NULL' : "''") +
+        "), (NULL), (NULL), (_utf8mb4 X'5c6e'), (_utf8mb4 X'410a42');",
+    }]);
+  });
+
+  it('独立加载的预览模块与导出规则逐项一致，覆盖 C0、C1、行分隔符和多字节文本', () => {
+    const preview = require_('./preview-runtime.cjs') as { buildInsertBatches: typeof buildInsertBatches };
+    const values = [
+      ...Array.from({ length: 160 }, (_, i) => '中' + String.fromCharCode(i) + '🌙'),
+      '行\u2028尾', '段\u2029尾', " O''Reilly ", "引号\\'组合", '\uFEFF', 'a\\b'.repeat(4096),
+    ];
+    const plan = preview.buildInsertBatches('db', 't', values.map((v) => [v]), ['c'], [C({ dataType: 'text' })],
+      { hasHeader: false, json: true, withPreview: true, batchSize: 1 });
+    expect(plan.statements.map((s) => s.params)).toEqual(values.map((v) => [v]));
+    expect(plan.statements.map((s) => s.previewSql)).toEqual(values.map((v) =>
+      'INSERT INTO `db`.`t` (`c`) VALUES (' + mysqlTextLiteral(v) + ');'));
   });
 
   it('NOT NULL 空值被拒', () => {
