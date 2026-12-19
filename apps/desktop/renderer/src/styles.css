@@ -95,7 +95,11 @@
   --row-h: 32px;
   --header-h: 32px;
   --sidebar-w: 240px;
+  --sidebar-min-w: 180px;
+  --sidebar-reserve: 540px;
   --detail-w: 320px;
+  --detail-rail-w: 32px;
+  --detail-expand-at: calc(var(--sidebar-w) + var(--detail-w) + 520px);
   --tabs-h: 38px;
   --toolbar-h: 44px;
   --filter-h: 38px;
@@ -270,6 +274,8 @@ body.resizing { cursor: col-resize; user-select: none; -webkit-user-select: none
 .sidebar {
   width: var(--sidebar-w);
   flex: 0 0 var(--sidebar-w);
+  /* 与 clampLayoutJoint 一致，详情收至下限后才缩小侧栏。 */
+  max-width: max(var(--sidebar-min-w), 100vw - var(--sidebar-reserve));
   min-width: 0;
   border-right: var(--border-w) solid var(--border);
   /* 浮动导航层：CSS 毛玻璃降级路径（原生玻璃不可用时靠它顶上） */
@@ -1793,7 +1799,13 @@ body.resizing { cursor: col-resize; user-select: none; -webkit-user-select: none
   overflow-y: auto;
 }
 
-.detail-panel.collapsed { flex-basis: 32px; overflow: hidden; }
+/* resize 回调到达前，先按视口给主区让位，避免 SQL 工具栏先变窄又跳回。
+   window.innerWidth 取整，门槛减半像素使刚好达标时展开，也不受 body 缩放舍入影响。 */
+.app > .detail-panel:not(.collapsed):not(.detail-floating) {
+  max-width: max(var(--detail-rail-w), sign(100vw - var(--detail-expand-at) + 0.5px) * var(--detail-w));
+}
+
+.detail-panel.collapsed { flex-basis: var(--detail-rail-w); overflow: hidden; }
 
 .detail-head {
   display: flex;

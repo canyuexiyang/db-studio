@@ -93,9 +93,11 @@ import { useEscapeClose } from './ui/useEscapeClose';
 // 0.8.0（P1-6）：三栏布局宽度约束（纯函数，单测钉住）
 import {
   SIDEBAR_W,
+  SIDEBAR_RESERVE_W,
   DETAIL_W,
   clampW,
   clampLayoutJoint,
+  detailExpandWidth,
   type LayoutState,
 } from './workspace/layoutClamp';
 // T27：expandAncestors 用于「标签右键 → 在树中定位」（组节点 key 含成员 id 集合，拼不出来，必须走真实树）
@@ -913,7 +915,8 @@ export function App() {
   const [maximized, setMaximized] = useState(false);
   const effectiveLayout = clampLayoutJoint(layout, winW);
   const [narrowDetailOpen, setNarrowDetailOpen] = useState(false);
-  const narrow = winW - effectiveLayout.sidebarW - effectiveLayout.detailW < 520;
+  const detailExpandAt = detailExpandWidth(effectiveLayout);
+  const narrow = winW < detailExpandAt;
   useEffect(() => { if (!narrow) setNarrowDetailOpen(false); }, [narrow]);
 
   // ---- 导出/导入弹窗（§6.6 / D3） ----
@@ -6136,7 +6139,13 @@ if (table.kind === 'table') {
         const target = (event.target as HTMLElement).closest<HTMLElement>('[data-workspace-focus]')?.dataset.workspaceFocus;
         if (WORKSPACE_TARGETS.includes(target as WorkspaceTarget)) setFocusedWorkspace(target as WorkspaceTarget);
       }}
-      style={{ '--sidebar-w': `${effectiveLayout.sidebarW}px`, '--detail-w': `${effectiveLayout.detailW}px` } as React.CSSProperties}
+      style={{
+        '--sidebar-w': `${effectiveLayout.sidebarW}px`,
+        '--sidebar-min-w': `${SIDEBAR_W.min}px`,
+        '--sidebar-reserve': `${SIDEBAR_RESERVE_W}px`,
+        '--detail-w': `${effectiveLayout.detailW}px`,
+        '--detail-expand-at': `${detailExpandAt}px`,
+      } as React.CSSProperties}
     >
       <aside className="sidebar" data-workspace-focus="tree" tabIndex={-1}>
         <div className="sidebar-head">
