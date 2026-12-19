@@ -5,6 +5,7 @@ import { buildMutationPlan, type EditWithLocate, type SqlStatement } from '@dbst
 import type { PgColumn, PgRelation } from '@dbstudio/core-schema-cache';
 import { toPgTableMeta } from '@dbstudio/core-schema-cache/postgresql';
 import { quotePgQualified } from '@dbstudio/core-sql-ident';
+import { compareDemoNumbers, parseDemoNumber, type DemoNumberOid } from './demoPgNumber';
 import type {
   PgConfirmMutationResult, PgObjectInfoRequest, PgOpenTableRequest, PgPrepareMutationRequest,
   PgRunQueryRequest, PgTableTarget, QueryOutcomeDto,
@@ -96,13 +97,44 @@ function combine<T>(
   return previous || current;
 }
 
-function matchesGroup(row: CellValue[], group: FilterGroup): boolean | undefined {
-  return combine(group.conditions, item => item.logic ?? group.logic, item => {
-    if (!isConditionActive(item)) return undefined;
+function numberPredicate(oid: DemoNumberOid, criterion: FilterCondition) {
+  const { operator, value = '', value2 = '' } = criterion;
+  const inputs = operator === 'in' || operator === 'notIn' ? criterion.values ?? []
+    : operator === 'between' ? [value, value2] : [value];
+  // 发起查询时校验全部参数。即使表为空、清单首项已匹配，也不能忽略后面的非法输入。
+  const targets = inputs.map(item => parseDemoNumber(item, oid));
+  return (cell: CellValue) => {
+    if (cell === null) return false;
+    const current = parseDemoNumber(String(cell), oid);
+    if (operator === 'in' || operator === 'notIn') {
+      const found = targets.some(target => compareDemoNumbers(current, target) === 0);
+      return operator === 'in' ? found : !found;
+    }
+    const order = compareDemoNumbers(current, targets[0]);
+    switch (operator) {
+      case 'eq': return order === 0;
+      case 'ne': return order !== 0;
+      case 'gt': return order > 0;
+      case 'gte': return order >= 0;
+      case 'lt': return order < 0;
+      case 'lte': return order <= 0;
+      case 'between': return order >= 0 && compareDemoNumbers(current, targets[1]) <= 0;
+      default: throw new Error('演示数值列不支持该筛选条件');
+    }
+  };
+}
+
+function prepareGroup(group: FilterGroup) {
+  const conditions = group.conditions.filter(isConditionActive).map(item => {
     const index = columns.findIndex(col => col.name === item.column);
     if (index < 0) throw new Error('演示表中找不到筛选列');
-    return matches(row[index], item);
+    const oid = columns[index].postgres.oid;
+    const test = (oid === 23 || oid === 1700) && item.operator !== 'isNull' && item.operator !== 'isNotNull'
+      ? numberPredicate(oid, item)
+      : (cell: CellValue) => matches(cell, item);
+    return { index, test, logic: item.logic ?? group.logic };
   });
+  return { join: group.join, conditions };
 }
 
 function sameValue(a: unknown, b: unknown): boolean {
@@ -176,8 +208,10 @@ export function postgresDemo(connection: (id: string) => ConnectionConfig | unde
       }
       view = view.filter((row) => String(row[0]) === String(values[0]));
     } else if (req.filter) {
-      const { groups } = req.filter;
-      view = view.filter(row => combine(groups, group => group.join, group => matchesGroup(row, group)) ?? true);
+      const groups = req.filter.groups.map(prepareGroup);
+      view = view.filter(row => combine(groups, group => group.join, group =>
+        combine(group.conditions, item => item.logic, item => item.test(row[item.index])),
+      ) ?? true);
     }
     if (!req.probe && req.orderBy?.length) view.sort((left, right) => {
       for (const sort of req.orderBy!) {

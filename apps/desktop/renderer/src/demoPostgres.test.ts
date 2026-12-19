@@ -294,3 +294,106 @@ describe('PostgreSQL 演示多值与文本筛选', () => {
     expect(match({ operator: 'contains', value: "O'Reilly" }).ids).toEqual([1]);
   });
 });
+
+describe('PostgreSQL 演示按列类型精确筛选数字', () => {
+  function setup() {
+    const config = defaultConnectionConfig({ type: 'postgresql', id: 'pg', user: 'demo', readOnly: false });
+    const connId = config.id;
+    const target = { database: 'demo', schema: 'public', table: 'orders' };
+    const demo = postgresDemo(() => config);
+    demo.connect(connId);
+    const match = (criterion: Omit<FilterCondition, 'id' | 'column'>, column = 'amount') => {
+      const filter = appendFilterGroups(null, [{ conditions: [{ ...criterion, column }] }]);
+      const { payload, table } = demo.openTable({ connId, target, filter });
+      const view = new ColumnarReader(payload);
+      return {
+        ...buildWhere(filter, { dialect: 'postgresql', columns: table.columns }),
+        ids: Array.from({ length: view.rowCount }, (_, row) => view.decodeCell(row, 0)),
+      };
+    };
+    const replace = (newValue: string) => {
+      const plan = demo.prepare({
+        connId, mode: 'grid', target, inserts: [], deletes: [],
+        edits: [{ rowId: '0', column: 'amount', locate: 'pk', locateValues: [1], oldValue: '9007199254740993.01', newValue }],
+      });
+      expect(demo.confirm(plan.planId!).committed).toBe(true);
+    };
+    return { match, replace };
+  }
+
+  it.each(['21.02000', '+021.0200', '2102e-2', '2.102E+1', ' +.21020e2 ', '2_1.0_2'])(
+    'numeric 按值匹配 %s，保留编译参数原文及 NULL 语义', value => {
+      const { match } = setup();
+      expect(match({ operator: 'eq', value })).toMatchObject({ ids: [2], sql: '"amount" = $1', params: [value] });
+      expect(match({ operator: 'ne', value }).ids).toEqual([1]);
+      expect(match({ operator: 'in', values: [value, '9.00719925474099301e15'] }).ids).toEqual([1, 2]);
+      expect(match({ operator: 'notIn', values: [value, '-0.00'] }).ids).toEqual([1]);
+    },
+  );
+
+  it('大于 2^53 与长小数的相邻值不合并，区间两端均包含且不交换反向端点', () => {
+    const { match } = setup();
+    expect(match({ operator: 'eq', value: '9007199254740993.00' }).ids).toEqual([]);
+    expect(match({ operator: 'gt', value: '9007199254740993.009999999999999' }).ids).toEqual([1]);
+    expect(match({ operator: 'gte', value: '9.00719925474099301e15' }).ids).toEqual([1]);
+    expect(match({ operator: 'lt', value: '21.02000000000000000000001' }).ids).toEqual([2]);
+    expect(match({ operator: 'lte', value: '21.019999999999999999999' }).ids).toEqual([]);
+    expect(match({ operator: 'between', value: '+21.020', value2: '9007199254740993.01' })).toMatchObject({
+      ids: [1, 2], sql: '"amount" BETWEEN $1 AND $2', params: ['+21.020', '9007199254740993.01'],
+    });
+    expect(match({ operator: 'between', value: '1e20', value2: '-12' }).ids).toEqual([]);
+  });
+
+  it('PostgreSQL 特殊值满足 -Infinity < 负数 < 0 < Infinity < NaN，NaN 等于自身', () => {
+    const { match, replace } = setup();
+    replace('NaN');
+    expect(match({ operator: 'gt', value: '+inf' }).ids).toEqual([1]);
+    expect(match({ operator: 'eq', value: 'nAn' }).ids).toEqual([1]);
+    expect(match({ operator: 'ne', value: 'nan' }).ids).toEqual([2]);
+    expect(match({ operator: 'between', value: '-Infinity', value2: 'Infinity' }).ids).toEqual([2]);
+    const negative = setup();
+    negative.replace('-.002');
+    expect(negative.match({ operator: 'gt', value: '-0.00201' }).ids).toEqual([1, 2]);
+    expect(negative.match({ operator: 'lt', value: '-0.00199' }).ids).toEqual([1]);
+    const zero = setup();
+    zero.replace('-0.000');
+    expect(zero.match({ operator: 'eq', value: '+0' }).ids).toEqual([1]);
+    expect(zero.match({ operator: 'lt', value: '-0' }).ids).toEqual([]);
+  });
+
+  it('int4 使用十进制或 PG 16 进制前缀，接受上下界但拒绝指数和越界', () => {
+    const { match } = setup();
+    for (const value of ['002', '+2', '\t0002\n', '0x_2', '0b10', '0o2', '0_2']) {
+      expect(match({ operator: 'eq', value }, 'id').ids).toEqual([2]);
+    }
+    expect(match({ operator: 'between', value: '-0x80000000', value2: '2147483647' }, 'id').ids).toEqual([1, 2, 3]);
+    expect(match({ operator: 'gte', value: '+02' }, 'id').ids).toEqual([2, 3]);
+    expect(match({ operator: 'notIn', values: ['0b10', '0x3'] }, 'id').ids).toEqual([1]);
+    for (const value of ['1.0', '1e0', 'NaN', 'Inf', '-2147483649', '2147483648', '0x80000000', '0o8', '0b2']) {
+      expect(() => match({ operator: 'eq', value }, 'id'), value).toThrow(/integer/);
+    }
+  });
+
+  it('numeric 按 PG 位数和指数上下界校验，超大指数不展开', () => {
+    const { match } = setup();
+    for (const value of ['1e131071', '1e+1_0', '0x_15', '1.e2', '.2E+1', '1e-16383', '0e1073741823']) {
+      expect(match({ operator: 'eq', value }).ids).toEqual([]);
+    }
+    for (const value of ['', ' ', 'NULL', '1.e', '1.2.3', '+NaN', '-NaN', '0xA.1', '1._0', '0__0', '1e_2',
+      '\u00a021.02\u00a0', '0e-16384', '1.0e-16383', '1e131072', '0e1073741824', '1e' + '9'.repeat(10000)]) {
+      expect(() => match({ operator: 'eq', value }), value.slice(0, 40)).toThrow(/numeric/);
+    }
+  });
+
+  it('清单全部元素和第二端点先校验，停用及未完成条件跳过', () => {
+    const { match } = setup();
+    for (const operator of ['in', 'notIn'] as const) {
+      expect(() => match({ operator, values: ['9007199254740993.01', '21.02', 'abc'] })).toThrow(/numeric/);
+    }
+    expect(() => match({ operator: 'between', value: '1e20', value2: 'abc' })).toThrow(/numeric/);
+    expect(match({ operator: 'between', value: 'abc', value2: '' }).ids).toEqual([1, 2, 3]);
+    expect(match({ operator: 'eq', value: 'abc', enabled: false }).ids).toEqual([1, 2, 3]);
+    expect(match({ operator: 'isNull' }).ids).toEqual([3]);
+    expect(match({ operator: 'isNotNull' }).ids).toEqual([1, 2]);
+  });
+});
