@@ -5,6 +5,22 @@
  * 以为看到的是全量。纯函数便于单测，不依赖 React/DOM。
  */
 
+export type TableSelectionSummary = { tabId: string; rows: number; cells: number };
+
+/** 单个可见表拥有状态栏；旧网格卸载时只能撤下自己回报的选区。 */
+export function nextSelectionSummary(
+  previous: TableSelectionSummary | null,
+  visibleId: string | undefined,
+  tabId: string,
+  summary: { rows: number; cells: number } | null,
+): TableSelectionSummary | null {
+  if (!summary) return previous?.tabId === tabId ? null : previous;
+  if (visibleId !== tabId) return previous;
+  const { rows, cells } = summary;
+  if (previous?.tabId === tabId && previous.rows === rows && previous.cells === cells) return previous;
+  return { tabId, rows, cells };
+}
+
 export interface ResultMetaInput {
   /** 已格式化的行数文案（来自 rowCountBasis，保留「约」/千分位口径） */
   rowsLabel: string;

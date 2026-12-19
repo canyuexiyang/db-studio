@@ -1,5 +1,23 @@
 import { describe, expect, it } from 'vitest';
-import { formatResultBytes, resultMetaLabel } from './resultMeta';
+import { formatResultBytes, nextSelectionSummary, resultMetaLabel } from './resultMeta';
+
+describe('状态栏只接收可见表的选中统计', () => {
+  it('旧表迟到的清理或选区通知都不影响当前表，即使行格数相同', () => {
+    const counts = { rows: 2, cells: 6 };
+    const a = nextSelectionSummary(null, 'A', 'A', counts);
+    const b = nextSelectionSummary(a, 'B', 'B', counts);
+    expect(b).toEqual({ tabId: 'B', ...counts });
+    expect(nextSelectionSummary(b, 'B', 'A', null)).toBe(b);
+    expect(nextSelectionSummary(b, 'B', 'A', { rows: 3, cells: 9 })).toBe(b);
+    expect(nextSelectionSummary(b, 'B', 'B', { ...counts })).toBe(b);
+    expect(nextSelectionSummary(b, 'B', 'B', null)).toBeNull();
+  });
+  it('切出到 SQL、对象浏览或关闭后撤下原统计，隐藏表不能重新写入', () => {
+    const a = { tabId: 'A', rows: 1, cells: 1 };
+    expect(nextSelectionSummary(a, undefined, 'A', null)).toBeNull();
+    expect(nextSelectionSummary(null, undefined, 'A', { rows: 1, cells: 1 })).toBeNull();
+  });
+});
 
 describe('resultMetaLabel（0.10.0 P1-06）', () => {
   it('行数 / 截断 / 大小 / 耗时按固定顺序', () => {

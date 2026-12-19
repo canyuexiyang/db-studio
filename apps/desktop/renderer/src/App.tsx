@@ -74,7 +74,7 @@ import { useWorkspaceClose } from './workspace/useWorkspaceClose';
 import { cycleWorkspaceFocus, workspaceActionForKey, workspaceCommands, type WorkspaceAction, focusWorkspaceTarget, workspaceFocusCommands, workspaceFocusHotkey, redisActionForKey, mongoActionForKey, WORKSPACE_TARGETS, type WorkspaceTarget } from './workspace/workspaceFocus';
 import { WorkspaceTabsBar } from './workspace/WorkspaceTabsBar';
 import { TablePane, type TablePaneHandlers } from './workspace/TablePane';
-import { resultMetaLabel } from './workspace/resultMeta';
+import { nextSelectionSummary, resultMetaLabel, type TableSelectionSummary } from './workspace/resultMeta';
 import type { DataGridHandle, GridForeignKey } from './grid/DataGrid';
 // P0-1：导出快照的类型（快照本体由网格产出，App 只做搬运）
 import type { GridSnapshotSource } from './grid/exportSnapshot';
@@ -755,7 +755,7 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [toast]);
   /** F5：激活 tab 网格的选中统计（状态栏显示「选中 N 行 / M 格」） */
-  const [selectionSummary, setSelectionSummary] = useState<{ rows: number; cells: number } | null>(null);
+  const [selectionSummary, setSelectionSummary] = useState<TableSelectionSummary | null>(null);
   /**
    * 0.10.0 P0-01：每个 tab 的焦点格（行检查器跟随）。
    * 按 tab 存而不是全局一个：多标签常挂 DOM，切回来时要回到该 tab 原来的行，
@@ -3347,7 +3347,10 @@ export function App() {
         });
       },
       // F5：选中统计 → 状态栏（仅激活 pane 回报，见 TablePane 侧实现）
-      onSelectionSummary: (_tabId, summary) => setSelectionSummary(summary),
+      onSelectionSummary: (tabId, summary) => {
+        const visibleId = visibleTableIdRef.current;
+        setSelectionSummary(previous => nextSelectionSummary(previous, visibleId, tabId, summary));
+      },
       // 0.10.0 P0-01：焦点格 → 行检查器（同样只由激活 pane 回报）
       onActiveCellChange: (tabId, cell) => {
         setActiveCellByTab((prev) => {
@@ -6037,11 +6040,6 @@ if (table.kind === 'table') {
     readOnlyReason: statusReadOnlyReason || (openTab ? '' : '当前没有打开表标签'),
   });
 
-  // F5：切标签时清掉上一个 tab 的选中统计（只有激活 pane 会回报，不清会挂旧值）
-  useEffect(() => {
-    setSelectionSummary(null);
-  }, [ws.activeId]);
-
   // ---------- 渲染 ----------
   const envTag = hasIpc() ? 'IPC' : 'DEMO';
 
@@ -6778,7 +6776,8 @@ if (table.kind === 'table') {
                 : statusConnReadOnly ? '只读连接' : '无定位键'}）`}
           </span>
           <span>排序：{openTab?.sorts.map((s) => `${s.column} ${s.direction}`).join(', ') || '无'}</span>
-          {selectionSummary ? <span>选中 {selectionSummary.rows} 行 / {selectionSummary.cells} 格</span> : null}
+          {!browseMode && selectionSummary && selectionSummary.tabId === openTab?.id
+            ? <span>选中 {selectionSummary.rows} 行 / {selectionSummary.cells} 格</span> : null}
           {statusResultMeta ? (
             <span
               data-testid="status-row-count"

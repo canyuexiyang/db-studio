@@ -105,7 +105,7 @@ export interface TablePaneHandlers {
   onDeleteRows: (tabId: string, source: GridDataSource, rows: number[]) => void;
   /**
    * F5：选中统计回报，App 状态栏显示「选中 N 行 / M 格」。
-   * 仅激活 tab 回报（见下方 onSelectionSummary={active ? … : undefined}），
+   * 仅激活 tab 的数据视图回报，结构视图仍保留原网格和选区，
    * 多个常挂 pane 同时回报会互相覆盖。
    */
   onSelectionSummary?: (tabId: string, summary: { rows: number; cells: number } | null) => void;
@@ -788,7 +788,7 @@ export function TablePane({
           onVisibleColumnsChange={onVisibleColumnsChange}
           // P0-1：导出快照取数口（选区/已加载行/可见列）
           onExportSnapshot={handlers.onExportSnapshot ? handleExportSnapshot : undefined}
-          onSelectionSummary={active ? handleSelectionSummary : undefined}
+          onSelectionSummary={active && view === 'data' ? handleSelectionSummary : undefined}
           onActiveCellChange={active ? handleActiveCellChange : undefined}
           truncated={truncated}
           hasMore={hasMore}

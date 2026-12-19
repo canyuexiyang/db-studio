@@ -1264,11 +1264,17 @@ export function DataGrid(props: DataGridProps) {
     [source, revision, selection, selVersion, visibleColumnIndexes],
   );
 
-  // ---- F5：选中统计回报（ref 包回调，只随 summary 值变化触发） ----
+  // ---- F5：可见时立即回报原选区。父组件重建回调不应触发重复通知。 ----
+  const reportingSelection = !!onSelectionSummary && !transposed && rowCount > 0 && colCount > 0;
   const summaryCbRef = useRef(onSelectionSummary);
-  useEffect(() => {
+  useLayoutEffect(() => {
     summaryCbRef.current = onSelectionSummary;
   }, [onSelectionSummary]);
+  useLayoutEffect(() => {
+    if (!reportingSelection) return;
+    // 隐藏或卸载时先清理，再由下一轮 layout effect 接入新回调。
+    return () => summaryCbRef.current?.(null);
+  }, [reportingSelection]);
   const selectionSummary = useMemo<{ rows: number; cells: number } | null>(() => {
     // A19：统计口径覆盖行号勾选 —— 并集行数，格数 = 选区格数 + 未覆盖勾选行 × 列数
     const rs = selection.ranges;
@@ -1276,9 +1282,9 @@ export function DataGrid(props: DataGridProps) {
     if (rs.length === 0 && rowSel.length === 0) return null;
     return selectionStats(rs, rowSel, columns.length);
   }, [selection, selVersion, columns.length]);
-  useEffect(() => {
-    summaryCbRef.current?.(selectionSummary);
-  }, [selectionSummary]);
+  useLayoutEffect(() => {
+    if (reportingSelection) summaryCbRef.current?.(selectionSummary);
+  }, [reportingSelection, selectionSummary]);
 
   // 0.10.0 P0-01：焦点格回报给行检查器。selection 是可变对象，靠 selVersion 触发；
   // 数据量/列数变化时也重报一次（resize 可能把焦点夹回合法范围）。
