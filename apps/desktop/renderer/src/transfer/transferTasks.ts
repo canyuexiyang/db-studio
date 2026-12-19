@@ -219,7 +219,7 @@ function transferStatus(kind: TransferKind, event: TransferEvent): TransferStatu
 const IMPORT_ISSUE_LABELS = new Map([
   ['not-null', '字段必填'], ['empty', '字段不接受空字符串'], ['number', '数值格式不正确'],
   ['integer', '整数字段收到小数'], ['datetime', '日期时间无效'], ['enum', '值不在允许的枚举范围内'],
-  ['length', '超出字段长度上限'], ['unicode', 'Unicode 字符不完整'],
+  ['length', '超出字段长度上限'], ['unicode', 'Unicode 字符不完整'], ['range', '整数超出字段范围'],
 ]);
 
 function errorReportCsv(task: TransferTask, event: TransferEvent): string {

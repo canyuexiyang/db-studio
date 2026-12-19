@@ -11,6 +11,7 @@ import {
   toMutationInput,
   baseType,
   isNumericType,
+  isIntegerType,
   isTemporalType,
   enumValues,
   charMaxLength,
@@ -497,6 +498,35 @@ describe('仅识别占据整个剪贴板的 HTML 表格', () => {
 });
 
 describe('类型校验', () => {
+  it('无符号整数的网格粘贴保留精确值，越界值只进入错误草稿', () => {
+    const dataType = 'BiGiNt(20) UnSiGnEd ZeRoFiLL';
+    const column = col('key', { dataType });
+    expect(baseType(dataType)).toBe('bigint');
+    expect(isNumericType(dataType)).toBe(true);
+    expect(isIntegerType(dataType)).toBe(true);
+    const target = { startRow: 0, startCol: 0, loadedRows: 2, columns: [column], editable: true };
+    const values = ['-0', '18446744073709551615', '-1', '18446744073709551616', 'NULL', '000001', '""', '1.5'];
+    const plan = planPasteFromText(values.join('\n'), target);
+    expect(plan.cells.map(cell => cell.value)).toEqual(['-0', '18446744073709551615', null, '000001']);
+    expect(plan.issues.map(cell => cell.row)).toEqual([2, 3, 6, 7]);
+    expect(plan.issues[0].reason).toContain('0 至 18446744073709551615');
+    expect(plan.issues[1].reason).not.toContain('18446744073709551616');
+    expect(validateCellValue('-1', column)).toBe(plan.issues[0].reason);
+    expect(validateCellText('1.5', column)).toMatch(/不接受小数/);
+  });
+
+  it('显示宽度为 1 的整数仍按类型取值，其他类型不推断为 MySQL 整数', () => {
+    expect(validateCellValue('-128', col('n', { dataType: 'tinyint(1)' }))).toBeNull();
+    expect(validateCellValue('128', col('n', { dataType: 'tinyint(1)' }))).toMatch(/-128 至 127/);
+    const pg = { oid: 1700, attributeNumber: 1, typeKind: 'b', generated: false, insertable: true, updatable: true };
+    const large = '9'.repeat(60);
+    for (const dataType of ['integer[]', 'int4range', 'numeric(65,0)', 'text']) {
+      expect(validateCellValue(large, col('n', { dataType, postgres: pg }))).toBeNull();
+    }
+    expect(validateCellValue('red', col('s', { dataType: "enum('int unsigned','red')" }))).toBeNull();
+    expect(validateCellValue('42', col('s', { dataType: "enum('int unsigned','red')" }))).toMatch(/ENUM/);
+  });
+
   it.each(['text', 'varchar(2)', 'integer', 'date', 'json', "enum('a','b')"])(
     '%s 在类型判断前拒绝孤立代理码元，错误说明不带原文', dataType => {
       const meta = col('v', { dataType });

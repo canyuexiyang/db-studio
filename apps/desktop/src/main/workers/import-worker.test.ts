@@ -118,6 +118,22 @@ const integer = (name: string): Column => ({ name, dataType: 'bigint', nullable:
 const text = (name: string): Column => ({ name, dataType: 'text', nullable: true });
 
 describe('导入 worker 保真与失败行回执', () => {
+  it.each(['csv', 'json'] as const)('%s 对两种有符号范围逐行校验，合法参数不转为 Number', async format => {
+    const rows = [['-128', '18446744073709551615'], ['128', '-1'], ['127', '0007'], ['1', '18446744073709551616']];
+    const filePath = createFile('integer-range.' + format, format === 'csv'
+      ? rows.map(row => row.join(',')).join('\n')
+      : JSON.stringify(rows.map(([a, b]) => ({ a, b }))));
+    const columns = [{ ...integer('a'), dataType: 'tinyint(3)' }, { ...integer('b'), dataType: 'bigint unsigned' }];
+    const { result, execute, query, close } = runImport({ filePath, format, hasHeader: false, columns });
+    expect(await result).toMatchObject({ type: 'done', rowsDone: 2, invalidRows: 2, invalidDetail: [
+      { fileRow: 2, column: 'a', reasonCode: 'range' }, { fileRow: 2, column: 'b', reasonCode: 'range' },
+      { fileRow: 4, column: 'b', reasonCode: 'range' },
+    ] });
+    expect(execute.mock.calls.flatMap(call => call[1])).toEqual([...rows[0], ...rows[2]]);
+    expect(query).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
   it('JSON 孤立代理码元不进参数，错误行重试仍拒绝且不发起连接', async () => {
     const good = ['\ufffd', '🌙', 'a\0b', '', '\\ud800'];
     const filePath = createFile('unicode.json', JSON.stringify([...good, '\ud800隐私', '隐私\udfff'].map(v => ({ v }))));

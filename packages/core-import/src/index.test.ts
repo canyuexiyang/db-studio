@@ -70,6 +70,48 @@ describe('导入预演与执行的 Unicode 边界', () => {
   });
 });
 
+describe('MySQL 整数的预演与绑定范围', () => {
+  const opts = { hasHeader: false, json: true, withPreview: true };
+  it.each([
+    ['tinyint', 8], ['smallint', 16], ['mediumint', 24], ['int', 32], ['integer', 32], ['bigint', 64],
+  ] as const)('%s 不以显示宽度限定数值，按符号与位数判界', (kind, bits) => {
+    const half = 2n ** BigInt(bits - 1);
+    for (const suffix of ['', '(1)', '(20) unsigned', ' ZEROFILL', ' ( 11 ) UnSiGnEd ZeRoFiLL']) {
+      const unsigned = /unsigned|zerofill/i.test(suffix);
+      const columns = [C({ dataType: kind.toUpperCase() + suffix, nullable: false })];
+      const min = unsigned ? 0n : -half;
+      const max = unsigned ? half * 2n - 1n : half - 1n;
+      const good = [String(min), '  000' + max + '  ', '-0000', '0', String(max)];
+      const bad = [String(min - 1n), '000' + (max + 1n), '1.0', '1e2', 'x', ''];
+      const rows = [...good, ...bad].map(v => [v]);
+      const pre = validatePreview(rows, ['c'], columns, false, opts);
+      const plan = buildInsertBatches('db', 't', rows, ['c'], columns, opts);
+      expect(plan.statements.flatMap(s => s.params)).toEqual(good);
+      expect(pre.invalidRowCount).toBe(bad.length);
+      expect(plan.invalidRows).toEqual(pre.issues);
+      expect(pre.issues.slice(0, 2)).toMatchObject([
+        { fileRow: 6, reasonCode: 'range' }, { fileRow: 7, reasonCode: 'range' },
+      ]);
+      for (const issue of pre.issues.slice(0, 2)) {
+        expect(issue.reason).toContain(min + ' 至 ' + max);
+        expect(issue.reason.toLowerCase()).toContain(kind);
+      }
+    }
+  });
+
+  it('超长输入不丢前导零，负零允许，越界和格式错误均不生成超长说明', () => {
+    const zero = '0'.repeat(262144);
+    const good = [zero + '18446744073709551615', '-' + zero, null];
+    const rows = [...good, zero + '18446744073709551616', '9'.repeat(262144), zero + 'x', zero + '.1'].map(v => [v]);
+    const columns = [C({ dataType: 'bigint unsigned' })];
+    const plan = buildInsertBatches('db', 't', rows, ['c'], columns, opts);
+    expect(plan.statements[0].params).toEqual(good);
+    expect(plan.invalidRowCount).toBe(4);
+    expect(plan.invalidRows.every(issue => issue.reason.length < 130)).toBe(true);
+    expect(validatePreview(rows, ['c'], columns, false, opts).issues).toEqual(plan.invalidRows);
+  });
+});
+
 describe('parseDelimited', () => {
   it('真正到达 EOF 时拒绝仍未闭合的引号', () => {
     expect(() => parseDelimited('id,note\r\n1,"unfinished\r\n', ',')).toThrow('引号未闭合');

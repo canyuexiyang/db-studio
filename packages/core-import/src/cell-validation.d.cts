@@ -3,10 +3,11 @@ interface ValidatedColumn {
   name: string;
   dataType: string;
   nullable: boolean;
+  postgres?: { oid: number };
 }
 
 interface ValidationIssue {
-  reasonCode: 'unicode' | 'not-null' | 'empty' | 'number' | 'integer' | 'datetime' | 'enum' | 'length';
+  reasonCode: 'unicode' | 'not-null' | 'empty' | 'number' | 'integer' | 'range' | 'datetime' | 'enum' | 'length';
   reason: string;
 }
 

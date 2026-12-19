@@ -1,8 +1,12 @@
 'use strict';
 // 导入预演、独立 worker 和网格共享。不得依赖文件读取、UI 或构建产物。
 
+// 仅对整型识别显示宽度与修饰符。不能从 enum 候选项等其他声明中截取类型名。
+const INTEGER_DECL = /^(tinyint|smallint|mediumint|int|integer|bigint)\b(?:\s*\(\s*\d+\s*\))?(?:\s*(?:unsigned|signed)\b)?(?:\s*zerofill)?$/;
+
 function baseType(dataType) {
-  return (dataType || '').replace(/\(.*\)$/, '').trim().toLowerCase();
+  const declaration = (dataType || '').trim().toLowerCase();
+  return INTEGER_DECL.exec(declaration)?.[1] ?? declaration.replace(/\(.*\)$/, '').trim();
 }
 
 function isNumericType(dataType) {
@@ -11,6 +15,34 @@ function isNumericType(dataType) {
 
 function isIntegerType(dataType) {
   return /^(tinyint|smallint|mediumint|int|integer|bigint)$/.test(baseType(dataType));
+}
+
+// 负下界的绝对值、有符号上界、无符号上界。INTEGER 是 INT 的别名。
+const INTEGER_LIMITS = {
+  tinyint: ['128', '127', '255'],
+  smallint: ['32768', '32767', '65535'],
+  mediumint: ['8388608', '8388607', '16777215'],
+  int: ['2147483648', '2147483647', '4294967295'],
+  bigint: ['9223372036854775808', '9223372036854775807', '18446744073709551615'],
+};
+
+function integerRangeIssue(text, col, type) {
+  // 已确认是十进制整数。跳过符号和前导零后，至多比较 20 个数字，无需转换为 Number 或 BigInt。
+  const negative = text.startsWith('-');
+  let start = negative ? 1 : 0;
+  while (text[start] === '0') start++;
+  if (start === text.length) return null; // -0 对无符号列也是零
+  const unsigned = /\b(?:unsigned|zerofill)\b/i.test(col.dataType);
+  const [lower, upper, unsignedMax] = INTEGER_LIMITS[type === 'integer' ? 'int' : type];
+  const max = unsigned ? unsignedMax : upper;
+  const limit = negative ? (unsigned ? '0' : lower) : max;
+  const size = text.length - start;
+  if (size < limit.length || (size === limit.length && text.slice(start) <= limit)) return null;
+  const min = unsigned ? '0' : '-' + lower;
+  return {
+    reasonCode: 'range',
+    reason: `列 ${col.name} 超出 ${type}${unsigned ? ' unsigned' : ''} 范围，请输入 ${min} 至 ${max} 的整数`,
+  };
 }
 
 function isTemporalType(dataType) {
@@ -47,20 +79,24 @@ function validateValue(text, col, source, raw = text) {
   const type = baseType(col.dataType);
   if (source === 'import' && text === '') {
     // 数值、日期和布尔列拒绝空串，避免 MySQL 静默转换为 0。
-    if (isNumericType(col.dataType) || isTemporalType(col.dataType) || type === 'bool' || type === 'boolean') {
+    if (isNumericType(type) || isTemporalType(type) || type === 'bool' || type === 'boolean') {
       return { reasonCode: 'empty', reason: `列 ${col.name} 是 ${type}，不能填空串（请选择 NULL 或填合法值）` };
     }
     return null;
   }
 
-  if (isNumericType(col.dataType)) {
-    if (!/^-?\d+(\.\d+)?$/.test(text.trim())) {
-      return { reasonCode: 'number', reason: `列 ${col.name} 是 ${type}，但值 "${text}" 不是合法数值` };
+  if (isNumericType(type)) {
+    const trimmed = text.trim();
+    const integer = isIntegerType(type);
+    if (!/^-?\d+(\.\d+)?$/.test(trimmed)) {
+      const sample = integer && text.length > 64 ? '' : ` "${text}" `;
+      return { reasonCode: 'number', reason: `列 ${col.name} 是 ${type}，但值${sample}不是合法数值` };
     }
-    if (isIntegerType(col.dataType) && /\./.test(text.trim())) {
-      return { reasonCode: 'integer', reason: `列 ${col.name} 是整数类型 ${type}，不接受小数 "${text}"` };
+    if (integer && trimmed.includes('.')) {
+      const sample = text.length > 64 ? '' : ` "${text}"`;
+      return { reasonCode: 'integer', reason: `列 ${col.name} 是整数类型 ${type}，不接受小数${sample}` };
     }
-    return null;
+    return integer && !col.postgres ? integerRangeIssue(trimmed, col, type) : null;
   }
 
   if (isTemporalType(col.dataType)) {
