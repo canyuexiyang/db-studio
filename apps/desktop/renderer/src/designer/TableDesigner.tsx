@@ -13,7 +13,7 @@
  * DDL 执行走 backend.queryRun（只读连接会被主进程 AST 白名单拦截 —— 正确行为）。
  */
 
-import { useCallback, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useEscapeClose } from '../ui/useEscapeClose';
 import type { Backend } from '../backend';
 import { IconX } from '../ui/icons';
@@ -21,6 +21,7 @@ import type { TableMeta, DatabaseMeta } from '@dbstudio/core-schema-cache';
 import {
   newTableDesign,
   designFromTableMeta,
+  rebaseColumns,
   emptyColumn,
   emptyIndex,
   emptyForeignKey,
@@ -135,7 +136,7 @@ export function TableDesigner({
     });
   }
 
-  const moveColumn = useCallback((key: string, dir: -1 | 1) => {
+  function moveColumn(key: string, dir: -1 | 1) {
     setDesign((d) => {
       const idx = d.columns.findIndex((c) => c.key === key);
       const target = idx + dir;
@@ -144,21 +145,10 @@ export function TableDesigner({
       [cols[idx], cols[target]] = [cols[target], cols[idx]];
       return { ...d, columns: cols };
     });
-  }, []);
+  }
 
   // ---------- 保存 ----------
-  const dangerConfirm = useCallback(
-    async (title: string, statements: string[]) => {
-      if (confirmDanger) {
-        return confirmDanger({ title, statements, requireText: undefined });
-      }
-      // 兜底：window.confirm（e2e/演示环境没接 P0-3 时也能用）
-      return window.confirm(`${title}\n\n${statements.join('\n')}`);
-    },
-    [confirmDanger],
-  );
-
-  const save = useCallback(async () => {
+  async function save() {
     if (mustReopen) return;
     if (errors.length > 0) {
       onToast(`还有 ${errors.length} 个校验错误，先修正再保存`);
@@ -185,7 +175,9 @@ export function TableDesigner({
     }
 
     // 危险语句必须逐条过目（P0-3 的分层确认：含 DROP → 强确认）
-    const ok = await dangerConfirm(title, statements);
+    const ok = confirmDanger
+      ? await confirmDanger({ title, statements, requireText: undefined })
+      : window.confirm(`${title}\n\n${statements.join('\n')}`);
     if (!ok) return;
 
     setSaving(true);
@@ -215,6 +207,7 @@ export function TableDesigner({
           try {
             const bundle = await backend.schemaGetTable(connId, database, baseMeta?.name ?? existingTable.name, { scope: 'table' });
             setBaseMeta(bundle.table);
+            setDesign(d => rebaseColumns(d, bundle.table));
             refreshed = true;
           } catch {
             refreshed = false;
@@ -237,21 +230,17 @@ export function TableDesigner({
     } finally {
       setSaving(false);
     }
-  }, [mustReopen, errors.length, isEdit, create.sql, alter.statements, database, design.tableName, existingTable, baseMeta, dangerConfirm, backend, connId, onToast, onSaved, onClose]);
+  }
 
   useEscapeClose(onClose, !saving, ':has(> .designer-modal)');
 
   // ---------- 渲染 ----------
-  const hasChanges = isEdit ? alter.statements.length > 0 : true;
+  const hasChanges = !isEdit || alter.statements.length > 0;
   const colNames = design.columns.map((c) => c.name).filter(Boolean);
 
-  const ddlPreview = !isEdit
-    ? create.sql ?? '-- 校验未通过，无法生成 DDL'
-    : ddlView === 'diff'
-      ? alter.statements.length > 0
-        ? alter.statements.map((s) => s + ';').join('\n')
-        : '-- 无结构改动'
-      : create.sql ?? '-- 校验未通过';
+  const ddlPreview = isEdit && ddlView === 'diff'
+    ? alter.statements.map(s => s + ';').join('\n') || '-- 无结构改动'
+    : create.sql ?? '-- 校验未通过，无法生成 DDL';
 
   return (
     <div className="modal-mask" onClick={saving ? undefined : onClose}>
@@ -335,7 +324,7 @@ export function TableDesigner({
               </div>
               <div className="designer-failure-note" data-testid="designer-failure-note">
                 {failureRefreshed
-                  ? `表结构已重新读取：前面 ${failure.executed} 条已生效且不可回滚，剩余 ${remainingAlterCount(failure)} 条仍在待执行列表里（再次保存只执行剩下的）。`
+                  ? `表结构已重新读取。前 ${failure.executed} 条已生效且不可回滚，再次保存只执行剩余 ${remainingAlterCount(failure)} 条。`
                   : isEdit ? '未能重新读取表结构。请重新打开表设计器后再保存。' : '请检查错误后重试。'}
               </div>
             </div>
@@ -556,7 +545,7 @@ export function TableDesigner({
               <button className="designer-add" onClick={addIndex} disabled={saving} data-testid="designer-add-index">
                 ＋ 添加索引
               </button>
-              <p className="designer-hint">编辑已有表时，此处新增的索引会在保存时创建；删除已有索引请用 SQL 编辑器。</p>
+              <p className="designer-hint">保存时创建新增索引。删除已有索引请用 SQL 编辑器。</p>
             </div>
           ) : null}
 

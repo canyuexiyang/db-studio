@@ -1632,13 +1632,25 @@ try {
 
       // 校验联动：清空字段名 → 错误条出现
       const firstName = page.locator('[data-testid="col-name-1"]');
+      ok('设计器显示已有订单号列', (await firstName.count()) === 1 && (await firstName.inputValue()) === 'order_no');
       if ((await firstName.count()) > 0) {
+        const original = await firstName.inputValue();
+        const save = page.getByTestId('designer-save');
+        const ddl = page.locator('.designer-ddl pre');
         await firstName.fill('');
         await page.waitForTimeout(300);
         const issueText = await page.locator('.designer-issues').innerText().catch(() => '');
         ok('设计器校验错误实时展示', /字段名不能为空/.test(issueText), issueText.split('\n')[0] ?? '');
-        await firstName.fill('remark');
-        await page.waitForTimeout(300);
+        await firstName.fill('customer_code');
+        const renameIssue = await page.locator('.designer-issues').allTextContents();
+        ok('设计器拒绝原列改名且不预演增删', /不支持.*改名/.test(renameIssue.join(' ')) &&
+          await save.isDisabled() && !/ALTER TABLE|ADD COLUMN|DROP COLUMN/i.test(await ddl.innerText()), renameIssue.join(' '));
+        await firstName.fill(original);
+        const length = page.locator('.designer-col-row').filter({ has: firstName }).locator('input[placeholder="长度"]');
+        await length.fill('99');
+        const changed = await ddl.innerText();
+        ok('设计器恢复原名后可以单独修改长度', await save.isEnabled() &&
+          /MODIFY `order_no` varchar\(99\)/.test(changed) && !/ADD COLUMN|DROP COLUMN/i.test(changed), changed.slice(0, 90));
       }
 
       // DDL 预览：改表模式下编辑字段 → 预览出现 MODIFY

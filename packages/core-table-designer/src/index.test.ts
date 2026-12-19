@@ -8,6 +8,7 @@ import {
   buildCreateTable,
   buildAlterStatements,
   designFromTableMeta,
+  rebaseColumns,
   parseDataType,
   typeSupportsLength,
   typeSupportsScale,
@@ -180,6 +181,76 @@ describe('buildAlterStatements', () => {
     const diff = buildAlterStatements('db', 't', original, d);
     expect(diff.statements).toEqual([]);
     expect(diff.summary).toEqual([]);
+  });
+
+  it.each(['next', 'NAME', ' name', 'name ', 'name\t', 'id', '', '  '])('原列改名为 %j 时阻止整批生成，恢复后只修改长度', name => {
+    const d = baseDesign();
+    const column = d.columns[1];
+    column.name = name;
+    column.length = '99';
+    const issues = validateDesign(d).filter(i => i.field === 'col:' + column.key && i.level === 'error');
+    if (!name.trim()) expect(issues.some(i => i.message === '字段名不能为空')).toBe(true);
+    expect(issues.some(i => /不支持.*(改名|重命名)/.test(i.message))).toBe(true);
+    expect(buildCreateTable('db', d).sql).toBeNull();
+    expect(buildAlterStatements('db', 't', original, d)).toEqual({ statements: [], summary: [] });
+    column.name = 'name';
+    expect(validateDesign(d)).toEqual([]);
+    expect(buildAlterStatements('db', 't', original, d).statements).toEqual(['ALTER TABLE `db`.`t` MODIFY `name` varchar(99) NOT NULL']);
+  });
+
+  it('主键列与普通列交换名字、移动顺序且同时增删列也不能产生部分语句', () => {
+    const d = baseDesign();
+    const [id, name] = d.columns;
+    d.columns = [{ ...name, name: 'id' }, col({ name: 'extra', type: 'int' }), { ...id, name: 'name' }];
+    expect(validateDesign(d).filter(i => i.level === 'error').map(i => i.field)).toEqual(['col:' + name.key, 'col:' + id.key]);
+    expect(buildCreateTable('db', d).sql).toBeNull();
+    expect(buildAlterStatements('db', 't', original, d)).toEqual({ statements: [], summary: [] });
+    d.columns[0].name = 'name';
+    d.columns[2].name = 'id';
+    expect(validateDesign(d)).toEqual([]);
+    expect(buildAlterStatements('db', 't', original, d).statements).toEqual([
+      'ALTER TABLE `db`.`t` ADD COLUMN `extra` int NULL', 'ALTER TABLE `db`.`t` DROP COLUMN `legacy`',
+    ]);
+  });
+
+  it('已有主键及普通字段名中的前导空白参与匹配，删掉空格也须拒绝', () => {
+    const meta = { comment: null, engine: null, collation: null, columns: [
+      { ...original.columns[0], name: ' id' }, { ...original.columns[1], name: ' name' }, original.columns[1],
+    ] };
+    const d = designFromTableMeta('t', meta);
+    expect(validateDesign(d)).toEqual([]);
+    const diff = () => buildAlterStatements('db', 't', meta, d);
+    expect(diff().statements).toEqual([]);
+    d.columns[1].comment = '新备注';
+    expect(diff().statements).toEqual(["ALTER TABLE `db`.`t` MODIFY ` name` varchar(64) NOT NULL COMMENT '新备注'"]);
+    d.columns[0].name = 'id';
+    expect(diff().statements).toEqual([]);
+    expect(buildCreateTable('db', d).sql).toBeNull();
+    d.columns[0].name = ' id';
+    expect(buildCreateTable('db', d).sql).toContain('PRIMARY KEY (` id`)');
+  });
+
+  it('新建表的预置主键与自行新增列可以命名', () => {
+    const d = newTableDesign('t');
+    d.columns[0].name = 'uid';
+    d.columns.push(col({ name: 'new_name', type: 'int' }));
+    expect(validateDesign(d)).toEqual([]);
+    expect(buildCreateTable('db', d).sql).toContain('PRIMARY KEY (`uid`)');
+  });
+
+  it('部分成功后只绑定已落表新增列，未执行的仍可命名，拒绝后可恢复原名', () => {
+    const d = baseDesign();
+    d.columns.push(col({ name: 'added', type: 'int' }), col({ name: 'pending', type: 'int' }));
+    const fresh = { columns: [...original.columns, { ...original.columns[2], name: 'added' }] };
+    const next = rebaseColumns(d, fresh);
+    expect(buildAlterStatements('db', 't', fresh, next).statements).toEqual(['ALTER TABLE `db`.`t` ADD COLUMN `pending` int NULL']);
+    next.columns[4].name = 'pending2';
+    expect(validateDesign(next)).toEqual([]);
+    next.columns[3].name = 'renamed';
+    expect(buildAlterStatements('db', 't', fresh, next)).toEqual({ statements: [], summary: [] });
+    expect(buildCreateTable('db', next).sql).toBeNull();
+    next.columns[3].name = 'added';
+    expect(buildAlterStatements('db', 't', fresh, next).statements).toEqual(['ALTER TABLE `db`.`t` ADD COLUMN `pending2` int NULL']);
   });
 
   it('新增字段 → ADD COLUMN', () => {

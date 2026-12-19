@@ -26,6 +26,8 @@ export interface DesignColumn {
   /** 设计器行 id（临时生成，区分同名行） */
   key: string;
   name: string;
+  /** 已落表的原名随行移动，不能按位置或改后的名字猜测列身份。 */
+  readonly originalName?: string;
   /** 基础类型，如 int / varchar / decimal */
   type: string;
   /** 仅从原表读取的 ENUM / SET 声明，保留引号和成员间隔。生成前必须完整校验。 */
@@ -253,6 +255,22 @@ export interface DesignIssue {
 
 const MEMBER_TYPE = /^(enum|set)$/;
 
+/** 部分执行后，只将重新读取到的新增列纳入改名保护，未执行列仍可命名。 */
+export function rebaseColumns(d: TableDesign, meta: { columns: { name: string }[] }): TableDesign {
+  const names = new Set(meta.columns.map(c => c.name));
+  return { ...d, columns: d.columns.map(c =>
+    c.originalName === undefined && names.has(c.name) ? { ...c, originalName: c.name } : c) };
+}
+
+function renamed(c: DesignColumn): boolean {
+  return c.originalName !== undefined && c.name !== c.originalName;
+}
+
+/** 已落表的名字可能含前导空格，新增行仍沿用原有的去空白规则。 */
+function columnKey(c: DesignColumn): string {
+  return (c.originalName === undefined ? c.name.trim() : c.name).toLowerCase();
+}
+
 /** 逐项消耗单引号成员，双写引号是唯一转义。反斜杠依赖 sql_mode，不能安全复用。 */
 function invalidMembers(c: DesignColumn): boolean {
   if (!MEMBER_TYPE.test(c.type)) return false;
@@ -286,16 +304,18 @@ export function validateDesign(d: TableDesign): DesignIssue[] {
     issue('columns', '至少需要一列');
   }
 
-  const seen = new Set<string>();
+  const seen = new Map<string, DesignColumn>();
   for (const c of d.columns) {
     const field = `col:${c.key}`;
+    const key = columnKey(c);
     if (!c.name.trim()) {
       issue(field, '字段名不能为空');
-    } else if (seen.has(c.name.trim().toLowerCase())) {
+    } else if (seen.has(key)) {
       issue(field, `字段名「${c.name}」重复`);
     } else {
-      seen.add(c.name.trim().toLowerCase());
+      seen.set(key, c);
     }
+    if (renamed(c)) issue(field, `不支持将已有字段「${c.originalName}」改名`);
 
     if (!c.type) {
       issue(field, '字段类型不能为空');
@@ -330,6 +350,7 @@ export function validateDesign(d: TableDesign): DesignIssue[] {
     issue('columns', '一张表只能有一个自增字段');
   }
 
+  const reference = (name: string) => seen.get(name.toLowerCase()) ?? seen.get(name.trim().toLowerCase());
   // 索引：名字可空（自动生成），但列必须存在
   for (const idx of d.indexes) {
     const field = `idx:${idx.key}`;
@@ -337,7 +358,7 @@ export function validateDesign(d: TableDesign): DesignIssue[] {
       issue(field, '索引至少要选一个字段');
     }
     for (const ic of idx.columns) {
-      if (!seen.has(ic.column.trim().toLowerCase())) {
+      if (!reference(ic.column)) {
         issue(field, `索引引用了不存在的字段「${ic.column}」`);
       }
       if (ic.prefixLength && !/^\d+$/.test(ic.prefixLength)) {
@@ -359,12 +380,12 @@ export function validateDesign(d: TableDesign): DesignIssue[] {
       issue(field, '外键字段与引用字段数量必须一致');
     }
     for (const c of fk.columns) {
-      if (!seen.has(c.trim().toLowerCase())) {
+      if (!reference(c)) {
         issue(field, `外键引用了不存在的字段「${c}」`);
       }
     }
     if ((fk.onDelete === 'SET NULL' || fk.onUpdate === 'SET NULL')) {
-      const nullableOk = fk.columns.every((c) => d.columns.find((x) => x.name.trim().toLowerCase() === c.trim().toLowerCase())?.nullable);
+      const nullableOk = fk.columns.every(c => reference(c)?.nullable);
       if (!nullableOk) {
         issue(field, 'SET NULL 行为要求外键字段允许 NULL', 'warning');
       }
@@ -509,34 +530,36 @@ export function buildAlterStatements(
   original: { columns: { name: string; dataType: string; nullable: boolean; defaultValue: string | null; comment: string | null; isPrimaryKey: boolean; autoIncrement: boolean; charset: string | null; collation: string | null }[] },
   design: TableDesign,
 ): AlterDiff {
-  if (design.columns.some(invalidMembers)) return { statements: [], summary: [] };
+  if (design.columns.some(c => renamed(c) || invalidMembers(c))) return { statements: [], summary: [] };
   const stmts: string[] = [];
   const summary: string[] = [];
   const qualified = quoteQualified([database, tableName]);
+  function append(clause: string, message: string) {
+    stmts.push(`ALTER TABLE ${qualified} ${clause}`);
+    summary.push(message);
+  }
 
   const origByName = new Map(original.columns.map((c) => [c.name.toLowerCase(), c]));
 
   // ADD COLUMN
   for (const c of design.columns) {
     if (!c.name.trim()) continue;
-    if (!origByName.has(c.name.trim().toLowerCase())) {
-      stmts.push(`ALTER TABLE ${qualified} ADD COLUMN ${columnDef(c).trim()}`);
-      summary.push(`新增字段 ${c.name}`);
+    if (!origByName.has(columnKey(c))) {
+      append(`ADD COLUMN ${columnDef(c).trim()}`, `新增字段 ${c.name}`);
     }
   }
 
   // DROP COLUMN（危险：UI 必须确认；这里只生成语句）
-  const designNames = new Set(design.columns.map((c) => c.name.trim().toLowerCase()).filter(Boolean));
+  const designNames = new Set(design.columns.map(columnKey).filter(Boolean));
   for (const o of original.columns) {
     if (!designNames.has(o.name.toLowerCase())) {
-      stmts.push(`ALTER TABLE ${qualified} DROP COLUMN ${quoteIdentifier(o.name)}`);
-      summary.push(`删除字段 ${o.name}`);
+      append(`DROP COLUMN ${quoteIdentifier(o.name)}`, `删除字段 ${o.name}`);
     }
   }
 
   // MODIFY COLUMN（同名且定义变化）
   for (const c of design.columns) {
-    const name = c.name.trim().toLowerCase();
+    const name = columnKey(c);
     if (!name) continue;
     const o = origByName.get(name);
     if (!o) continue; // 新列已走 ADD
@@ -551,25 +574,23 @@ export function buildAlterStatements(
     const charsetChanged = (o.charset ?? '') !== c.charset || (o.collation ?? '') !== c.collation;
 
     if (typeChanged || nullChanged || defaultChanged || commentChanged || autoIncChanged || charsetChanged) {
-      stmts.push(`ALTER TABLE ${qualified} MODIFY ${columnDef(c).trim()}`);
-      summary.push(`修改字段 ${c.name}${typeChanged ? '（类型）' : ''}${nullChanged ? '（可空）' : ''}${autoIncChanged ? '（自增）' : ''}`);
+      append(`MODIFY ${columnDef(c).trim()}`,
+        `修改字段 ${c.name}${typeChanged ? '（类型）' : ''}${nullChanged ? '（可空）' : ''}${autoIncChanged ? '（自增）' : ''}`);
     }
   }
 
   // 主键变化：DROP + ADD
   const origPk = original.columns.filter((c) => c.isPrimaryKey).map((c) => c.name);
-  const newPk = design.columns.filter((c) => c.isPrimaryKey).map((c) => c.name.trim());
+  const newPk = design.columns.filter((c) => c.isPrimaryKey).map(c => c.originalName ?? c.name.trim());
   const pkChanged =
     origPk.length !== newPk.length ||
     origPk.some((n, i) => n.toLowerCase() !== (newPk[i] ?? '').toLowerCase());
   if (pkChanged) {
     if (origPk.length > 0) {
-      stmts.push(`ALTER TABLE ${qualified} DROP PRIMARY KEY`);
-      summary.push('删除原主键');
+      append('DROP PRIMARY KEY', '删除原主键');
     }
     if (newPk.length > 0 && newPk.every((n) => n)) {
-      stmts.push(`ALTER TABLE ${qualified} ADD PRIMARY KEY (${newPk.map(quoteIdentifier).join(', ')})`);
-      summary.push(`设置主键：${newPk.join(', ')}`);
+      append(`ADD PRIMARY KEY (${newPk.map(quoteIdentifier).join(', ')})`, `设置主键：${newPk.join(', ')}`);
     }
   }
 
@@ -578,16 +599,14 @@ export function buildAlterStatements(
   for (const idx of design.indexes) {
     const def = indexDef(idx, false);
     if (!def) continue;
-    stmts.push(`ALTER TABLE ${qualified} ADD ${def.trim()}`);
-    summary.push(`新增索引 ${idx.name.trim() || autoIndexName(idx)}`);
+    append(`ADD ${def.trim()}`, `新增索引 ${idx.name.trim() || autoIndexName(idx)}`);
   }
 
   // 外键：同上，v1 只生成新增
   for (const fk of design.foreignKeys) {
     const def = fkDef(fk, database);
     if (def) {
-      stmts.push(`ALTER TABLE ${qualified} ADD ${def.trim()}`);
-      summary.push(`新增外键 ${fk.name.trim() || fk.columns[0]}`);
+      append(`ADD ${def.trim()}`, `新增外键 ${fk.name.trim() || fk.columns[0]}`);
     }
   }
 
@@ -698,6 +717,7 @@ export function designFromTableMeta(tableName: string, meta: {
     return {
       key: nextKey('col'),
       name: c.name,
+      originalName: c.name,
       type: parsed.base,
       memberType: members ? c.dataType.trim().replace(/^[a-z]+/i, parsed.base) : undefined,
       length: parsed.length,
