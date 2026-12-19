@@ -214,7 +214,7 @@ function editDistanceAtMostOne(a: string, b: string): boolean {
 }
 
 /** 字面量是否闭合（只看单个 token 的原文，代价 O(token) 且与 tokenizer 同口径） */
-function isClosedLiteral(raw: string, quote: string): boolean {
+export function isClosedLiteral(raw: string, quote: string): boolean {
   const backtick = quote === '`';
   for (let i = 1; i < raw.length; i++) {
     const c = raw[i];

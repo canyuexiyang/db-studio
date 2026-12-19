@@ -61,7 +61,7 @@ export function splitStatements(sql: string, dialect: SqlDialect = 'mysql'): Sql
  * 只扫描一次。独立普通注释以 null 占住原位置，光标命中它时不能回退重跑相邻语句。
  * 回调返回 true 可提前停止，不必为光标定位收集整篇语句。
  */
-function scanMysqlStatements(s: string, visit: (span: SqlStatementSpan | null, end: number) => boolean): void {
+export function scanMysqlStatements(s: string, visit: (span: SqlStatementSpan | null, end: number) => boolean): void {
   let start = 0;
   let kind: CharKind = 'normal';
   let hasContent = false;
@@ -299,8 +299,9 @@ export function explainCell(column: string, value: unknown): ExplainCell {
 }
 
 /** 给当前语句套 EXPLAIN（已经是 EXPLAIN 开头就不重复套） */
-export function wrapExplain(sql: string, opts: { analyze?: boolean; json?: boolean } = {}): string {
-  const s = (sql ?? '').trim().replace(/;\s*$/, '');
+export function wrapExplain(sql: string | SqlStatementSpan, opts: { analyze?: boolean; json?: boolean } = {}): string {
+  // 已切分的语句不能再次移除末尾分号，那可能是行注释中的文字。
+  const s = typeof sql === 'string' ? sql.trim().replace(/;\s*$/, '') : sql?.text;
   if (!s) return '';
   // 已经是 EXPLAIN 语句：不再嵌套（EXPLAIN EXPLAIN ... 是语法错误）
   if (/^explain\s/i.test(s)) return s;

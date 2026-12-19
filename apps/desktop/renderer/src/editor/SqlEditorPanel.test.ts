@@ -2,6 +2,7 @@ import { encodeColumnar } from '@dbstudio/core-ipc-codec';
 import { isValidElement, useRef } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { SqlEditorPanel, type SqlEditorPanelProps } from './SqlEditorPanel';
+import { resolveExplainTarget } from './explainTarget';
 
 // 直接点击面板的执行按钮并读取角标。只模拟编辑器句柄和跨渲染状态，不启动 DOM 或连接。
 const hooks = vi.hoisted(() => ({ index: 0, state: [] as unknown[] }));
@@ -30,6 +31,36 @@ function find(view: unknown, testId: string): Control | undefined {
 }
 
 afterEach(() => { hooks.state = []; vi.useRealTimers(); });
+
+it.each([
+  ['SELECT 11; SELECT 22; SELECT 33', '22', 'EXPLAIN FORMAT=JSON SELECT 22'],
+  ['SELECT 11; SELECT 22; SELECT 33', '33', 'EXPLAIN FORMAT=JSON SELECT 33'],
+  ['SELECT 11; -- 尾注', '尾注', null],
+  ["; -- 说明;\nSELECT 'a;b';; # 尾注", '', "EXPLAIN FORMAT=JSON -- 说明;\nSELECT 'a;b'"],
+  ['SELECT 1; SELECT 2', '', null],
+  ['/* 开头 */ EXPLAIN SELECT 1;', '', '/* 开头 */ EXPLAIN SELECT 1'],
+  ['EXPLAIN FORMAT=JSON SELECT 1;', '', 'EXPLAIN FORMAT=JSON SELECT 1'],
+  ['EXPLAIN ANALYZE SELECT 1', '', null],
+  ['explain /* 说明 */ aNaLyZe SELECT 1', '', null],
+  ['EXPLAIN /*!80018 ANALYZE */ SELECT 1', '', null],
+] as const)('执行计划只发送一个估算目标 %s（光标 %s）', async (sql, cursor, expected) => {
+  vi.useFakeTimers();
+  hooks.index = 0;
+  const pos = sql.indexOf(cursor);
+  const selection = () => ({ from: pos, to: cursor ? pos : sql.length });
+  const handle = { getDoc: () => sql, selection, explainTarget: () => resolveExplainTarget(sql, selection()) };
+  const onToast = vi.fn();
+  const onRun = vi.fn<SqlEditorPanelProps['onRun']>(async () => ({
+    payload: encodeColumnar([['{}']], ['EXPLAIN']), elapsedMs: 1, rowCount: 1,
+    cancelled: false, truncated: false, queryId: null,
+  }));
+  vi.mocked(useRef).mockReturnValueOnce({ current: null }).mockReturnValueOnce({ current: handle });
+  const panel = SqlEditorPanel({ connId: 'mysql', database: 'demo', databases: [], onRun, onCancel: vi.fn(), onToast });
+  find(panel, 'sql-run-explain')!.onClick();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(onRun.mock.calls.map(([req]) => req.sql)).toEqual(expected ? [expected] : []);
+  if (!expected) expect(onToast).toHaveBeenCalledWith(expect.stringMatching(/执行计划|估算计划/));
+});
 
 it('MySQL 运行全部或选区不单发注释，光标落在尾注时不执行上一条', async () => {
   vi.useFakeTimers();

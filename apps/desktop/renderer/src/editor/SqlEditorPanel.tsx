@@ -26,7 +26,6 @@ import {
   splitStatements,
   statementAt,
   toggleLineComment,
-  wrapExplain,
   formatCount,
   type ExecutionTarget,
   type SqlStatementSpan,
@@ -1230,21 +1229,18 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
     }
     const h = handleRef.current;
     if (!h) return;
-    const docText = h.getDoc();
-    const sel = h.selection();
-    const expanded = sel.to > sel.from;
-    const target = resolveExecution(docText, expanded ? { from: sel.from, to: sel.to } : null);
-    if (!target) return;
+    const target = h.explainTarget();
+    if ('error' in target) {
+      onToast?.(target.error);
+      return;
+    }
     const connectionName = connName ?? describeConnectionTarget(connectionsRef.current, connId).name;
 
     // B4 方案取舍：统一直发 EXPLAIN FORMAT=JSON —— 一次查询同时喂「树」「表格」
     // 两个视图（表格视图由 explainJsonToRows 把 JSON 还原回传统 11 列），
     // 不多发第二条 EXPLAIN，也不在工具栏多出一个「EXPLAIN JSON」按钮。
     // 拿不到 JSON（demo 后端/极端老版本）时 ExplainView 自动降级回原始表格。
-    const sql = wrapExplain(target.sql.replace(/;\s*$/, ''), { json: true });
-
-    // 定位偏移存【原语句】的偏移（EXPLAIN 前缀不在文档里），B6 定位用
-    const spans = statementOffsets(docText, expanded ? { from: sel.from, to: sel.to } : null, target);
+    const sql = target.sql;
 
     const queryId = `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     queryIdRef.current = queryId;
@@ -1265,7 +1261,7 @@ export function SqlEditorPanel(props: SqlEditorPanelProps) {
         createdAt: Date.now(),
         pinned: false,
         name: null,
-        offset: spans[0]?.from ?? null,
+        offset: target.offset,
         payload: r.payload,
         elapsedMs: r.elapsedMs,
         rowCount: r.rowCount,
