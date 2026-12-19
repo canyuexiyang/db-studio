@@ -84,6 +84,97 @@ describe('PostgreSQL 浏览器演示', () => {
   });
 });
 
+describe('PostgreSQL 演示表的排序与分页', () => {
+  const asc = (column: string) => ({ column, direction: 'ASC' as const });
+  const desc = (column: string) => ({ column, direction: 'DESC' as const });
+  function setup(extra: Record<string, unknown>[] = []) {
+    const config = defaultConnectionConfig({ type: 'postgresql', id: 'pg', user: 'demo', readOnly: false });
+    const demo = postgresDemo(() => config);
+    const connId = config.id;
+    const target = { database: 'demo', schema: 'public', table: 'orders' };
+    demo.connect(connId);
+    if (extra.length) {
+      const plan = demo.prepare({
+        mode: 'grid', connId, target, edits: [], deletes: [],
+        inserts: extra.map((values, index) => ({ tempId: String(index), values })),
+      });
+      expect(plan.rejected).toEqual([]);
+      expect(demo.confirm(plan.planId!).committed).toBe(true);
+    }
+    return (options: Omit<Parameters<typeof demo.openTable>[0], 'connId' | 'target'> = {}) => {
+      const { payload, hasMore } = demo.openTable({ connId, target, ...options });
+      const reader = new ColumnarReader(payload);
+      return { ids: Array.from({ length: reader.rowCount }, (_, i) => reader.decodeCell(i, 0)), hasMore };
+    };
+  }
+
+  it.each([
+    ['id', [1, 2, 3], [3, 2, 1]],
+    ['note', [2, 1, 3], [3, 1, 2]],
+    ['amount', [2, 1, 3], [3, 1, 2]],
+    ['bytes', [2, 1, 3], [3, 1, 2]],
+    ['data', [2, 1, 3], [3, 1, 2]],
+    ['created_at', [1, 2, 3], [2, 3, 1]],
+  ] as const)('种子列 %s 升序空值在后，降序在前，同值按主键升序', (column, ascending, descending) => {
+    const open = setup();
+    expect(open({ orderBy: [asc(column)] }).ids).toEqual(ascending);
+    expect(open({ orderBy: [desc(column)] }).ids).toEqual(descending);
+  });
+
+  it('默认按主键排序，重复列使用末次方向并保留首次优先级，不覆盖显式主键方向', () => {
+    const open = setup([{ id: 10, note: '' }, { id: -5 }, { id: -2, note: '' }]);
+    expect(open().ids).toEqual([-5, -2, 1, 2, 3, 10]);
+    expect(open({ orderBy: [] }).ids).toEqual(open().ids);
+    const orderBy = [asc('note'), desc('id'), desc('note')];
+    expect(open({ orderBy }).ids).toEqual([3, -5, 1, 10, 2, -2]);
+    expect(open({ orderBy: [desc('note')] }).ids).toEqual([-5, 3, 1, -2, 2, 10]);
+    expect(open({ orderBy: [desc('id')] }).ids).toEqual([10, 3, 2, 1, -2, -5]);
+    expect(open().ids).toEqual([-5, -2, 1, 2, 3, 10]);
+    expect(open({ probe: { columns: ['id'], values: [-5] } })).toEqual({ ids: [-5], hasMore: false });
+  });
+
+  it('numeric 精确保留负数、指数、特殊值、大整数旁的微小差异和小数尾零', () => {
+    const open = setup([
+      { id: 7, amount: '9007199254740993.009999' }, { id: 6, amount: '-0.0001' },
+      { id: 9, amount: '-Infinity' }, { id: 4, amount: 'NaN' }, { id: 8, amount: 'Infinity' },
+      { id: 5, amount: '-2.1e3' }, { id: -2, amount: '21020e-3' }, { id: 10, amount: '-0' },
+    ]);
+    expect(open({ orderBy: [asc('amount')] }).ids).toEqual([9, 5, 6, 10, -2, 2, 7, 1, 8, 4, 3]);
+    expect(open({ orderBy: [desc('amount')] }).ids).toEqual([3, 4, 8, 1, 7, -2, 2, 10, 6, 5, 9]);
+  });
+
+  it('text 按 UTF-8 字节比较，bytea 区分前缀、无符号字节和空串', () => {
+    const open = setup([
+      { id: 4, note: '🌙', bytes: Uint8Array.of(0, 255, 0) },
+      { id: 5, note: '\ue000', bytes: Uint8Array.of(0, 10) },
+      { id: 6, note: 'Z', bytes: Uint8Array.of(0, 2) },
+      { id: 7, note: 'a', bytes: Uint8Array.of(255) },
+      { id: 8, note: 'aa', bytes: Uint8Array.of(127) },
+    ]);
+    expect(open({ orderBy: [asc('note')] }).ids).toEqual([2, 6, 7, 8, 1, 5, 4, 3]);
+    expect(open({ orderBy: [asc('bytes')] }).ids).toEqual([2, 6, 5, 1, 4, 8, 7, 3]);
+  });
+
+  it('筛选后按多键排序再分页，空页与末页准确报告剩余行', () => {
+    const open = setup([{ id: 9, amount: '4' }, { id: 6, amount: '4' }, { id: 4, amount: '-1' }]);
+    const filter = appendFilterGroups(null, [{ conditions: [{ column: 'amount', operator: 'gte', value: '0' }] }]);
+    const page = (offset: number, limit: number) => open({ filter, orderBy: [asc('amount'), desc('id')], offset, limit });
+    expect(page(0, 0)).toEqual({ ids: [], hasMore: true });
+    expect(page(0, 2)).toEqual({ ids: [9, 6], hasMore: true });
+    expect(page(2, 2)).toEqual({ ids: [2, 1], hasMore: false });
+    expect(page(4, 2)).toEqual({ ids: [], hasMore: false });
+    expect(page(-1, 1)).toEqual({ ids: [9], hasMore: true });
+    expect(page(0, -1)).toEqual({ ids: [], hasMore: true });
+  });
+
+  it('无效列或方向不会退化为主键排序，即便查询没有匹配行', () => {
+    const open = setup();
+    const filter = appendFilterGroups(null, [{ conditions: [{ column: 'id', operator: 'eq', value: '99' }] }]);
+    expect(() => open({ orderBy: [asc('missing')], filter })).toThrow('排序列或方向无效');
+    expect(() => open({ orderBy: [{ column: 'id', direction: 'wrong' as 'ASC' }] })).toThrow('排序列或方向无效');
+  });
+});
+
 describe('PostgreSQL 单元格二进制快筛', () => {
   const target = { database: 'demo', schema: 'public', table: 'orders' };
   const config = defaultConnectionConfig({ type: 'postgresql', id: 'pg', user: 'demo' });

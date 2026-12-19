@@ -149,6 +149,62 @@ function sameValue(a: unknown, b: unknown): boolean {
   return a === b;
 }
 
+function compareBytes(a: Uint8Array, b: Uint8Array): number {
+  const common = Math.min(a.length, b.length);
+  for (let i = 0; i < common; i++) if (a[i] !== b[i]) return a[i] - b[i];
+  return a.length - b.length;
+}
+
+function orderRows(rows: CellValue[][], orderBy: PgOpenTableRequest['orderBy']): CellValue[][] {
+  // 与 buildPgOpenTable 一致，重复列只更新方向，保留第一次指定的排序优先级。
+  if (orderBy != null && !Array.isArray(orderBy)) throw new Error('排序格式无效');
+  const order = new Map<number, 'ASC' | 'DESC'>();
+  for (const item of orderBy ?? []) {
+    const index = columns.findIndex(column => column.name === item?.column);
+    if (index < 0 || (item.direction !== 'ASC' && item.direction !== 'DESC')) throw new Error('排序列或方向无效');
+    order.set(index, item.direction);
+  }
+  // 演示表的主键 id 位于第 0 列。
+  if (!order.has(0)) order.set(0, 'ASC');
+
+  // 每行每个排序键只转换一次，比较时不重复解析长小数或编码文本。
+  const utf8 = new TextEncoder();
+  const comparators = Array.from(order, ([index, direction]) => {
+    const oid = columns[index].postgres.oid;
+    function byKey<T>(key: (cell: NonNullable<CellValue>) => T, compare: (a: T, b: T) => number) {
+      const values = rows.map(row => row[index] === null ? null : key(row[index]));
+      const sign = direction === 'ASC' ? 1 : -1;
+      return (left: number, right: number) => {
+        const a = values[left], b = values[right];
+        // 默认升序 NULL 在后，降序 NULL 在前。两个 NULL 继续比较下一列。
+        if (a === null) return b === null ? 0 : sign;
+        return b === null ? -sign : sign * compare(a, b);
+      };
+    }
+    if (oid === 23 || oid === 1700) return byKey(cell => parseDemoNumber(String(cell), oid), compareDemoNumbers);
+    if (oid === 3802) {
+      // 演示种子均为 JSON 对象。先比较成员数，同大小暂按原文字节排序。
+      return byKey(cell => {
+        const text = String(cell);
+        const value: unknown = JSON.parse(text);
+        const count = value && typeof value === 'object' ? Object.keys(value).length : 0;
+        return { count, bytes: utf8.encode(text) };
+      }, (a, b) => a.count - b.count || compareBytes(a.bytes, b.bytes));
+    }
+    // bytea 直接比较无符号字节。文本按 UTF-8 的 C 排序规则，种子时间戳使用相同的 UTC 格式。
+    return byKey(cell => cell instanceof Uint8Array ? cell : utf8.encode(String(cell)), compareBytes);
+  });
+  const positions = rows.map((_, index) => index);
+  positions.sort((left, right) => {
+    for (const compare of comparators) {
+      const result = compare(left, right);
+      if (result) return result;
+    }
+    return 0;
+  });
+  return positions.map(index => rows[index]);
+}
+
 function outcome(database: string, queryId: string | null, payload: QueryOutcomeDto['payload'], kind: QueryOutcomeDto['statementKind'] = 'select', affectedRows = payload.rowCount): QueryOutcomeDto {
   return {
     payload, rowCount: payload.rowCount, affectedRows, elapsedMs: 1, insertId: null, statementKind: kind,
@@ -205,7 +261,7 @@ export function postgresDemo(connection: (id: string) => ConnectionConfig | unde
   const openTable = (req: PgOpenTableRequest) => {
     const rows = rowsFor(req.connId, req.target);
     const { database, schema } = req.target;
-    let view = rows.slice();
+    let view = rows;
     if (req.probe) {
       const { columns, values } = req.probe;
       if (columns.length !== 1 || columns[0] !== 'id' || values.length !== 1 || values[0] == null) {
@@ -219,17 +275,9 @@ export function postgresDemo(connection: (id: string) => ConnectionConfig | unde
         group => group.joinAllPrevious === true,
       ) ?? true);
     }
-    if (!req.probe && req.orderBy?.length) view.sort((left, right) => {
-      for (const sort of req.orderBy!) {
-        const index = columns.findIndex((col) => col.name === sort.column);
-        const a = left[index], b = right[index];
-        const order = typeof a === 'number' && typeof b === 'number' ? a - b : String(a ?? '').localeCompare(String(b ?? ''));
-        if (order) return sort.direction === 'DESC' ? -order : order;
-      }
-      return Number(left[0]) - Number(right[0]);
-    });
-    const offset = req.probe ? 0 : req.offset ?? 0;
-    const limit = req.probe ? 2 : req.limit ?? 3000;
+    if (!req.probe) view = orderRows(view, req.orderBy);
+    const offset = req.probe || !Number.isSafeInteger(req.offset) ? 0 : Math.max(0, req.offset!);
+    const limit = req.probe ? 2 : Number.isSafeInteger(req.limit) ? Math.max(0, Math.min(200_000, req.limit!)) : 3000;
     const payload = encodeColumnar(view.slice(offset, offset + limit), columns.map((column) => ({
       name: column.name, typeCode: TypeCode.NULL, sourceDatabase: database, sourceTable: TABLE,
       sourceSchema: schema, sourceColumn: column.name,
