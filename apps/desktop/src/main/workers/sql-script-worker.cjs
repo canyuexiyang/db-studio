@@ -20,7 +20,16 @@ function preview(sql) {
 }
 
 async function forEachStatement(snapshot, encoding, handle) {
-  const decoder = new TextDecoder(encoding === 'gbk' ? 'gbk' : 'utf-8');
+  const charset = encoding === 'gbk' ? 'GBK' : 'UTF-8';
+  const decoder = new TextDecoder(charset, { fatal: true });
+  // 跨块保留未完成的字符，读到文件末尾时再检查尾部是否截断。
+  function decode(chunk) {
+    try {
+      return chunk ? decoder.decode(chunk, { stream: true }) : decoder.decode();
+    } catch {
+      throw new Error(`脚本含无效的 ${charset} 字节，请检查文件完整性或更换编码`);
+    }
+  }
   const buffer = Buffer.alloc(256 * 1024);
   let pending = [];
   let no = 0;
@@ -36,10 +45,10 @@ async function forEachStatement(snapshot, encoding, handle) {
     const bytes = readSync(snapshot.fd, buffer, 0, buffer.length, position);
     if (!bytes) break;
     position += bytes;
-    splitter.push(decoder.decode(buffer.subarray(0, bytes), { stream: true }));
+    splitter.push(decode(buffer.subarray(0, bytes)));
     if (!await drain()) return;
   }
-  splitter.push(decoder.decode());
+  splitter.push(decode());
   splitter.flush();
   await drain();
 }

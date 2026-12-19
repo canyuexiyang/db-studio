@@ -20,11 +20,14 @@ interface ScriptEvent {
   affectedRows?: number;
   aborted?: boolean;
   code?: string;
+  message?: string;
   errors?: { no: number }[];
   stats?: { hasDropDatabase: boolean };
 }
 
-function runScript(sql: string, options: {
+function runScript(sql: string | Uint8Array, options: {
+  encoding?: 'utf8' | 'gbk';
+  failRead?: boolean;
   onError?: 'stop' | 'continue';
   afterScan?: (filePath: string) => void;
   onQuery?: (sql: string, filePath: string) => void;
@@ -56,7 +59,8 @@ function runScript(sql: string, options: {
             if (started) confirm = receive;
             else {
               started = true;
-              receive({ data: { jobId: 'script-test', filePath, onError: options.onError ?? 'stop' } } as unknown as Parameters<typeof receive>[0]);
+              receive({ data: { jobId: 'script-test', filePath, encoding: options.encoding,
+                onError: options.onError ?? 'stop' } } as unknown as Parameters<typeof receive>[0]);
             }
           },
           postMessage: (message: ScriptEvent) => {
@@ -73,13 +77,75 @@ function runScript(sql: string, options: {
           },
         },
       },
-      require: (specifier: string) => specifier === './worker-connection.cjs'
-        ? { connectWorker }
-        : specifier === '@dbstudio/core-import' ? coreImport : workerRequire(specifier),
+      require: (specifier: string) => {
+        if (specifier === 'node:fs' && options.failRead) return {
+          readSync() { throw Object.assign(new Error('模拟读取失败'), { code: 'EIO' }); },
+        };
+        if (specifier === './worker-connection.cjs') return { connectWorker };
+        return specifier === '@dbstudio/core-import' ? coreImport : workerRequire(specifier);
+      },
     }, { filename: sourceUrl.pathname });
   });
   return { result, query, connectWorker, messages };
 }
+
+describe('SQL 脚本 worker 的编码校验', () => {
+  const edge = 256 * 1024;
+
+  it.each([
+    ['utf8', [0xff], 64, false],
+    ['utf8', [0xc0, 0xaf], edge + 21, false],
+    ['utf8', [0xed, 0xa0, 0x80], edge - 1, false],
+    ['utf8', [0xf0, 0x9f, 0x98], edge - 2, true],
+    ['gbk', [0x81, 0x21], edge - 1, false],
+    ['gbk', [0x81], edge + 1, true],
+  ] as const)('%s 坏字节 %j 位于偏移 %i，文件末尾 %s，扫描失败不进入确认或连接', async (encoding, bytes, offset, eof) => {
+    const prefix = Buffer.from("SELECT 1; SELECT 'private'; -- ".padEnd(offset));
+    const input = Buffer.concat([prefix, Buffer.from(bytes), Buffer.from(eof ? '' : '\nSELECT 3;')]);
+    const { result, messages, connectWorker, query } = runScript(input, { encoding, onError: 'continue' });
+    const event = await result;
+    expect(event.type).toBe('error');
+    expect(event.message).toContain(encoding === 'gbk' ? 'GBK' : 'UTF-8');
+    expect(event.message).toMatch(/检查文件|更换编码/);
+    expect(event.message).not.toMatch(/private|SELECT|\.sql|file-|\.tmp|�/);
+    expect(messages).toEqual([event]);
+    expect(connectWorker).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it('默认 UTF-8 拒绝字面量中的 GBK 字节，重选 GBK 后可预演和执行原文', async () => {
+    const input = Buffer.concat([Buffer.from("SELECT 1; SELECT '"), Buffer.from([0xd6, 0xd0]), Buffer.from("';")]);
+    const invalid = runScript(input);
+    expect(await invalid.result).toMatchObject({ type: 'error', message: expect.stringContaining('UTF-8') });
+    expect(invalid.messages).toHaveLength(1);
+    expect(invalid.connectWorker).not.toHaveBeenCalled();
+    const valid = runScript(input, { encoding: 'gbk' });
+    expect(await valid.result).toMatchObject({ type: 'done', executed: 2 });
+    expect(valid.query.mock.calls.map(([sql]) => sql)).toEqual(['SELECT 1', "SELECT '中'"]);
+  });
+
+  it.each([
+    ['utf8', [0xf0, 0xa0, 0x80, 0x80], '𠀀'],
+    ['utf8', [0xef, 0xbf, 0xbd], '�'],
+    ['gbk', [0xd6, 0xd0], '中'],
+  ] as const)('%s 允许合法字符 %j 跨越 256 KiB 块边界，扫描与执行一致', async (encoding, bytes, expected) => {
+    for (let cut = 1; cut < bytes.length; cut++) {
+      const bom = encoding === 'utf8' ? Buffer.from([0xef, 0xbb, 0xbf]) : Buffer.alloc(0);
+      const head = Buffer.from('SELECT 1;'.padEnd(edge - cut - bom.length - 8) + "SELECT '");
+      const input = Buffer.concat([bom, head, Buffer.from(bytes), Buffer.from("';")]);
+      const { result, messages, query } = runScript(input, { encoding });
+      expect(await result).toMatchObject({ type: 'done', executed: 2, failed: 0 });
+      expect(messages[0]).toMatchObject({ type: 'scan', stats: { statements: 2, session: 2 } });
+      expect(query.mock.calls.map(([statement]) => statement)).toEqual(['SELECT 1', "SELECT '" + expected + "'"]);
+    }
+  });
+
+  it('读取异常保留原错误及错误码，不误报编码问题', async () => {
+    const { result, connectWorker } = runScript('SELECT 1;', { failRead: true });
+    expect(await result).toMatchObject({ type: 'error', code: 'EIO', message: '模拟读取失败' });
+    expect(connectWorker).not.toHaveBeenCalled();
+  });
+});
 
 describe('SQL 脚本 worker 的执行边界', () => {
   const insert = (table: string, id: number) => `INSERT INTO ${table} (id) VALUES (${id})`;
