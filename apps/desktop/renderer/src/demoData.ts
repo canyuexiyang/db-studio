@@ -53,6 +53,17 @@ export const DEMO_TABLE_META: TableMeta = {
 const STATUSES = ['paid', 'unpaid', 'refunded'];
 const ORDER_NO_BASE = 100_000;
 
+/** 演示表的 id 从 1 连续递增。先验证小数位全为零，避免转成 Number 时非整数被舍入。 */
+export function demoIdOffset(value: unknown, rows: number): number | null {
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (!/^\+?\d+(?:\.0+)?$/.test(text)) return null;
+    value = Number(text);
+  }
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= rows
+    ? value - 1 : null;
+}
+
 /** 订单与明细使用同一编号规则，但两表行数不同。只接受生成器能产生的完整编号。 */
 export function demoOrderOffset(value: unknown, rows: number): number | null {
   if (typeof value !== 'string' || !/^NO[1-9]\d{5,7}$/.test(value)) return null;

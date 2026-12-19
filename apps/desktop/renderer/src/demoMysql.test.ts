@@ -102,6 +102,61 @@ describe('MySQL 演示表按第一排序列 id 的全局顺序分页', () => {
   });
 });
 
+describe('MySQL 演示表按单个 id 等值定位', () => {
+  const where = '`id` = ?';
+
+  it('用户外键生成的条件与单元格快筛一致，直接跳到对应用户', async () => {
+    const order = await open({ offset: 6, limit: 1 });
+    const id = order.reader.decodeCell(0, 2);
+    expect(id).toBe(1006);
+    const built = buildWhere({ groups: [{ id: 'g', logic: 'AND', conditions: [filterByCellValue('id', id)] }] });
+    expect(built.sql).toBe(where);
+    const result = await open({ table: 'user', where: built.sql, whereParams: built.params });
+    expect(result.ids).toEqual([1006]);
+    expect(result.hasMore).toBe(false);
+  });
+
+  it.each([
+    ['order_db', 'order', 12_450_000],
+    ['order_db', 'order_item', 88_000_000],
+    ['order_db', 'user', 320_000],
+    ['order_db', 'wide_metrics', 2_000],
+    ['order_db', 'v_order_summary', 50_000],
+    ['log_db', 'access_log', 5_400_000],
+  ] as const)('%s.%s 仅按匹配行分页，保留原列式值与空页列名', async (database, table, total) => {
+    for (const id of [1, 2, 18, total]) {
+      const source = await open({ database, table, offset: id - 1, limit: 1 });
+      for (const [value, orderBy] of [[id, []], [String(id), [asc]], [`\t00${id}.000 `, [desc]]] as const) {
+        const page = await open({ database, table, where, whereParams: [value], orderBy: [...orderBy] });
+        expect(page.ids).toEqual([id]);
+        expect(page.hasMore).toBe(false);
+        expect(page.reader.payload.columns).toEqual(source.reader.payload.columns);
+        expect(page.reader.decodeRow(0)).toEqual(source.reader.decodeRow(0));
+      }
+    }
+    for (const [value, offset, limit, more] of [[total, 0, 0, true], [total, 1, 2, false],
+      [total + 1, 0, 2, false], [total + 1, 0, 0, false]] as const) {
+      const empty = await open({ database, table, where, whereParams: [value], offset, limit, orderBy: [desc] });
+      expect(empty.ids).toEqual([]);
+      expect(empty.hasMore).toBe(more);
+      const meta = table === 'wide_metrics' ? DEMO_WIDE_TABLE_META : DEMO_TABLE_META;
+      expect(empty.reader.payload.columns.map(c => c.name)).toEqual(meta.columns.map(c => c.name));
+    }
+  });
+
+  it('先检查小数部分再转数值，拒绝有损取整、非十进制或非单一参数', async () => {
+    const zeros = '0'.repeat(4096);
+    expect((await open({ where, whereParams: [zeros + '7.' + zeros] })).ids).toEqual([7]);
+    const invalid = [null, undefined, false, true, [1], {}, 0, -2, 1.5, NaN, Infinity, '', ' ', 'NULL',
+      '1.00000000000000000001', '1.' + zeros + '1', '1e1', '0x01', '0b1', '1\0', '1 2', '9'.repeat(4096)];
+    for (const whereParams of [undefined, [], [1, 2], ...invalid.map(v => [v])]) {
+      const result = await open({ where, whereParams });
+      expect(result.ids).toEqual([]);
+      expect(result.hasMore).toBe(false);
+    }
+  });
+});
+
 describe('MySQL 演示订单与明细按订单号双向定位', () => {
   it('从明细第七行跳到订单、从降序首单反查明细，均按界面生成的单项条件定位', async () => {
     const detail = await open({ table: 'order_item', offset: 6, limit: 1 });

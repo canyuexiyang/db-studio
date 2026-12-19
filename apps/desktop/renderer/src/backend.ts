@@ -88,6 +88,7 @@ import {
   DEMO_TABLE_META,
   DEMO_WIDE_TABLE_META,
   DEMO_WIDE_TABLE_NAME,
+  demoIdOffset,
   demoOrderOffset,
   buildDemoPayload,
   buildDemoWidePayload,
@@ -888,13 +889,14 @@ const demoBackend: Backend = {
     };
   },
   queryOpenTable: async (req) => {
-    // 双向外键跳转都使用单项等值条件。参数缺失或当前表没有该编号时仍返回带列定义的空页。
+    // 只处理生成器能直接定位的单项等值条件。缺失或无效的参数保留空页列定义。
     const byOrderNo = req.database === 'order_db' && (req.table === 'order' || req.table === 'order_item')
       && req.where === '`order_no` = ?';
     const rows = demoRowCount(req.database, req.table);
-    const sourceOffset = byOrderNo && Array.isArray(req.whereParams) && req.whereParams.length === 1
-      ? demoOrderOffset(req.whereParams[0], rows) : null;
-    const total = byOrderNo ? Number(sourceOffset !== null) : rows;
+    const locate = byOrderNo ? demoOrderOffset : req.where === '`id` = ?' ? demoIdOffset : null;
+    const sourceOffset = locate && Array.isArray(req.whereParams) && req.whereParams.length === 1
+      ? locate(req.whereParams[0], rows) : null;
+    const total = locate ? Number(sourceOffset !== null) : rows;
     const pageOffset = Math.max(0, req.offset ?? 0);
     const remaining = Math.max(0, total - pageOffset);
     const count = Math.min(remaining, req.limit ?? 3000);

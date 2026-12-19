@@ -810,13 +810,37 @@ try {
     await page.waitForTimeout(200);
     ok('取消排序清空角标', (await page.locator('.sort-mark').count()) === 0);
 
-    // A22：右键快速筛选 → 筛选条出现（demo 后端忽略 WHERE，但筛选链路 UI 全通）
+    // A22：验证单项 id 快筛的真实命中行，并在测滚动前恢复原始分页。
     await page.locator('.grid-row').nth(1).locator('.grid-cell').nth(1).click({ button: 'right' });
     await page.waitForTimeout(150);
     await page.getByRole('menuitem', { name: '等于此值', exact: true }).click(); // exact：避免命中「不等于此值」
     await page.waitForTimeout(400);
     ok('快速筛选后筛选条出现', (await page.locator('.filter-bar').count()) === 1,
       (await page.locator('.filter-bar .preview').textContent().catch(() => '')) ?? '');
+    const pane = page.getByTestId('pane-order');
+    const ids = pane.locator('.grid-row .grid-cell[data-col="0"]');
+    const more = pane.getByTestId('btn-load-more');
+    const idPreview = pane.getByTestId('fb-bar-preview');
+    await idPreview.waitFor({ state: 'visible' });
+    ok('A22 快筛只返回 id=2，且没有更多行',
+      await ids.count() === 1 && await ids.first().innerText() === '2' && await more.count() === 0);
+    await page.getByTestId('btn-filter').click();
+    const condition = page.locator('.filter-modal .filter-cond');
+    await condition.first().waitFor({ state: 'visible' });
+    ok('A22 重开筛选器回填已应用的 id、等于和 2',
+      await condition.count() === 1 && await condition.locator('.fb-col').inputValue() === 'id' &&
+      await condition.locator('.fb-op').inputValue() === 'eq' &&
+      await condition.locator('.fb-value input').inputValue() === '2');
+    await page.getByTestId('btn-filter-cancel').click();
+    await page.locator('.filter-modal').waitFor({ state: 'hidden' });
+    ok('A22 取消保留 id=2 的条件和命中行',
+      await idPreview.innerText() === "WHERE `id` = '2'" &&
+      await ids.count() === 1 && await ids.first().innerText() === '2');
+    await pane.getByTestId('fb-bar-clear').click();
+    await more.waitFor({ state: 'visible' });
+    ok('A22 清空恢复首行、多行和继续加载入口',
+      await idPreview.count() === 0 && await ids.count() > 1 && await ids.first().innerText() === '1' &&
+      await more.isEnabled() && /已加载 3,?000 行/.test(await page.getByTestId('status-row-count').innerText()));
   }
 
   // 7. 帧率（只在有头模式断言）
@@ -935,6 +959,8 @@ try {
   await page.locator('.toolbar button', { hasText: '筛选' }).click();
   await page.waitForTimeout(400);
   ok('筛选弹窗打开', (await page.locator('.filter-modal').count()) === 1);
+  // A22 在条件条上清空了筛选，空组需要显式添加条件。
+  await page.locator('.filter-modal .fb-empty').getByRole('button', { name: '添加条件' }).click();
   ok('筛选器有列下拉', (await page.locator('.filter-cond select.fb-col').count()) >= 1);
 
   /**
@@ -960,6 +986,7 @@ try {
 
   // 预览区应显示参数化后的可读条件，且值不拼进 SQL
   await page.locator('.filter-cond select.fb-col').first().selectOption({ index: 1 });
+  await page.locator('.filter-cond .fb-value input').first().fill('2');
   await page.waitForTimeout(200);
   const previewBefore = await page.locator('.filter-preview').innerText().catch(() => '');
   /**
@@ -968,13 +995,11 @@ try {
    *    （带反引号标识符，值以 `?` 参数形式存在、不拼进文本）。
    */
   ok('筛选预览：选中字段后显示参数化 WHERE（含反引号标识符）',
-    /^WHERE/.test(previewBefore.trim()) && previewBefore.includes('`'),
+    /^WHERE/.test(previewBefore.trim()) && previewBefore.includes('`') && previewBefore.trim() === "WHERE `id` = '2'",
     previewBefore.trim().slice(0, 60));
   /**
    * 🔴 口径断言：**有效条数 + 未填完条数 = 条件行总数**。
-   *    不写死「1 条」—— 这段之前 A22 快速筛选已经应用过一个条件，弹窗打开时
-   *    草稿是从 `tab.filter` 取种子的（这正是修复后的正确行为），所以草稿里
-   *    天生就带着那条。写死具体数字的断言在这里必然假红。
+   *    直接核对当前草稿中的有效与未填完行数，避免依赖前一次打开的筛选。
    */
   {
     const parts = await page.evaluate(() => {
@@ -1072,9 +1097,7 @@ try {
    * 工具栏「筛选 (2)」、状态栏「筛选：2 条」照显示，**数据却没筛**；
    * 下次点「应用」还会把用户以为已丢弃的条件用上。取消等于空按钮。
    *
-   * ⚠️ 必须先「清除」建立**零基线**：这段之前的 A22 快速筛选已经应用过 1 个条件，
-   *    徽标本来就是「筛选(1)」。第一版断言直接要求徽标不含数字 → 6 条全假红，
-   *    而实现其实是对的（徽标显示的正是真值）。
+   * 先用弹窗的「清除」丢弃本段草稿，再从空白占位行验证徽标。
    */
   {
     const badge = async () =>
