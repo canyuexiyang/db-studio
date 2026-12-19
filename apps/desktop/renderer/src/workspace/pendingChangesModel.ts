@@ -285,7 +285,7 @@ export function applyPasteDraft(source: GridDataSource, table: TableMeta, plan: 
   if (table.postgres && cells.some(({ row, col }) => !canWritePgCell(table, col, row >= source.rowCount))) {
     return { ok: false as const, reason: '粘贴范围包含 PostgreSQL 只读字段' };
   }
-  return { ok: true as const, entry: applyDraftBatch(source, cells, plan.appendedRows) };
+  return { ok: true as const, entry: applyDraftBatch(source, cells, source.extraRows + plan.appendedRows) };
 }
 
 /** 错误草稿不能拆出可执行的子集。新增空白行和复制行仍由原有预演逐列拒绝。 */
@@ -316,11 +316,11 @@ export function applyCellDraft(
 export function applyDraftBatch(
   source: GridDataSource,
   cells: readonly { row: number; col: number; value?: string | null; invalid?: string }[],
-  appendedRows?: number,
+  extraRowsAfter?: number,
 ): EditEntry {
-  const entry: EditEntry = { label: appendedRows === undefined ? '放弃批量改动' : '粘贴数据', changes: [] };
-  if (appendedRows !== undefined && appendedRows > source.extraRows) {
-    entry.rowDelta = { before: source.extraRows, after: appendedRows };
+  const entry: EditEntry = { label: extraRowsAfter === undefined ? '放弃批量改动' : '粘贴数据', changes: [] };
+  if (extraRowsAfter !== undefined && extraRowsAfter > source.extraRows) {
+    entry.rowDelta = { before: source.extraRows, after: extraRowsAfter };
   }
   for (const { row, col, value, invalid } of cells) {
     const old = source.dirtyCellAt(row, col);

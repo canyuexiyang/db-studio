@@ -218,12 +218,71 @@ describe('粘贴问题保留原始坐标和值，修正前阻止整批保存', (
         canInsert: true, canUpdate: true, canDelete: false } : undefined,
     };
     const source = new GridDataSource(encodeColumnar([[1, '原值', '0.01']], table.columns.map(c => c.name)));
-    const plan = (text: string, columnIndexes = [0, 1, 2]) => planPasteFromText(text, {
-      startRow: 0, startCol: columnIndexes[0], columnIndexes, loadedRows: source.rowCount,
+    const plan = (text: string, columnIndexes = [0, 1, 2], startRow = 0) => planPasteFromText(text, {
+      startRow, startCol: columnIndexes[0], columnIndexes, loadedRows: source.rowCount, draftRows: source.extraRows,
       columns: table.columns, editable: true,
     });
     return { table, source, plan };
   }
+
+  it.each([false, true])('多次覆盖、延伸和修订尾部草稿，撤销重做同时恢复内容和行数，PG %s', pg => {
+    const { source, table, plan } = setup(pg);
+    const history = new EditHistory();
+    const paste = (row: number, text: string, count: number) => {
+      const batch = plan(text, [0, 1], row);
+      expect(batch.rejected).toBeNull();
+      expect(batch.appendedRows).toBe(count);
+      const result = applyPasteDraft(source, table, batch);
+      if (!result.ok) throw new Error(result.reason);
+      history.push(result.entry);
+    };
+    const snapshot = () => ({ total: source.totalRows, dirty: source.dirtyCells(), error: pasteSaveError(source.dirtyCells()) });
+    const states = [snapshot()];
+    paste(0, '1\t首行\n2\t第二\n3\t第三\n4\t第四', 3);
+    states.push(snapshot());
+    paste(2, '33\t替换\n44\t更新', 0);
+    expect(source.totalRows).toBe(4);
+    expect(source.value(2, 1)).toBe('替换');
+    states.push(snapshot());
+    paste(3, '4\t末行\n5\t第五\nbad\t第六', 2);
+    expect(source.totalRows).toBe(6);
+    expect(source.value(3, 1)).toBe('末行');
+    expect(source.value(5, 0)).toBe('bad');
+    expect(pasteSaveError(source.dirtyCells())).toMatch(/1 处/);
+    states.push(snapshot());
+    paste(5, '6', 0);
+    expect(source.totalRows).toBe(6);
+    expect(source.value(5, 1)).toBe('第六');
+    expect(pasteSaveError(source.dirtyCells())).toBeNull();
+    states.push(snapshot());
+    for (let index = states.length - 2; index >= 0; index--) {
+      applyEditEntry(history.undo()!, 'undo', source);
+      expect(snapshot()).toEqual(states[index]);
+    }
+    for (const state of states.slice(1)) {
+      applyEditEntry(history.redo()!, 'redo', source);
+      expect(snapshot()).toEqual(state);
+    }
+  });
+
+  it('已有空白行按 PG 插入权限处理，被拒绝时不产生任何草稿变化', () => {
+    const { source, table, plan } = setup(true);
+    applyBlankRowDraft(source, []);
+    applyBlankRowDraft(source, []);
+    table.postgres!.canUpdate = false;
+    expect(applyPasteDraft(source, table, plan('3', [0], 2)).ok).toBe(true);
+    expect(source.extraRows).toBe(2);
+    expect(source.blankRowList()).toEqual([1, 2]);
+    const revision = source.revision;
+    table.postgres!.canUpdate = true;
+    table.postgres!.canInsert = false;
+    for (const batch of [plan('1\n2\n3', [0]), plan('4', [0], 2), plan('4', [0], 4)]) {
+      expect(applyPasteDraft(source, table, batch).ok).toBe(false);
+      expect(source.revision).toBe(revision);
+      expect(source.totalRows).toBe(3);
+      expect(source.value(2, 0)).toBe('3');
+    }
+  });
 
   it.each([false, true])('现有和追加行的合格、错误格一起撤销与重做，PG %s', pg => {
     const { source, table, plan } = setup(pg);

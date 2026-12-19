@@ -506,6 +506,45 @@ describe('粘贴计划', () => {
     expect(plan2.cells.some((c) => c.isNewRow && c.row === 100)).toBe(true);
   });
 
+  it('覆盖第二条起的待新增行不重计追加，原列顺序按可见列映射，保存仍走 INSERT', () => {
+    const plan = planPasteFromText('20\t4\n21\t5', {
+      ...target, loadedRows: 2, draftRows: 3, startRow: 3, startCol: 2, columnIndexes: [2, 0],
+    });
+    expect(plan.rejected).toBeNull();
+    expect(plan.appendedRows).toBe(0);
+    expect(plan.summary).not.toContain('新追加');
+    expect(plan.cells.map(({ row, col, value, isNewRow }) => [row, col, value, isNewRow])).toEqual([
+      [3, 2, '20', true], [3, 0, '4', true], [4, 2, '21', true], [4, 0, '5', true],
+    ]);
+    expect(toMutationInput(plan)).toEqual({ updates: [], inserts: [
+      { tempId: 'paste-3', values: { id: '4', age: '20' } },
+      { tempId: 'paste-4', values: { id: '5', age: '21' } },
+    ] });
+  });
+
+  it('跨已有行和草稿行时，只把超过末尾的部分算作本次新增', () => {
+    const plan = planPasteFromText('2\n3\n4\n5\n6', { ...target, startRow: 1, loadedRows: 2, draftRows: 2 });
+    expect(plan.rejected).toBeNull();
+    expect(plan.appendedRows).toBe(2);
+    expect(plan.summary).toContain('其中 2 行为新追加');
+    expect(plan.cells.map(c => c.isNewRow)).toEqual([false, true, true, true, true]);
+    const mutations = toMutationInput(plan);
+    expect(mutations.updates.map(u => u.rowId)).toEqual(['1']);
+    expect(mutations.inserts.map(i => i.values.id)).toEqual(['3', '4', '5', '6']);
+  });
+
+  it('空表可以在已有草稿末尾紧接着追加，禁止越界、异常行数和只读目标', () => {
+    const pending = { ...target, loadedRows: 0, draftRows: 2, startRow: 2 };
+    expect(planPasteFromText('3', pending)).toMatchObject({ rejected: null, appendedRows: 1, cells: [{ row: 2, isNewRow: true }] });
+    for (const invalid of [
+      { startRow: 3 }, { startRow: 1.5 }, { startRow: NaN }, { draftRows: -1 }, { draftRows: Infinity }, { editable: false },
+    ]) {
+      const plan = planPasteFromText('3', { ...pending, ...invalid });
+      expect(plan.rejected).toBeTruthy();
+      expect(plan).toMatchObject({ cells: [], issues: [], appendedRows: 0 });
+    }
+  });
+
   it('类型不匹配的格子被标出且不进入脏单元格', () => {
     const plan = planPasteFromText('1\t张三\tabc\n', target);
     expect(plan.issues).toHaveLength(1);

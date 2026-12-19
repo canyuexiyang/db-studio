@@ -829,8 +829,10 @@ export interface PasteTarget {
   /** 起始单元格：粘贴从这一格开始按列对齐 */
   startRow: number;
   startCol: number;
-  /** 当前已加载的行数（超出部分追加新行） */
+  /** 已从数据库加载的行数，决定 UPDATE 与 INSERT 的分界。 */
   loadedRows: number;
+  /** 网格已有的待新增行数，未提供时按 0 处理。 */
+  draftRows?: number;
   /** 列元数据按原始 schema 下标排列。 */
   columns: ColumnMeta[];
   /** 网格可见列的原始下标，按显示顺序排列。缺省时参与全部列。 */
@@ -858,7 +860,7 @@ export interface PastePlan {
   /** 被丢弃的列数与提示（粘贴列数超出剩余列） */
   droppedColumns: number;
   dropNotice: string | null;
-  /** 追加的新行数 */
+  /** 本次粘贴实际延伸的行数，不重复计入已有的待新增行。 */
   appendedRows: number;
   /** 校验不通过的格子 */
   issues: CellIssue[];
@@ -934,29 +936,25 @@ export function buildPastePlan(
     };
   }
 
-  const loadedRows = Math.max(0, target.loadedRows);
-  const startRow = Math.max(0, target.startRow);
-  // 起始行远在已加载区域之外 → 中间会出现无法定位的行洞，直接拒绝
-  if (startRow > loadedRows) {
-    return {
-      ...empty,
-      rejected: `起始行 ${startRow} 超出已加载的 ${loadedRows} 行，无法定位目标行`,
-      summary: `起始行 ${startRow} 超出已加载的 ${loadedRows} 行，无法定位目标行`,
-    };
+  const { loadedRows, draftRows = 0, startRow } = target;
+  const totalRows = loadedRows + draftRows;
+  if (![loadedRows, draftRows, totalRows, startRow, startRow + parsed.rowCount].every(n => Number.isSafeInteger(n) && n >= 0)) {
+    const reason = '起始行或网格行数无效，请重新选择粘贴位置';
+    return { ...empty, rejected: reason, summary: reason };
+  }
+  // 可在末尾紧接着添加，不允许从中间留出没有对应草稿的空行。
+  if (startRow > totalRows) {
+    const reason = `起始行 ${startRow} 超出网格现有的 ${totalRows} 行，无法定位目标行`;
+    return { ...empty, rejected: reason, summary: reason };
   }
 
   const cells: PasteCell[] = [];
   const issues: CellIssue[] = [];
-  let appendedRows = 0;
-  const newRowSet = new Set<number>();
+  const appendedRows = Math.max(0, startRow + parsed.rowCount - totalRows);
 
   for (let r = 0; r < parsed.rowCount; r++) {
     const targetRow = startRow + r;
     const isNewRow = targetRow >= loadedRows;
-    if (isNewRow) {
-      newRowSet.add(targetRow);
-      appendedRows++;
-    }
     for (let c = 0; c < usableCols; c++) {
       const colIndex = displayColumns ? displayColumns[startCol + c] : startCol + c;
       const meta = target.columns[colIndex];

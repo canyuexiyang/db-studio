@@ -2841,6 +2841,7 @@ export function App() {
         startCol: anchorCol,
         columnIndexes,
         loadedRows: s.rowCount,
+        draftRows: s.extraRows,
         columns: table.columns,
         editable: true,
       });
