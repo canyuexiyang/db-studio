@@ -18,6 +18,7 @@ import {
   COPY_COLUMN_CELL_LIMIT,
   formatNeedsTableContext,
   sqlLiteral,
+  conditionLiteral,
   pgConditionLiteral,
   buildInList,
   planInList,
@@ -114,7 +115,7 @@ describe('复制序列化', () => {
     const t = serializeCopy({ format: 'insert', columns, rows, database: 'db', table: 't' });
     expect(t).toBe(
       "INSERT INTO `db`.`t` (`id`, `name`, `note`) VALUES (1, '张三', 'a');\n" +
-        "INSERT INTO `db`.`t` (`id`, `name`, `note`) VALUES (2, '含\t制表符', 'b,c');\n" +
+        "INSERT INTO `db`.`t` (`id`, `name`, `note`) VALUES (2, _utf8mb4 X'e590ab09e588b6e8a1a8e7aca6', 'b,c');\n" +
         'INSERT INTO `db`.`t` (`id`, `name`, `note`) VALUES (3, NULL, \'\');',
     );
   });
@@ -134,7 +135,24 @@ describe('复制序列化', () => {
     });
     expect(t).toBe(
       "UPDATE `db`.`t` SET `name` = 'x' WHERE `id` = 1;\n" +
-        "UPDATE `db`.`t` SET `name` = 'O\\'Brien' WHERE `id` = 2;",
+        "UPDATE `db`.`t` SET `name` = 'O''Brien' WHERE `id` = 2;",
+    );
+  });
+
+  it('INSERT 和 UPDATE 同时保留特殊文本、普通引号、二进制和精确数值定位键', () => {
+    const common = {
+      table: 't', columns: ['path', 'id', 'note', 'author', 'data'],
+      rows: [['k\\1', '18446744073709551615', 'v\0\t', "O'Reilly", Uint8Array.of(0, 10, 255)]],
+    };
+    expect(serializeCopy({ format: 'insert', ...common })).toBe(
+      "INSERT INTO `t` (`path`, `id`, `note`, `author`, `data`) VALUES (" +
+      "_utf8mb4 X'6b5c31', '18446744073709551615', _utf8mb4 X'760009', 'O''Reilly', X'000aff');",
+    );
+    expect(serializeCopy({
+      format: 'update', ...common, locateColumns: ['id', 'path'], columnTypes: ['text', 'bigint unsigned'],
+    })).toBe(
+      "UPDATE `t` SET `note` = _utf8mb4 X'760009', `author` = 'O''Reilly', `data` = X'000aff' " +
+      "WHERE `id` = 18446744073709551615 AND `path` = _utf8mb4 X'6b5c31';",
     );
   });
 
@@ -179,12 +197,23 @@ describe('sqlLiteral（复制为 SQL 的值字面量）', () => {
   });
 
   it('字符串转义：单引号、反斜杠、换行、CR、NUL、Ctrl-Z', () => {
-    expect(sqlLiteral("O'Brien")).toBe(`'O\\'Brien'`);
-    expect(sqlLiteral('反斜杠\\后续')).toBe(`'反斜杠\\\\后续'`);
-    expect(sqlLiteral('a\nb')).toBe(`'a\\nb'`);
-    expect(sqlLiteral('a\rb')).toBe(`'a\\rb'`);
-    expect(sqlLiteral('a\0b')).toBe(`'a\\0b'`);
-    expect(sqlLiteral('a\x1ab')).toBe(`'a\\Zb'`);
+    expect(sqlLiteral("O'Brien")).toBe("'O''Brien'");
+    expect(sqlLiteral('反斜杠\\后续')).toBe("_utf8mb4 X'e58f8de6969ce69da05ce5908ee7bbad'");
+    expect(sqlLiteral('a\nb')).toBe("_utf8mb4 X'610a62'");
+    expect(sqlLiteral('a\rb')).toBe("_utf8mb4 X'610d62'");
+    expect(sqlLiteral('a\0b')).toBe("_utf8mb4 X'610062'");
+    expect(sqlLiteral('a\x1ab')).toBe("_utf8mb4 X'611a62'");
+    expect(sqlLiteral("x\\'tail\n")).toBe("_utf8mb4 X'785c277461696c0a'");
+  });
+
+  it('文本定位条件不把数字或 NULL 文字当成其他类型，含反斜杠的值不能漏转义', () => {
+    expect(conditionLiteral('text', '00001')).toBe("'00001'");
+    expect(conditionLiteral('bigint', '18446744073709551615')).toBe('18446744073709551615');
+    expect(conditionLiteral('decimal(30,8)', '-123456789123456789.01000000')).toBe('-123456789123456789.01000000');
+    expect(conditionLiteral('int', '1\\')).toBe("_utf8mb4 X'315c'");
+    expect(conditionLiteral('varchar(4)', 'NULL')).toBe("'NULL'");
+    expect(conditionLiteral('text', "x\\'tail\n")).toBe("_utf8mb4 X'785c277461696c0a'");
+    expect(conditionLiteral('text', '中文\\🌙')).toBe("_utf8mb4 X'e4b8ade696875cf09f8c99'");
   });
 
   it('数值 / 布尔 / 非有限数', () => {
@@ -708,7 +737,12 @@ describe('T23 buildInList（单列 IN 清单）', () => {
 
   it('字符串里的引号/反斜杠按 sqlLiteral 口径转义（不另写一套）', () => {
     const r = buildInList({ column: 'name', values: ["O'Brien", 'a\\b'] });
-    expect(r.condition).toBe("`name` IN ('O\\'Brien', 'a\\\\b')");
+    expect(r.condition).toBe("`name` IN ('O''Brien', _utf8mb4 X'615c62')");
+    const mixed = buildInList({ column: 'name', values: ['a\r\n', 'a\r\n', '', null, 'NULL', Uint8Array.of(0, 255)] });
+    expect(mixed).toMatchObject({
+      condition: "(`name` IN (_utf8mb4 X'610d0a', '', 'NULL', X'00ff') OR `name` IS NULL)",
+      used: 4, deduped: 1, nullCount: 1, truncated: false,
+    });
   });
 
   it('列名里的反引号被翻倍转义（列名本身也是注入面）', () => {

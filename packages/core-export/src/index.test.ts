@@ -7,11 +7,27 @@ import {
   columnName,
   csvRow,
   makePgCsvCellWriter,
+  mysqlTextLiteral,
   excelWriterOptions,
   markdownEscapeCell,
   toMarkdownTable,
   XLSX_MAX_CELL_CHARS,
 } from './index.js';
+
+describe('MySQL 文本字面量在两种反斜杠模式下都能还原', () => {
+  it('普通文本只双写单引号，保留空串、空格、问号和补充平面字符', () => {
+    expect(mysqlTextLiteral('')).toBe("''");
+    expect(mysqlTextLiteral(" O'Reilly'?中文🌙 ")).toBe("' O''Reilly''?中文🌙 '");
+    expect(mysqlTextLiteral('NULL')).toBe("'NULL'");
+  });
+
+  it.each(['\\', '\0', '\b', '\t', '\n', '\r', '\x1a', '\x1f', '\x7f', '\u0085', '\u2028', '\u2029'])(
+    '特殊字符 %j 连同整个文本按 UTF-8 编码为小写十六进制字面量', separator => {
+      const text = "首'🌙" + separator + "𠮷'尾";
+      expect(mysqlTextLiteral(text)).toBe("_utf8mb4 X'" + Buffer.from(text).toString('hex') + "'");
+    },
+  );
+});
 
 describe('sanitizeCell（PRD Q6：超长文本与非法字符）', () => {
   it('超长文本截断到 32767 并标记 truncated', () => {

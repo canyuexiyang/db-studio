@@ -19,6 +19,7 @@
  */
 
 import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
+import { mysqlTextLiteral } from '@dbstudio/core-export';
 import { IdentifierError, quoteIdentifier, quotePgIdentifier, quoteQualified } from '@dbstudio/core-sql-ident';
 
 // ---------- 值 → 文本（复制侧） ----------
@@ -42,7 +43,7 @@ export function cellToDisplay(v: CellValue): string {
  *  - NULL → `NULL`（与空串严格区分）
  *  - number → 原样（NaN/±Infinity 不是合法字面量，导出 NULL 并如实退化）
  *  - boolean → 1/0（MySQL 无独立布尔字面量）
- *  - string → 单引号包裹；转义 `'` `\` 换行 CR NUL Ctrl-Z。**不判断内容是否像数字**：
+ *  - string → 普通文本双写单引号，反斜杠或控制字符按 UTF-8 编码。**不判断内容是否像数字**：
  *    BIGINT 原文以字符串形态到达（保精度），带引号导出后在 MySQL 端隐式转回精确值；
  *    反过来把「看起来像数字」的字符串不加引号才危险（注入面 + 非数字直接语法错）。
  *  - Date → 'YYYY-MM-DD HH:MM:SS.mmm'（与 cellToDisplay 同为 toISOString 口径）
@@ -62,15 +63,7 @@ export function sqlLiteral(v: CellValue): string {
     for (const b of v) hex += b.toString(16).padStart(2, '0');
     return `X'${hex}'`;
   }
-  const s = String(v);
-  const escaped = s
-    .replace(/\\/g, '\\\\')
-    .replace(/'/g, "\\'")
-    .replace(/\n/g, '\\n')
-    .replace(/\r/g, '\\r')
-    .replace(/\0/g, '\\0')
-    .replace(/\x1a/g, '\\Z');
-  return `'${escaped}'`;
+  return mysqlTextLiteral(String(v));
 }
 
 export function conditionLiteral(dataType: string, value: CellValue): string {

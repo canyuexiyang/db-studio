@@ -122,6 +122,7 @@ export default defineConfig({
       { find: /^@dbstudio\/core-driver-mongodb\/protocol$/, replacement: resolve(root, 'packages/core-driver-mongodb/src/protocol.ts') },
       { find: '@dbstudio/core-grid-view', replacement: resolve(root, 'packages/core-grid-view/src/index.ts') },
       { find: '@dbstudio/core-clipboard', replacement: resolve(root, 'packages/core-clipboard/src/index.ts') },
+      { find: '@dbstudio/core-export', replacement: resolve(root, 'packages/core-export/src/index.ts') },
       { find: '@dbstudio/core-filter', replacement: resolve(root, 'packages/core-filter/src/index.ts') },
       { find: '@dbstudio/core-tree-view', replacement: resolve(root, 'packages/core-tree-view/src/index.ts') },
       { find: '@dbstudio/core-command-palette', replacement: resolve(root, 'packages/core-command-palette/src/index.ts') },

@@ -68,12 +68,22 @@ describe('buildRowKeyCopy', () => {
     const textSource = new GridDataSource(encodeColumnar([["O'Brien\\"]], [text.name]));
     expect(buildRowKeyCopy(textSource, [text], [text.name], 0)).toEqual({
       primaryKey: "O'Brien\\",
-      where: "WHERE `code` = 'O\\'Brien\\\\'",
+      where: "WHERE `code` = _utf8mb4 X'4f27427269656e5c'",
     });
   });
 });
 
 describe('buildVisibleRowCondition', () => {
+  it('MySQL 行条件使用原始文本，避免会话模式改变反斜杠、控制符和引号', () => {
+    const names = ['path', 'name', 'note'];
+    const source = new GridDataSource(encodeColumnar([["O'Brien\\", "O'Reilly", 'a\r\n']], names));
+    source.setDirty(0, 0, '未保存');
+    const visible = names.map((name, originalIndex) => ({ col: { name, width: 100, dataType: 'text' }, originalIndex }));
+    expect(buildVisibleRowCondition(source, visible, 0)).toBe(
+      "`path` = _utf8mb4 X'4f27427269656e5c' AND `name` = 'O''Reilly' AND `note` = _utf8mb4 X'610d0a'",
+    );
+  });
+
   it('采用可见列顺序及原值，区分 NULL 和空串', () => {
     const columns = ['a`b', 'empty', 'hidden'].map((name) => ({ name, width: 100, dataType: 'varchar(8)' }));
     const source = new GridDataSource(encodeColumnar([[null, '', 'omitted']], columns.map(({ name }) => name)));
@@ -100,7 +110,7 @@ describe('复制 UPDATE 的定位键原值与非键草稿', () => {
     source.setDirty(2, 1, null);
     const result = buildUpdateCopy(source, fields, ['id'], { ...selection, selectedRows: [2, 0] }, 'db', 't');
     expect(result.text).toBe(
-      "UPDATE `db`.`t` SET `name` = 'O\\'Reilly' WHERE `id` = 1;\n" +
+      "UPDATE `db`.`t` SET `name` = 'O''Reilly' WHERE `id` = 1;\n" +
       'UPDATE `db`.`t` SET `name` = NULL WHERE `id` = 3;',
     );
     expect(source.value(0, 0)).toBe('2');

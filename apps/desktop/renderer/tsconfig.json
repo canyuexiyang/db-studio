@@ -22,6 +22,7 @@
     "paths": {
       "@dbstudio/core-grid-view": ["packages/core-grid-view/src/index.ts"],
       "@dbstudio/core-clipboard": ["packages/core-clipboard/src/index.ts"],
+      "@dbstudio/core-export": ["packages/core-export/src/index.ts"],
       "@dbstudio/core-filter": ["packages/core-filter/src/index.ts"],
       "@dbstudio/core-tree-view": ["packages/core-tree-view/src/index.ts"],
       "@dbstudio/core-command-palette": ["packages/core-command-palette/src/index.ts"],

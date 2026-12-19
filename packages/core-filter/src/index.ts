@@ -14,6 +14,7 @@
  */
 
 import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
+import { mysqlTextLiteral } from '@dbstudio/core-export';
 import { quoteIdentifier, quotePgIdentifier } from '@dbstudio/core-sql-ident';
 
 // ---------- 操作符 ----------
@@ -432,15 +433,6 @@ function valueLiteral(v: unknown): string {
   return `'${String(v).replace(/'/g, "''")}'`;
 }
 
-/** 仅供预览。反斜杠的含义随 NO_BACKSLASH_ESCAPES 变化，控制字符也不宜直接显示。 */
-function mysqlPreviewLiteral(value: string | null): string {
-  if (value === null || !/[\\\p{Cc}\u2028\u2029]/u.test(value)) return valueLiteral(value);
-  let hex = '';
-  for (const byte of new TextEncoder().encode(value)) hex += byte.toString(16).padStart(2, '0');
-  // 字符集引介符保留字面量的排序规则优先级，避免 CONVERT 与列同级时触发错误 1267。
-  return `_utf8mb4 X'${hex}'`;
-}
-
 function mysqlCondition(c: FilterCondition, params: unknown[]) {
   const name = quoteIdentifier(c.column);
   const value = c.value ?? '';
@@ -485,7 +477,7 @@ function mysqlCondition(c: FilterCondition, params: unknown[]) {
       pushFilterParam(params, entry, false);
       return '?';
     }),
-    preview: build(mysqlPreviewLiteral),
+    preview: build(entry => entry === null ? 'NULL' : mysqlTextLiteral(entry)),
   };
 }
 

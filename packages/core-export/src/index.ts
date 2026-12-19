@@ -191,6 +191,24 @@ export class ExportTask {
 
 // ---------- 纯逻辑：可单测，不需 Electron ----------
 
+/**
+ * 仅用于生成可复制的 MySQL 文本，执行查询仍使用参数绑定。
+ * 特殊文本用带字符集的字面量，既不依赖 NO_BACKSLASH_ESCAPES，
+ * 也避免 CONVERT 与列的排序规则优先级相同而触发错误 1267。
+ */
+export function mysqlTextLiteral(text: string): string {
+  if (!/[\\\p{Cc}\u2028\u2029]/u.test(text)) return "'" + text.replaceAll("'", "''") + "'";
+  const bytes = new TextEncoder().encode(text);
+  // 按 UTF-8 字节数一次分配，避免大字段逐字节拼接产生大量短字符串。
+  const hex = new Uint8Array(bytes.length * 2);
+  const digits = '0123456789abcdef';
+  for (let i = 0; i < bytes.length; i++) {
+    hex[i * 2] = digits.charCodeAt(bytes[i] >> 4);
+    hex[i * 2 + 1] = digits.charCodeAt(bytes[i] & 15);
+  }
+  return "_utf8mb4 X'" + new TextDecoder().decode(hex) + "'";
+}
+
 /** xlsx 单元格上限（PRD Q6） */
 export const XLSX_MAX_CELL_CHARS = 32_767;
 
