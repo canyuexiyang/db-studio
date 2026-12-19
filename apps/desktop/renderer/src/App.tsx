@@ -142,7 +142,7 @@ import {
 import { TreeContextMenu, type TreeContextMenuState, type ContextMenuItem } from './tree/TreeContextMenu';
 import { canWritePgCell, PasteReadGate, planBlankRowDraft, resolveEditability } from './workspace/editability';
 // T46：身份条与工具栏密度 / T47：行数口径（两者都是纯函数，单测钉住）
-import { isCollapsed, resolveIdentity, saveButton, toolbarDensity } from './workspace/identity';
+import { isCollapsed, resolveIdentity, sameInspectorTable, saveButton, toolbarDensity } from './workspace/identity';
 import { rowCountBasis } from './grid/gridStates';
 // P0-5：生产库删行/无 WHERE UPDATE 的第三层（输表名）判定 —— 纯函数，单测钉住
 import { previewRequiresText } from './grid/previewGuard';
@@ -548,6 +548,12 @@ export function App() {
    */
   const [emptyGroups, setEmptyGroups] = useState<string[]>(() => loadEmptyGroups());
   const [activeKey, setActiveKey] = useState<string | null>(null);
+  // 树高亮和详情来源彼此独立。同一树节点、同一格再次点击也算明确选择。
+  const [preferGridDetail, setPreferGridDetail] = useState(false);
+  const previewTreeObject = useCallback((key: string) => {
+    setActiveKey(key);
+    setPreferGridDetail(false);
+  }, []);
   /**
    * 0.7.1（真机反馈 3）：中间对象清单的**作用域锚点**。
    *
@@ -556,7 +562,7 @@ export function App() {
    * "本库的表"瞬间跳成"全部连接的对象"。用户点一下行，列表内容全变，很难受。
    *
    * 所以拆成两份状态：
-   *   `activeKey`    = 当前选中项（树与清单共用，右侧详情/树高亮都看它）
+   *   `activeKey`    = 当前选中项（树与清单共用，树预览和高亮都看它）
    *   `obScopeKey`   = 清单作用域（**只有树上选库/类别/连接时才更新**，obj 选择不动）
    * 初始都是 null（= 全部连接概览），行为与拆分前一致。
    */
@@ -1221,7 +1227,7 @@ export function App() {
   const columnIndex = useMemo(() => buildColumnIndex(schemas), [schemas]);
 
   /**
-   * 缺陷 3：详情面板的数据来源 —— **优先左树当前选中的表节点**，无选中时回退激活标签。
+   * 树预览按节点定位，用户回到网格操作时不改树的高亮和展开状态。
    *
    * 此前 DetailPanel 只吃 `openTab?.table`（激活的表标签），意味着「在树里单击一张表」
    * 不会更新右侧详情，必须双击把表打开成标签才行。用户反馈的正是这一点。
@@ -1247,11 +1253,6 @@ export function App() {
     walk(treeRoots);
     return found;
   }, [activeKey, treeRoots]);
-
-  /** 详情面板最终展示的表：树选中优先，其次激活的表标签 */
-  const detailTable = detailContext?.table ?? openTab?.table ?? null;
-  const detailDatabase = detailContext?.database ?? openTab?.database ?? null;
-  const detailConnId = detailContext?.connId ?? openTab?.connId ?? null;
 
   // D1：首帧不再用 defaultExpanded，改为【恢复持久化的展开记忆】
   //（记忆缺失/版本不符时 restoreExpansion 自己会退回 defaultExpanded）。
@@ -2069,7 +2070,7 @@ export function App() {
 
   const onOpenObject = useCallback(
     (node: TreeNode, temporary = false) => {
-      setActiveKey(node.key);
+      previewTreeObject(node.key);
       if (node.redis || node.connection?.type === 'redis') {
         openRedis(node.redis?.connId ?? node.connection!.id, node.redis?.db);
         return;
@@ -2105,7 +2106,7 @@ export function App() {
       setBrowseMode(false);
       openTableTab(connId, node.database, node.table.name, undefined, temporary, node.postgres?.schema);
     },
-    [openTableTab, showPgObject, openRedis, ws.openMongo, mongoCatalogs, refreshMongoCatalog, onConnectNode, expanded],
+    [previewTreeObject, openTableTab, showPgObject, openRedis, ws.openMongo, mongoCatalogs, refreshMongoCatalog, onConnectNode, expanded],
   );
 
   const onOpenTableRef = useCallback((connId: string, database: string, tableName: string, schema?: string) => {
@@ -3298,7 +3299,8 @@ export function App() {
         rerender();
       },
       onSave: onRequestSave,
-      onCellActivated: (_tabId, row, col) => {
+      onCellActivated: (tabId, row, col) => {
+        if (tabId !== visibleTableIdRef.current || tabId !== openTab?.id) return;
         const s = openTab ? sources.get(openTab.id) : null;
         if (!s || !openTab) return;
         setCell({
@@ -3351,7 +3353,10 @@ export function App() {
         const visibleId = visibleTableIdRef.current;
         setSelectionSummary(previous => nextSelectionSummary(previous, visibleId, tabId, summary));
       },
-      // 0.10.0 P0-01：焦点格 → 行检查器（同样只由激活 pane 回报）
+      onGridNavigate: tabId => {
+        if (tabId === visibleTableIdRef.current) setPreferGridDetail(true);
+      },
+      // 焦点格也会因加载或尺寸变化自动回报，只更新位置，不能替代用户选择详情来源。
       onActiveCellChange: (tabId, cell) => {
         setActiveCellByTab((prev) => {
           if (cell === null) {
@@ -5974,6 +5979,9 @@ if (table.kind === 'table') {
     : openTab?.staleSchema ? '结构已更改，请刷新数据' : openTab ? statusEdit.message : '';
   const statusStrategy = openTab ? locateStrategy(openTab.table) : 'none';
 
+  const detail = preferGridDetail && openTab && !browseMode ? openTab : detailContext ?? openTab;
+  const detailConnId = detail?.connId ?? null;
+
   /**
    * 0.10.0 P0-01：行检查器只服务「激活表标签 + 详情面板正看着同一张表」。
    * 用户单击左树另一张表时，详情面板仍应显示那张表的静态信息，不能把
@@ -5985,11 +5993,7 @@ if (table.kind === 'table') {
     if (!cell) return null;
     const source = sources.get(openTab.id);
     if (!source) return null;
-    const sameTable =
-      detailTable?.name === openTab.tableName &&
-      detailDatabase === openTab.database &&
-      detailConnId === openTab.connId;
-    if (!sameTable) return null;
+    if (!detail || !sameInspectorTable(openTab, detail)) return null;
     return {
       source,
       table: openTab.table,
@@ -6198,7 +6202,7 @@ if (table.kind === 'table') {
             activeKey={activeKey}
             onOpenObject={onOpenObject}
             onSelectNode={(n) => {
-              setActiveKey(n.key);
+              previewTreeObject(n.key);
               // 0.7.1：只有"库/类别/连接"这类选择才改清单作用域；
               // 选中具体表（obj:...）时清单内容保持不动，只是那一行被高亮
               if (n.kind !== 'object') setObScopeKey(n.key);
@@ -6248,7 +6252,7 @@ if (table.kind === 'table') {
           onCloseBatch={requestCloseTabs}
           // 2) 在树中定位：选中该节点并展开它的祖先链（组/连接/库/类别）
           onRevealInTree={(key) => {
-            setActiveKey(key);
+            previewTreeObject(key);
             // 0.7.1：与树单击同一口径 —— 定位到库/类别时才同步清单作用域；
             // 定位到具体表时清单不动（否则"在树中定位一张表"会把中间清单也换掉）
             const hit = findTreeNode(treeRoots, key);
@@ -6669,7 +6673,7 @@ if (table.kind === 'table') {
               /* 作用域用 obScopeKey（只由树驱动），高亮用 activeKey（树与清单共用） */
               activeKey={obScopeKey}
               selectedKey={activeKey}
-              onSelectObject={(node) => setActiveKey(node.key)}
+              onSelectObject={(node) => previewTreeObject(node.key)}
               onOpenObject={onOpenObject}
               findByKey={findTreeNode}
               /* 0.7.3 P1-23：右键转手宿主分级菜单 —— 权限/只读/生产危险项一份实现 */
@@ -6816,8 +6820,8 @@ if (table.kind === 'table') {
       ) : null}
 
       {!documentTab && <DetailPanel
-        table={detailTable}
-        database={detailDatabase}
+        table={detail?.table ?? null}
+        database={detail?.database ?? null}
         connId={detailConnId}
         collapsed={hideDetail}
         floating={floatDetail && !hideDetail}

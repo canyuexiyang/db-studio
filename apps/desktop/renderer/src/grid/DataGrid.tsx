@@ -332,6 +332,8 @@ export interface DataGridProps {
   postgres?: boolean;
   /** F5：选中统计回报（null = 无选择）；App 状态栏显示「选中 N 行 / M 格」 */
   onSelectionSummary?: (summary: { rows: number; cells: number } | null) => void;
+  /** 仅用户明确选格、选行或移动焦点时触发。 */
+  onGridNavigate?: () => void;
   /**
    * 0.10.0 P0-01：焦点单元格变化（鼠标点击、方向键、Tab、翻页都算）。
    *
@@ -500,6 +502,7 @@ export function DataGrid(props: DataGridProps) {
     postgres = false,
     showCopyFormats,
     onSelectionSummary,
+    onGridNavigate,
     onActiveCellChange,
     onCopy,
     // 网格 D
@@ -543,6 +546,11 @@ export function DataGrid(props: DataGridProps) {
     if (intent) rowIntent.current = intent;
     setSelVersion((v) => v + 1);
   }, []);
+  // 仅在交互入口调用。焦点恢复、后台调整行列数和编辑结束仍只用 bumpSelection。
+  const navigateSelection = useCallback((intent?: GridRowIntent) => {
+    bumpSelection(intent);
+    onGridNavigate?.();
+  }, [bumpSelection, onGridNavigate]);
 
   useEffect(() => {
     selection.resize(rowCount, colCount);
@@ -1289,14 +1297,16 @@ export function DataGrid(props: DataGridProps) {
   // 0.10.0 P0-01：焦点格回报给行检查器。selection 是可变对象，靠 selVersion 触发；
   // 数据量/列数变化时也重报一次（resize 可能把焦点夹回合法范围）。
   const activeCellCbRef = useRef(onActiveCellChange);
-  useEffect(() => {
+  const reportingCell = !!onActiveCellChange;
+  useLayoutEffect(() => {
     activeCellCbRef.current = onActiveCellChange;
   }, [onActiveCellChange]);
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (!reportingCell) return;
     const f = selection.focus;
     const valid = f.row >= 0 && f.row < rowCount && f.col >= 0 && f.col < colCount;
     activeCellCbRef.current?.(valid ? { row: f.row, col: f.col } : null);
-  }, [selection, selVersion, rowCount, colCount]);
+  }, [selection, selVersion, rowCount, colCount, reportingCell]);
 
   // ---- V9：外键映射（列名 → 外键信息）----
   // 宿主没传 foreignKeys（或该表没外键）时 map 为空 → 不画链接、不给下拉。
@@ -1414,9 +1424,9 @@ export function DataGrid(props: DataGridProps) {
     // 焦点单元格设到该行首列（首列 = 第一个可见列的原始索引）
     const firstCol = visibleColumns[0]?.originalIndex ?? 0;
     selection.selectCell({ row, col: firstCol });
-    bumpSelection('cell');
+    navigateSelection('cell');
     viewportRef.current?.focus();
-  }, [jumpValue, rowCount, rowHeight, selection, bumpSelection, visibleColumns, onNotice]);
+  }, [jumpValue, rowCount, rowHeight, selection, navigateSelection, visibleColumns, onNotice]);
 
   // ---- A2/A17/A4：设 NULL · 选中区复制 · 复制行（网格 B） ----
 
@@ -1624,12 +1634,12 @@ export function DataGrid(props: DataGridProps) {
     (row: number, col: number) => {
       selection.selectCell({ row, col });
       revealCell(row, col);
-      bumpSelection();
+      navigateSelection();
       viewportRef.current?.focus({ preventScroll: true });
       const reason = source.invalidReason(row, col);
       if (reason) onNotice?.(`第 ${row + 1} 行「${columns[col]?.name ?? ''}」：${reason}`);
     },
-    [selection, revealCell, bumpSelection, source, columns, onNotice],
+    [selection, revealCell, navigateSelection, source, columns, onNotice],
   );
 
   /**
@@ -1837,14 +1847,14 @@ export function DataGrid(props: DataGridProps) {
           if (commitEdit()) {
             const next = selection.navigate('down', {}, visibleColumnIndexes);
             revealCell(next.row, next.col);
-            bumpSelection();
+            navigateSelection();
           }
           e.preventDefault();
         } else if (e.key === 'Tab') {
           if (commitEdit()) {
             const next = selection.navigate(e.shiftKey ? 'left' : 'right', {}, visibleColumnIndexes);
             revealCell(next.row, next.col);
-            bumpSelection();
+            navigateSelection();
           }
           e.preventDefault();
         }
@@ -1888,7 +1898,7 @@ export function DataGrid(props: DataGridProps) {
       if (moveDirection) {
         const next = selection.navigate(moveDirection, { cmd: meta && !e.shiftKey, shift: !!dir && e.shiftKey }, visibleColumnIndexes);
         revealCell(next.row, next.col);
-        bumpSelection('cell');
+        navigateSelection('cell');
         e.preventDefault();
         return;
       }
@@ -1908,7 +1918,7 @@ export function DataGrid(props: DataGridProps) {
         const col = e.key === 'Home' ? first : last;
         selection.setFocus({ row, col });
         revealCell(row, col);
-        bumpSelection('focus');
+        navigateSelection('focus');
         e.preventDefault();
         return;
       }
@@ -1916,7 +1926,7 @@ export function DataGrid(props: DataGridProps) {
         const row = e.key === 'Home' ? 0 : Math.max(0, rowCount - 1);
         selection.setFocus({ row, col: selection.focus.col });
         revealRow(row);
-        bumpSelection('focus');
+        navigateSelection('focus');
         e.preventDefault();
         return;
       }
@@ -1928,7 +1938,7 @@ export function DataGrid(props: DataGridProps) {
         );
         selection.setFocus({ row, col: selection.focus.col });
         revealRow(row);
-        bumpSelection('focus');
+        navigateSelection('focus');
         e.preventDefault();
         return;
       }
@@ -2088,7 +2098,7 @@ export function DataGrid(props: DataGridProps) {
         selection.toggleRow(selection.focus.row);
         selection.navigate('down', {});
         revealRow(selection.focus.row);
-        bumpSelection('row');
+        navigateSelection('row');
         e.preventDefault();
       }
     },
@@ -2100,6 +2110,7 @@ export function DataGrid(props: DataGridProps) {
       postgres,
       selection,
       bumpSelection,
+      navigateSelection,
       onCopy,
       onPaste,
       onSave,
@@ -2141,7 +2152,7 @@ export function DataGrid(props: DataGridProps) {
       // 沿用旧的行选择把整行复制出去；Cmd+点击追加块时不掀桌子。
       if (!e.metaKey && !e.ctrlKey) selection.clearRows();
       selection.selectCell({ row, col }, { additive: e.metaKey });
-      bumpSelection('cell');
+      navigateSelection('cell');
       onCellActivated?.(row, col);
       viewportRef.current?.focus();
 
@@ -2247,7 +2258,7 @@ export function DataGrid(props: DataGridProps) {
       window.addEventListener('pointerup', onUp);
     },
     // V8：effectiveFrozen / frozenWidth 参与横向命中，必须进依赖
-    [selection, bumpSelection, onCellActivated, rowHeight, rowCount, columns.length, visibleColumns, widthOf, revealRow, effectiveFrozen, frozenWidth],
+    [selection, bumpSelection, navigateSelection, onCellActivated, rowHeight, rowCount, columns.length, visibleColumns, widthOf, revealRow, effectiveFrozen, frozenWidth],
   );
 
   const onCellDoubleClick = useCallback(
@@ -2294,7 +2305,7 @@ export function DataGrid(props: DataGridProps) {
         rowAnchorRef.current = row;
       }
       focusRowStart(row);
-      bumpSelection('row');
+      navigateSelection('row');
       viewportRef.current?.focus();
 
       // 拖选：按住行号纵向滑动 = 范围选（与列宽拖拽同款 window 监听模式）
@@ -2322,7 +2333,7 @@ export function DataGrid(props: DataGridProps) {
         window.addEventListener('pointerup', onUp);
       }
     },
-    [selection, bumpSelection, focusRowStart, rowHeight, rowCount],
+    [selection, bumpSelection, navigateSelection, focusRowStart, rowHeight, rowCount],
   );
 
   const onGutterContextMenu = useCallback(
@@ -2335,7 +2346,7 @@ export function DataGrid(props: DataGridProps) {
         rowAnchorRef.current = row;
         focusRowStart(row);
       }
-      bumpSelection('row');
+      navigateSelection('row');
       setCtxMenu({
         x: e.clientX,
         y: e.clientY,
@@ -2347,7 +2358,7 @@ export function DataGrid(props: DataGridProps) {
       });
       viewportRef.current?.focus();
     },
-    [selection, bumpSelection, focusRowStart, displayValueOf],
+    [selection, navigateSelection, focusRowStart, displayValueOf],
   );
 
   // ---- A3：单元格右键菜单 ----
@@ -2529,7 +2540,7 @@ export function DataGrid(props: DataGridProps) {
       // 注意这里不清行号勾选：右键落在行选区内复制整行 INSERT 是高频路径。
       e.preventDefault();
       selection.selectCell({ row, col });
-      bumpSelection('cell');
+      navigateSelection('cell');
       setCtxMenu({
         x: e.clientX,
         y: e.clientY,
@@ -2542,7 +2553,7 @@ export function DataGrid(props: DataGridProps) {
       });
       viewportRef.current?.focus();
     },
-    [selection, bumpSelection, columns, displayValueOf, source],
+    [selection, navigateSelection, columns, displayValueOf, source],
   );
 
   // 从事件目标取原始行列，滚动挂载单元格时无需为每格创建三份回调。

@@ -109,6 +109,8 @@ export interface TablePaneHandlers {
    * 多个常挂 pane 同时回报会互相覆盖。
    */
   onSelectionSummary?: (tabId: string, summary: { rows: number; cells: number } | null) => void;
+  /** 用户直接在网格选格或移动，详情改为跟随本表。 */
+  onGridNavigate?: (tabId: string) => void;
   /**
    * 0.10.0 P0-01：焦点单元格回报（行检查器跟随鼠标/键盘）。
    * 只在激活 pane 接线，理由同 onSelectionSummary。
@@ -789,6 +791,7 @@ export function TablePane({
           // P0-1：导出快照取数口（选区/已加载行/可见列）
           onExportSnapshot={handlers.onExportSnapshot ? handleExportSnapshot : undefined}
           onSelectionSummary={active && view === 'data' ? handleSelectionSummary : undefined}
+          onGridNavigate={active && view === 'data' ? () => handlers.onGridNavigate?.(tab.id) : undefined}
           onActiveCellChange={active ? handleActiveCellChange : undefined}
           truncated={truncated}
           hasMore={hasMore}

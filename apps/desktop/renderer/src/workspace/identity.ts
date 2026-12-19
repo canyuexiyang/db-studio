@@ -22,6 +22,21 @@
  * 本模块不读 React、不读 DOM，也不做权限判定（可写性在 `editability.ts`）。
  */
 
+import type { TableMeta } from '@dbstudio/core-schema-cache';
+
+interface InspectorTarget {
+  connId: string | null;
+  database: string;
+  table: Pick<TableMeta, 'name' | 'kind' | 'postgres'>;
+}
+
+export function sameInspectorTable(tab: InspectorTarget & { tableName: string }, detail: InspectorTarget): boolean {
+  // 同一库的不同 schema 可以有同名表。表被重建时，旧页也不能借用新对象的详情。
+  return detail.connId !== null && detail.connId === tab.connId && detail.database === tab.database &&
+    detail.table.name === tab.tableName && tab.table.name === tab.tableName && detail.table.kind === tab.table.kind &&
+    detail.table.postgres?.schema === tab.table.postgres?.schema && detail.table.postgres?.oid === tab.table.postgres?.oid;
+}
+
 /** 身份判定需要的最小连接信息（与 ConnectionConfig 的同名子集） */
 export interface IdentityConn {
   id: string;
