@@ -466,6 +466,35 @@ export function describeDefaultAction(ctx: CellEditContext): string {
 
 // ---------- T36：ENUM 下拉选项 ----------
 
+/** 取不到完整定义的 ENUM 仍走原有文本编辑器。 */
+export function hasEnumChoices(info: ColumnTypeInfo | undefined): boolean {
+  return info?.kind === 'enum' && !!info.enumValues?.length;
+}
+
+/** 下拉选中值与表达式文本分离。用户键入的首字符可唤起下拉，但不能替代数据库定义的成员。 */
+export function inlineEditorSeed(
+  info: ColumnTypeInfo | undefined, kind: GridValueKind, current: unknown,
+  initial?: string, draft?: string,
+): { text: string; changed: boolean; enumValue?: string | null } {
+  const original = current == null ? '' : String(current);
+  if (!hasEnumChoices(info)) {
+    return { text: initial ?? draft ?? original, changed: initial !== undefined };
+  }
+  return {
+    text: draft ?? (kind === 'sql-expr' ? original : ''),
+    changed: false,
+    enumValue: kind === 'sql-expr' ? undefined : current == null ? null : original,
+  };
+}
+
+/** 下拉仅由选项 change 提交。切换 fx 本身不能把枚举原值变为表达式。 */
+export function shouldCommitEditorText(
+  info: ColumnTypeInfo | undefined, kind: GridValueKind, exprMode: boolean, changed: boolean,
+): boolean {
+  if (hasEnumChoices(info)) return exprMode && changed;
+  return changed || (exprMode ? 'sql-expr' : 'literal') !== kind;
+}
+
 /** ENUM 下拉的一个选项 */
 export interface EnumOption {
   /** 下标编码的 option value（见 enumOptionValue —— 空串与 NULL 必须可区分） */

@@ -25,6 +25,8 @@ import {
   enumOptionActual,
   enumNullReason,
   enumOptionValue,
+  inlineEditorSeed,
+  shouldCommitEditorText,
   isCalendarDate,
   isClockTime,
   menuStateOf,
@@ -368,6 +370,51 @@ describe('T36 buildEnumOptions（空串与 NULL 是两个独立选项）', () =>
     expect(enumOptionActual(NULL_OPTION, values)).toEqual({ actual: null });
     expect(enumOptionActual('bogus', values)).toBeUndefined();
     expect(enumOptionActual(enumOptionValue(9), values)).toBeUndefined();
+  });
+});
+
+describe('T36 格内下拉和 SQL 表达式互不借用输入', () => {
+  const info = infoOf("enum('paid','unpaid','refunded','','NULL')");
+
+  it('打字只唤起下拉，初始选择不被首个字符或草稿覆盖', () => {
+    for (const current of ['unpaid', '', 'NULL', null]) {
+      for (const typed of ['x', 'p', 'r', undefined]) {
+        expect(inlineEditorSeed(info, 'literal', current, typed, undefined))
+          .toEqual({ text: '', changed: false, enumValue: current });
+        expect(inlineEditorSeed(info, 'literal', current, typed, "LOWER('PAID')"))
+          .toEqual({ text: "LOWER('PAID')", changed: false, enumValue: current });
+      }
+    }
+  });
+
+  it('重开表达式保留原文；退回下拉不能预选与表达式同名的成员或 SQL NULL', () => {
+    for (const expr of ["LOWER('PAID')", 'NULL', 'paid']) {
+      const seed = inlineEditorSeed(info, 'sql-expr', expr, 'x', undefined);
+      expect(seed.text).toBe(expr);
+      expect(seed.enumValue).toBeUndefined();
+      expect(seed.changed).toBe(false);
+    }
+  });
+
+  it('Enter、Tab 和失焦均无权提交下拉的文本；只有手工编辑过的表达式才送校验', () => {
+    for (const kind of ['literal', 'sql-expr'] as const) {
+      expect(shouldCommitEditorText(info, kind, false, false)).toBe(false);
+      expect(shouldCommitEditorText(info, kind, false, true)).toBe(false);
+      expect(shouldCommitEditorText(info, kind, true, false)).toBe(false);
+      expect(shouldCommitEditorText(info, kind, true, true)).toBe(true);
+    }
+  });
+
+  it('没有定义值的 ENUM 仍与普通文本、SET 一样支持初值、草稿、切换与原校验', () => {
+    for (const col of [infoOf('enum'), infoOf('text'), infoOf("set('paid')"), undefined]) {
+      expect(inlineEditorSeed(col, 'literal', 'old', 'x', 'memo')).toMatchObject({ text: 'x', changed: true });
+      expect(inlineEditorSeed(col, 'literal', 'old', undefined, 'memo')).toMatchObject({ text: 'memo', changed: false });
+      expect(inlineEditorSeed(col, 'literal', null, undefined, undefined)).toMatchObject({ text: '', changed: false });
+      expect(shouldCommitEditorText(col, 'literal', false, false)).toBe(false);
+      expect(shouldCommitEditorText(col, 'literal', false, true)).toBe(true);
+      expect(shouldCommitEditorText(col, 'literal', true, false)).toBe(true);
+      expect(shouldCommitEditorText(col, 'sql-expr', false, false)).toBe(true);
+    }
   });
 });
 

@@ -57,6 +57,15 @@ function tag(html: string, testid: string): string {
 }
 
 describe('T25 浮层：ENUM 非法定义值不许经「好」写入', () => {
+  it('已有表达式切回下拉只显示占位，不隐式选中 SQL NULL、空串或文字 NULL', () => {
+    const html = renderToStaticMarkup(h(EnumCellEditor, {
+      values: ['', 'NULL', 'paid'], value: undefined, nullable: true, autoFocus: true, onChange: () => {},
+    }));
+    expect(html).toContain('autofocus=""');
+    expect(html).toMatch(/<option value="" disabled="" selected="">选择取值…<\/option>/);
+    expect(html.match(/selected=""/g)).toHaveLength(1);
+  });
+
   it('非空 ENUM 浮层同时禁用 NULL 选项和按钮，已有合法成员可提交', () => {
     const html = render({ nullable: false });
     expect(html).toMatch(/<option[^>]*value="x:null"[^>]*disabled[^>]*NOT NULL/);

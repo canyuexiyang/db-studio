@@ -121,8 +121,11 @@ import {
   canUseDefault,
   describeDefaultAction,
   enumNullReason,
+  hasEnumChoices,
+  inlineEditorSeed,
   resolveColumnTypeInfo,
   resolveValueEdit,
+  shouldCommitEditorText,
   type CellEditContext,
   type CellValueAction,
   type ColumnTypeInfo,
@@ -573,7 +576,7 @@ export function DataGrid(props: DataGridProps) {
     [range.start, range.end],
   );
 
-  const [editing, setEditing] = useState<CellPos | null>(null);
+  const [editing, setEditing] = useState<(CellPos & { enumValue?: string | null }) | null>(null);
   /**
    * 🔴 `editing` 的同步镜像 —— 用来拦住**同一次编辑被提交两次**。
    *
@@ -1448,6 +1451,8 @@ export function DataGrid(props: DataGridProps) {
     () => columns.map((c) => resolveColumnTypeInfo(c)),
     [columns],
   );
+  const editingInfo = editing ? columnInfos[editing.col] : undefined;
+  const editingIsEnum = hasEnumChoices(editingInfo);
 
   const setCellNull = useCallback(
     (row: number, col: number) => {
@@ -1672,12 +1677,10 @@ export function DataGrid(props: DataGridProps) {
    */
   const toggleExprMode = useCallback(() => {
     if (!editing) return;
-    setEditExprMode((prev) => {
-      const next = !prev;
-      setEditExprError(next ? validateExpr(editValue) : null);
-      return next;
-    });
-  }, [editing, editValue, validateExpr]);
+    const next = !editExprMode;
+    setEditExprMode(next);
+    setEditExprError(next && (!editingIsEnum || editInputChanged.current) ? validateExpr(editValue) : null);
+  }, [editing, editExprMode, editingIsEnum, editValue, validateExpr]);
 
   /**
    * 提交本次编辑。返回 true = 已提交（编辑态关闭），false = 被拦下（留在编辑态）。
@@ -1715,8 +1718,7 @@ export function DataGrid(props: DataGridProps) {
   const commitEdit = useCallback((): boolean => {
     const pos = editingRef.current;
     if (!pos) return false;
-    const valueKind = editExprMode ? 'sql-expr' : 'literal';
-    if (!editInputChanged.current && valueKind === source.valueKindOf(pos.row, pos.col)) {
+    if (!shouldCommitEditorText(columnInfos[pos.col], source.valueKindOf(pos.row, pos.col), editExprMode, editInputChanged.current)) {
       return finishEdit();
     }
     const raw = editValue;
@@ -1734,7 +1736,7 @@ export function DataGrid(props: DataGridProps) {
 
     const isNullLiteral = raw.trim().toUpperCase() === 'NULL' || raw.trim() === '\\N';
     return finishEdit(isNullLiteral ? null : raw);
-  }, [editValue, editExprMode, source, validateExpr, finishEdit]);
+  }, [editValue, editExprMode, source, columnInfos, validateExpr, finishEdit]);
 
   /** 退出编辑态的统一收尾（Esc / 切换单元格都要清表达式模式，避免状态泄漏到下一格） */
   const cancelEdit = useCallback(() => {
@@ -1796,17 +1798,18 @@ export function DataGrid(props: DataGridProps) {
       // 已是脏的表达式格：回填表达式原文并直接进表达式模式（改表达式不用重切）
       const kind = source.valueKindOf(pos.row, pos.col);
       const useExpr = !postgres && (exprMode || kind === 'sql-expr');
-      // P1-9：优先级 = 用户刚敲的字符 > 暂存草稿 > 库中原值
+      // P1-9：文本初值优先使用刚敲的字符。ENUM 取值与可选的 fx 草稿各自独立。
       const draft = draftRef.current.get(draftKeyOf(pos));
-      editInputChanged.current = initial !== undefined;
-      setEditValue(initial ?? draft ?? (cur === null || cur === undefined ? '' : String(cur)));
+      const seed = inlineEditorSeed(columnInfos[pos.col], kind, cur, initial, draft);
+      editInputChanged.current = seed.changed;
+      setEditValue(seed.text);
       setEditExprMode(useExpr);
       setEditExprError(null);
       // ref 先同步，state 只负责渲染（提交判据一律看 ref）
       editingRef.current = pos;
-      setEditing(pos);
+      setEditing({ ...pos, enumValue: seed.enumValue });
     },
-    [cellWritable, source, onNotice, postgres],
+    [cellWritable, source, columnInfos, onNotice, postgres],
   );
 
   // ---- 键盘（§9.2：全 Cmd，不用 Ctrl） ----
@@ -1833,7 +1836,7 @@ export function DataGrid(props: DataGridProps) {
           const key = draftKeyOf(editing);
           const cur = source.value(editing.row, editing.col);
           const original = cur === null || cur === undefined ? '' : String(cur);
-          if (editValue !== original && editValue !== '') {
+          if ((!editingIsEnum || editExprMode) && editValue !== original && editValue !== '') {
             draftRef.current.set(key, editValue);
             setDraftVersion((v) => v + 1);
             onNotice?.('已暂存本格草稿（再次进入编辑可继续；该格再按一次 Esc 清空）');
@@ -2114,6 +2117,8 @@ export function DataGrid(props: DataGridProps) {
     },
     [
       editing,
+      editingIsEnum,
+      editExprMode,
       commitEdit,
       cancelEdit,
       toggleExprMode,
@@ -2389,18 +2394,6 @@ export function DataGrid(props: DataGridProps) {
     y: number;
   } | null>(null);
 
-  /**
-   * T36/T37：正在编辑的那一格的类型 —— 决定格内是 ENUM 下拉、日期控件入口，
-   * 还是普通文本输入框。
-   */
-  const editingInfo: ColumnTypeInfo | null = editing
-    ? columnInfos[editing.col] ?? UNKNOWN_COLUMN_INFO
-    : null;
-  /** T36：ENUM 列且**拿得到定义值**才给下拉（拿不到就退回文本，绝不假造选项） */
-  const editingIsEnum =
-    editingInfo?.kind === 'enum' && (editingInfo.enumValues?.length ?? 0) > 0;
-  /** T36：ENUM 下拉要区分「当前值是 NULL」与「当前值是空串成员」 */
-  const editingCurrentIsNull = !!editing && source.value(editing.row, editing.col) == null;
   /** T37：日期/日期时间/时间列 → 格内多一个"辅助控件"入口 */
   const editingIsDateTime =
     !!editingInfo &&
@@ -3260,7 +3253,12 @@ export function DataGrid(props: DataGridProps) {
                         data-col={originalIndex}
                       >
                         {isEditing ? (
-                          <div className="gd-editor-wrap">
+                          <div
+                            className="gd-editor-wrap"
+                            // 原生下拉和表达式框自行处理点击，避免网格抢回焦点、触发失焦提交。
+                            onMouseDown={editingIsEnum ? (e) => e.stopPropagation() : undefined}
+                            onDoubleClick={editingIsEnum ? (e) => e.stopPropagation() : undefined}
+                          >
                             {/* V10：编辑态左侧的 fx 徽标（表达式模式的视觉锚点） */}
                             <button
                               type="button"
@@ -3296,16 +3294,14 @@ export function DataGrid(props: DataGridProps) {
                               取值集合来自数据库 DDL，用户选不出非法枚举。
                               拿不到定义值（editingIsEnum=false）时退回下面的普通输入框。
                             */}
-                            {editingIsEnum ? (
+                            {editingIsEnum && !editExprMode ? (
                               <EnumCellEditor
-                                values={editingInfo!.enumValues ?? []}
-                                /**
-                                 * 🔴 当前值是 NULL 就传 null（不是 ''）——
-                                 *    空串是 ENUM 的**定义成员**，与 NULL 不是一个意思。
-                                 */
-                                value={editingCurrentIsNull ? null : editValue}
+                                autoFocus
+                                values={editingInfo?.enumValues ?? []}
+                                value={editing?.enumValue}
                                 nullable={columns[editing!.col]?.nullable ?? null}
                                 onChange={(v) => void finishEdit(v)}
+                                onBlur={() => { if (!fkPicker) cancelEdit(); }}
                               />
                             ) : (
                               <input

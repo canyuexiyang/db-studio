@@ -45,6 +45,17 @@ function installWindowStorage(initial: Record<string, string> = {}) {
 
 const REAL_WINDOW = (globalThis as { window?: unknown }).window;
 
+it('格内 ENUM 聚焦真实下拉，表达式模式改用可编辑文本，确认与取消走网格现有入口', () => {
+  const grid = readFileSync(new URL('./DataGrid.tsx', import.meta.url), 'utf8');
+  const select = grid.match(/editingIsEnum && !editExprMode \? \(\s*<EnumCellEditor([\s\S]*?)\/>/)?.[1];
+  expect(select).toBeDefined();
+  expect(select).toContain('autoFocus');
+  expect(select).toContain('onBlur=');
+  expect(select).toContain('onChange={(v) => void finishEdit(v)}');
+  expect(grid).toMatch(/const commitEdit = useCallback\([\s\S]*?if \(!shouldCommitEditorText\([\s\S]*?return finishEdit\(\)/);
+  expect(grid).toMatch(/const beginEdit = useCallback\([\s\S]*?inlineEditorSeed\(/);
+});
+
 it('表元数据的 nullable 传至网格，下拉、值浮层与菜单/快捷键都使用同列约束', () => {
   const pane = readFileSync(new URL('../workspace/TablePane.tsx', import.meta.url), 'utf8');
   expect(pane).toMatch(/const columns = useMemo<GridColumn\[\]>[\s\S]*?nullable:\s*c\.nullable,/);
@@ -136,6 +147,20 @@ describe('网格工具、校验和统计栏独立占位', () => {
     expect(viewport).toMatch(/overflow:\s*auto;/);
     expect(viewport).not.toMatch(/position:\s*absolute|inset:/);
     expect(css).not.toMatch(/>\s*\.grid-viewport\s*\{[^}]*(?:top|bottom|inset):/);
+  });
+
+  it('格内输入框与枚举下拉都可缩窄，fx、外键和日期按钮保留完整宽度', () => {
+    for (const name of ['gd-editor-wrap', 'grid-cell-editor', 'gd-editor-wrap \\.ce-enum-select']) {
+      const block = rule(name);
+      expect(block, name).toMatch(/flex:\s*1 1 auto;/);
+      expect(block, name).toMatch(/height:\s*100%;/);
+      expect(block, name).toMatch(/min-width:\s*0;/);
+    }
+    for (const name of ['gd-expr-toggle,\\s*\\.gd-fk-toggle', 'gd-editor-wrap \\.gd-dt-toggle']) {
+      const block = rule(name);
+      expect(block, name).toMatch(/width:\s*16px;/);
+      expect(block, name).toMatch(/flex-shrink:\s*0;/);
+    }
   });
 
   it.each(['gd-toolbar', 'gd-batch-bar', 'gd-search', 'gd-expr-hint', 'gd-invalid-bar', 'gd-aggregate', 'gd-load-bar'])(

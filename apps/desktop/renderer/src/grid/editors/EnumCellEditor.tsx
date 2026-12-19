@@ -19,14 +19,16 @@ import { buildEnumOptions } from './valueEditorModel';
 export interface EnumCellEditorProps {
   /** 数据库定义值（DDL 顺序）；空数组/null = 元数据不足 */
   values: readonly string[];
-  /** 当前值（null = NULL；'' = 空串成员） */
-  value: string | null;
+  /** 当前值（null = NULL；'' = 空串成员；undefined = 表达式暂无对应成员） */
+  value: string | null | undefined;
   /** 是否可空；undefined = 未知（不拦，由数据库判定） */
   nullable?: boolean | null;
   /** 选中某个选项（含 NULL） */
   onChange: (value: string | null) => void;
   /** 是否自动聚焦 */
   autoFocus?: boolean;
+  /** 格内编辑器切到别格时关闭，浮层自行管理焦点。 */
+  onBlur?: () => void;
 }
 
 export function EnumCellEditor({
@@ -35,6 +37,7 @@ export function EnumCellEditor({
   nullable,
   onChange,
   autoFocus = false,
+  onBlur,
 }: EnumCellEditorProps) {
   const options = buildEnumOptions(values, nullable);
   if (options.length === 0) {
@@ -68,6 +71,7 @@ export function EnumCellEditor({
       data-testid="ce-enum-select"
       value={selected}
       autoFocus={autoFocus}
+      onBlur={onBlur}
       onChange={(e) => {
         // 合成事件也只能提交本次渲染的可选成员，不能仅凭 ID 解码写入。
         const hit = options.find((o) => o.value === e.target.value);
