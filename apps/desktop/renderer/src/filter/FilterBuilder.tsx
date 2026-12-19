@@ -83,6 +83,7 @@ export interface FilterBuilderProps {
   initialConditionId?: string;
   /** 宿主有应用按钮时，传入同一份草稿的编译结果。 */
   preview?: OpenTablePreview;
+  mysqlView?: boolean;
   onChange: (next: FilterModel) => void;
   columns: ColumnMeta[];
   /**
@@ -194,9 +195,35 @@ export function filterFocusTarget(model: FilterModel, id?: string): { id: string
   return { id, selector: needsValue(matches[0].operator) ? '.fb-value input, .fb-value select' : 'select.fb-op' };
 }
 
-export function FilterBuilder({ model, initialConditionId, preview: supplied, onChange, columns, connId, database, table, schema, onToast }: FilterBuilderProps) {
-  const preview = useMemo(() => supplied ?? openTableSqlPreview(model, schema !== undefined ? columns : undefined),
-    [supplied, model, columns, schema]);
+/** 只有普通 MySQL 表可切换显示方式，宿主的应用、保存与绑定仍使用原草稿。 */
+export function previewForBuilder(
+  { model, columns, schema, mysqlView, preview }: Pick<FilterBuilderProps, 'model' | 'columns' | 'schema' | 'mysqlView' | 'preview'>,
+  forUnion: boolean,
+): OpenTablePreview {
+  if (forUnion && schema === undefined && !mysqlView) return openTableSqlPreview(model, undefined, true);
+  return preview ?? openTableSqlPreview(model, schema !== undefined ? columns : undefined, mysqlView);
+}
+
+export async function copyWherePreview(
+  preview: OpenTablePreview,
+  getClipboard: () => Pick<Clipboard, 'writeText'> | undefined = () => navigator.clipboard,
+): Promise<string | undefined> {
+  if (preview.error || !preview.where || !preview.label) return;
+  try {
+    const clipboard = getClipboard();
+    if (!clipboard?.writeText) return '复制失败：剪贴板不可用，请手动复制预览';
+    await clipboard.writeText(preview.label);
+    return '已复制 WHERE';
+  } catch {
+    return '复制失败：无法写入剪贴板，请检查权限或手动复制预览';
+  }
+}
+
+export function FilterBuilder({ model, initialConditionId, preview: supplied, mysqlView, onChange, columns, connId, database, table, schema, onToast }: FilterBuilderProps) {
+  const [forUnion, setForUnion] = useState(false);
+  const [copying, setCopying] = useState(false);
+  const preview = useMemo(() => previewForBuilder({ model, columns, schema, mysqlView, preview: supplied }, forUnion),
+    [supplied, model, columns, schema, mysqlView, forUnion]);
   /**
    * 🔴 两个计数刻意不同源：
    *  - `effective` = **会真进 WHERE** 的条件数（`effectiveConditionCount`，与 buildWhere 同判据）
@@ -310,6 +337,16 @@ export function FilterBuilder({ model, initialConditionId, preview: supplied, on
   }, [model, onChange, columns, allCondIds]);
 
   const reset = useCallback(() => onChange(emptyFilter()), [onChange]);
+  const copyBlocked = copying ? '正在复制 WHERE' : preview.error ? '条件无效，请先修正'
+    : !effective || !preview.where || !preview.label ? '无有效条件可复制' : '';
+  const copyPreview = async () => {
+    if (copyBlocked) return;
+    setCopying(true);
+    const message = await copyWherePreview(preview);
+    if (!rootRef.current) return;
+    setCopying(false);
+    if (message) onToast?.(message);
+  };
 
   return (
     <div className="filter-builder" ref={rootRef}>
@@ -406,7 +443,7 @@ export function FilterBuilder({ model, initialConditionId, preview: supplied, on
         </button>
       </div>
 
-      {/* WHERE 预览：参数化 SQL 原文（红线 2 的可视化证据 —— 值不进文本） */}
+      {/* 展示和复制共用预览全文，应用时仍按模型参数化执行。 */}
       <div className="fb-preview">
         <div className="fb-preview-head">
           <span>WHERE 预览</span>
@@ -415,6 +452,17 @@ export function FilterBuilder({ model, initialConditionId, preview: supplied, on
             {disabledCount > 0 ? ` · ${disabledCount} 条已停用` : ''}
             {skippedCount > 0 ? ` · ${skippedCount} 条未填完已跳过` : ''}
           </span>
+          {schema === undefined && !mysqlView && (
+            <label className="fb-preview-union" title="使用适合 UNION 派生查询的文本写法，不改变筛选的执行方式">
+              <input type="checkbox" data-testid="fb-preview-union" checked={forUnion}
+                onChange={e => setForUnion(e.target.checked)} />
+              用于 UNION（仅预览和复制）
+            </label>
+          )}
+          <button type="button" className="fb-btn sm" data-testid="fb-copy-where"
+            disabled={!!copyBlocked} title={copyBlocked || '复制下方完整 WHERE 预览'} onClick={copyPreview}>
+            {copying ? <><span className="spinner" aria-hidden="true" />复制中</> : '复制 WHERE'}
+          </button>
         </div>
         <pre className="filter-preview" data-testid="fb-preview">
           {preview.error || preview.label || '（无有效条件 → 不加 WHERE，返回全部行）'}

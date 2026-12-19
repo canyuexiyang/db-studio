@@ -1,10 +1,13 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { buildWhere, parseListInput, type FilterCondition, type FilterModel } from '@dbstudio/core-filter';
 import { appendFilterGroups, buildInGroups, planColumnQuickFilter, planInValues, splitInInput } from '../grid/filterBarModel';
 import type { ColumnMeta } from '@dbstudio/core-schema-cache';
-import { editFilterCondition, editLineInput, FilterBuilder, filterFocusTarget, lineInputValue, listInputValue, setGroupLogic } from './FilterBuilder';
+import {
+  copyWherePreview, editFilterCondition, editLineInput, FilterBuilder, filterFocusTarget, lineInputValue, listInputValue,
+  previewForBuilder, setGroupLogic,
+} from './FilterBuilder';
 import { DataNavigation } from '../workspace/dataNavigation';
 import { openTableSqlPreview } from './preview';
 
@@ -115,6 +118,89 @@ const pgColumn: ColumnMeta = {
   isUnique: false, autoIncrement: false, charset: null, collation: null,
   postgres: { oid: 25, typeKind: 'b', attributeNumber: 1, generated: false, insertable: true, updatable: true },
 };
+
+describe('完整筛选器复制 WHERE 预览', () => {
+  const model: FilterModel = { groups: [{ id: 'g', logic: 'AND', conditions: [
+    { id: 'c', column: 'note', operator: 'eq', value: "O'Brien" },
+  ] }] };
+  const props = { model, columns: [{ ...pgColumn, postgres: undefined }], onChange: vi.fn() };
+  const ordinary = openTableSqlPreview(model);
+  const portable = openTableSqlPreview(model, undefined, true);
+  const pg = openTableSqlPreview(model, [pgColumn]);
+
+  it('普通表默认可读且未勾选，视图和 PostgreSQL 不显示 UNION 选项', () => {
+    const regular = renderToStaticMarkup(createElement(FilterBuilder, props));
+    expect(regular).toMatch(/data-testid="fb-preview-union"[^>]*\/>/);
+    expect(regular.match(/<input [^>]*data-testid="fb-preview-union"[^>]*>/)?.[0]).not.toContain('checked');
+    expect(regular).toContain('用于 UNION（仅预览和复制）');
+    expect(regular).toContain('O&#x27;&#x27;Brien');
+    const view = renderToStaticMarkup(createElement(FilterBuilder, { ...props, mysqlView: true }));
+    const postgres = renderToStaticMarkup(createElement(FilterBuilder, { ...props, schema: 'public', columns: [pgColumn] }));
+    expect(view).toContain('CHAR(1327972978,6907246 USING utf8mb4)');
+    expect(postgres).toContain('WHERE &quot;note&quot;');
+    for (const html of [view, postgres]) expect(html).not.toContain('fb-preview-union');
+    for (const html of [regular, view, postgres]) {
+      expect(html).toMatch(/<button type="button"[^>]*data-testid="fb-copy-where"[^>]*>复制 WHERE<\/button>/);
+      expect(html.match(/<button [^>]*data-testid="fb-copy-where"[^>]*>/)?.[0]).not.toContain('disabled');
+    }
+    expect(props.onChange).not.toHaveBeenCalled();
+  });
+
+  it('切换只改变显示用的文本，传入的原编译结果、参数与草稿保持不变', () => {
+    const draft = structuredClone(model);
+    const input = { ...props, preview: ordinary };
+    expect(previewForBuilder(input, false)).toBe(ordinary);
+    expect(previewForBuilder(input, true)).toStrictEqual({
+      ...ordinary, label: 'WHERE `note` = CHAR(1327972978,6907246 USING utf8mb4)',
+    });
+    expect(previewForBuilder(input, false)).toBe(ordinary);
+    expect(previewForBuilder({ ...props, mysqlView: true, preview: portable }, true)).toBe(portable);
+    expect(previewForBuilder({ ...props, schema: 'public', columns: [pgColumn], preview: pg }, true)).toBe(pg);
+    expect(ordinary).toStrictEqual({ where: '`note` = ?', params: ["O'Brien"], label: "WHERE `note` = 'O''Brien'" });
+    expect(model).toStrictEqual(draft);
+  });
+
+  it('无条件、未填、停用、编码错误时禁用并说明原因，不触碰剪贴板', async () => {
+    const writeText = vi.fn();
+    const condition = model.groups[0].conditions[0];
+    for (const conditions of [[], [{ ...condition, enabled: false }], [{ ...condition, value: undefined }],
+      [{ ...condition, value: 'private\ud800' }]]) {
+      const draft = { groups: [{ ...model.groups[0], conditions }] };
+      const html = renderToStaticMarkup(createElement(FilterBuilder, { ...props, model: draft }));
+      const button = html.match(/<button [^>]*data-testid="fb-copy-where"[^>]*>/)?.[0];
+      expect(button).toContain('disabled');
+      expect(button).toMatch(/title="[^"]*有效条件|title="[^"]*无效/);
+      await copyWherePreview(openTableSqlPreview(draft), () => ({ writeText }));
+    }
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it('逐字复制当前预览全文，写入完成前不宣告成功', async () => {
+    const long = appendFilterGroups(null, [{ conditions: [{ column: 'note', operator: 'eq', value: '😀'.repeat(8000) }] }]);
+    for (const preview of [ordinary, portable, pg, openTableSqlPreview(long)]) {
+      let release!: () => void;
+      const pending = new Promise<void>(resolve => { release = resolve; });
+      const writeText = vi.fn(() => pending);
+      const notice = vi.fn();
+      const result = copyWherePreview(preview, () => ({ writeText })).then(notice);
+      expect(writeText.mock.calls).toEqual([[preview.label]]);
+      await Promise.resolve();
+      expect(notice).not.toHaveBeenCalled();
+      release();
+      await result;
+      expect(notice.mock.calls).toEqual([['已复制 WHERE']]);
+    }
+  });
+
+  it('权限拒绝或接口不可用均不泄露预览和底层异常', async () => {
+    const denied = () => { throw new Error('private ' + ordinary.label); };
+    for (const target of [() => undefined, denied, () => ({ writeText: async () => denied() })]) {
+      const message = await copyWherePreview(ordinary, target);
+      expect(message).toMatch(/复制失败.*剪贴板.*手动/);
+      expect(message).not.toMatch(/private|Brien|note/);
+    }
+  });
+});
 
 describe('完整筛选器单值与区间的换行', () => {
   const raw = 'A\r\nB\nC\rD\\n';

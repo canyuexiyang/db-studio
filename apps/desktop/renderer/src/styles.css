@@ -2702,6 +2702,7 @@ pre.detail-ddl {
 .fb-preview-head {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: var(--sp-3);
   padding: 4px 8px;
   border-bottom: 1px solid var(--border);
@@ -2711,6 +2712,14 @@ pre.detail-ddl {
   color: var(--text-dim);
 }
 .fb-preview-count { margin-left: auto; font-weight: 400; }
+.fb-preview-union {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  white-space: nowrap;
+  font-weight: 400;
+  cursor: pointer;
+}
 .filter-preview {
   margin: 0;
   padding: 7px 8px;
@@ -6798,7 +6807,8 @@ button.es-card:hover {
 /* ---------- P1-15：筛选条件「临时停用」开关 ---------- */
 
 /* 最左 16px 列：小方框，平时淡灰，hover 行时加深（与 .fb-del 同族的降噪策略） */
-.fb-enable {
+.fb-enable,
+.fb-preview-union input {
   width: 13px;
   height: 13px;
   margin: 0;
@@ -6807,7 +6817,8 @@ button.es-card:hover {
   justify-self: center;
 }
 
-.fb-enable:focus-visible {
+.fb-enable:focus-visible,
+.fb-preview-union input:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--focus-ring);
   border-radius: 3px;

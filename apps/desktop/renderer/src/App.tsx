@@ -7005,6 +7005,7 @@ if (table.kind === 'table') {
                 onChange={setFilterDraft}
                 columns={draftColumns}
                 preview={draftPreview}
+                mysqlView={draftTable?.kind === 'view'}
                 // V18：方案按表持久化（三元组 → tableKey），保存失败的原因经 toast 出来
                 connId={openTab.connId}
                 database={openTab.database}
