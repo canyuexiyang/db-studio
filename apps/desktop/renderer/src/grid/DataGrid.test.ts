@@ -45,6 +45,16 @@ function installWindowStorage(initial: Record<string, string> = {}) {
 
 const REAL_WINDOW = (globalThis as { window?: unknown }).window;
 
+it('表元数据的 nullable 传至网格，下拉、值浮层与菜单/快捷键都使用同列约束', () => {
+  const pane = readFileSync(new URL('../workspace/TablePane.tsx', import.meta.url), 'utf8');
+  expect(pane).toMatch(/const columns = useMemo<GridColumn\[\]>[\s\S]*?nullable:\s*c\.nullable,/);
+  const grid = readFileSync(new URL('./DataGrid.tsx', import.meta.url), 'utf8');
+  expect(grid).toMatch(/<EnumCellEditor\s[^>]*?nullable=\{columns\[editing!\.col\]\?\.nullable/);
+  expect(grid).toMatch(/<ValueEditorPopover\s[^<]*?nullable=\{ctx\.nullable\}/);
+  expect(grid).toMatch(/const setCellNull = useCallback\([\s\S]*?if \(enumNullReason\([^;]*?\)\) return;\s+onCellEdited\(row, col, null\)/);
+  expect(grid).toMatch(/canSetNull=\{[^}]*!ctxEnumNullReason/);
+});
+
 beforeEach(() => {
   installWindowStorage();
 });

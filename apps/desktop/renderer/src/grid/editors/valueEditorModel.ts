@@ -18,6 +18,8 @@
  *      才会产出嵌入 SQL 的值。
  */
 
+import { formatChangeValue, quoteChangeText } from '@dbstudio/core-mutation';
+
 // ---------- 列类型判定 ----------
 
 /** 参与"能不能写空串"判定的类型族 */
@@ -227,8 +229,8 @@ export function validateEnumValue(
     return { ok: false, reason: '空的枚举取值：NULL 只能由「设为 NULL」显式产生' };
   }
   if (values.includes(v)) return { ok: true };
-  const shown = values.map((x) => (x === '' ? "''" : x)).join('、');
-  return { ok: false, reason: `「${v === '' ? "''" : v}」不是本列定义的枚举值（合法值：${shown}）` };
+  const shown = values.map(enumValueLabel).join('、');
+  return { ok: false, reason: `「${enumValueLabel(v)}」不是本列定义的枚举值（合法值：${shown}）` };
 }
 
 // ---------- T25：四个值编辑动作 ----------
@@ -375,8 +377,12 @@ export function menuStateOf(action: CellValueAction, ctx: CellEditContext): Menu
       return canEditValue(ctx);
     case 'empty-string':
       return acceptsEmptyString(ctx);
-    case 'null':
-      return canEditValue(ctx); // 是否已是原始 NULL 由宿主的 canSetNull 判定
+    case 'null': {
+      const gate = canEditValue(ctx);
+      if (!gate.enabled) return gate;
+      const reason = enumNullReason(columnTypeBase(ctx.dataType), ctx.nullable);
+      return reason ? { enabled: false, reason } : OK;
+    }
     case 'default':
       return canUseDefault(ctx);
     case 'discard':
@@ -474,6 +480,11 @@ export interface EnumOption {
 /** NULL 选项的下标编码前缀 —— 与真实枚举值按下标区分，绝不靠字符串猜 */
 export const NULL_OPTION = 'x:null';
 
+/** 只有已确认非空的 ENUM 拒绝新设 NULL。右键与 ⌥0 对已有 NULL 的操作是撤销。 */
+export function enumNullReason(kind: string | undefined, nullable: boolean | null | undefined, undoNull = false): string {
+  return kind === 'enum' && nullable === false && !undoNull ? '该列为 NOT NULL，写入 NULL 会被数据库拒绝' : '';
+}
+
 /** 第 i 个定义值的 option value 编码 */
 export function enumOptionValue(index: number): string {
   return `v:${index}`;
@@ -494,7 +505,7 @@ export function enumOptionActual(
 /**
  * 构造 ENUM 下拉选项：**只有数据库定义值**。
  *
- * 顺序：定义值（DDL 顺序）→ 末尾追加 NULL（若列可空或可空性未知）。
+ * 顺序：定义值（DDL 顺序）→ 末尾追加 NULL（非空列禁用）。
  *
  * 🔴 NULL 与空串在这里是**两个独立的选项**：空串是定义值之一（`v:i`），
  *    NULL 是「根本不取值」（`x:null`）—— 编码不同、写入结果不同。
@@ -512,19 +523,18 @@ export function buildEnumOptions(
     disabledReason: '',
   }));
   // 可空性未知（undefined/null）时不拦：数据库会在执行时判定，预览里看得到真实 SQL
-  const nullAllowed = nullable !== false;
   out.push({
     value: NULL_OPTION,
     actual: null,
     label: 'NULL',
-    disabledReason: nullAllowed ? '' : '该列为 NOT NULL，写入 NULL 会被数据库拒绝',
+    disabledReason: enumNullReason('enum', nullable),
   });
   return out;
 }
 
-/** 枚举值的展示文案：空串渲染成 `''` 而不是一片空白（与 formatChangeValue 同口径） */
+/** 标签沿用变更预览的空串和不可见字符规则。带引号的成员本身也要转义，避免与文字 NULL 同形。 */
 export function enumValueLabel(v: string): string {
-  return v === '' ? "''" : v;
+  return /^null$/i.test(v) || /['"]/.test(v) ? quoteChangeText(v) : formatChangeValue(v);
 }
 
 // ---------- T37：日期时间文本 ↔ 控件 ----------

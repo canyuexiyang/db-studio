@@ -14,6 +14,7 @@ import { createElement as h } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, it, expect } from 'vitest';
 import { ValueEditorPopover, type ValueEditorPopoverProps } from './ValueEditorPopover';
+import { EnumCellEditor } from './EnumCellEditor';
 import { resolveColumnTypeInfo, type MenuItemState } from './valueEditorModel';
 
 const OK: MenuItemState = { enabled: true, reason: '' };
@@ -56,6 +57,39 @@ function tag(html: string, testid: string): string {
 }
 
 describe('T25 浮层：ENUM 非法定义值不许经「好」写入', () => {
+  it('非空 ENUM 浮层同时禁用 NULL 选项和按钮，已有合法成员可提交', () => {
+    const html = render({ nullable: false });
+    expect(html).toMatch(/<option[^>]*value="x:null"[^>]*disabled[^>]*NOT NULL/);
+    expect(tag(html, 'ce-btn-null')).toContain('disabled');
+    expect(tag(html, 'ce-btn-null')).toContain('NOT NULL');
+    expect(tag(html, 'ce-value-editor-ok')).not.toContain('disabled');
+    const missing = render({ nullable: false, initialValue: null });
+    expect(tag(missing, 'ce-value-editor-ok')).toContain('disabled');
+    expect(tag(missing, 'ce-value-editor-ok')).toContain('NOT NULL');
+  });
+
+  it('未知或允许为空时，仍可选择并确认 SQL NULL', () => {
+    for (const nullable of [true, null, undefined]) {
+      const html = render({ nullable, initialValue: null });
+      expect(html).toMatch(/<option[^>]*value="x:null"[^>]*selected/);
+      expect(tag(html, 'ce-btn-null')).not.toContain('disabled');
+      expect(tag(html, 'ce-value-editor-ok')).not.toContain('disabled');
+    }
+  });
+
+  it('外部 change 不能提交禁用或不存在的选项，保留文字标记与空串成员的真实值', () => {
+    const values = ['paid', '', 'NULL', 'null', 'x:null', 'v:3'];
+    for (const nullable of [false, true, null, undefined]) {
+      const changes: (string | null)[] = [];
+      const editor = EnumCellEditor({ values, value: 'paid', nullable, onChange: v => changes.push(v) });
+      const select = editor.props as { onChange: (e: { target: { value: string } }) => void };
+      for (const value of ['x:null', '', 'v:99', 'v:01', 'v:0', 'v:1', 'v:2', 'v:3', 'v:4', 'v:5']) {
+        select.onChange({ target: { value } });
+      }
+      expect(changes).toEqual(nullable === false ? values : [null, ...values]);
+    }
+  });
+
   it('当前值是定义值 → 「好」可点（对照，防一刀切禁用）', () => {
     const html = render({ initialValue: 'paid' });
     expect(tag(html, 'ce-value-editor-ok')).not.toContain('disabled');

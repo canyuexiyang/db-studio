@@ -120,6 +120,7 @@ import {
   canEditValue,
   canUseDefault,
   describeDefaultAction,
+  enumNullReason,
   resolveColumnTypeInfo,
   resolveValueEdit,
   type CellEditContext,
@@ -1442,6 +1443,12 @@ export function DataGrid(props: DataGridProps) {
     editable && !(row < source.rowCount ? columns[col]?.readOnly : columns[col]?.insertReadOnly),
   [editable, source, columns]);
 
+  /** 每列的类型信息（ENUM/日期判定只算一次，列数组变化才重算） */
+  const columnInfos = useMemo<ColumnTypeInfo[]>(
+    () => columns.map((c) => resolveColumnTypeInfo(c)),
+    [columns],
+  );
+
   const setCellNull = useCallback(
     (row: number, col: number) => {
       if (!cellWritable(row, col)) return;
@@ -1449,11 +1456,12 @@ export function DataGrid(props: DataGridProps) {
       if (cur === null || cur === undefined) {
         if (source.isDirty(row, col)) onCellCleared?.(row, col);
       } else {
+        if (enumNullReason(columnInfos[col]?.kind, columns[col]?.nullable)) return;
         onCellEdited(row, col, null);
       }
       bumpSelection();
     },
-    [cellWritable, source, onCellEdited, onCellCleared, bumpSelection],
+    [cellWritable, source, columns, columnInfos, onCellEdited, onCellCleared, bumpSelection],
   );
 
   /**
@@ -2381,12 +2389,6 @@ export function DataGrid(props: DataGridProps) {
     y: number;
   } | null>(null);
 
-  /** 每列的类型信息（ENUM/日期判定只算一次，列数组变化才重算） */
-  const columnInfos = useMemo<ColumnTypeInfo[]>(
-    () => columns.map((c) => resolveColumnTypeInfo(c)),
-    [columns],
-  );
-
   /**
    * T36/T37：正在编辑的那一格的类型 —— 决定格内是 ENUM 下拉、日期控件入口，
    * 还是普通文本输入框。
@@ -2462,6 +2464,9 @@ export function DataGrid(props: DataGridProps) {
     () => (ctxMenu ? contextOf(ctxMenu.row, ctxMenu.col, ctxMenu.column) : null),
     [ctxMenu, contextOf],
   );
+  const ctxEnumNullReason = ctxMenu
+    ? enumNullReason(columnInfos[ctxMenu.col]?.kind, ctxEditContext?.nullable, ctxMenu.cellValue === null)
+    : '';
 
   /**
    * T20：菜单打开时，「选中行」上**真实存在**的脏格。
@@ -3465,7 +3470,7 @@ export function DataGrid(props: DataGridProps) {
           menu={ctxMenu}
           hasSelection={selection.ranges.length > 0 || selection.selectedRows.length > 0}
           canSetNull={
-            cellWritable(ctxMenu.row, ctxMenu.col) &&
+            cellWritable(ctxMenu.row, ctxMenu.col) && !ctxEnumNullReason &&
             // 「已是原始 NULL」时禁用：设 NULL 是空操作（有脏改动时仍可用 —— ⌥0 的幂等清除）
             !(source.raw(ctxMenu.row, ctxMenu.col) === null && !source.isDirty(ctxMenu.row, ctxMenu.col))
           }
@@ -3513,7 +3518,7 @@ export function DataGrid(props: DataGridProps) {
                 ? '该 PostgreSQL 字段当前不可写'
                 : !editable
                 ? '该表无主键/唯一键，无法安全定位行，网格为只读'
-                : undefined
+                : ctxEnumNullReason
           }
           columnDataType={ctxMenu ? (columns[ctxMenu.col]?.dataType ?? '') : ''}
           onClose={() => setCtxMenu(null)}
@@ -3675,6 +3680,7 @@ export function DataGrid(props: DataGridProps) {
               isInsertRow={t.row >= source.rowCount}
               emptyState={acceptsEmptyString(ctx)}
               canSetNull={ctx.editable && !readOnly}
+              nullable={ctx.nullable}
               useDefaultState={canUseDefault(ctx)}
               useDefaultHint={describeDefaultAction(ctx)}
               originalValue={source.raw(t.row, t.col)}

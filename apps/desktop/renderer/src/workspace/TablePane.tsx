@@ -371,6 +371,7 @@ export function TablePane({
         dataType: c.dataType,
         width: c.postgres?.oid === 1700 ? 230 : c.postgres?.oid === 20 ? 200 : c.name === 'id' ? 90 : 150,
         isPrimaryKey: c.isPrimaryKey,
+        nullable: c.nullable,
         enumValues: c.postgres?.enumValues?.slice(),
         readOnly: !canWritePgCell(table, index, false),
         insertReadOnly: !canWritePgCell(table, index, true),

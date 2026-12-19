@@ -14,7 +14,7 @@
  *     改为显示原因 —— 一个只能瞎猜的下拉比没有下拉更危险。
  */
 
-import { buildEnumOptions, enumOptionActual } from './valueEditorModel';
+import { buildEnumOptions } from './valueEditorModel';
 
 export interface EnumCellEditorProps {
   /** 数据库定义值（DDL 顺序）；空数组/null = 元数据不足 */
@@ -69,8 +69,9 @@ export function EnumCellEditor({
       value={selected}
       autoFocus={autoFocus}
       onChange={(e) => {
-        const hit = enumOptionActual(e.target.value, values);
-        if (hit) onChange(hit.actual);
+        // 合成事件也只能提交本次渲染的可选成员，不能仅凭 ID 解码写入。
+        const hit = options.find((o) => o.value === e.target.value);
+        if (hit && !hit.disabledReason) onChange(hit.actual);
       }}
     >
       {selected === '' ? (

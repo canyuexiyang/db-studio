@@ -23,6 +23,7 @@ import {
   dateTimeFidelityNote,
   describeDefaultAction,
   enumOptionActual,
+  enumNullReason,
   enumOptionValue,
   isCalendarDate,
   isClockTime,
@@ -300,6 +301,43 @@ describe('T36 validateEnumValue（不合法枚举不写入）', () => {
 });
 
 describe('T36 buildEnumOptions（空串与 NULL 是两个独立选项）', () => {
+  it('右键和 ⌥0 禁止新增非空 ENUM 的 NULL，已是 NULL 时仍可撤回脏值', () => {
+    expect(enumNullReason('enum', false, false)).toContain('NOT NULL');
+    expect(enumNullReason('enum', false, true)).toBe('');
+    for (const nullable of [null, undefined, true]) expect(enumNullReason('enum', nullable)).toBe('');
+    for (const kind of ['numeric', 'text', 'set', 'unknown']) expect(enumNullReason(kind, false)).toBe('');
+  });
+
+  it('标记、引号、首尾或连续空格及转义外观的成员各有唯一可见文案，按 ID 原文回读', () => {
+    const values = ['paid', '', 'NULL', 'null', 'x:null', 'v:3', "''", "'NULL'", '"NULL"', '"null"',
+      "'paid'", "a'b", ' ', '  ', 'a b', 'a  b', ' NULL', '\tNULL', '\\tNULL', '\0', '\\u0000', '😀'];
+    for (const nullable of [true, false, undefined, null]) {
+      const options = buildEnumOptions(values, nullable);
+      const labels = options.map(o => o.label.trim().replace(/\s+/g, ' '));
+      expect(new Set(labels).size).toBe(values.length + 1);
+      expect(labels.slice(0, 6)).toEqual(['paid', "''", '"NULL"', '"null"', 'x:null', 'v:3']);
+      expect(labels.at(-1)).toBe('NULL');
+      for (const [i, o] of options.entries()) {
+        const actual = i === values.length ? null : values[i];
+        expect(o.actual).toBe(actual);
+        expect(enumOptionActual(o.value, values)).toEqual({ actual });
+        expect(!!o.disabledReason).toBe(actual === null && nullable === false);
+      }
+    }
+  });
+
+  it('确认非空的 ENUM 禁止新写 NULL，空串、未知可空性与非枚举仍沿用原规则', () => {
+    const col = textCtx({ dataType: "ENUM('','NULL')", nullable: false, enumValues: ['', 'NULL'] });
+    expect(menuStateOf('null', col)).toEqual({ enabled: false, reason: expect.stringContaining('NOT NULL') });
+    expect(resolveValueEdit('null', col)).toBeNull();
+    expect(resolveValueEdit('empty-string', col)).toEqual({ kind: 'commit', value: '', valueKind: 'literal' });
+    for (const c of [{ ...col, nullable: true }, { ...col, nullable: undefined }, { ...col, nullable: null },
+      textCtx({ nullable: false, dataType: 'decimal(12,2)' }), textCtx({ nullable: false, dataType: "set('a')" })]) {
+      expect(resolveValueEdit('null', c)).toEqual({ kind: 'commit', value: null, valueKind: 'literal' });
+    }
+    expect(resolveValueEdit('discard', { ...col, cellDirty: true })).toEqual({ kind: 'discard' });
+  });
+
   it('定义值 + NULL 选项；空串的 label 渲染成 \'\' 而不是空白', () => {
     const opts = buildEnumOptions(['', 'paid'], true);
     expect(opts).toHaveLength(3);
