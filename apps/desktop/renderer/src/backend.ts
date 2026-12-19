@@ -85,6 +85,7 @@ import { mongoDemo, DEMO_MONGO_VERSION } from './mongo/demoMongo';
 import type { MongoRole } from '@dbstudio/core-driver-mongodb/protocol';
 import {
   DEMO_DATABASES,
+  DEMO_ORDER_USERS,
   DEMO_TABLE_META,
   DEMO_WIDE_TABLE_META,
   DEMO_WIDE_TABLE_NAME,
@@ -806,12 +807,12 @@ const demoBackend: Backend = {
    * （`1000 + (r % 900)`），所以选出来的值在表里真实存在。
    */
   schemaGetReferencedValues: async (req) => {
-    const total = 900;
+    const total = DEMO_ORDER_USERS.count;
     const limit = Math.max(1, Math.min(500, Math.floor(req.limit ?? 200)));
     const kw = (req.keyword ?? '').trim();
     const items: { value: unknown; label: string }[] = [];
     for (let i = 0; i < total && items.length <= limit; i++) {
-      const id = 1000 + i;
+      const id = DEMO_ORDER_USERS.first + i;
       const label = `用户 ${id}`;
       if (kw && !String(id).includes(kw) && !label.includes(kw)) continue;
       items.push({ value: String(id), label });
@@ -893,19 +894,30 @@ const demoBackend: Backend = {
     const byOrderNo = req.database === 'order_db' && (req.table === 'order' || req.table === 'order_item')
       && req.where === '`order_no` = ?';
     const rows = demoRowCount(req.database, req.table);
-    const locate = byOrderNo ? demoOrderOffset : req.where === '`id` = ?' ? demoIdOffset : null;
-    const sourceOffset = locate && Array.isArray(req.whereParams) && req.whereParams.length === 1
-      ? locate(req.whereParams[0], rows) : null;
-    const total = locate ? Number(sourceOffset !== null) : rows;
+    const value = Array.isArray(req.whereParams) && req.whereParams.length === 1 ? req.whereParams[0] : null;
+    let sourceOffset: number | null = 0;
+    let total = rows;
+    let stride = 1;
+    if (byOrderNo || req.where === '`id` = ?') {
+      sourceOffset = byOrderNo ? demoOrderOffset(value, rows) : demoIdOffset(value, rows);
+      total = Number(sourceOffset !== null);
+    } else if (req.database === 'order_db' && req.table === 'order' && req.where === '`user_id` = ?') {
+      // 每个周期同一用户恰有一张订单，末尾不足一周期时只有靠前的用户有订单。
+      stride = DEMO_ORDER_USERS.count;
+      sourceOffset = demoIdOffset(value, stride, DEMO_ORDER_USERS.first);
+      total = sourceOffset === null ? 0 : Math.max(0, Math.ceil((rows - sourceOffset) / stride));
+    }
     const pageOffset = Math.max(0, req.offset ?? 0);
     const remaining = Math.max(0, total - pageOffset);
     const count = Math.min(remaining, req.limit ?? 3000);
     // id 是连续且唯一的主键。先从匹配区间的末端定位降序页，再按原行号只生成这一页。
     const first = req.orderBy?.[0];
     const descending = first?.column === 'id' && first.direction === 'DESC';
-    const start = (sourceOffset ?? 0) + (descending ? remaining - 1 : pageOffset);
-    const buildPage = req.table === DEMO_WIDE_TABLE_NAME ? buildDemoWidePayload : buildDemoPayload;
-    const payload = buildPage(count, start, descending ? -1 : 1);
+    const start = (sourceOffset ?? 0) + (descending ? remaining - 1 : pageOffset) * stride;
+    const direction = descending ? -1 : 1;
+    const payload = req.table === DEMO_WIDE_TABLE_NAME
+      ? buildDemoWidePayload(count, start, direction)
+      : buildDemoPayload(count, start, direction * stride);
     return {
       payload,
       elapsedMs: 8,

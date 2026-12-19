@@ -157,6 +157,63 @@ describe('MySQL 演示表按单个 id 等值定位', () => {
   });
 });
 
+describe('MySQL 演示用户反查订单', () => {
+  const where = '`user_id` = ?';
+
+  it('从 user.id 生成的等值条件只显示该用户的订单，整行按原始 id 回读', async () => {
+    const user = await open({ table: 'user', where: '`id` = ?', whereParams: [1003] });
+    const condition = filterByCellValue('user_id', user.reader.decodeCell(0, 0));
+    const built = buildWhere({ groups: [{ id: 'g', logic: 'AND', conditions: [condition] }] });
+    expect(built.sql).toBe(where);
+    const page = await open({ where, whereParams: built.params });
+    expect(page.ids).toEqual([4, 904, 1804, 2704]);
+    expect(page.hasMore).toBe(true);
+    for (let i = 0; i < 4; i++) {
+      const direct = await open({ offset: 3 + 900 * i, limit: 1 });
+      expect(page.reader.decodeRow(i)).toEqual(direct.reader.decodeRow(0));
+    }
+  });
+
+  it('全部 900 个用户的末行来自最后一个周期，末页不混入其他用户', async () => {
+    // 12,450,000 行包含 13,833 个完整周期，只有前 300 个用户有第 13,834 条订单。
+    for (let i = 0; i < 900; i++) {
+      const total = i < 300 ? 13_834 : 13_833;
+      const last = await open({ where, whereParams: [1000 + i], offset: total - 1, orderBy: [asc] });
+      expect(last.ids).toEqual([(total - 1) * 900 + i + 1]);
+      expect(last.reader.decodeCell(0, 2)).toBe(1000 + i);
+      expect(last.hasMore).toBe(false);
+    }
+  });
+
+  it('按 id 降序追加及偏移分页，无重叠或遗漏，空页保留列定义', async () => {
+    const request = { where, whereParams: [' 001299.000 '], orderBy: [desc, asc] };
+    const first = await open({ ...request, limit: undefined });
+    const more = await open({ ...request, limit: 6000 });
+    expect(more.ids).toEqual(Array.from({ length: 6000 }, (_, i) => 12_450_000 - i * 900));
+    expect(first.ids).toEqual(more.ids.slice(0, 3000));
+    expect(first.hasMore && more.hasMore).toBe(true);
+    expect((await open({ ...request, offset: 2999, limit: 2 })).ids).toEqual(more.ids.slice(2999, 3001));
+    const last = await open({ ...request, offset: 13_832 });
+    expect(last.ids).toEqual([1200, 300]);
+    expect(last.hasMore).toBe(false);
+    for (const [offset, limit, hasMore] of [[0, 0, true], [13_834, 0, false], [13_840, 1, false]] as const) {
+      const empty = await open({ ...request, offset, limit });
+      expect(empty.ids).toEqual([]);
+      expect(empty.hasMore).toBe(hasMore);
+      expect(empty.reader.payload.columns.map(c => c.name)).toEqual(DEMO_TABLE_META.columns.map(c => c.name));
+    }
+  });
+
+  it('无订单的用户、非法编号和非单个参数返回空结果', async () => {
+    for (const whereParams of [undefined, [], [1003, 1004], [999], [1900], [320000], ['1003.00000000000000001'],
+      ['1e3'], [true], [null], [[1003]], ['1003!'], [1003.1]]) {
+      const page = await open({ where, whereParams });
+      expect(page.ids).toEqual([]);
+      expect(page.hasMore).toBe(false);
+    }
+  });
+});
+
 describe('MySQL 演示订单与明细按订单号双向定位', () => {
   it('从明细第七行跳到订单、从降序首单反查明细，均按界面生成的单项条件定位', async () => {
     const detail = await open({ table: 'order_item', offset: 6, limit: 1 });

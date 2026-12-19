@@ -52,16 +52,18 @@ export const DEMO_TABLE_META: TableMeta = {
 
 const STATUSES = ['paid', 'unpaid', 'refunded'];
 const ORDER_NO_BASE = 100_000;
+/** 下单用户循环分配。订单生成、外键候选和反向查询共用同一值域。 */
+export const DEMO_ORDER_USERS = { first: 1000, count: 900 } as const;
 
-/** 演示表的 id 从 1 连续递增。先验证小数位全为零，避免转成 Number 时非整数被舍入。 */
-export function demoIdOffset(value: unknown, rows: number): number | null {
+/** 在连续编号中定位。先验证小数位全为零，避免转成 Number 时非整数被舍入。 */
+export function demoIdOffset(value: unknown, count: number, first = 1): number | null {
   if (typeof value === 'string') {
     const text = value.trim();
     if (!/^\+?\d+(?:\.0+)?$/.test(text)) return null;
     value = Number(text);
   }
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= rows
-    ? value - 1 : null;
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= first && value - first < count
+    ? value - first : null;
 }
 
 /** 订单与明细使用同一编号规则，但两表行数不同。只接受生成器能产生的完整编号。 */
@@ -72,14 +74,14 @@ export function demoOrderOffset(value: unknown, rows: number): number | null {
 }
 
 /** 造 rows。刻意让部分行为 NULL，用来验证 NULL 与空串的视觉区分 */
-export function buildDemoPayload(n: number, offset = 0, step: 1 | -1 = 1) {
+export function buildDemoPayload(n: number, offset = 0, step = 1) {
   const rows: unknown[][] = new Array(n);
   for (let i = 0; i < n; i++) {
     const r = offset + i * step;
     rows[i] = [
       String(r + 1), // R10 副作用：BIGINT 也是字符串
       `NO${ORDER_NO_BASE + r}`,
-      String(1000 + (r % 900)),
+      String(DEMO_ORDER_USERS.first + (r % DEMO_ORDER_USERS.count)),
       (r % 5000) === 0 ? null : ((r * 37) % 100000 / 100).toFixed(2),
       STATUSES[r % 3],
       // 微秒随行号递增，任何「过一遍 Date」的实现都会把它抹成 .000 或四舍五入到毫秒
