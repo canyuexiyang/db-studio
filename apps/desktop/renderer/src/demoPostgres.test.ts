@@ -84,6 +84,103 @@ describe('PostgreSQL 浏览器演示', () => {
   });
 });
 
+describe('PostgreSQL 演示表的 integer 主键', () => {
+  const idEdit = (newValue: unknown, id = 1) => ({
+    rowId: String(id - 1), column: 'id', oldValue: id, newValue, locate: 'pk' as const, locateValues: [id],
+  });
+  const noteEdit = { ...idEdit('改动'), column: 'note', oldValue: 'public 示例' };
+  const insert = (id: unknown, tempId = '3') => ({ tempId, values: { id, note: '新增' } });
+  function setup() {
+    const config = defaultConnectionConfig({ type: 'postgresql', id: 'pg', user: 'demo', readOnly: false });
+    const demo = postgresDemo(() => config);
+    const connId = config.id;
+    const target = { database: 'demo', schema: 'public', table: 'orders' };
+    demo.connect(connId);
+    type Request = Extract<Parameters<typeof demo.prepare>[0], { mode: 'grid' }>;
+    const prepare = (changes: Partial<Pick<Request, 'edits' | 'inserts' | 'deletes'>>) =>
+      demo.prepare({ mode: 'grid', connId, target, edits: [], inserts: [], deletes: [], ...changes });
+    const read = (id?: number) => {
+      const probe = id === undefined ? undefined : { columns: ['id'], values: [id] };
+      const result = new ColumnarReader(demo.openTable({ connId, target, probe }).payload);
+      return Array.from({ length: result.rowCount }, (_, row) => [result.decodeCell(row, 0), result.decodeCell(row, 1)]);
+    };
+    return { config, prepare, confirm: demo.confirm, read };
+  }
+
+  it.each([
+    ['1_2', 12], ['+0o_14', 12], ['-0x3_e8', -1000], ['0B_1101', 13],
+    ['-0', 0], [' +0_0100\t', 100], ['-0x80000000', -2147483648], ['2_147_483_647', 2147483647],
+  ] as const)('主键 %s 预演保留原绑定，提交和回读使用精确整数', (value, expected) => {
+    for (const adding of [true, false]) {
+      const { prepare, confirm, read } = setup();
+      const plan = prepare(adding ? { inserts: [insert(value)] } : { edits: [idEdit(value), noteEdit] });
+      expect(plan.rejected).toEqual([]);
+      expect(plan.statements[0].params[0]).toBe(value);
+      if (!adding) expect(plan.statements[0].probe).toEqual({ columns: ['id'], values: [1] });
+      expect(confirm(plan.planId!)).toMatchObject({ committed: true, completed: 1 });
+      expect(read(expected)).toEqual([[expected, adding ? '新增' : '改动']]);
+      expect(read(1)).toEqual(adding ? [[1, 'public 示例']] : []);
+      expect(read().length).toBe(adding ? 4 : 3);
+      expect(() => confirm(plan.planId!)).toThrow('已失效');
+    }
+  });
+
+  it('拒绝不符合 int4 词法和范围的主键，不能提交同批其他修改或回显值', () => {
+    const { prepare, read } = setup();
+    const before = read();
+    for (const value of ['2147483648', '-2147483649', '0x80000000', '1.0', '7e1', '0b2', '1__2', '', ' ', 'NaN', '机密']) {
+      for (const adding of [true, false]) {
+        const plan = prepare(adding ? { edits: [noteEdit], inserts: [insert(value)] } : { edits: [noteEdit, idEdit(value)] });
+        expect(plan.planId).toBeNull();
+        expect(plan.rejected).toEqual([{
+          rowId: adding ? '3' : '0', column: 'id', reason: expect.stringMatching(/integer/),
+        }]);
+        expect(plan.rejected[0].reason).not.toContain('机密');
+      }
+    }
+    for (const value of [null, 4.5, NaN, Infinity]) {
+      expect(prepare({ inserts: [insert(value)] }).planId).toBeNull();
+      expect(prepare({ edits: [idEdit(value)] }).planId).toBeNull();
+    }
+    expect(prepare({ inserts: [{ tempId: '3', values: { note: '没有主键' } }] }).planId).toBeNull();
+    expect(read()).toEqual(before);
+  });
+
+  it('拒绝占用已有主键、交换主键或同批产生相同主键，允许更新自己和复用已释放的键', () => {
+    const { prepare, confirm, read } = setup();
+    const before = read();
+    for (const changes of [
+      { edits: [idEdit('0x_2')] }, { inserts: [insert('0002')] },
+      { edits: [idEdit('2'), idEdit('1', 2)] }, { edits: [idEdit('12'), idEdit('0xC', 2)] },
+      { edits: [idEdit('-0')], inserts: [insert('0')] }, { inserts: [insert('10'), insert('0b1010', '4')] },
+    ]) {
+      const plan = prepare(changes);
+      expect(plan.planId).toBeNull();
+      expect(plan.rejected[0]).toMatchObject({ column: 'id', reason: expect.stringMatching(/重复|已存在/) });
+      expect(read()).toEqual(before);
+    }
+    expect(confirm(prepare({ edits: [idEdit('+01')] }).planId!).committed).toBe(true);
+    const plan = prepare({ edits: [idEdit('4'), noteEdit], inserts: [insert('1')] });
+    expect(confirm(plan.planId!).committed).toBe(true);
+    expect(read()).toEqual([[1, '新增'], [2, ''], [3, null], [4, '改动']]);
+  });
+
+  it.each([false, true])('确认时重新检查跨计划主键冲突，整批不生效且预演仅用一次，新增 %s', adding => {
+    const { prepare, confirm, read } = setup();
+    const changes = adding ? { inserts: [insert('0xD')], edits: [noteEdit] } : { edits: [noteEdit, idEdit('0xD')] };
+    const stale = prepare(changes);
+    expect(stale.planId).toBeTruthy();
+    expect(confirm(prepare({ inserts: [insert('13')] }).planId!).committed).toBe(true);
+    const before = read();
+    const result = confirm(stale.planId!);
+    expect(result).toMatchObject({ committed: false, completed: 0, results: [] });
+    expect(result.error?.message ?? result.conflicts[0]?.reason).toMatch(/重复|已存在/);
+    expect(() => confirm(stale.planId!)).toThrow('已失效');
+    expect(read()).toEqual(before);
+    expect(read(1)).toEqual([[1, 'public 示例']]);
+  });
+});
+
 describe('PostgreSQL 演示表的排序与分页', () => {
   const asc = (column: string) => ({ column, direction: 'ASC' as const });
   const desc = (column: string) => ({ column, direction: 'DESC' as const });

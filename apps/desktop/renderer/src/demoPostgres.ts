@@ -226,6 +226,46 @@ function outcome(database: string, queryId: string | null, payload: QueryOutcome
 
 type GridRequest = Extract<PgPrepareMutationRequest, { mode: 'grid' }>;
 
+// 预演与确认都检查主键。原定位键始终指向原行，约束则按 UPDATE、DELETE、INSERT 顺序即时生效。
+function planPrimaryKeys(request: GridRequest, rows: CellValue[][]) {
+  const ids = new Map<GridRequest['edits'][number] | GridRequest['inserts'][number], number>();
+  if (!request.inserts.length && !request.edits.some(edit => edit.column === 'id')) return { ids };
+  const occupied = new Set(rows.map(row => String(row[0])));
+  const moved = new Map<string, string>();
+  function reserve(value: unknown, rowId: string | null) {
+    let id: number;
+    try {
+      // int4 已校验范围且最多十位，补回解析时去掉的末尾零。负零也统一为整数 0。
+      const { rank, digits, point } = parseDemoNumber(String(value), 23);
+      id = rank * Number(digits.padEnd(point, '0'));
+    } catch {
+      return { rowId, column: 'id', reason: '主键不符合 integer 格式或超出范围' };
+    }
+    if (occupied.has(String(id))) return { rowId, column: 'id', reason: '主键重复，id 已存在' };
+    occupied.add(String(id));
+    return id;
+  }
+  for (const edit of request.edits) {
+    if (edit.column !== 'id') continue;
+    const original = String(edit.locateValues?.[0]);
+    occupied.delete(moved.get(original) ?? original);
+    const id = reserve(edit.newValue, edit.rowId);
+    if (typeof id !== 'number') return { rejected: id, kind: 'update' as const };
+    moved.set(original, String(id));
+    ids.set(edit, id);
+  }
+  for (const deletion of request.deletes) {
+    const original = String(deletion.locateValues[0]);
+    occupied.delete(moved.get(original) ?? original);
+  }
+  for (const insertion of request.inserts) {
+    const id = reserve(insertion.values.id, insertion.tempId);
+    if (typeof id !== 'number') return { rejected: id, kind: 'insert' as const };
+    ids.set(insertion, id);
+  }
+  return { ids };
+}
+
 /**
  * PostgreSQL 演示目录与草稿回放都在浏览器内存中。保存连接只添加配置，首次连接才创建数据。
  */
@@ -352,6 +392,10 @@ export function postgresDemo(connection: (id: string) => ConnectionConfig | unde
       const plan = buildMutationPlan(req.target.database, table, {
         updates: [...byRow.values()], inserts: req.inserts, deletes: req.deletes,
       });
+      if (!plan.rejected.length) {
+        const keys = planPrimaryKeys(req, rows);
+        if (keys.rejected) plan.rejected.push(keys.rejected);
+      }
       const planId = !plan.rejected.length && plan.statements.length ? crypto.randomUUID() : null;
       if (planId) plans.set(planId, structuredClone({ request: req, statements: plan.statements }));
       return {
@@ -369,21 +413,23 @@ export function postgresDemo(connection: (id: string) => ConnectionConfig | unde
       const completed = { outcome: 'ok', committed: true, completed: 0, results: [], returned: [], conflicts: [] } satisfies PgConfirmMutationResult;
       const byId = new Map(rows.map((row) => [String(row[0]), row]));
       const find = (value: unknown) => byId.get(String(value));
-      const conflict = (kind: SqlStatement['kind'], refId: string | null): PgConfirmMutationResult => {
-        const index = statements.findIndex((statement) => statement.kind === kind && statement.refId === refId);
+      const conflict = (kind: SqlStatement['kind'], refId: string | null, reason = '演示数据已变化，草稿仍在网格中'): PgConfirmMutationResult => {
+        const index = statements.findIndex((statement) => statement.kind === kind && statement.refId === (refId ?? undefined));
         return {
           ...completed, outcome: 'conflict', committed: false,
           conflicts: [{
             index, kind, refId: refId ?? undefined, expect: 'one', actual: 0, outcome: 'conflict',
-            executedBefore: index, reason: '演示数据已变化，草稿仍在网格中', sql: statements[index].sql,
+            executedBefore: index, reason, sql: statements[index].sql,
           }],
         };
       };
+      const keys = planPrimaryKeys(plan, rows);
+      if (keys.rejected) return conflict(keys.kind, keys.rejected.rowId, keys.rejected.reason);
       for (const edit of plan.edits) {
         const row = find(edit.locateValues?.[0]);
         const col = columns.findIndex((c) => c.name === edit.column);
         if (!row || col < 0 || !sameValue(row[col], edit.oldValue)) return conflict('update', edit.rowId);
-        row[col] = col === 0 ? Number(edit.newValue) : edit.newValue as CellValue;
+        row[col] = col === 0 ? keys.ids.get(edit)! : edit.newValue as CellValue;
       }
       for (const deletion of plan.deletes) {
         const index = rows.indexOf(find(deletion.locateValues[0]) ?? []);
@@ -391,9 +437,7 @@ export function postgresDemo(connection: (id: string) => ConnectionConfig | unde
         rows.splice(index, 1);
       }
       for (const insertion of plan.inserts) {
-        const { id } = insertion.values;
-        if (id == null || rows.some((row) => row[0] === Number(id))) return conflict('insert', insertion.tempId);
-        rows.push([Number(id), ...columns.slice(1).map((column) => (insertion.values[column.name] ?? null) as CellValue)]);
+        rows.push([keys.ids.get(insertion)!, ...columns.slice(1).map((column) => (insertion.values[column.name] ?? null) as CellValue)]);
       }
       tables.set(key(plan.connId, plan.target), rows);
       const count = statements.length;
