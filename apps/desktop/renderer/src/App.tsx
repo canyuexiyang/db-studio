@@ -58,6 +58,7 @@ import { isDocumentTab, useWorkspaceTabs, type TableTabState, type WorkspaceTab 
 import { dirtyEntriesOf } from './workspace/tabContextMenuModel';
 // 0.8.0（#46）：表数据拉取的并发闸门（同一 tab 只有最新请求的结果能写入）
 import { RequestGate } from './workspace/requestGate';
+import { reloadViewOptions, tableLoadFailure, type ReloadOptions } from './workspace/tableReload';
 // 0.8.0（#68）：SQL 执行前置流程期间的可中止闸门
 import { QueryCancelGate } from './editor/queryCancelGate';
 // 0.8.0（#79）：单槽位模态（脏改动守卫）的并发收口
@@ -139,7 +140,7 @@ import { TreeContextMenu, type TreeContextMenuState, type ContextMenuItem } from
 import { canWritePgCell, PasteReadGate, planBlankRowDraft, resolveEditability } from './workspace/editability';
 // T46：身份条与工具栏密度 / T47：行数口径（两者都是纯函数，单测钉住）
 import { isCollapsed, resolveIdentity, saveButton, toolbarDensity } from './workspace/identity';
-import { rowCountBasis } from './grid/gridStates';
+import { FILTER_CHANGE_FAILED, rowCountBasis } from './grid/gridStates';
 // P0-5：生产库删行/无 WHERE UPDATE 的第三层（输表名）判定 —— 纯函数，单测钉住
 import { previewRequiresText } from './grid/previewGuard';
 // P1-11：Toast 分级（ok/warn/error）+ 成功自动消失
@@ -658,7 +659,6 @@ export function App() {
   }, [memory, ws.tabs, ws.activeId, sources, ws.getTable, ws.patchTable]);
 
   const [rowHeightMode, setRowHeightMode] = useState<RowHeightMode>(() => loadPreferences().rowHeight);
-  type ReloadOptions = { keepSort?: boolean; sorts?: SortSpec[]; filter?: FilterModel | null; limit?: number };
   type SaveContinuation = { options: ReloadOptions; resolve: (rows: number | null) => void };
   const [preview, setPreview] = useState<{
     afterSave?: ReloadOptions;
@@ -1444,7 +1444,7 @@ export function App() {
           : await ensureConnectionRef.current?.(ctx.connId);
         if (!isCurrent()) return null;
         if (ensure === 'failed') {
-          ws.patchTable(tabId, { loading: false, loadError: '连接不可用，无法加载数据（原因见连接提示）' });
+          ws.patchTable(tabId, tableLoadFailure(opts, '连接不可用，无法加载数据（原因见连接提示）'));
           return null;
         }
         ws.patchTable(tabId, { loading: true });
@@ -1498,7 +1498,7 @@ export function App() {
           return null;
         }
         if (!gridColumnsMatchTable(table, out.payload)) {
-          ws.patchTable(tabId, { loading: false, staleSchema: true, loadError: '字段已变化，请刷新表结构后重试' });
+          ws.patchTable(tabId, { ...tableLoadFailure(opts, '字段已变化，请刷新表结构后重试'), staleSchema: true });
           return null;
         }
         if (opts.limit) setRowLimits(prev => ({ ...prev, [tabId]: opts.limit! }));
@@ -1534,8 +1534,9 @@ export function App() {
       } catch (e) {
         if (!isCurrent()) return null;
         const msg = e instanceof Error ? e.message : String(e);
-        setToast(`打开表失败：${msg}`);
-        ws.patchTable(tabId, { loading: false, loadError: msg });
+        if (!opts.filterChange) setToast(`打开表失败：${msg}`);
+        else if (activeTableIdRef.current === tabId) setToast(`${FILTER_CHANGE_FAILED}：${msg}`, 'error');
+        ws.patchTable(tabId, tableLoadFailure(opts, msg));
         return null;
       } finally {
         if (!ws.getTable(tabId)) gate.clear(tabId);
@@ -1601,7 +1602,7 @@ export function App() {
       await loadTable(
         tabId,
         { connId: t.connId, database: t.database, tableName: t.tableName, table: t.table },
-        { keepSort: true, sorts: t.sorts, filter: t.filter },
+        reloadViewOptions(t),
       );
     },
     [ws, loadTable],
@@ -2302,7 +2303,7 @@ export function App() {
       void loadTable(
         tabId,
         { connId: tab.connId, database: tab.database, tableName: tab.tableName, table: tab.table },
-        { keepSort: true, sorts: tab.sorts, filter: next },
+        reloadViewOptions(tab, next),
       );
       const notice = cellFilterNotice(column, op, label);
       setToast(notice.text, notice.tone);
@@ -3380,7 +3381,7 @@ export function App() {
         void loadTable(
           tabId,
           { connId: t.connId, database: t.database, tableName: t.tableName, table: t.table },
-          { keepSort: true, sorts: t.sorts, filter: next },
+          reloadViewOptions(t, next),
         );
       },
       onOpenFilterBuilder: (tab, draft, conditionId) => {
@@ -5175,7 +5176,7 @@ if (table.kind === 'table') {
     void loadTable(
       openTab.id,
       { connId: openTab.connId, database: openTab.database, tableName: openTab.tableName, table: openTab.table },
-      { keepSort: true, sorts: openTab.sorts, filter: next },
+      reloadViewOptions(openTab, next),
     );
   }, [openTab, draftTable, filterDraft, draftPreview.error, closeFilter, loadTable]);
 
@@ -5187,7 +5188,7 @@ if (table.kind === 'table') {
       void loadTable(
         openTab.id,
         { connId: openTab.connId, database: openTab.database, tableName: openTab.tableName, table: openTab.table },
-        { keepSort: true, sorts: openTab.sorts, filter: next },
+        reloadViewOptions(openTab, next),
       );
   }, [openTab, closeFilter, loadTable]);
 

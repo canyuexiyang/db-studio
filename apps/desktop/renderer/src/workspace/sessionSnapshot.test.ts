@@ -51,6 +51,12 @@ function queryTab(over: Partial<QueryTabState> = {}): QueryTabState {
 }
 
 describe('serializeSession：只存轻量元数据', () => {
+  it('筛选失败只留在当前表标签，不写入会话快照', () => {
+    const tab = tableTab({ loadError: { kind: 'filter-change', message: '不应持久化' } });
+    expect(serializeSession([tab], tab.id).tabs).toEqual([
+      { kind: 'table', connId: 'conn-1', database: 'shop', tableName: 'users' },
+    ]);
+  });
   it('table tab 只留 connId/database/tableName，不带 payload/table', () => {
     const payload = { rowCount: 3, columns: [], buffers: [], bufferCounts: [] };
     const snap = serializeSession(

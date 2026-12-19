@@ -22,6 +22,9 @@
  * `disconnected > 其余`：连接没了，零行/未查询都是次生现象。
  */
 
+import type { TableLoadError } from '../workspace/tableReload';
+
+export const FILTER_CHANGE_FAILED = '筛选变更未应用';
 export type GridStateKind = 'disconnected' | 'loading' | 'error' | 'idle' | 'empty' | 'truncated' | 'schema-changed' | 'ready';
 
 export interface GridStateInput {
@@ -29,7 +32,7 @@ export interface GridStateInput {
   disconnected: boolean;
   loading: boolean;
   /** 最近一次加载的真实错误文案；null = 没出错 */
-  error: string | null;
+  error: TableLoadError | null;
   /** 是否已经有载荷（null payload 且没在加载 = 尚未查询） */
   hasPayload: boolean;
   rowCount: number;
@@ -56,6 +59,7 @@ export interface GridState {
   title: string;
   /** 次文案（下一步能做什么）；空串 = 不显示 */
   hint: string;
+  retryLabel?: string;
   /** 语义色调，渲染层映射到 CSS 类，避免各处自己拼颜色 */
   tone: 'muted' | 'error' | 'warn' | 'normal';
 }
@@ -91,6 +95,13 @@ const EMPTY_NO_FILTER: GridState = {
 export function resolveGridState(input: GridStateInput): GridState {
   if (input.loading) return LOADING;
   if (input.error) {
+    if (typeof input.error !== 'string') return {
+      kind: 'error',
+      title: FILTER_CHANGE_FAILED,
+      hint: input.error.message,
+      retryLabel: '重新加载原结果',
+      tone: 'error',
+    };
     return {
       kind: 'error',
       title: '加载失败',

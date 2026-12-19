@@ -1,4 +1,7 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
+import { GridStateBlock } from './GridStateBlock';
 import { needsStateBlock, resolveGridState, rowCountBasis, type GridStateInput } from './gridStates';
 
 const base: GridStateInput = {
@@ -14,6 +17,26 @@ function state(patch: Partial<GridStateInput>) {
 }
 
 describe('T47 resolveGridState', () => {
+  it.each([false, true])('筛选变更失败时说明原条件未变并保留真实错误，已有筛选 %s', hasFilter => {
+    const error = { kind: 'filter-change' as const, message: '无效日期，无法完成请求' };
+    const failed = state({ error, hasFilter, disconnected: true });
+    expect(failed).toMatchObject({ kind: 'error', title: '筛选变更未应用', tone: 'error', hint: error.message });
+    expect(needsStateBlock(failed)).toBe(true);
+    const html = renderToStaticMarkup(createElement(GridStateBlock, { state: failed, onRetry() {} }));
+    expect(html).toContain('data-testid="grid-state-retry">重新加载原结果</button>');
+    expect(html).toContain(error.message);
+    expect(html).not.toContain('>重试<');
+    expect(state({ error, loading: true }).kind).toBe('loading');
+    expect(state({ error: null, hasFilter }).kind).toBe('ready');
+  });
+
+  it('已生效的筛选随普通刷新失败，仍提供重试而非恢复原结果', () => {
+    const failed = state({ error: '连接错误', hasFilter: true });
+    const html = renderToStaticMarkup(createElement(GridStateBlock, { state: failed, onRetry() {} }));
+    expect(html).toContain('加载失败');
+    expect(html).toContain('data-testid="grid-state-retry">重试</button>');
+    expect(html).not.toContain('筛选变更');
+  });
   it('预算连首行也无法加载时，展示独立截断状态', () => {
     const s = state({ rowCount: 0, truncated: true, hasFilter: true });
     expect(s.kind).toBe('truncated');
