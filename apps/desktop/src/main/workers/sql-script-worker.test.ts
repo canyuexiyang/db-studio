@@ -150,6 +150,21 @@ describe('SQL 脚本 worker 的编码校验', () => {
 describe('SQL 脚本 worker 的执行边界', () => {
   const insert = (table: string, id: number) => `INSERT INTO ${table} (id) VALUES (${id})`;
 
+  it.each([
+    ["'", '单引号'], ['"', '双引号'], ['`', '反引号'],
+    ['/*', '块注释'], ['/*!', '条件注释'], ['/*+', '优化器提示'],
+  ])('跨 256 KiB 的 %s 未闭合，即使允许跳过执行错误也不能进入确认或连接', async (start, kind) => {
+    const head = 'SELECT 1;\r\nSELECT 2\r\n'.padEnd(256 * 1024 - 1);
+    const { result, messages, connectWorker, query } = runScript(head + start + 'private;\nSELECT 3;', { onError: 'continue' });
+    const event = await result;
+    expect(event.type).toBe('error');
+    expect(event.message).toMatch(new RegExp('第 3 行.*' + kind + '.*未闭合'));
+    expect(event.message).not.toMatch(/private|SELECT|\.sql|file-|\.tmp/);
+    expect(messages).toEqual([event]);
+    expect(connectWorker).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
+  });
+
   it.each([['//', '/*', '*/'], ['-!-', '--\f', ''], ['##!', '#', '']])(
     '分隔符 %s 与注释 %s 起点在读取块末尾相遇，扫描和执行均只有三条语句', async (delimiter, start, end) => {
       const head = 'DELIMITER ' + delimiter + '\nSELECT 1' + delimiter + '\n';

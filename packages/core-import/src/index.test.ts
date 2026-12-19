@@ -937,6 +937,39 @@ describe('createStatementSplitter', () => {
     }
   });
 
+  it.each([
+    ["'", '单引号'], ['"', '双引号'], ['`', '反引号'],
+    ['/*', '块注释'], ['/*!', '条件注释'], ['/*+', '优化器提示'],
+  ])('%s 未闭合时在任意切分点均报告起始行，不输出残文', (start, kind) => {
+    const text = 'DELIMITER //\r\nSELECT 1//\r\nSELECT 2\r\n  ' + start + 'private;\r\nSELECT 3//';
+    for (let cut = 0; cut <= text.length; cut++) {
+      const out: [string, number][] = [];
+      const sp = createStatementSplitter((sql, line) => out.push([sql, line]));
+      sp.push(text.slice(0, cut));
+      sp.push(text.slice(cut));
+      expect(() => sp.flush()).toThrow(new RegExp('第 4 行.*' + kind + '.*未闭合'));
+      sp.flush();
+      expect(out).toEqual([['SELECT 1', 2]]);
+      expect(() => sp.push('SELECT 4//')).toThrow('已结束');
+    }
+  });
+
+  it('文件尾只有起始符、双写转义或转义前缀也不能当作闭合', () => {
+    for (const tail of ["'", "'x''", "'x\\", "'x\\'", '"x""', '`x``', '/*', '/*!', '/*+', '/* note*']) {
+      expect(() => splitScript('SELECT 1;\n' + tail, 1)).toThrow(/第 2 行.*未闭合/);
+    }
+  });
+
+  it('文件尾闭合的引号、注释和无需换行的行注释允许正常结束', () => {
+    for (const value of ["'a''b'", "'a\\'b'", '"a""b"', '"a\\"b"', '`a``b`', '/*!80000 1 */', '/*+ H */ 1']) {
+      const text = 'SELECT ' + value;
+      expect(splitScript(text, 1)).toEqual([[text, 1]]);
+    }
+    for (const note of ['--', '-- /*', '# "', '/* ` */']) {
+      expect(splitScript('SELECT 1 ' + note, 1)).toEqual([['SELECT 1', 1]]);
+    }
+  });
+
   it('残余语句（无结尾分隔符）在 flush 产出；纯空白/注释不产出', () => {
     expect(splitScript('SELECT 1', 3)).toEqual([['SELECT 1', 1]]);
     expect(splitScript(';;\n  ;\n', 5)).toEqual([]);

@@ -267,6 +267,8 @@ function createStatementSplitter(onStatement) {
   let stmtHasContent = false; // 当前语句缓冲是否已有实质内容（跳过前导空白/注释行）
   let line = 1; // 当前行号（1 基），全状态统一计数
   let stmtLine = 1; // 当前语句起始行
+  let openingLine = 1; // 引号或块注释可能在语句开始多行之后才出现
+  let commentKind = '';
   let atLineStart = true; // normal 态：是否处于「新行语句起始」（DELIMITER 判定用）
   let pending = ''; // 上次 push 末尾 peek 不足的尾巴，下次 push 拼回
   let eof = false;
@@ -418,14 +420,17 @@ function createStatementSplitter(onStatement) {
               return;
             }
             const marker = text[i + 2];
+            openingLine = line;
             if (marker === '!' || marker === '+') {
               // 条件注释与优化器提示由服务器解释，保留原文。
+              commentKind = marker === '!' ? '条件注释' : '优化器提示注释';
               state = ST_COND_COMMENT;
               bufAppend('/*' + marker);
               i += 3;
             } else {
               // 普通注释可以分隔词元，例如 SELECT/*...*/1。
               if (stmtHasContent) bufAppend(' ');
+              commentKind = '块注释';
               state = ST_BLOCK_COMMENT;
               i += 2;
             }
@@ -441,6 +446,7 @@ function createStatementSplitter(onStatement) {
         }
 
         if (c === "'" || c === '"' || c === '`') {
+          openingLine = line;
           state = c === "'" ? ST_SQ : c === '"' ? ST_DQ : ST_BT;
           bufAppend(c);
           i++;
@@ -531,6 +537,7 @@ function createStatementSplitter(onStatement) {
   }
 
   function flush() {
+    if (eof) return;
     eofFlushing = true;
     if (pending) {
       const tail = pending;
@@ -539,8 +546,14 @@ function createStatementSplitter(onStatement) {
       push(tail);
     }
     eof = true;
-    emit();
     eofFlushing = false;
+    // 最后一个引号可能在 pending 中，必须处理完尾块后才能判断是否闭合。
+    if (state !== ST_NORMAL && state !== ST_LINE_COMMENT) {
+      buf = '';
+      const kind = state === ST_SQ ? '单引号' : state === ST_DQ ? '双引号' : state === ST_BT ? '反引号' : commentKind;
+      throw new Error(`第 ${openingLine} 行开始的${kind}未闭合，请检查脚本`);
+    }
+    emit();
   }
 
   return {
