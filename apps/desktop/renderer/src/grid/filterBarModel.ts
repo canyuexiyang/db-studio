@@ -35,7 +35,6 @@ import {
   type LogicOp,
 } from '@dbstudio/core-filter';
 import type { ColumnMeta } from '@dbstudio/core-schema-cache';
-import { HEX_PREVIEW_BYTES, isHexTruncated, toHexText } from '../detail/hex';
 import { openTableSqlPreview } from '../filter/preview';
 
 /** 多值 IN 的上限：直接复用 core-clipboard 的口径（T23），不另立一套 */
@@ -45,6 +44,9 @@ export const QUICK_IN_LIMIT = IN_LIST_LIMIT;
 
 export type CellFilterInput = string | null | Uint8Array;
 
+/** 单个完整 bytea 快筛值的预算，独立于详情面板的 HEX 预览长度。 */
+const QUICK_BYTEA_LIMIT = 64 * 1024;
+
 /** 只有点击 PostgreSQL 二进制快筛时才展开字节。提示仍用长度摘要。 */
 export function planCellFilterValue(input: CellFilterInput, bytea = false) {
   if (!(input instanceof Uint8Array)) {
@@ -52,12 +54,19 @@ export function planCellFilterValue(input: CellFilterInput, bytea = false) {
     return { ok: true as const, value: input, label };
   }
   // 输入框和历史都必须能完整回读，截断后的值会错误匹配另一行。
-  if (isHexTruncated(input)) return {
+  if (input.byteLength > QUICK_BYTEA_LIMIT) return {
     ok: false as const,
-    reason: '二进制值有 ' + input.byteLength + ' 字节，超过快筛上限 ' + HEX_PREVIEW_BYTES + ' 字节，无法完整筛选',
+    reason: '二进制值有 ' + input.byteLength + ' 字节，超过快筛上限 ' + QUICK_BYTEA_LIMIT + ' 字节，无法完整筛选',
   };
+  // 直接写入两倍长度的 ASCII 缓冲区，避免先拼多行预览再删空白。
+  const digits = '0123456789abcdef';
+  const hex = new Uint8Array(input.byteLength * 2);
+  for (let i = 0; i < input.byteLength; i++) {
+    hex[i * 2] = digits.charCodeAt(input[i] >> 4);
+    hex[i * 2 + 1] = digits.charCodeAt(input[i] & 15);
+  }
   // PostgreSQL 的 bytea 输入格式中，空二进制也保留前缀。切换运算符移除 exactValue 后仍可原样绑定。
-  return { ok: true as const, value: '\\x' + toHexText(input).replace(/\s/g, ''), label: cellToDisplay(input) };
+  return { ok: true as const, value: '\\x' + new TextDecoder().decode(hex), label: cellToDisplay(input) };
 }
 
 /** 字面量 NULL 的两种写法（与 core-filter 的 textToParam / 剪贴板口径一致） */
