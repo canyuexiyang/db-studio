@@ -1,7 +1,7 @@
 import type { ConnectionConfig } from '@dbstudio/core-connection';
-import { isConditionActive, operatorsForColumn, type FilterCondition, type FilterGroup, type LogicOp } from '@dbstudio/core-filter';
+import { filterValueError, isConditionActive, operatorsForColumn, type FilterCondition, type FilterGroup, type LogicOp } from '@dbstudio/core-filter';
 import { encodeColumnar, TypeCode, type CellValue } from '@dbstudio/core-ipc-codec';
-import { buildMutationPlan, type EditWithLocate, type SqlStatement } from '@dbstudio/core-mutation';
+import { buildMutationPlan, type EditWithLocate, type MutationPlan, type SqlStatement } from '@dbstudio/core-mutation';
 import type { PgColumn, PgRelation } from '@dbstudio/core-schema-cache';
 import { toPgTableMeta } from '@dbstudio/core-schema-cache/postgresql';
 import { quotePgQualified } from '@dbstudio/core-sql-ident';
@@ -230,6 +230,39 @@ function outcome(database: string, queryId: string | null, payload: QueryOutcome
 
 type GridRequest = Extract<PgPrepareMutationRequest, { mode: 'grid' }>;
 
+// buildMutationPlan 已检查列权限、可绑定类型及可空性。只转换演示执行快照，保留草稿和预演参数原文。
+function prepareCellValues(request: GridRequest, rejected: MutationPlan['rejected']) {
+  function checked(rowId: string | null, name: string, value: unknown) {
+    if (value === null || name === 'id') return value;
+    const column = columns.find(item => item.name === name)!;
+    if (value instanceof Uint8Array) return value;
+    const text = String(value);
+    try {
+      switch (column.postgres.oid) {
+        case 17: return parseDemoBytea(text);
+        case 25: {
+          if (filterValueError(text, true)) {
+            rejected.push({ rowId, column: name, reason: '文本不能包含空字符或不完整的 Unicode 字符，请修正后重试' });
+          }
+          break;
+        }
+        case 1700: parseDemoNumber(text, 1700); break;
+        case 1184: parseDemoTimestamp(text); break;
+        case 3802: parseDemoJsonb(text); break;
+      }
+    } catch {
+      rejected.push({ rowId, column: name, reason: `输入不符合 ${column.dataType} 类型要求，请检查格式和范围` });
+    }
+    // 数值、时间戳和 JSON 沿用文本回读，避免经过 JS 数字、日期或对象损失精度。
+    return text;
+  }
+
+  for (const edit of request.edits) edit.newValue = checked(edit.rowId, edit.column, edit.newValue);
+  for (const row of request.inserts) {
+    for (const [name, value] of Object.entries(row.values)) row.values[name] = checked(row.tempId, name, value);
+  }
+}
+
 // 预演与确认都检查主键。原定位键始终指向原行，约束则按 UPDATE、DELETE、INSERT 顺序即时生效。
 function planPrimaryKeys(request: GridRequest, rows: CellValue[][]) {
   const ids = new Map<GridRequest['edits'][number] | GridRequest['inserts'][number], number>();
@@ -400,8 +433,15 @@ export function postgresDemo(connection: (id: string) => ConnectionConfig | unde
         const keys = planPrimaryKeys(req, rows);
         if (keys.rejected) plan.rejected.push(keys.rejected);
       }
-      const planId = !plan.rejected.length && plan.statements.length ? crypto.randomUUID() : null;
-      if (planId) plans.set(planId, structuredClone({ request: req, statements: plan.statements }));
+      let planId: string | null = null;
+      if (!plan.rejected.length && plan.statements.length) {
+        const pending = structuredClone({ request: req, statements: plan.statements });
+        prepareCellValues(pending.request, plan.rejected);
+        // 类型错误时整批不可执行，拒绝信息只保留行、列和原因，不附带原始参数或摘要。
+        if (plan.rejected.length) return { planId, environment, rejected: plan.rejected, statements: [] };
+        planId = crypto.randomUUID();
+        plans.set(planId, pending);
+      }
       return {
         planId, environment, rejected: plan.rejected,
         statements: plan.statements.map((statement) => ({ ...statement, target: { ...req.target } })),

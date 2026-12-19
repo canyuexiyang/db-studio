@@ -182,6 +182,96 @@ describe('PostgreSQL 演示表的 integer 主键', () => {
   });
 });
 
+describe('PostgreSQL 演示写入的列类型和整批保护', () => {
+  const names = ['id', 'note', 'amount', 'created_at', 'data', 'bytes'];
+  function setup() {
+    const config = defaultConnectionConfig({ type: 'postgresql', id: 'pg', user: 'demo', readOnly: false });
+    const demo = postgresDemo(() => config);
+    const connId = config.id;
+    const target = { database: 'demo', schema: 'public', table: 'orders' };
+    demo.connect(connId);
+    type Request = Extract<Parameters<typeof demo.prepare>[0], { mode: 'grid' }>;
+    const prepare = (changes: Partial<Pick<Request, 'edits' | 'inserts' | 'deletes'>>) =>
+      demo.prepare({ mode: 'grid', connId, target, edits: [], inserts: [], deletes: [], ...changes });
+    const read = () => {
+      const view = new ColumnarReader(demo.openTable({ connId, target }).payload);
+      return Array.from({ length: view.rowCount }, (_, r) => names.map((_, c) => view.decodeCell(r, c)));
+    };
+    const before = read();
+    const edit = (column: string, newValue: unknown, id = 1) => ({
+      rowId: String(id - 1), column, newValue, oldValue: before[id - 1][names.indexOf(column)],
+      locate: 'pk' as const, locateValues: [id],
+    });
+    return { edit, prepare, confirm: demo.confirm, before, read };
+  }
+
+  it.each([
+    ['note', ['隐私\0', '\ud800', '\udffe'], '🦋'],
+    ['amount', ['', '1e-16384', '1e131072', '1.2.3', '隐私'], '9007199254740993.0000001'],
+    ['created_at', ['', '2025-02-29', '2026-01-02 25:00', '隐私'], '2024-02-29T23:59:59.123456Z'],
+    ['data', ['', '{"x":1e131072,"x":null}', '{"x":"\\u0000"}', '"\\ud800"', '[隐私]'], 'null'],
+    ['bytes', ['\\400', '\\x0', '\\x0 0', '\\q隐私'], '\\000\\377'],
+  ] as const)('%s 非法时拒绝混合写入，不回显值，修正后可新建一次性预演', (column, invalid, valid) => {
+    for (const adding of [false, true]) {
+      const { edit, prepare, confirm, read, before } = setup();
+      const plan = (value: string) => prepare({
+        edits: [edit('note', '同批改动', 2), ...(adding ? [] : [edit(column, value)])],
+        deletes: [{ rowId: '2', locate: 'pk', locateValues: [3] }],
+        inserts: [{ tempId: '3', values: { id: 4 } }, { tempId: '4', values: { id: 5, ...(adding ? { [column]: value } : {}) } }],
+      });
+      for (const value of invalid) {
+        const rejected = plan(value);
+        expect(rejected.planId).toBeNull();
+        expect(rejected.rejected).toEqual([{ rowId: adding ? '4' : '0', column, reason: expect.stringMatching(/无效|不符合|不能/) }]);
+        expect(JSON.stringify(rejected)).not.toContain('隐私');
+        expect(read()).toEqual(before);
+      }
+      const repaired = plan(valid);
+      expect(repaired.rejected).toEqual([]);
+      expect(confirm(repaired.planId!).committed).toBe(true);
+      expect(() => confirm(repaired.planId!)).toThrow('已失效');
+      const rows = read();
+      expect(rows.map(row => row[0])).toEqual([1, 2, 4, 5]);
+      expect(rows[1][1]).toBe('同批改动');
+      expect(rows[adding ? 3 : 0][names.indexOf(column)]).toEqual(column === 'bytes' ? Uint8Array.of(0, 255) : valid);
+    }
+  });
+
+  it('新增与修改保留空串、SQL NULL 和 JSON null，原始绑定与输入草稿不变', () => {
+    const { edit, prepare, confirm, read } = setup();
+    const changes = {
+      edits: [edit('note', ''), edit('amount', null), edit('created_at', null), edit('data', 'null'), edit('bytes', '')],
+      inserts: [
+        { tempId: '3', values: { id: 4, note: 'NULL', amount: 9007199254740993n, data: null, bytes: '\\x00 ff 01' } },
+        { tempId: '4', values: { id: 5, note: null, amount: null, data: '""', bytes: null } },
+      ],
+    };
+    const original = structuredClone(changes);
+    const plan = prepare(changes);
+    expect(changes).toEqual(original);
+    expect(plan.statements[0].params.slice(0, 5)).toEqual(['', null, null, 'null', '']);
+    expect(plan.statements[1].params).toEqual([4, 'NULL', '9007199254740993', null, '\\x00 ff 01']);
+    expect(confirm(plan.planId!).committed).toBe(true);
+    const rows = read();
+    expect(rows[0]).toEqual([1, '', null, null, 'null', new Uint8Array()]);
+    expect(rows[3]).toEqual([4, 'NULL', '9007199254740993', null, null, Uint8Array.of(0, 255, 1)]);
+    expect(rows[4]).toEqual([5, null, null, null, '""', null]);
+  });
+
+  it('预演冻结二进制视图，提交时旧值变化则拒绝整批且已消耗计划不可重用', () => {
+    const { edit, prepare, confirm, read } = setup();
+    const bytes = Uint8Array.of(255, 0, 2, 3).subarray(1, 3);
+    const first = prepare({ edits: [edit('bytes', bytes)] });
+    const stale = prepare({ edits: [edit('note', '不能写入', 2), edit('bytes', '\\x01')] });
+    bytes[0] = 99;
+    expect(confirm(first.planId!).committed).toBe(true);
+    expect(confirm(stale.planId!)).toMatchObject({ committed: false, completed: 0 });
+    expect(() => confirm(stale.planId!)).toThrow('已失效');
+    expect(read()[0][5]).toEqual(Uint8Array.of(0, 2));
+    expect(read()[1][1]).toBe('');
+  });
+});
+
 describe('PostgreSQL 演示表的排序与分页', () => {
   const asc = (column: string) => ({ column, direction: 'ASC' as const });
   const desc = (column: string) => ({ column, direction: 'DESC' as const });
