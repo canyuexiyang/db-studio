@@ -7202,17 +7202,22 @@ if (table.kind === 'table') {
           <TableDesigner
             backend={backend}
             connId={designerConnId}
+            readOnly={readOnlyConns[designerConnId] !== false}
             database={designer.database}
             existingTable={designer.table}
             databases={schemas[designerConnId] ?? []}
             onClose={() => setDesigner(null)}
             onToast={setToast}
             confirmDanger={async opts => {
-              if (!canDesign(designer) || await ensureConnection(designerConnId) !== 'ready') return false;
-              return confirmDanger(designerConnId, {
+              // 连接检查和危险确认都可能跨越一次只读切换。只核对设计器的目标连接。
+              const writable = () => connectionsRef.current.some(c => c.id === designerConnId && !c.readOnly);
+              if (!writable() || !canDesign(designer) || await ensureConnection(designerConnId) !== 'ready') return false;
+              if (!writable()) return false;
+              const confirmed = await confirmDanger(designerConnId, {
                 ...opts,
                 reason: '表结构变更将立即生效，删除的列/主键数据无法自动恢复',
               });
+              return confirmed && writable();
             }}
             onSaved={() => {
               if (designerConnId) {

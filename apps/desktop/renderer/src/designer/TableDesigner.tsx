@@ -45,6 +45,7 @@ import {
 export interface TableDesignerProps {
   backend: Backend;
   connId: string;
+  readOnly: boolean;
   database: string;
   /** null = 新建表模式 */
   existingTable: TableMeta | null;
@@ -67,6 +68,7 @@ const TAB_LABELS: { key: 'columns' | 'indexes' | 'foreignKeys'; label: string }[
 export function TableDesigner({
   backend,
   connId,
+  readOnly,
   database,
   existingTable,
   databases,
@@ -142,18 +144,15 @@ export function TableDesigner({
   }
 
   // ---------- 保存 ----------
-  async function save() {
-    if (reopenReason) return;
-    if (errors.length > 0) {
-      onToast(errors[0].message);
-      return;
-    }
+  const statements = isEdit ? alter.statements : create.sql ? [create.sql] : [];
+  const executing = saving ? '执行中…' : undefined;
+  const saveBlocked = reopenReason || executing || (readOnly && '只读连接') || errors[0]?.message
+    || (statements.length ? undefined : '没有结构改动');
 
-    if (!create.sql) return;
+  async function save() {
+    if (saveBlocked) return onToast(saveBlocked);
     // 与预览生成的目标一致：ALTER 用当前基线原名，CREATE 用去掉首尾空白的新表名。
     const targetTable = baseMeta?.name ?? design.tableName.trim();
-    const statements = isEdit ? alter.statements : [create.sql];
-    if (!statements.length) return onToast('没有结构改动');
     const hasDrop = statements.some(s => /DROP (COLUMN|PRIMARY KEY)/i.test(s));
     const title = !isEdit
       ? `在 ${database} 中创建表 ${targetTable}？`
@@ -187,7 +186,7 @@ export function TableDesigner({
         const f = outcome.failure;
         if (isEdit) {
           try {
-            const bundle = await backend.schemaGetTable(connId, database, baseMeta?.name ?? existingTable.name, { scope: 'table' });
+            const bundle = await backend.schemaGetTable(connId, database, targetTable, { scope: 'table' });
             setBaseMeta(bundle.table);
             setDesign(d => rebaseColumns(d, bundle.table));
           } catch {
@@ -215,11 +214,10 @@ export function TableDesigner({
   useEscapeClose(onClose, !saving, ':has(> .designer-modal)');
 
   // ---------- 渲染 ----------
-  const hasChanges = !isEdit || alter.statements.length > 0;
   const colNames = design.columns.map((c) => c.name).filter(Boolean);
 
   const ddlPreview = create.sql && isEdit && ddlView === 'diff'
-    ? alter.statements.map(s => s + ';').join('\n') || '-- 无结构改动'
+    ? statements.map(s => s + ';').join('\n') || '-- 无结构改动'
     : create.sql ?? '-- 校验未通过';
 
   return (
@@ -660,7 +658,7 @@ export function TableDesigner({
               {isEdit ? (
                 <span className="designer-ddl-switch">
                   <button className={ddlView === 'diff' ? 'active' : ''} onClick={() => setDdlView('diff')}>
-                    差异视图{alter.statements.length > 0 ? `（${alter.statements.length}）` : ''}
+                    差异视图{statements.length ? `（${statements.length}）` : ''}
                   </button>
                   <button className={ddlView === 'full' ? 'active' : ''} onClick={() => setDdlView('full')}>
                     完整 DDL
@@ -680,15 +678,15 @@ export function TableDesigner({
         </div>
 
         <footer>
-          <button onClick={onClose} disabled={saving} data-testid="designer-cancel">取消</button>
+          <button onClick={onClose} disabled={saving} title={executing} data-testid="designer-cancel">取消</button>
           <button
             className="primary"
             onClick={save}
-            disabled={saving || !!reopenReason || errors.length > 0 || !hasChanges}
-            title={reopenReason}
+            disabled={!!saveBlocked}
+            title={saveBlocked}
             data-testid="designer-save"
           >
-            {saving ? '执行中…' : isEdit ? `保存（${alter.statements.length} 条变更）` : '创建表'}
+            {executing ?? (isEdit ? `保存（${statements.length} 条变更）` : '创建表')}
           </button>
         </footer>
       </div>

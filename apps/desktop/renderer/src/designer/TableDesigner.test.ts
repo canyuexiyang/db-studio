@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { isValidElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, it, vi } from 'vitest';
@@ -30,6 +31,89 @@ function find(node: unknown, name: string): Control | undefined {
   return find(p.children, name);
 }
 
+it('只读连接仍可编辑并查看两种预览，权限切换不丢草稿，直接调用也不能保存', async () => {
+  hooks.slots = [];
+  const queryRun = vi.fn();
+  const confirmDanger = vi.fn().mockResolvedValue(false);
+  const props: TableDesignerProps = {
+    backend: { queryRun } as unknown as TableDesignerProps['backend'], database: 'demo', connId: 'ro', databases: [],
+    existingTable: { name: 'orders', kind: 'table', estimatedRows: null, engine: 'InnoDB', collation: null,
+      comment: null, columns: [{ name: 'id', dataType: 'int', nullable: false, defaultValue: null, comment: null,
+        isPrimaryKey: true, isUnique: false, autoIncrement: false, charset: null, collation: null }] },
+    readOnly: true, onClose: vi.fn(), onToast: vi.fn(), onSaved: vi.fn(), confirmDanger,
+  };
+  function render() {
+    hooks.i = 0;
+    return TableDesigner(props);
+  }
+  const get = (name: string) => find(render(), name)!;
+  const save = () => get('designer-save');
+  expect(save().title).toContain('只读');
+  props.readOnly = false;
+  expect(save().title).toContain('没有结构改动');
+  expect(save().disabled).toBe(true);
+  props.readOnly = true;
+  expect(get('designer-add-column').disabled).toBe(false);
+  get('designer-add-column').onClick();
+  get('col-name-1').onChange({ target: { value: 'extra' } });
+  expect(renderToStaticMarkup(render())).toMatch(/ALTER TABLE .* ADD COLUMN .*extra/);
+  get('完整 DDL').onClick();
+  expect(renderToStaticMarkup(render())).toMatch(/CREATE TABLE [\s\S]*extra/);
+  expect(save().disabled).toBe(true);
+  expect(save().title).toContain('只读');
+  await save().onClick();
+  expect(confirmDanger).not.toHaveBeenCalled();
+  props.readOnly = false;
+  expect(save().disabled).toBe(false);
+  expect(save().title).toBeUndefined();
+  await save().onClick();
+  expect(confirmDanger).toHaveBeenCalledOnce();
+  props.readOnly = true;
+  await save().onClick();
+  expect(save().disabled).toBe(true);
+  expect(confirmDanger).toHaveBeenCalledOnce();
+  expect(queryRun).not.toHaveBeenCalled();
+});
+
+it('新建表也服从只读权限，模拟执行中显示原因并阻止再次提交', async () => {
+  hooks.slots = [];
+  let finish!: () => void;
+  const queryRun = vi.fn(() => new Promise(resolve => { finish = () => resolve({ cancelled: true }); }));
+  const confirmDanger = vi.fn().mockResolvedValue(true);
+  const props: TableDesignerProps = {
+    backend: { queryRun } as unknown as TableDesignerProps['backend'], database: 'demo', connId: 'test', databases: [],
+    existingTable: null, readOnly: true, onClose: vi.fn(), onToast: vi.fn(), onSaved: vi.fn(), confirmDanger,
+  };
+  const get = (name: string) => {
+    hooks.i = 0;
+    return find(TableDesigner(props), name)!;
+  };
+  get('designer-table-name').onChange({ target: { value: 'new_table' } });
+  expect(get('designer-save').disabled).toBe(true);
+  await get('designer-save').onClick();
+  expect(confirmDanger).not.toHaveBeenCalled();
+  props.readOnly = false;
+  const pending = get('designer-save').onClick();
+  await vi.waitFor(() => expect(queryRun).toHaveBeenCalledOnce());
+  for (const name of ['designer-save', 'designer-cancel']) {
+    expect(get(name).disabled).toBe(true);
+    expect(get(name).title).toContain('执行中');
+  }
+  await get('designer-save').onClick();
+  expect(confirmDanger).toHaveBeenCalledOnce();
+  finish();
+  await pending;
+  expect(get('designer-save').disabled).toBe(false);
+  expect(get('designer-save').title).toBeUndefined();
+});
+
+it('表设计器底栏只对禁用按钮降低透明度并还原默认光标', () => {
+  const css = readFileSync(new URL('../styles.css', import.meta.url), 'utf8');
+  const style = css.match(/\.designer-modal\s*>\s*footer button:disabled\s*\{([^}]*)\}/)?.[1];
+  expect(style).toMatch(/opacity:\s*0\.42;/);
+  expect(style).toMatch(/cursor:\s*default;/);
+});
+
 it.each([true, false])('添加未选字段的索引后可继续编辑或删除，改表模式 %s', editing => {
   hooks.slots = [];
   const confirmDanger = vi.fn();
@@ -38,7 +122,7 @@ it.each([true, false])('添加未选字段的索引后可继续编辑或删除�
     existingTable: editing ? { name: 'orders', kind: 'table', estimatedRows: null, engine: 'InnoDB', collation: null,
       comment: null, columns: [{ name: 'id', dataType: 'int', nullable: false, defaultValue: null, comment: null,
         isPrimaryKey: true, isUnique: false, autoIncrement: false, charset: null, collation: null }] } : null,
-    onClose: vi.fn(), onToast: vi.fn(), onSaved: vi.fn(), confirmDanger,
+    readOnly: false, onClose: vi.fn(), onToast: vi.fn(), onSaved: vi.fn(), confirmDanger,
   };
   function render() {
     hooks.i = 0;
@@ -58,6 +142,7 @@ it.each([true, false])('添加未选字段的索引后可继续编辑或删除�
   expect(pending).not.toMatch(/ALTER TABLE|CREATE TABLE/);
   expect(pending).toMatch(/选.*索引字段/);
   expect(get('designer-save').disabled).toBe(true);
+  expect(get('designer-save').title).toMatch(/选.*索引字段/);
   get('designer-save').onClick();
   expect(confirmDanger).not.toHaveBeenCalled();
   get('删除').onClick();
@@ -70,7 +155,7 @@ it('新建表名超长或字段含 NUL 时保留输入，改正后恢复正常�
   const confirmDanger = vi.fn();
   const props: TableDesignerProps = {
     backend: {} as TableDesignerProps['backend'], database: 'demo', connId: 'test', databases: [],
-    existingTable: null, onClose: vi.fn(), onToast: vi.fn(), onSaved: vi.fn(), confirmDanger,
+    existingTable: null, readOnly: false, onClose: vi.fn(), onToast: vi.fn(), onSaved: vi.fn(), confirmDanger,
   };
   const render = () => {
     hooks.i = 0;
@@ -107,7 +192,7 @@ it.each(['新建表', '添加列', '删除列', '删除主键'])('%s 将真实 S
         isPrimaryKey: mode === '删除主键' && name === 'code', autoIncrement: false, charset: null, collation: null,
       })),
     },
-    onClose: vi.fn(), onToast: vi.fn(), onSaved: vi.fn(), confirmDanger,
+    readOnly: false, onClose: vi.fn(), onToast: vi.fn(), onSaved: vi.fn(), confirmDanger,
   };
   const get = (name: string) => {
     hooks.i = 0;
@@ -147,7 +232,7 @@ it.each(['重读失败', '重读成功', '新建表'] as const)('%s 时区分阻
   const props: TableDesignerProps = {
     backend: { queryRun, schemaGetTable } as unknown as TableDesignerProps['backend'],
     existingTable: editing ? table as TableDesignerProps['existingTable'] : null,
-    database: 'demo', connId: 'test', databases: [], onClose, onToast: vi.fn(), onSaved: vi.fn(), confirmDanger,
+    database: 'demo', connId: 'test', databases: [], readOnly: false, onClose, onToast: vi.fn(), onSaved: vi.fn(), confirmDanger,
   };
   function render() {
     hooks.i = 0;
