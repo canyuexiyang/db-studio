@@ -90,6 +90,7 @@ import {
   DEMO_WIDE_TABLE_META,
   DEMO_WIDE_TABLE_NAME,
   demoIdOffset,
+  demoIdRange,
   demoOrderOffset,
   buildDemoPayload,
   buildDemoWidePayload,
@@ -890,7 +891,7 @@ const demoBackend: Backend = {
     };
   },
   queryOpenTable: async (req) => {
-    // 只处理生成器能直接定位的单项等值条件。缺失或无效的参数保留空页列定义。
+    // 只处理生成器能直接定位的单项条件。缺失或无效的参数保留空页列定义。
     const byOrderNo = req.database === 'order_db' && (req.table === 'order' || req.table === 'order_item')
       && req.where === '`order_no` = ?';
     const rows = demoRowCount(req.database, req.table);
@@ -906,6 +907,12 @@ const demoBackend: Backend = {
       stride = DEMO_ORDER_USERS.count;
       sourceOffset = demoIdOffset(value, stride, DEMO_ORDER_USERS.first);
       total = sourceOffset === null ? 0 : Math.max(0, Math.ceil((rows - sourceOffset) / stride));
+    } else if (req.where && demoTable(req.database, req.table)?.columns[0]?.name === 'id') {
+      const range = demoIdRange(req.where, req.whereParams, rows);
+      if (range) {
+        sourceOffset = range.start;
+        total = range.total;
+      }
     }
     const pageOffset = Math.max(0, req.offset ?? 0);
     const remaining = Math.max(0, total - pageOffset);

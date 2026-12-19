@@ -3,7 +3,7 @@ import { buildWhere, filterByCellValue } from '@dbstudio/core-filter';
 import { ColumnarReader } from '@dbstudio/core-ipc-codec';
 import type { OpenTableRequest } from '@dbstudio/shared-ipc';
 import { pickBackend } from './backend';
-import { DEMO_TABLE_META, DEMO_WIDE_TABLE_META } from './demoData';
+import { DEMO_TABLE_META, DEMO_WIDE_TABLE_META, demoIdRange } from './demoData';
 
 const backend = pickBackend();
 const desc = { column: 'id', direction: 'DESC' } as const;
@@ -153,6 +153,109 @@ describe('MySQL 演示表按单个 id 等值定位', () => {
       const result = await open({ where, whereParams });
       expect(result.ids).toEqual([]);
       expect(result.hasMore).toBe(false);
+    }
+  });
+});
+
+describe('MySQL 演示主键单项范围定位', () => {
+  const between = '`id` BETWEEN ? AND ?';
+
+  it.each([
+    ['gt', '12449998', [12_449_999, 12_450_000]],
+    ['gte', '12450000', [12_450_000]],
+    ['lt', '4', [1, 2, 3]],
+    ['lte', '1', [1]],
+    ['isNull', undefined, []],
+    ['isNotNull', undefined, [1, 2, 3, 4]],
+    ['between', '5', [5, 6, 7]],
+  ] as const)('以筛选器生成的 %s 条件定位，保留原始数据行', async (operator, value, ids) => {
+    const built = buildWhere({ groups: [{ id: 'g', logic: 'AND', conditions: [
+      { id: 'n', column: 'id', operator, value, value2: '7' },
+    ] }] });
+    const result = await open({ where: built.sql, whereParams: built.params });
+    expect(result.ids).toEqual(ids);
+    expect(result.hasMore).toBe(operator === 'isNotNull');
+    expect(result.reader.columnCount).toBe(7);
+  });
+
+  it('先截取闭区间再按 id 降序分页，扩大加载量时保留已有结果', async () => {
+    const request = { where: between, whereParams: ['103', '6102'], orderBy: [desc, asc] };
+    const first = await open({ ...request, limit: undefined });
+    const all = await open({ ...request, limit: 6000 });
+    expect(all.ids).toEqual(Array.from({ length: 6000 }, (_, i) => 6102 - i));
+    expect(first.reader.decodeRowRange(0, 3000)).toEqual(all.reader.decodeRowRange(0, 3000));
+    expect(first.hasMore).toBe(true);
+    expect(all.hasMore).toBe(false);
+    expect((await open({ ...request, offset: 2999, limit: 2 })).ids).toEqual([3103, 3102]);
+    expect((await open({ ...request, offset: 6000 })).ids).toEqual([]);
+  });
+
+  it.each([
+    ['order_db', 'order', 12_450_000],
+    ['order_db', 'order_item', 88_000_000],
+    ['order_db', 'user', 320_000],
+    ['order_db', 'wide_metrics', 2000],
+    ['order_db', 'v_order_summary', 50_000],
+    ['log_db', 'access_log', 5_400_000],
+  ] as const)('%s.%s 极值与末页按原行号定位，宽表或空页列定义不变', async (database, table, rows) => {
+    const request = { database, table, where: between, whereParams: [String(rows - 6) + '.000000000001', rows + 3] };
+    for (const orderBy of [[asc], [desc]]) {
+      const result = await open({ ...request, orderBy, offset: 4 });
+      const reference = await open({ database, table, orderBy, limit: 2, offset: orderBy[0] === asc ? rows - 2 : 4 });
+      expect(result.ids).toEqual(orderBy[0] === asc ? [rows - 1, rows] : [rows - 4, rows - 5]);
+      expect(result.hasMore).toBe(false);
+      expect(result.reader.payload.columns).toEqual(reference.reader.payload.columns);
+      expect(result.reader.decodeRowRange(0, 2)).toEqual(reference.reader.decodeRowRange(0, 2));
+      for (const [offset, limit, more] of [[0, 0, true], [6, 0, false], [7, 3, false]] as const) {
+        const page = await open({ ...request, orderBy, offset, limit });
+        expect(page.hasMore).toBe(more);
+        expect(page.ids).toEqual([]);
+        expect(page.reader.payload.columns.map(c => c.name)).toEqual(reference.reader.payload.columns.map(c => c.name));
+      }
+    }
+  });
+
+  it('小数按精确整数分界，合法负数、大数和反向范围均不舍入到相邻 id', async () => {
+    const zeros = '0'.repeat(100_000);
+    const huge = '9'.repeat(100_000);
+    for (const [op, whereParams, ids] of [
+      ['> ?', ['-0.3'], [1, 2, 3, 4]], ['< ?', ['-1.5'], []],
+      ['<= ?', ['-0'], []], ['>= ?', [1.5], [2, 3, 4, 5]],
+      ['>= ?', ['2.' + zeros + '1'], [3, 4, 5, 6]],
+      ['< ?', ['2.' + zeros + '1'], [1, 2]],
+      ['<= ?', ['1.999999999999999999'], [1]],
+      ['> ?', ['  +' + zeros + '2.000 '], [3, 4, 5, 6]],
+      ['> ?', [huge], []], ['< ?', ['-' + huge], []],
+      ['< ?', [Number.MIN_VALUE], []], ['>= ?', [Number.MAX_VALUE], []],
+      ['BETWEEN ? AND ?', ['3', '2'], []],
+      ['BETWEEN ? AND ?', ['-100', '0.001'], []],
+      ['BETWEEN ? AND ?', [' +0002.00 ', '3.99999999999999999'], [2, 3]],
+      ['BETWEEN ? AND ?', [12_449_998, huge], [12_449_998, 12_449_999, 12_450_000]],
+    ] as const) {
+      const page = await open({ where: '`id` ' + op, whereParams: [...whereParams] });
+      expect(page.ids).toEqual(ids);
+      expect(page.hasMore).toBe(ids.length === 4);
+    }
+  });
+
+  it('参数数量错误、格式不合法和类型不符均返回带列的空页', async () => {
+    const invalid = [undefined, null, false, [2], {}, NaN, Infinity, -Infinity, '', ' ', '2e2', '0x15', '2.1.3', '2\0'];
+    for (const where of ['`id` > ?', '`id` <= ?', between]) {
+      const bad = where === between ? [[1], [2, 3, 4], ...invalid.flatMap(v => [[v, 8], [1, v]])]
+        : [[1, 2], ...invalid.map(v => [v])];
+      for (const whereParams of [undefined, [], ...bad]) {
+        const page = await open({ table: 'wide_metrics', where, whereParams, orderBy: [desc] });
+        expect(page.ids).toEqual([]);
+        expect(page.reader.columnCount).toBe(40);
+        expect(page.hasMore).toBe(false);
+      }
+    }
+    expect((await open({ where: '`id` IS NOT NULL', whereParams: [1] })).ids).toEqual([]);
+  });
+
+  it('不从复合条件、其他列或 SQL 原文猜测范围', () => {
+    for (const sql of ['`id` = ?', '`user_id` < ?', '`id` > 1', '`id` > ? OR `id` < ?', '`id` > ?;']) {
+      expect(demoIdRange(sql, [2], 2000)).toBeNull();
     }
   });
 });

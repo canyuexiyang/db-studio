@@ -66,6 +66,52 @@ export function demoIdOffset(value: unknown, count: number, first = 1): number |
     ? value - first : null;
 }
 
+/** 连续主键 1..rows 中，小于（或小于等于）给定值的行数。 */
+function idRank(value: unknown, rows: number, inclusive: boolean): number | null {
+  let whole: number;
+  let fractional: boolean;
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    whole = Math.floor(value);
+    fractional = whole !== value;
+  } else if (typeof value === 'string') {
+    const match = /^([+-]?)(\d+)(?:\.(\d+))?$/.exec(value.trim());
+    if (!match) return null;
+    if (match[1] === '-') return 0;
+    // 只有可能落在表内的整数部分需要转换。小数只看是否非零，不能先转浮点。
+    const digits = match[2].replace(/^0+/, '');
+    if (digits.length > String(rows).length) return rows;
+    whole = Number(digits);
+    fractional = /[1-9]/.test(match[3] ?? '');
+  } else return null;
+  return Math.min(rows, Math.max(0, whole - (inclusive || fractional ? 0 : 1)));
+}
+
+/** 只认 core-filter 的单项模板。返回原表起始偏移和命中行数，null 表示不处理。 */
+export function demoIdRange(where: string, params: unknown[] | undefined, rows: number) {
+  const values = params === undefined ? [] : params;
+  let start: number | null = 0;
+  let end: number | null = rows;
+  let arity = 1;
+  switch (where) {
+    case '`id` > ?': start = idRank(values?.[0], rows, true); break;
+    case '`id` >= ?': start = idRank(values?.[0], rows, false); break;
+    case '`id` < ?': end = idRank(values?.[0], rows, false); break;
+    case '`id` <= ?': end = idRank(values?.[0], rows, true); break;
+    case '`id` BETWEEN ? AND ?':
+      arity = 2;
+      start = idRank(values?.[0], rows, false);
+      end = idRank(values?.[1], rows, true);
+      break;
+    case '`id` IS NULL': return { start: 0, total: 0 };
+    case '`id` IS NOT NULL': arity = 0; break;
+    default: return null;
+  }
+  if (!Array.isArray(values) || values.length !== arity || start === null || end === null) {
+    return { start: 0, total: 0 };
+  }
+  return { start, total: Math.max(0, end - start) };
+}
+
 /** 订单与明细使用同一编号规则，但两表行数不同。只接受生成器能产生的完整编号。 */
 export function demoOrderOffset(value: unknown, rows: number): number | null {
   if (typeof value !== 'string' || !/^NO[1-9]\d{5,7}$/.test(value)) return null;
