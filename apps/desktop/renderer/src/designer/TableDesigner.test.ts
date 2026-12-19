@@ -6,10 +6,14 @@ import { emptyForeignKey, emptyIndex, type TableDesign } from '@dbstudio/core-ta
 import { TableDesigner, type TableDesignerProps } from './TableDesigner';
 
 // 让真实设计器的按钮和保存回调跨渲染共享状态。数据库及确认框只用内存替身。
-const hooks = vi.hoisted(() => ({ i: 0, slots: [] as unknown[] }));
+const hooks = vi.hoisted(() => ({
+  i: 0, slots: [] as unknown[], cleanup: () => {}, escape: undefined as (() => void) | undefined,
+}));
 vi.mock('react', async original => ({
   ...await original<typeof import('react')>(),
   useMemo: (fn: () => unknown) => fn(),
+  useRef: (current: unknown) => hooks.slots[hooks.i++] ??= { current },
+  useLayoutEffect: (effect: () => () => void) => { hooks.cleanup = effect(); },
   useState(initial: unknown) {
     const i = hooks.i++;
     if (!(i in hooks.slots)) hooks.slots[i] = typeof initial === 'function' ? initial() : initial;
@@ -18,7 +22,9 @@ vi.mock('react', async original => ({
     }];
   },
 }));
-vi.mock('../ui/useEscapeClose', () => ({ useEscapeClose() {} }));
+vi.mock('../ui/useEscapeClose', () => ({
+  useEscapeClose(close: () => void, enabled: boolean) { hooks.escape = enabled ? close : undefined; },
+}));
 
 type Control = {
   'data-testid'?: string; children?: unknown; disabled?: boolean; title?: string;
@@ -113,6 +119,119 @@ it('表设计器底栏只对禁用按钮降低透明度并还原默认光标', (
   const style = css.match(/\.designer-modal\s*>\s*footer button:disabled\s*\{([^}]*)\}/)?.[1];
   expect(style).toMatch(/opacity:\s*0\.42;/);
   expect(style).toMatch(/cursor:\s*default;/);
+});
+
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  let reject!: (e: Error) => void;
+  const wait = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { resolve, reject, wait };
+}
+
+function pendingSave() {
+  hooks.slots = [];
+  hooks.cleanup = () => {};
+  const response = deferred<boolean>();
+  const confirmDanger = vi.fn().mockReturnValueOnce(response.wait).mockResolvedValue(false);
+  const queryRun = vi.fn().mockResolvedValue({ cancelled: false });
+  const onToast = vi.fn();
+  const table = { name: 'orders', kind: 'table' as const, estimatedRows: null, engine: 'InnoDB', collation: null,
+    comment: null, columns: [{ name: 'id', dataType: 'int', nullable: false, defaultValue: null, comment: null,
+      isPrimaryKey: true, isUnique: false, autoIncrement: false, charset: null, collation: null }] };
+  const schemaGetTable = vi.fn().mockResolvedValue({ table });
+  const props: TableDesignerProps = {
+    backend: { queryRun, schemaGetTable } as unknown as TableDesignerProps['backend'],
+    existingTable: table, readOnly: false, connId: 'test', database: 'demo', databases: [],
+    onClose: vi.fn(), onSaved: vi.fn(), onToast, confirmDanger,
+  };
+  function render() {
+    hooks.i = 0;
+    return TableDesigner(props);
+  }
+  const get = (name: string) => find(render(), name)!;
+  get('designer-add-column').onClick();
+  get('col-name-1').onChange({ target: { value: 'trial' } });
+  return { response, props, queryRun, schemaGetTable, confirmDanger, onToast, table, get, render };
+}
+
+it('同一次事件重复保存只确认一次，异步同意后仅执行一次', async () => {
+  const { get, response, props, confirmDanger, queryRun } = pendingSave();
+  const save = get('designer-save');
+  const first = save.onClick();
+  const second = save.onClick();
+  response.resolve(true);
+  await Promise.all([first, second]);
+  expect(confirmDanger).toHaveBeenCalledOnce();
+  expect(queryRun).toHaveBeenCalledOnce();
+  expect(props.onSaved).toHaveBeenCalledOnce();
+  expect(props.onClose).toHaveBeenCalledOnce();
+});
+
+it('等待确认时卸载，迟到的同意不执行', async () => {
+  const { get, response, props, queryRun } = pendingSave();
+  const pending = get('designer-save').onClick();
+  hooks.cleanup();
+  response.resolve(true);
+  await pending;
+  expect(queryRun).not.toHaveBeenCalled();
+  expect(props.onClose).not.toHaveBeenCalled();
+  expect(props.onSaved).not.toHaveBeenCalled();
+});
+
+it.each(['取消', '抛错'])('等待确认禁止取消、遮罩、Esc 和改动，确认框%s后原样恢复', async result => {
+  const { get, render, props, response, confirmDanger, queryRun, onToast } = pendingSave();
+  const before = renderToStaticMarkup(render());
+  const pending = get('designer-save').onClick();
+  expect(get('designer-save').disabled).toBe(true);
+  expect(get('designer-save').title).toMatch(/确认/);
+  expect(get('designer-save').children).toMatch(/确认/);
+  expect(get('designer-cancel').disabled).toBe(true);
+  expect(get('col-name-1').disabled).toBe(true);
+  expect(get('下移').disabled).toBe(true);
+  expect(get('designer-add-column').disabled).toBe(true);
+  expect(hooks.escape).toBeUndefined();
+  render().props.onClick?.();
+  if (result === '取消') response.resolve(false);
+  else response.reject(Error('模拟确认异常'));
+  await pending;
+  if (result === '抛错') expect(onToast).toHaveBeenCalledWith(expect.stringMatching(/失败|无法|未能/));
+  expect(props.onClose).not.toHaveBeenCalled();
+  expect(queryRun).not.toHaveBeenCalled();
+  expect(renderToStaticMarkup(render())).toBe(before);
+  expect(hooks.escape).toBeDefined();
+  await get('designer-save').onClick();
+  expect(confirmDanger).toHaveBeenCalledTimes(2);
+  expect(confirmDanger.mock.calls[1]).toEqual(confirmDanger.mock.calls[0]);
+});
+
+it('执行和重读过程中锁住移动，下一次确认取消仍保留旧失败报告', async () => {
+  const { get, render, response, table, confirmDanger, queryRun, schemaGetTable } = pendingSave();
+  const execute = deferred<void>();
+  const refresh = deferred<{ table: typeof table }>();
+  queryRun.mockReturnValueOnce(execute.wait);
+  schemaGetTable.mockReturnValueOnce(refresh.wait);
+  const pending = get('designer-save').onClick();
+  response.resolve(true);
+  await vi.waitFor(() => expect(queryRun).toHaveBeenCalledOnce());
+  expect(get('下移').disabled).toBe(true);
+  expect(get('designer-save').title).toMatch(/执行/);
+  execute.reject(Error('模拟字段错误'));
+  await vi.waitFor(() => expect(schemaGetTable).toHaveBeenCalledOnce());
+  expect(get('下移').disabled).toBe(true);
+  expect(get('designer-cancel').disabled).toBe(true);
+  refresh.resolve({ table });
+  await pending;
+  const before = renderToStaticMarkup(render());
+  expect(before).toContain('模拟字段错误');
+  const retry = deferred<boolean>();
+  confirmDanger.mockReturnValueOnce(retry.wait);
+  const next = get('designer-save').onClick();
+  expect(get('designer-failure')).toBeDefined();
+  expect(get('designer-failure-close').disabled).toBe(true);
+  retry.resolve(false);
+  await next;
+  expect(renderToStaticMarkup(render())).toBe(before);
+  expect(queryRun).toHaveBeenCalledOnce();
 });
 
 it.each([true, false])('添加未选字段的索引后可继续编辑或删除，改表模式 %s', editing => {
@@ -306,7 +425,14 @@ it.each(['重读失败', '重读成功', '新建表'] as const)('%s 时区分阻
   if (locked) expect(get('designer-save').title).toContain('重新打开表设计器');
   if (locked) expect(renderToStaticMarkup(render())).toContain('重新打开表设计器');
   // 直接调用回调，验证绕开按钮 disabled 也不能再次确认旧语句。
-  get('designer-save').onClick();
+  const retry = get('designer-save').onClick();
+  if (!locked) {
+    expect(get('designer-cancel').disabled).toBe(true);
+    get('designer-cancel').onClick();
+    expect(onClose).not.toHaveBeenCalled();
+  }
+  await retry;
+  expect(get('designer-cancel').disabled).toBe(false);
   expect(confirmDanger).toHaveBeenCalledTimes(locked ? 1 : 2);
   expect(queryRun).toHaveBeenCalledTimes(editing ? 2 : 1);
   if (mode === '重读成功') {

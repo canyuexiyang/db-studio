@@ -14,6 +14,7 @@ import {
   parseDataType,
   typeSupportsLength,
   typeSupportsScale,
+  TYPE_GROUPS,
   runAlterStatements,
   describeAlterFailure,
   remainingAlterCount,
@@ -646,6 +647,26 @@ describe('类型工具', () => {
     expect(typeSupportsScale('decimal')).toBe(true);
     expect(typeSupportsScale('varchar')).toBe(false);
   });
+});
+
+it('保留五组下拉项顺序、长度与小数位控件的可用性', () => {
+  expect(TYPE_GROUPS.map(g => [g.group, ...g.types.map(t => t.name)])).toEqual([
+    ['数值', 'tinyint', 'smallint', 'mediumint', 'int', 'bigint', 'decimal', 'float', 'double', 'bit'],
+    ['字符串', 'char', 'varchar', 'tinytext', 'text', 'mediumtext', 'longtext', 'binary', 'varbinary', 'enum', 'set'],
+    ['日期时间', 'date', 'datetime', 'timestamp', 'time', 'year'],
+    ['二进制', 'tinyblob', 'blob', 'mediumblob', 'longblob'],
+    ['JSON / 空间', 'json', 'geometry', 'point', 'linestring', 'polygon'],
+  ]);
+  for (const {name, hasLength, hasScale} of TYPE_GROUPS.flatMap(g => g.types)) {
+    expect(hasLength).toBe(['decimal', 'float', 'bit', 'char', 'varchar', 'binary', 'varbinary', 'datetime', 'timestamp', 'time'].includes(name));
+    expect(hasScale).toBe(['decimal', 'float'].includes(name));
+    expect(typeSupportsScale(name)).toBe(hasScale);
+    expect(typeSupportsLength(name)).toBe(hasLength);
+  }
+  for (const type of ['UNKNOWN', 'toString', 'char ', 'DATETIME', 'integer']) {
+    expect(typeSupportsLength(type)).toBe(false);
+    expect(typeSupportsScale(type)).toBe(false);
+  }
 });
 
 describe('typeDefaultLength', () => {

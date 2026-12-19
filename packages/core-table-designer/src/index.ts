@@ -90,77 +90,29 @@ export interface TableDesign {
 
 // ---------- MySQL 类型分组（下拉数据） ----------
 
-export const TYPE_GROUPS: { group: string; types: { name: string; hasLength: boolean; hasScale: boolean }[] }[] = [
-  {
-    group: '数值',
-    types: [
-      { name: 'tinyint', hasLength: false, hasScale: false },
-      { name: 'smallint', hasLength: false, hasScale: false },
-      { name: 'mediumint', hasLength: false, hasScale: false },
-      { name: 'int', hasLength: false, hasScale: false },
-      { name: 'bigint', hasLength: false, hasScale: false },
-      { name: 'decimal', hasLength: true, hasScale: true },
-      { name: 'float', hasLength: true, hasScale: true },
-      { name: 'double', hasLength: false, hasScale: false },
-      { name: 'bit', hasLength: true, hasScale: false },
-    ],
-  },
-  {
-    group: '字符串',
-    types: [
-      { name: 'char', hasLength: true, hasScale: false },
-      { name: 'varchar', hasLength: true, hasScale: false },
-      { name: 'tinytext', hasLength: false, hasScale: false },
-      { name: 'text', hasLength: false, hasScale: false },
-      { name: 'mediumtext', hasLength: false, hasScale: false },
-      { name: 'longtext', hasLength: false, hasScale: false },
-      { name: 'binary', hasLength: true, hasScale: false },
-      { name: 'varbinary', hasLength: true, hasScale: false },
-      { name: 'enum', hasLength: false, hasScale: false },
-      { name: 'set', hasLength: false, hasScale: false },
-    ],
-  },
-  {
-    group: '日期时间',
-    types: [
-      { name: 'date', hasLength: false, hasScale: false },
-      { name: 'datetime', hasLength: true, hasScale: false },
-      { name: 'timestamp', hasLength: true, hasScale: false },
-      { name: 'time', hasLength: true, hasScale: false },
-      { name: 'year', hasLength: false, hasScale: false },
-    ],
-  },
-  {
-    group: '二进制',
-    types: [
-      { name: 'tinyblob', hasLength: false, hasScale: false },
-      { name: 'blob', hasLength: false, hasScale: false },
-      { name: 'mediumblob', hasLength: false, hasScale: false },
-      { name: 'longblob', hasLength: false, hasScale: false },
-    ],
-  },
-  {
-    group: 'JSON / 空间',
-    types: [
-      { name: 'json', hasLength: false, hasScale: false },
-      { name: 'geometry', hasLength: false, hasScale: false },
-      { name: 'point', hasLength: false, hasScale: false },
-      { name: 'linestring', hasLength: false, hasScale: false },
-      { name: 'polygon', hasLength: false, hasScale: false },
-    ],
-  },
-];
-
-const TYPES = new Map(TYPE_GROUPS.flatMap(g => g.types).map(t => [t.name, t]));
-
-/** 该类型是否支持长度参数（决定 UI 是否显示长度框） */
-export function typeSupportsLength(type: string): boolean {
-  return TYPES.get(type)?.hasLength ?? false;
+/** 下拉选项和编辑控件共用长度、小数位规则。 */
+function typeGroup(group: string, ...names: string[]) {
+  return {
+    group,
+    types: names.map(name => ({ name, hasLength: typeSupportsLength(name), hasScale: typeSupportsScale(name) })),
+  };
 }
 
-/** 该类型是否支持小数位 */
+export const TYPE_GROUPS = [
+  typeGroup('数值', 'tinyint', 'smallint', 'mediumint', 'int', 'bigint', 'decimal', 'float', 'double', 'bit'),
+  typeGroup('字符串', 'char', 'varchar', 'tinytext', 'text', 'mediumtext', 'longtext', 'binary', 'varbinary', 'enum', 'set'),
+  typeGroup('日期时间', 'date', 'datetime', 'timestamp', 'time', 'year'),
+  typeGroup('二进制', 'tinyblob', 'blob', 'mediumblob', 'longblob'),
+  typeGroup('JSON / 空间', 'json', 'geometry', 'point', 'linestring', 'polygon'),
+];
+
+/** 有默认长度的类型都允许修改长度。另有浮点和时间精度可填但默认留空。 */
+export function typeSupportsLength(type: string): boolean {
+  return !!typeDefaultLength(type) || ['float', 'datetime', 'timestamp', 'time'].includes(type);
+}
+
 export function typeSupportsScale(type: string): boolean {
-  return TYPES.get(type)?.hasScale ?? false;
+  return type === 'decimal' || type === 'float';
 }
 
 // ---------- 工厂 ----------

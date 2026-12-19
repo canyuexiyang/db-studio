@@ -13,7 +13,7 @@
  * DDL 执行走 backend.queryRun（只读连接会被主进程 AST 白名单拦截 —— 正确行为）。
  */
 
-import { useMemo, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useEscapeClose } from '../ui/useEscapeClose';
 import type { Backend } from '../backend';
 import type { DangerConfirmRequest } from '../danger/DangerConfirmModal';
@@ -87,7 +87,7 @@ export function TableDesigner({
 }: TableDesignerProps) {
   const isEdit = existingTable !== null;
 
-  const [design, setDesign] = useState<TableDesign>(() =>
+  const [design, setDraft] = useState<TableDesign>(() =>
     isEdit
       ? designFromTableMeta(existingTable.name, existingTable)
       : newTableDesign(),
@@ -104,7 +104,13 @@ export function TableDesigner({
   const [baseMeta, setBaseMeta] = useState<TableMeta | null>(existingTable);
   const [tab, setTab] = useState<'columns' | 'indexes' | 'foreignKeys'>('columns');
   const [ddlView, setDdlView] = useState<'diff' | 'full'>('diff');
-  const [saving, setSaving] = useState(false);
+  const [phase, setPhase] = useState<string>();
+  const saving = !!phase;
+  // 状态刷新前的第二次点击也要拦截。卸载时同步作废未返回的确认。
+  const active = useRef<DangerConfirmRequest | null>(null);
+  useLayoutEffect(() => () => { active.current = null; }, []);
+  const close = () => { if (!active.current) onClose(); };
+  const setDesign: typeof setDraft = update => { if (!active.current) setDraft(update); };
   /** P1-12：重读失败时报告常驻，关闭设计器后才允许从新基线重试。 */
   const [failure, setFailure] = useState<AlterRunFailure | null>(null);
   const [reopenReason, setReopenReason] = useState<string>();
@@ -126,12 +132,12 @@ export function TableDesigner({
       })),
     };
   }
-  const { add: addColumn, remove: removeColumn, update: updateColumn } = editRows('columns', emptyColumn);
-  const { add: addIndex, remove: removeIndex, update: updateIndex } = editRows('indexes', emptyIndex);
-  const { add: addFk, remove: removeFk, update: updateFk } = editRows('foreignKeys', emptyForeignKey);
+  const columnRows = editRows('columns', emptyColumn);
+  const indexRows = editRows('indexes', emptyIndex);
+  const fkRows = editRows('foreignKeys', emptyForeignKey);
 
   function changeColumnType(c: DesignColumn, type: string) {
-    updateColumn(c.key, {
+    columnRows.update(c.key, {
       type,
       memberType: undefined,
       length: typeDefaultLength(type),
@@ -140,39 +146,36 @@ export function TableDesigner({
     });
   }
 
-  function moveColumn(key: string, dir: -1 | 1) {
+  function moveColumn(i: number, dir: -1 | 1) {
     setDesign((d) => {
-      const idx = d.columns.findIndex((c) => c.key === key);
-      const target = idx + dir;
-      if (idx < 0 || target < 0 || target >= d.columns.length) return d;
-      const cols = [...d.columns];
-      [cols[idx], cols[target]] = [cols[target], cols[idx]];
-      return { ...d, columns: cols };
+      const columns = [...d.columns];
+      const to = i + dir;
+      if (columns[to]) [columns[i], columns[to]] = [columns[to], columns[i]];
+      return { ...d, columns };
     });
   }
 
   // ---------- 保存 ----------
   const statements = isEdit ? alter.statements : create.sql ? [create.sql] : [];
-  const executing = saving ? '执行中…' : undefined;
-  const saveBlocked = reopenReason || executing || (readOnly && '只读连接') || errors[0]?.message
+  const saveBlocked = reopenReason || phase || (readOnly && '只读连接') || errors[0]?.message
     || (statements.length ? undefined : '没有结构改动');
 
   async function save() {
+    if (active.current) return;
     if (saveBlocked) return onToast(saveBlocked);
     // 与预览生成的目标一致：ALTER 用当前基线原名，CREATE 用去掉首尾空白的新表名。
     const targetTable = baseMeta?.name ?? design.tableName.trim();
     const hasDrop = statements.some(s => /DROP (COLUMN|PRIMARY KEY)/i.test(s));
-    const title = !isEdit
-      ? `在 ${database} 中创建表 ${targetTable}？`
-      : hasDrop
-        ? `修改表 ${targetTable} 包含删除操作（不可自动回滚），确认执行？`
-        : `修改表 ${targetTable}：将执行 ${statements.length} 条变更？`;
-    const ok = await confirmDanger({ title, statements, targetTable, requireText: hasDrop ? targetTable : null });
-    if (!ok) return;
-
-    setSaving(true);
-    setFailure(null);
+    const title = isEdit
+      ? `修改表 ${targetTable}：${hasDrop ? '含删除，不可回滚' : `将执行 ${statements.length} 条变更`}？`
+      : `在 ${database} 中创建表 ${targetTable}？`;
+    const request = { title, statements, targetTable, requireText: hasDrop ? targetTable : null };
+    active.current = request;
+    setPhase('等待确认…');
     try {
+      if (!await confirmDanger(request) || active.current !== request) return;
+      setPhase('执行中…');
+      setFailure(null);
       /**
        * P1-12：逐条执行 → 失败立刻停 → **重拉结构重建 diff**。
        *
@@ -196,7 +199,7 @@ export function TableDesigner({
           try {
             const { table } = await backend.schemaGetTable(connId, database, targetTable, { scope: 'table' });
             setBaseMeta(table);
-            setDesign(d => rebaseColumns(d, table, f));
+            setDraft(d => rebaseColumns(d, table, f));
           } catch {
             setReopenReason('读取表结构失败，请重新打开表设计器。');
           }
@@ -208,18 +211,21 @@ export function TableDesigner({
         return;
       }
 
-      onToast(isEdit ? `表 ${design.tableName} 已更新（${statements.length} 条变更）` : `表 ${design.tableName} 已创建`);
+      onToast(`表 ${targetTable} 已${isEdit ? `更新（${statements.length} 条变更）` : '创建'}`);
       onSaved();
       onClose();
-    } catch (e) {
-      // 只可能是「重拉结构」之外的意外（queryRun 自身已被 runAlterStatements 收口）
-      onToast(`执行失败：${e instanceof Error ? e.message : String(e)}`);
+    } catch {
+      // 语句的执行错误由 runAlterStatements 单独报告。
+      if (active.current === request) onToast('保存失败，请重试');
     } finally {
-      setSaving(false);
+      if (active.current === request) {
+        active.current = null;
+        setPhase(undefined);
+      }
     }
   }
 
-  useEscapeClose(onClose, !saving, ':has(> .designer-modal)');
+  useEscapeClose(close, !saving, ':has(> .designer-modal)');
 
   // ---------- 渲染 ----------
   const colNames = design.columns.map((c) => c.name).filter(Boolean);
@@ -229,7 +235,7 @@ export function TableDesigner({
     : create.sql ?? '-- 校验未通过';
 
   return (
-    <div className="modal-mask" onClick={saving ? undefined : onClose}>
+    <div className="modal-mask" onClick={close}>
       <div className="modal designer-modal" onClick={(e) => e.stopPropagation()} data-testid="table-designer">
         <header>
           {isEdit ? `设计表 — ${database}.${existingTable.name}` : `新建表 — ${database}`}
@@ -291,6 +297,7 @@ export function TableDesigner({
                   <button
                     type="button"
                     className="designer-failure-close"
+                    disabled={saving}
                     onClick={() => setFailure(null)}
                     title="收起报告（不会回滚）"
                     data-testid="designer-failure-close"
@@ -348,15 +355,15 @@ export function TableDesigner({
                   {design.columns.map((c, i) => (
                     <tr key={c.key} className="designer-col-row">
                       <td className="w-order">
-                        <button title="上移" disabled={i === 0} onClick={() => moveColumn(c.key, -1)}>↑</button>
-                        <button title="下移" disabled={i === design.columns.length - 1} onClick={() => moveColumn(c.key, 1)}>↓</button>
+                        <button title="上移" disabled={saving || i === 0} onClick={() => moveColumn(i, -1)}>↑</button>
+                        <button title="下移" disabled={saving || i === design.columns.length - 1} onClick={() => moveColumn(i, 1)}>↓</button>
                       </td>
                       <td>
                         <input
                           value={c.name}
                           disabled={saving}
                           placeholder="字段名"
-                          onChange={(e) => updateColumn(c.key, { name: e.target.value })}
+                          onChange={(e) => columnRows.update(c.key, { name: e.target.value })}
                           data-testid={`col-name-${i}`}
                         />
                       </td>
@@ -374,7 +381,7 @@ export function TableDesigner({
                           value={c.length}
                           disabled={saving || !typeSupportsLength(c.type)}
                           placeholder="长度"
-                          onChange={(e) => updateColumn(c.key, { length: e.target.value })}
+                          onChange={(e) => columnRows.update(c.key, { length: e.target.value })}
                         />
                       </td>
                       <td className="w-len">
@@ -382,7 +389,7 @@ export function TableDesigner({
                           value={c.scale}
                           disabled={saving || !typeSupportsScale(c.type)}
                           placeholder="小数"
-                          onChange={(e) => updateColumn(c.key, { scale: e.target.value })}
+                          onChange={(e) => columnRows.update(c.key, { scale: e.target.value })}
                         />
                       </td>
                       <td className="w-chk">
@@ -390,7 +397,7 @@ export function TableDesigner({
                           type="checkbox"
                           checked={c.unsigned}
                           disabled={saving || !!c.memberType}
-                          onChange={(e) => updateColumn(c.key, { unsigned: e.target.checked })}
+                          onChange={(e) => columnRows.update(c.key, { unsigned: e.target.checked })}
                         />
                       </td>
                       <td className="w-chk">
@@ -398,7 +405,7 @@ export function TableDesigner({
                           type="checkbox"
                           checked={c.nullable}
                           disabled={saving}
-                          onChange={(e) => updateColumn(c.key, { nullable: e.target.checked })}
+                          onChange={(e) => columnRows.update(c.key, { nullable: e.target.checked })}
                         />
                       </td>
                       <td>
@@ -406,7 +413,7 @@ export function TableDesigner({
                           value={c.defaultValue ?? ''}
                           disabled={saving}
                           placeholder="（无）"
-                          onChange={(e) => updateColumn(c.key, { defaultValue: e.target.value === '' ? null : e.target.value })}
+                          onChange={(e) => columnRows.update(c.key, { defaultValue: e.target.value === '' ? null : e.target.value })}
                         />
                       </td>
                       <td className="w-chk">
@@ -414,7 +421,7 @@ export function TableDesigner({
                           type="checkbox"
                           checked={c.autoIncrement}
                           disabled={saving}
-                          onChange={(e) => updateColumn(c.key, { autoIncrement: e.target.checked })}
+                          onChange={(e) => columnRows.update(c.key, { autoIncrement: e.target.checked })}
                         />
                       </td>
                       <td className="w-chk">
@@ -422,7 +429,7 @@ export function TableDesigner({
                           type="checkbox"
                           checked={c.isPrimaryKey}
                           disabled={saving}
-                          onChange={(e) => updateColumn(c.key, { isPrimaryKey: e.target.checked, nullable: e.target.checked ? false : c.nullable })}
+                          onChange={(e) => columnRows.update(c.key, { isPrimaryKey: e.target.checked, nullable: e.target.checked ? false : c.nullable })}
                         />
                       </td>
                       <td>
@@ -430,17 +437,17 @@ export function TableDesigner({
                           value={c.comment}
                           disabled={saving}
                           placeholder="注释"
-                          onChange={(e) => updateColumn(c.key, { comment: e.target.value })}
+                          onChange={(e) => columnRows.update(c.key, { comment: e.target.value })}
                         />
                       </td>
                       <td className="w-order">
-                        <button title="删除字段" disabled={saving} onClick={() => removeColumn(c.key)}><IconX /></button>
+                        <button title="删除字段" disabled={saving} onClick={() => columnRows.remove(c.key)}><IconX /></button>
                       </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
-              <button className="designer-add" onClick={addColumn} disabled={saving} data-testid="designer-add-column">
+              <button className="designer-add" onClick={columnRows.add} disabled={saving} data-testid="designer-add-column">
                 ＋ 添加字段
               </button>
             </div>
@@ -456,12 +463,12 @@ export function TableDesigner({
                       value={idx.name}
                       placeholder="索引名（留空自动）"
                       disabled={saving}
-                      onChange={(e) => updateIndex(idx.key, { name: e.target.value })}
+                      onChange={(e) => indexRows.update(idx.key, { name: e.target.value })}
                     />
                     <select
                       value={idx.kind}
                       disabled={saving}
-                      onChange={(e) => updateIndex(idx.key, { kind: e.target.value as IndexKind })}
+                      onChange={(e) => indexRows.update(idx.key, { kind: e.target.value as IndexKind })}
                     >
                       <option value="normal">普通</option>
                       <option value="unique">唯一</option>
@@ -472,10 +479,10 @@ export function TableDesigner({
                       value={idx.comment}
                       placeholder="注释"
                       disabled={saving}
-                      onChange={(e) => updateIndex(idx.key, { comment: e.target.value })}
+                      onChange={(e) => indexRows.update(idx.key, { comment: e.target.value })}
                     />
                     <span className="spacer" />
-                    <button disabled={saving} onClick={() => removeIndex(idx.key)}>删除</button>
+                    <button disabled={saving} onClick={() => indexRows.remove(idx.key)}>删除</button>
                   </div>
                   <div className="designer-index-cols">
                     {idx.columns.map((ic, ci) => (
@@ -483,7 +490,7 @@ export function TableDesigner({
                         <select
                           value={ic.column}
                           disabled={saving}
-                          onChange={e => updateIndex(idx.key, { columns: idx.columns.with(ci, { ...ic, column: e.target.value }) })}
+                          onChange={e => indexRows.update(idx.key, { columns: idx.columns.with(ci, { ...ic, column: e.target.value }) })}
                         >
                           <option value="">（选字段）</option>
                           {colNames.map(option)}
@@ -493,11 +500,11 @@ export function TableDesigner({
                           placeholder="前缀"
                           disabled={saving}
                           style={{ width: 64 }}
-                          onChange={e => updateIndex(idx.key, { columns: idx.columns.with(ci, { ...ic, prefixLength: e.target.value }) })}
+                          onChange={e => indexRows.update(idx.key, { columns: idx.columns.with(ci, { ...ic, prefixLength: e.target.value }) })}
                         />
                         <button
                           disabled={saving}
-                          onClick={() => updateIndex(idx.key, { columns: idx.columns.filter((_, j) => j !== ci) })}
+                          onClick={() => indexRows.update(idx.key, { columns: idx.columns.filter((_, j) => j !== ci) })}
                         >
                           <IconX />
                         </button>
@@ -506,7 +513,7 @@ export function TableDesigner({
                     <button
                       disabled={saving}
                       onClick={() =>
-                        updateIndex(idx.key, { columns: [...idx.columns, { column: '', prefixLength: '' }] })
+                        indexRows.update(idx.key, { columns: [...idx.columns, { column: '', prefixLength: '' }] })
                       }
                     >
                       ＋ 加字段
@@ -514,7 +521,7 @@ export function TableDesigner({
                   </div>
                 </div>
               ))}
-              <button className="designer-add" onClick={addIndex} disabled={saving} data-testid="designer-add-index">
+              <button className="designer-add" onClick={indexRows.add} disabled={saving} data-testid="designer-add-index">
                 ＋ 添加索引
               </button>
               <p className="designer-hint">仅可新增索引。删除请用 SQL 编辑器。</p>
@@ -534,10 +541,10 @@ export function TableDesigner({
                         value={fk.name}
                         placeholder="外键名（留空自动）"
                         disabled={saving}
-                        onChange={(e) => updateFk(fk.key, { name: e.target.value })}
+                        onChange={(e) => fkRows.update(fk.key, { name: e.target.value })}
                       />
                       <span className="spacer" />
-                      <button disabled={saving} onClick={() => removeFk(fk.key)}>删除</button>
+                      <button disabled={saving} onClick={() => fkRows.remove(fk.key)}>删除</button>
                     </div>
                     <div className="designer-fk-row">
                       <label>本表字段</label>
@@ -546,7 +553,7 @@ export function TableDesigner({
                           key={ci}
                           value={c}
                           disabled={saving}
-                          onChange={e => updateFk(fk.key, { columns: fk.columns.with(ci, e.target.value) })}
+                          onChange={e => fkRows.update(fk.key, { columns: fk.columns.with(ci, e.target.value) })}
                         >
                           <option value="">（选字段）</option>
                           {colNames.map(option)}
@@ -554,7 +561,7 @@ export function TableDesigner({
                       ))}
                       <button
                         disabled={saving}
-                        onClick={() => updateFk(fk.key, { columns: [...fk.columns, ''] })}
+                        onClick={() => fkRows.update(fk.key, { columns: [...fk.columns, ''] })}
                       >
                         ＋
                       </button>
@@ -564,14 +571,14 @@ export function TableDesigner({
                       <select
                         value={fk.refDatabase || database}
                         disabled={saving}
-                        onChange={(e) => updateFk(fk.key, { refDatabase: e.target.value, refTable: '', refColumns: [] })}
+                        onChange={(e) => fkRows.update(fk.key, { refDatabase: e.target.value, refTable: '', refColumns: [] })}
                       >
                         {databases.length ? databases.map(namedOption) : option(database)}
                       </select>
                       <select
                         value={fk.refTable}
                         disabled={saving}
-                        onChange={(e) => updateFk(fk.key, { refTable: e.target.value, refColumns: [] })}
+                        onChange={(e) => fkRows.update(fk.key, { refTable: e.target.value, refColumns: [] })}
                       >
                         <option value="">（选表）</option>
                         {refDbMeta?.tables.map(namedOption)}
@@ -584,7 +591,7 @@ export function TableDesigner({
                           key={ci}
                           value={c}
                           disabled={saving}
-                          onChange={e => updateFk(fk.key, { refColumns: fk.refColumns.with(ci, e.target.value) })}
+                          onChange={e => fkRows.update(fk.key, { refColumns: fk.refColumns.with(ci, e.target.value) })}
                         >
                           <option value="">（选字段）</option>
                           {refTableMeta?.columns.map(namedOption)}
@@ -592,7 +599,7 @@ export function TableDesigner({
                       ))}
                       <button
                         disabled={saving}
-                        onClick={() => updateFk(fk.key, { refColumns: [...fk.refColumns, ''] })}
+                        onClick={() => fkRows.update(fk.key, { refColumns: [...fk.refColumns, ''] })}
                       >
                         ＋
                       </button>
@@ -602,14 +609,14 @@ export function TableDesigner({
                       <select
                         value={fk.onDelete}
                         disabled={saving}
-                        onChange={(e) => updateFk(fk.key, { onDelete: e.target.value as FkAction })}
+                        onChange={(e) => fkRows.update(fk.key, { onDelete: e.target.value as FkAction })}
                       >
                         {FK_ACTIONS.map(option)}
                       </select>
                       <select
                         value={fk.onUpdate}
                         disabled={saving}
-                        onChange={(e) => updateFk(fk.key, { onUpdate: e.target.value as FkAction })}
+                        onChange={(e) => fkRows.update(fk.key, { onUpdate: e.target.value as FkAction })}
                       >
                         {FK_ACTIONS.map(option)}
                       </select>
@@ -617,7 +624,7 @@ export function TableDesigner({
                   </div>
                 );
               })}
-              <button className="designer-add" onClick={addFk} disabled={saving} data-testid="designer-add-fk">
+              <button className="designer-add" onClick={fkRows.add} disabled={saving} data-testid="designer-add-fk">
                 ＋ 添加外键
               </button>
             </div>
@@ -650,7 +657,7 @@ export function TableDesigner({
         </div>
 
         <footer>
-          <button onClick={onClose} disabled={saving} title={executing} data-testid="designer-cancel">取消</button>
+          <button onClick={close} disabled={saving} title={phase} data-testid="designer-cancel">取消</button>
           <button
             className="primary"
             onClick={save}
@@ -658,7 +665,7 @@ export function TableDesigner({
             title={saveBlocked}
             data-testid="designer-save"
           >
-            {executing ?? (isEdit ? `保存（${statements.length} 条变更）` : '创建表')}
+            {phase ?? (isEdit ? `保存（${statements.length} 条变更）` : '创建表')}
           </button>
         </footer>
       </div>
