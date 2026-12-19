@@ -432,6 +432,57 @@ describe('PostgreSQL 演示多值与文本筛选', () => {
     expect(match({ operator: 'notIn', values: [''], enabled: false }).ids).toEqual([1, 2, 3]);
   });
 
+  it.each([
+    ['gt', '>', '', [1]], ['gt', '>', 'Z', [1]], ['gt', '>', 'public 示例', []],
+    ['gte', '>=', '', [1, 2]], ['gte', '>=', 'public 示例', [1]],
+    ['lt', '<', '', []], ['lt', '<', 'public 示例', [2]],
+    ['lte', '<=', '', [2]], ['lte', '<=', 'public 示例', [1, 2]],
+  ] as const)('文本 %s 比较 %s %j 保留空串，排除 SQL NULL', (operator, op, value, ids) => {
+    const { match } = setup();
+    expect(match({ operator, value })).toMatchObject({ sql: '"note" ' + op + ' $1', params: [value], ids });
+  });
+
+  it('按 C 排序比较 BMP 与补充平面字符，闭区间不交换反向端点', () => {
+    const { match, replaceNote } = setup();
+    // UTF-16 代理对首项小于 U+E000，但 U+10000 对应的 UTF-8 字节排在它之后。
+    const lower = '\ue000', upper = '\u{10000}';
+    replaceNote(upper);
+    expect(match({ operator: 'gt', value: lower }).ids).toEqual([1]);
+    expect(match({ operator: 'lte', value: lower }).ids).toEqual([2]);
+    expect(match({ operator: 'between', value: lower, value2: upper })).toMatchObject({
+      sql: '"note" BETWEEN $1 AND $2', params: [lower, upper], ids: [1],
+    });
+    expect(match({ operator: 'between', value: upper, value2: upper }).ids).toEqual([1]);
+    expect(match({ operator: 'between', value: upper, value2: lower }).ids).toEqual([]);
+  });
+
+  it('比较保留前后空格、换行和组合字符，不进行修剪或规范化', () => {
+    const { match, replaceNote } = setup();
+    const note = ' e\u0301\n ';
+    replaceNote(note);
+    expect(match({ operator: 'lt', value: ' é' }).ids).toEqual([1, 2]);
+    expect(match({ operator: 'gt', value: note.slice(0, -1) }).ids).toEqual([1]);
+    expect(match({ operator: 'lte', value: note.slice(0, -1) }).ids).toEqual([2]);
+    expect(match({ operator: 'between', value: note, value2: note + ' ' })).toMatchObject({
+      ids: [1], params: [note, note + ' '],
+    });
+  });
+
+  it('未填完区间及停用比较不参与筛选，启用后与 LIKE 和 IN 共用原条件', () => {
+    const { match, evaluate } = setup();
+    for (const [value, value2] of [['', 'a'], ['a', '']]) {
+      expect(match({ operator: 'between', value, value2 })).toMatchObject({ ids: [1, 2, 3], sql: '', params: [] });
+    }
+    const filter = appendFilterGroups(null, [{ conditions: [
+      { column: 'note', operator: 'gt', value: '', enabled: false },
+      { column: 'note', operator: 'in', values: ['', 'public 示例'] },
+      { column: 'note', operator: 'notContains', value: '%' },
+    ] }]);
+    expect(evaluate(filter)).toMatchObject({ ids: [1, 2], params: ['', 'public 示例', '%\\%%'] });
+    filter.groups[0].conditions[0].enabled = true;
+    expect(evaluate(filter)).toMatchObject({ ids: [1], params: ['', '', 'public 示例', '%\\%%'] });
+  });
+
   it('bytea 多值逐项沿用等值语义，分开普通文本、十六进制、零字节和 NULL', () => {
     const { match } = setup();
     expect(match({ operator: 'in', values: ['00ff', '0,255'] }, 'bytes').ids).toEqual([]);
