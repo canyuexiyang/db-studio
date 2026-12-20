@@ -221,6 +221,7 @@ export function resolveColumnTypeInfo(col: ColumnTypeLike): ColumnTypeInfo {
 export function validateEnumValue(
   values: readonly string[] | null,
   v: string | null,
+  detail: 'full' | 'compact' = 'full',
 ): { ok: true } | { ok: false; reason: string } {
   if (!values || values.length === 0) {
     return { ok: false, reason: '拿不到本列的 ENUM 定义值（schema 元数据不足），无法确认取值合法' };
@@ -229,6 +230,8 @@ export function validateEnumValue(
     return { ok: false, reason: '空的枚举取值：NULL 只能由「设为 NULL」显式产生' };
   }
   if (values.includes(v)) return { ok: true };
+  // 批量栏随输入刷新提示，不为每个未完成的值拼接整份成员清单。
+  if (detail === 'compact') return { ok: false, reason: '未定义的枚举值，请按成员原文输入' };
   const shown = values.map(enumValueLabel).join('、');
   return { ok: false, reason: `「${enumValueLabel(v)}」不是本列定义的枚举值（合法值：${shown}）` };
 }
@@ -507,6 +510,21 @@ export const NULL_OPTION = 'x:null';
 /** 只有已确认非空的 ENUM 拒绝新设 NULL。右键与 ⌥0 对已有 NULL 的操作是撤销。 */
 export function enumNullReason(kind: string | undefined, nullable: boolean | null | undefined, undoNull = false): string {
   return kind === 'enum' && nullable === false && !undoNull ? '该列为 NOT NULL，写入 NULL 会被数据库拒绝' : '';
+}
+
+/** 批量栏先按原文匹配成员，只有未命中时才解释旧的 NULL / \N 快捷字。 */
+export function resolveBatchLiteral(
+  info: ColumnTypeInfo | undefined, nullable: boolean | null | undefined, raw: string,
+): { ok: true; value: string | null; hint?: string } | { ok: false; reason: string } {
+  const token = raw.trim();
+  const nullShortcut = token.toUpperCase() === 'NULL' || token === '\\N';
+  if (!info || !hasEnumChoices(info)) return { ok: true, value: nullShortcut ? null : raw };
+
+  const member = validateEnumValue(info.enumValues, raw, 'compact');
+  if (!nullShortcut) return member.ok ? { ok: true, value: raw } : member;
+  if (member.ok) return { ok: true, value: raw, hint: '枚举文字' };
+  const reason = enumNullReason(info.kind, nullable);
+  return reason ? { ok: false, reason } : { ok: true, value: null, hint: 'SQL NULL' };
 }
 
 /** 第 i 个定义值的 option value 编码 */

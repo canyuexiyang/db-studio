@@ -27,6 +27,7 @@ import {
   enumOptionValue,
   hasEnumChoices,
   inlineEditorSeed,
+  resolveBatchLiteral,
   shouldCommitEditorText,
   isCalendarDate,
   isClockTime,
@@ -61,6 +62,53 @@ function textCtx(over: Partial<CellEditContext> = {}): CellEditContext {
 function infoOf(dataType: string): ColumnTypeInfo {
   return resolveColumnTypeInfo({ dataType });
 }
+
+describe('V13 批量填入枚举字面值', () => {
+  const status = infoOf("enum('paid','unpaid','refunded')");
+
+  it('按成员原文比较，不能截空白、转大小写、去引号或接受未声明的空串', () => {
+    for (const raw of ['paid', 'unpaid', 'refunded']) {
+      expect(resolveBatchLiteral(status, false, raw)).toEqual({ ok: true, value: raw });
+    }
+    for (const raw of ['BAD', 'PAID', ' paid ', "'paid'", '', 'v:1', 'x:null', 'LOWER(\'PAID\')']) {
+      expect(resolveBatchLiteral(status, true, raw)).toMatchObject({ ok: false, reason: expect.stringContaining('枚举') });
+    }
+  });
+
+  it('未匹配成员的置空快捷字按列的真实可空性处理，并标明 SQL NULL', () => {
+    for (const raw of ['NULL', ' null ', 'NuLL', '\\N', ' \\N ']) {
+      expect(resolveBatchLiteral(status, false, raw)).toMatchObject({ ok: false, reason: expect.stringContaining('NOT NULL') });
+      for (const nullable of [true, undefined]) {
+        expect(resolveBatchLiteral(status, nullable, raw)).toEqual({ ok: true, value: null, hint: 'SQL NULL' });
+      }
+    }
+    expect(resolveBatchLiteral(status, true, '\\n').ok).toBe(false);
+  });
+
+  it('MySQL 与 PG 的真实成员优先于空值快捷字，包括空串、带空格、逗号和引号的值', () => {
+    const labels = ['', 'NULL', 'null', '\\N', ' NULL ', 'x:null', 'v:3', 'a,b', "a'b"];
+    const mysql = infoOf("enum('','NULL','null','\\\\N',' NULL ','x:null','v:3','a,b','a''b')");
+    const pg = resolveColumnTypeInfo({ dataType: 'billing."Pay State"', postgres: { typeKind: 'e', enumValues: labels } });
+    for (const info of [mysql, pg]) {
+      for (const raw of labels) {
+        for (const nullable of [false, true]) {
+          expect(resolveBatchLiteral(info, nullable, raw)).toMatchObject({ ok: true, value: raw });
+        }
+      }
+      expect(resolveBatchLiteral(info, true, 'NULL')).toEqual({ ok: true, value: 'NULL', hint: '枚举文字' });
+      expect(resolveBatchLiteral(info, true, ' NuLL ')).toEqual({ ok: true, value: null, hint: 'SQL NULL' });
+      expect(resolveBatchLiteral(info, true, 'bad').ok).toBe(false);
+    }
+  });
+
+  it('未取得定义的枚举、SET 与普通列仍沿用原有批量填入规则', () => {
+    const pg = resolveColumnTypeInfo({ dataType: 'pay_state', postgres: { typeKind: 'e', enumValues: [] } });
+    for (const info of [pg, infoOf('enum'), infoOf("set('x','y')"), infoOf('decimal'), undefined]) {
+      for (const raw of ['', 'x,y', '  BAD ', '\\n']) expect(resolveBatchLiteral(info, false, raw)).toEqual({ ok: true, value: raw });
+      for (const raw of [' null ', '\\N']) expect(resolveBatchLiteral(info, false, raw)).toEqual({ ok: true, value: null });
+    }
+  });
+});
 
 // ============================================================================
 // T25-1：「设为空串」产出 '' 而不是 NULL；与「设为 NULL」互为对照

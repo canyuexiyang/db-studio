@@ -5791,13 +5791,15 @@ button.es-card:hover {
 /* ---------- V13 批量编辑条 ---------- */
 
 .gd-batch-bar {
+  container: gd-batch / inline-size;
   flex: none;
   overflow-x: auto;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--sp-2);
+  gap: var(--sp-1) var(--sp-2);
   min-height: 34px;
-  padding: 0 8px;
+  padding: 0 var(--sp-3);
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border-strong);
   user-select: none;
@@ -5813,6 +5815,7 @@ button.es-card:hover {
   display: inline-block;
   vertical-align: bottom;
   max-width: 18ch;
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   font-weight: 600;
@@ -5841,7 +5844,7 @@ button.es-card:hover {
 }
 
 .gd-batch-input {
-  flex: 1 1 auto;
+  flex: 1 1 80px;
   min-width: 80px;
   height: 20px;
   padding: 0 6px;
@@ -5858,11 +5861,27 @@ button.es-card:hover {
 .gd-batch-error {
   font-size: var(--fs-xs);
   color: var(--error-bar);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
   max-width: 240px;
-  flex-shrink: 1;
+}
+
+/* 先给错误说明独立一行，再为列名与置空提示腾出首行，输入和操作按钮始终相邻。 */
+@container gd-batch (max-width: 840px) {
+  .gd-batch-error {
+    order: 1;
+    flex-basis: 100%;
+    max-width: 100%;
+    padding-bottom: var(--sp-1);
+  }
+}
+@container gd-batch (max-width: 600px) {
+  .gd-batch-label {
+    flex-basis: 100%;
+    padding-top: var(--sp-1);
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 
 .gd-batch-btn {

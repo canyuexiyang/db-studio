@@ -45,6 +45,19 @@ function installWindowStorage(initial: Record<string, string> = {}) {
 
 const REAL_WINDOW = (globalThis as { window?: unknown }).window;
 
+it('批量编辑应用和回车共用列校验，出错先返回，不构造部分草稿或关闭输入框', () => {
+  const grid = readFileSync(new URL('./DataGrid.tsx', import.meta.url), 'utf8');
+  const bar = grid.slice(grid.indexOf('data-testid="batch-bar"'), grid.indexOf('data-testid="batch-discard"'));
+  const apply = grid.slice(grid.indexOf('const applyBatch ='), grid.indexOf('const discardBatch ='));
+  expect(grid.includes('resolveBatchLiteral(batchInfo, batchColumn?.nullable, batchValue)')).toBe(true);
+  expect(apply).toMatch(/if \(batchExprMode\)[\s\S]*?validateSqlExpression\([\s\S]*?if \(!batchLiteral\.ok\) \{\s*setBatchError\(batchLiteral\.reason\);\s*return;/);
+  expect(apply).toMatch(/value = batchLiteral\.value;[\s\S]*?planBatchEdit\([\s\S]*?onBatchEdit\(cells\);\s*closeBatch\(\);/);
+  expect(bar).toContain('batchLiteral.hint');
+  expect(bar).toMatch(/data-testid="batch-expr-toggle"\s+disabled=\{postgres\}/);
+  expect(bar).toMatch(/e.key === 'Enter'\) \{\s*applyBatch\(\)/);
+  expect(bar).toContain('data-testid="batch-apply" onClick={applyBatch}');
+});
+
 it('格内 ENUM 聚焦真实下拉，表达式模式改用可编辑文本，确认与取消走网格现有入口', () => {
   const grid = readFileSync(new URL('./DataGrid.tsx', import.meta.url), 'utf8');
   const select = grid.match(/editingIsEnum && !editExprMode \? \(\s*<EnumCellEditor([\s\S]*?)\/>/)?.[1];
@@ -161,6 +174,38 @@ describe('网格工具、校验和统计栏独立占位', () => {
       expect(block, name).toMatch(/width:\s*16px;/);
       expect(block, name).toMatch(/flex-shrink:\s*0;/);
     }
+  });
+
+  it('批量栏按自身可用宽度换行，列名与置空提示不能挤走操作按钮', () => {
+    const bar = rule('gd-batch-bar');
+    expect(bar).toMatch(/container:\s*gd-batch\s*\/\s*inline-size;/);
+    expect(bar).toMatch(/flex-wrap:\s*wrap;/);
+    expect(bar).toMatch(/min-height:\s*34px;/);
+    expect(rule('gd-batch-input')).toMatch(/flex:\s*1 1 80px;/);
+    expect(css).toMatch(/@container gd-batch \(max-width: \d+px\)\s*\{\s*\.gd-batch-label\s*\{[^}]*flex-basis:\s*100%;/);
+    for (const name of ['gd-batch-kind', 'gd-batch-btn', 'gd-tool-btn']) {
+      expect(rule(name), name).toMatch(/flex-shrink:\s*0;/);
+    }
+  });
+
+  it('窄栏的提示可以换行，列名单独保持单行省略并保留完整标题', () => {
+    expect(css).toMatch(/@container gd-batch \(max-width: \d+px\)\s*\{\s*\.gd-batch-label\s*\{[^}]*white-space:\s*normal;/);
+    const name = rule('gd-batch-label strong');
+    expect(name).toMatch(/white-space:\s*nowrap;/);
+    expect(name).toMatch(/max-width:\s*18ch;/);
+    expect(name).toMatch(/text-overflow:\s*ellipsis;/);
+    const grid = readFileSync(new URL('./DataGrid.tsx', import.meta.url), 'utf8');
+    expect(grid.includes('<strong title={batchColumn?.name}>')).toBe(true);
+  });
+
+  it('批量校验错误在空间不足时独占操作行下方，允许完整说明折行', () => {
+    const error = rule('gd-batch-error');
+    expect(error).not.toMatch(/white-space:\s*nowrap|overflow:\s*hidden|text-overflow:\s*ellipsis/);
+    expect(error).toMatch(/overflow-wrap:\s*anywhere;/);
+    const narrow = css.match(/@container gd-batch \(max-width: \d+px\)\s*\{\s*\.gd-batch-error\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(narrow).toMatch(/order:\s*1;/);
+    expect(narrow).toMatch(/flex-basis:\s*100%;/);
+    expect(narrow).toMatch(/max-width:\s*100%;/);
   });
 
   it.each(['gd-toolbar', 'gd-batch-bar', 'gd-search', 'gd-expr-hint', 'gd-invalid-bar', 'gd-aggregate', 'gd-load-bar'])(

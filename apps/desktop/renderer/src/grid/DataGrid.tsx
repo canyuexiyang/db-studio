@@ -123,6 +123,7 @@ import {
   enumNullReason,
   hasEnumChoices,
   inlineEditorSeed,
+  resolveBatchLiteral,
   resolveColumnTypeInfo,
   resolveValueEdit,
   shouldCommitEditorText,
@@ -1324,6 +1325,12 @@ export function DataGrid(props: DataGridProps) {
     return m;
   }, [foreignKeys]);
 
+  /** 每列的类型信息（ENUM/日期判定只算一次，列数组变化才重算） */
+  const columnInfos = useMemo<ColumnTypeInfo[]>(
+    () => columns.map((c) => resolveColumnTypeInfo(c)),
+    [columns],
+  );
+
   // ---- V13：批量编辑条（选中多行同一列 → Apply/Discard）----
   const [batchOpen, setBatchOpen] = useState(false);
   const [batchValue, setBatchValue] = useState('');
@@ -1345,6 +1352,11 @@ export function DataGrid(props: DataGridProps) {
   );
 
   const batchColumn = batchTarget ? columns[batchTarget.column] : null;
+  const batchInfo = batchTarget ? columnInfos[batchTarget.column] : undefined;
+  const batchLiteral = useMemo(
+    () => batchOpen && !batchExprMode ? resolveBatchLiteral(batchInfo, batchColumn?.nullable, batchValue) : null,
+    [batchOpen, batchExprMode, batchInfo, batchColumn, batchValue],
+  );
 
   const openBatch = useCallback(() => {
     if (!batchTarget) return;
@@ -1369,28 +1381,31 @@ export function DataGrid(props: DataGridProps) {
    */
   const applyBatch = useCallback(() => {
     if (!batchTarget || !onBatchEdit) return;
-    const value = batchValue;
+    let value: string | null;
     if (batchExprMode) {
-      const reason = validateSqlExpression(value).reason ?? (value.trim() === '' ? 'SQL 表达式不能为空' : null);
+      value = batchValue.trim();
+      const reason = validateSqlExpression(batchValue).reason ?? (value === '' ? 'SQL 表达式不能为空' : null);
       if (reason) {
         setBatchError(reason);
         return;
       }
+    } else {
+      if (!batchLiteral) return;
+      if (!batchLiteral.ok) {
+        setBatchError(batchLiteral.reason);
+        return;
+      }
+      value = batchLiteral.value;
     }
     const cells = planBatchEdit({
       column: batchTarget.column,
       rows: batchTarget.rows,
-      // 与单元格编辑同一套 NULL 约定：输入 NULL / \N = 置空，空串就是空串
-      value: batchExprMode
-        ? value.trim()
-        : value.trim().toUpperCase() === 'NULL' || value.trim() === '\\N'
-          ? null
-          : value,
+      value,
       valueKind: batchExprMode ? 'sql-expr' : 'literal',
     });
     onBatchEdit(cells);
     closeBatch();
-  }, [batchTarget, batchValue, batchExprMode, onBatchEdit, closeBatch]);
+  }, [batchTarget, batchValue, batchExprMode, batchLiteral, onBatchEdit, closeBatch]);
 
   /** V13 Discard：清掉这批格子的脏标记 */
   const discardBatch = useCallback(() => {
@@ -1449,11 +1464,6 @@ export function DataGrid(props: DataGridProps) {
     editable && !(row < source.rowCount ? columns[col]?.readOnly : columns[col]?.insertReadOnly),
   [editable, source, columns]);
 
-  /** 每列的类型信息（ENUM/日期判定只算一次，列数组变化才重算） */
-  const columnInfos = useMemo<ColumnTypeInfo[]>(
-    () => columns.map((c) => resolveColumnTypeInfo(c)),
-    [columns],
-  );
   const editingInfo = editing ? columnInfos[editing.col] : undefined;
   const editingIsEnum = hasEnumChoices(editingInfo);
 
@@ -2917,6 +2927,7 @@ export function DataGrid(props: DataGridProps) {
         <div className="gd-batch-bar" data-testid="batch-bar">
           <span className="gd-batch-label">
             批量编辑 <strong title={batchColumn?.name}>{batchColumn?.name ?? ''}</strong> · {batchTarget.rows.length} 行
+            {batchLiteral?.ok && batchLiteral.hint ? ` · ${batchLiteral.hint}` : null}
           </span>
           <button
             type="button"
@@ -2937,7 +2948,9 @@ export function DataGrid(props: DataGridProps) {
             type="text"
             autoFocus
             data-testid="batch-input"
-            placeholder={batchExprMode ? 'SQL 表达式，如 NOW() / amount * 2' : `填入 ${batchColumn?.name ?? ''} 的新值（NULL = 置空）`}
+            placeholder={batchExprMode ? 'SQL 表达式，如 NOW() / amount * 2'
+              : hasEnumChoices(batchInfo) ? '按原文填入枚举成员'
+              : `填入 ${batchColumn?.name ?? ''} 的新值（NULL = 置空）`}
             value={batchValue}
             onChange={(e) => {
               setBatchValue(e.target.value);
