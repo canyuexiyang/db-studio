@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { Backend } from '../backend';
-import { createTransferTasks, type TransferEvent, type TransferKind } from './transferTasks';
+import { createTransferTasks, scriptErrorText, type TransferEvent, type TransferKind } from './transferTasks';
 
 function fixture() {
   const listeners = new Map<TransferKind, (event: TransferEvent) => void>();
@@ -19,6 +19,33 @@ function fixture() {
 }
 
 describe('传输任务窗口内存', () => {
+  it('脚本窗口和任务中心的错误文案区分语句序号和原文件行号，旧结果保留原样', () => {
+    const issue = { no: 2, message: '列不存在', sql: 'SELECT private_data' };
+    expect(scriptErrorText({ ...issue, line: 7 })).toBe('第 2 条 · 第 7 行 · 列不存在');
+    expect(scriptErrorText(issue)).toBe('第 2 条 · 列不存在');
+    for (const line of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, NaN, '7', '=2+2']) {
+      expect(scriptErrorText({ ...issue, line: line as number })).toBe('第 2 条 · 列不存在');
+    }
+  });
+
+  it.each([false, true])('脚本报告沿用行号与语句序号两列，拒绝无效行号和原始错误内容（早到 %s）', async early => {
+    const { tasks, emit, saveBinary } = fixture();
+    const register = () => tasks.register({ jobId: 'script', kind: 'script', title: 'private.sql' });
+    if (!early) register();
+    const lines = [7, 7, undefined, 0, -2, 3.5, Number.MAX_SAFE_INTEGER + 1, '=2+2', Number.MAX_SAFE_INTEGER];
+    const errors = lines.map((line, i) => ({
+      no: i + 2, line: line as number | undefined, message: 'private_data', sql: 'SELECT private_data', errno: 1054,
+    }));
+    emit('script', { jobId: 'script', type: 'done', failed: 12, errorsTruncated: true, errors });
+    if (early) register();
+    await tasks.saveErrorReport('script');
+    const csv = new TextDecoder('utf8', { ignoreBOM: true }).decode(saveBinary.mock.calls[0][1]);
+    const [header, ...records] = csv.trimEnd().split('\r\n');
+    expect(header).toBe('\ufeff类型,阶段,已确认写入行数,已执行,已确认提交,已回滚,结果未知,失败计数,样本说明,行号,语句序号,原因');
+    expect(records).toEqual(['7', '7', '', '', '', '', '', '', '9007199254740991'].map((line, i) =>
+      `SQL 脚本,失败,,,,,,12,仅包含已收集的样本,${line},${i + 2},MySQL 错误 1054`));
+  });
+
   it('定点数越界错误报告不导出原值', async () => {
     const { tasks, emit, saveBinary } = fixture();
     tasks.register({ jobId: 'price', kind: 'import', title: '示例' });

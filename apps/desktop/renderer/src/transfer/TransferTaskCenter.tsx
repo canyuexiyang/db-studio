@@ -2,7 +2,7 @@ import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { Backend } from '../backend';
 import { IconClock } from '../ui/icons';
 import { useEscapeClose } from '../ui/useEscapeClose';
-import { createTransferTasks, isTransferActive, scriptDispositionText, xlsxCorrectionText, TRANSFER_KIND, TRANSFER_STATUS, type TransferTask, type TransferTasks } from './transferTasks';
+import { createTransferTasks, isTransferActive, scriptDispositionText, scriptErrorText, xlsxCorrectionText, TRANSFER_KIND, TRANSFER_STATUS, type TransferTask, type TransferTasks } from './transferTasks';
 
 export function useTransferTasks(backend: Backend): TransferTasks {
   const [tasks] = useState(() => createTransferTasks(backend));
@@ -64,7 +64,7 @@ function TaskIssues({ task, tasks }: { task: TransferTask; tasks: TransferTasks 
       {expanded ? <>
         {message ? <p>{message}</p> : null}
         {event.invalidDetail?.map((issue, index) => <p key={`row-${index}`}>第 {issue.fileRow} 行 · {issue.reason}</p>)}
-        {event.errors?.map((issue, index) => <p key={`sql-${index}`}>第 {issue.no} 条 · {issue.message}</p>)}
+        {event.errors?.map((issue, index) => <p key={`sql-${index}`}>{scriptErrorText(issue)}</p>)}
         {event.invalidDetailsTruncated || event.errorsTruncated ? <p>仅保留已收集的错误样本，明细已截断。</p> : null}
         <button className="xf-retry" onClick={() => void tasks.saveErrorReport(task.jobId).then(
           (saved) => setNotice(saved ? '已导出脱敏报告' : ''), () => setNotice('保存失败，请重试'),

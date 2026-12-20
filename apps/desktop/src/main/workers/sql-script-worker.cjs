@@ -164,7 +164,9 @@ async function runScript(job, snapshot, scan, conn, send) {
       const noReply = error.fatal || !Number.isInteger(error.errno);
       if (noReply && isWrite(kind)) unknown += count;
       else failed += count;
-      if (++errorCount <= MAX_ERRORS) errors.push({ no: statement.no, message, sql: preview(sql), errno: error.errno });
+      if (++errorCount <= MAX_ERRORS) {
+        errors.push({ no: statement.no, line: statement.line, message, sql: preview(sql), errno: error.errno });
+      }
       if (noReply || (txOpen && (implicitCommit(kind) || kind === 'opaque'))) {
         settle('unknown');
         txOpen = false;

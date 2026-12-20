@@ -971,6 +971,8 @@ export interface ScriptStartRequest extends ConnectionCredentials {
 export interface ScriptErrorDetail {
   /** 语句序号（1 基，按执行顺序） */
   no: number;
+  /** 源文件起始行（1 基）。合并执行时与 no 一同指向批首，旧结果可缺省。 */
+  line?: number;
   message: string;
   errno?: number;
   /** 失败语句预览（压缩空白，≤200 字符） */

@@ -1,8 +1,10 @@
 import type { Backend } from '../backend';
 import type { ExportResult } from '@dbstudio/core-export';
+import type { ScriptErrorDetail } from '@dbstudio/shared-ipc';
 
 export type TransferKind = 'export' | 'import' | 'script';
 export type TransferStatus = 'starting' | 'scanning' | 'confirm' | 'running' | 'done' | 'partial' | 'failed' | 'cancelled';
+type ScriptIssue = Omit<ScriptErrorDetail, 'sql'>;
 
 export interface TransferEvent extends Partial<ExportResult> {
   jobId: string;
@@ -28,7 +30,16 @@ export interface TransferEvent extends Partial<ExportResult> {
   invalidDetailsTruncated?: boolean;
   errorsTruncated?: boolean;
   invalidDetail?: readonly { fileRow: number; column?: string; reason: string; reasonCode?: string }[];
-  errors?: readonly { no: number; message: string; errno?: number }[];
+  errors?: readonly ScriptIssue[];
+}
+
+function scriptLine(line?: number): string {
+  return typeof line === 'number' && Number.isSafeInteger(line) && line > 0 ? String(line) : '';
+}
+
+export function scriptErrorText(issue: ScriptIssue): string {
+  const line = scriptLine(issue.line);
+  return `第 ${issue.no} 条 · ${line ? `第 ${line} 行 · ` : ''}${issue.message}`;
 }
 
 export function xlsxCorrectionText({ count, cells }: NonNullable<ExportResult['xlsxCorrections']>): string {
@@ -237,7 +248,7 @@ function errorReportCsv(task: TransferTask, event: TransferEvent): string {
     rows.push([number(issue.fileRow), '', IMPORT_ISSUE_LABELS.get(issue.reasonCode ?? '') ?? '数据校验未通过']);
   }
   for (const issue of event.errors ?? []) {
-    rows.push(['', number(issue.no), Number.isInteger(issue.errno) ? `MySQL 错误 ${issue.errno}` : '语句执行结果未确认']);
+    rows.push([scriptLine(issue.line), number(issue.no), Number.isInteger(issue.errno) ? `MySQL 错误 ${issue.errno}` : '语句执行结果未确认']);
   }
   if (event.message || event.lastError) rows.unshift(['', '', '任务异常，详见本机任务详情']);
   return '\ufeff类型,阶段,已确认写入行数,已执行,已确认提交,已回滚,结果未知,失败计数,样本说明,行号,语句序号,原因\r\n' +

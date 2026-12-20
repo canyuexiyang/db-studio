@@ -21,7 +21,7 @@ interface ScriptEvent {
   aborted?: boolean;
   code?: string;
   message?: string;
-  errors?: { no: number }[];
+  errors?: { no: number; line?: number }[];
   stats?: { hasDropDatabase: boolean };
 }
 
@@ -225,6 +225,43 @@ describe('SQL 脚本 worker 扫描确认页的 DELIMITER 提示', () => {
 
 describe('SQL 脚本 worker 的执行边界', () => {
   const insert = (table: string, id: number) => `INSERT INTO ${table} (id) VALUES (${id})`;
+
+  it.each([
+    ['utf8', [0xe4, 0xb8, 0xad]],
+    ['gbk', [0xd6, 0xd0]],
+  ] as const)('%s 跨块多字节、注释和自定义分隔符后的连续错误按原始起始行定位', async (encoding, bytes) => {
+    const input = Buffer.concat([
+      Buffer.from('#'.padEnd(256 * 1024 - 1)), Buffer.from(bytes),
+      Buffer.from(['', 'DELIMITER //', '/* note', ' */ SELECT 1// SELECT', 'bad//',
+        '-- note', 'SELECT bad// SELECT bad//', 'DELIMITER ;', 'SELECT', 'bad;'].join('\r\n')),
+    ]);
+    const { result } = runScript(input, {
+      encoding, onError: 'continue',
+      onQuery(sql) { if (sql.includes('bad')) throw Object.assign(new Error('模拟失败'), { errno: 1054 }); },
+    });
+    expect(await result).toMatchObject({ type: 'done', executed: 1, failed: 4, errorsTruncated: false,
+      errors: [{ no: 2, line: 4 }, { no: 3, line: 7 }, { no: 4, line: 7 }, { no: 5, line: 9 }] });
+  });
+
+  it.each(['stop', 'continue'] as const)('%s 合并时定位失败批次之首，逐条执行时定位各自的起始行', async onError => {
+    const sql = [insert('data', 1), insert('data', 2), insert('data', 3)].join(';\n\n-- note\n') + ';';
+    const { result, query } = runScript(sql, {
+      onError,
+      onQuery(text) { if (text.includes('(2)')) throw Object.assign(new Error('模拟失败'), { errno: 1062 }); },
+    });
+    const merged = onError === 'stop';
+    expect(await result).toMatchObject({ type: 'done', aborted: merged, failed: merged ? 3 : 1,
+      errors: [merged ? { no: 1, line: 1 } : { no: 2, line: 4 }] });
+    expect(query.mock.calls.filter(([text]) => text.startsWith('INSERT'))).toHaveLength(merged ? 1 : 3);
+  });
+
+  it('截断错误样本不改变语句序号和行号或停止继续执行', async () => {
+    const { result } = runScript(('\n' + insert('data', 999) + ';\n').repeat(103), { onError: 'continue' });
+    const event = await result;
+    expect(event).toMatchObject({ type: 'done', failed: 103, errorsTruncated: true, aborted: false });
+    expect(event.errors?.map(({ no, line }) => [no, line])).toEqual(
+      Array.from({ length: 100 }, (_, i) => [i + 1, (i + 1) * 2]));
+  });
 
   it.each([
     ["'", '单引号'], ['"', '双引号'], ['`', '反引号'],

@@ -21,7 +21,8 @@ import type { Backend } from '../backend';
 import type { ScriptScanStats, ScriptDoneResult } from '@dbstudio/shared-ipc';
 import { IconAlert, IconCheck, IconX } from '../ui/icons';
 import { useEscapeClose } from '../ui/useEscapeClose';
-import { scriptDispositionText, startTransferTask, type TransferTasks } from './transferTasks';
+import { formatResultBytes } from '../workspace/resultMeta';
+import { scriptDispositionText, scriptErrorText, startTransferTask, type TransferTasks } from './transferTasks';
 import type { DangerConfirmRequest } from '../danger/DangerConfirmModal';
 
 export interface SqlScriptModalProps {
@@ -51,13 +52,6 @@ interface ScriptMsg extends Partial<ScriptDoneResult> {
 }
 
 type Stage = 'pick' | 'scanning' | 'confirm' | 'running' | 'done' | 'error';
-
-function fmtBytes(n: number): string {
-  if (n >= 1024 * 1024 * 1024) return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
-  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
-  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${n} B`;
-}
 
 function interruptedResult(previous: ScriptMsg | null, terminal: ScriptMsg): ScriptMsg {
   return { ...previous, ...terminal, pending: 0, unknown: (terminal.unknown ?? previous?.unknown ?? 0) + (previous?.pending ?? 0) };
@@ -269,7 +263,7 @@ export function SqlScriptModal({
           {stage === 'confirm' && stats ? (
             <div className="script-confirm" data-testid="script-confirm">
               <p className="export-hint">
-                <span title={filePath ?? ''}>{filePath?.split('/').pop()}</span> · {fmtBytes(stats.fileBytes)}
+                <span title={filePath ?? ''}>{filePath?.split('/').pop()}</span> · {formatResultBytes(stats.fileBytes)}
               </p>
               <table className="script-stats" data-testid="script-stats">
                 <tbody>
@@ -333,7 +327,7 @@ export function SqlScriptModal({
               {result.errors?.length ? (
                 <ul className="script-errors">
                   {result.errors.slice(0, 20).map((issue, i) => (
-                    <li key={i} className="bad" title={issue.sql}>第 {issue.no} 条 · {issue.message}</li>
+                    <li key={i} className="bad" title={issue.sql}>{scriptErrorText(issue)}</li>
                   ))}
                 </ul>
               ) : null}
