@@ -319,6 +319,7 @@ function createStatementSplitter(onStatement) {
   }
 
   function finishDirective() {
+    if (directive.quote) invalidDirective('的分隔符引号未闭合');
     if (!directive.value) invalidDirective('缺少分隔符');
     delimiter = directive.value;
     boundaryRe = buildBoundaryRe(delimiter);
@@ -345,11 +346,26 @@ function createStatementSplitter(onStatement) {
           continue; // 换行留给普通分支计数
         }
         if (ch === ' ' || ch === '\t') {
+          if (directive.quote) invalidDirective('的分隔符不能包含空白');
           if (directive.value) directive.trailing = true;
           do { i++; } while (text[i] === ' ' || text[i] === '\t');
           continue;
         }
         if (directive.trailing || /\s/.test(ch)) invalidDirective('只允许一个无空白的分隔符');
+        // 指令参数只接受一对外层引号，不借用 SQL 字符串转义，也不把引号算入长度。
+        if (ch === "'" || ch === '"' || ch === '`') {
+          if (ch === directive.quote) {
+            if (!directive.value) invalidDirective('的分隔符不能为空');
+            directive.quote = '';
+            directive.trailing = true;
+          } else if (directive.quote || directive.value) {
+            invalidDirective('的分隔符引号不匹配');
+          } else {
+            directive.quote = ch;
+          }
+          i++;
+          continue;
+        }
         if (directive.value.length >= MAX_DELIMITER_LENGTH) {
           invalidDirective(`的分隔符超过 ${MAX_DELIMITER_LENGTH} 个 UTF-16 单元`);
         }
@@ -380,7 +396,7 @@ function createStatementSplitter(onStatement) {
               return;
             }
             if (/^DELIMITER(?:\s|$)/i.test(head)) {
-              directive = { value: '', trailing: false };
+              directive = { value: '', quote: '', trailing: false };
               i += DELIMITER_KEYWORD.length;
               continue;
             }

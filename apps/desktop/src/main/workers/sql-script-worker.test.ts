@@ -150,6 +150,37 @@ describe('SQL 脚本 worker 的编码校验', () => {
 });
 
 describe('SQL 脚本 worker 扫描确认页的 DELIMITER 提示', () => {
+  it.each(["'", '"', '`'])('跨块的 %s 外层引号在扫描和逐条执行中含义一致', async quote => {
+    const prefix = '#'.padEnd(256 * 1024 - 13) + '\r\nDELIMITER ' + quote;
+    const sql = prefix + '//' + quote + "\r\nSELECT 'a//b'//\r\nSELECT 2//\r\nDELIMITER ;\r\nSELECT 3;";
+    const { result, query, messages } = runScript(sql);
+    expect(await result).toMatchObject({ type: 'done', executed: 3, failed: 0 });
+    expect(messages[0]).toMatchObject({ type: 'scan', stats: { statements: 3, session: 3, hasDelimiter: true } });
+    expect(query.mock.calls.map(([statement]) => statement)).toEqual(["SELECT 'a//b'", 'SELECT 2', 'SELECT 3']);
+  });
+
+  it('带引号的过程分隔符仍保留独立风险确认，不连接数据库', async () => {
+    const sql = ["DELIMITER '$$'", "CREATE PROCEDURE sample() BEGIN SELECT 'DROP SCHEMA'; END$$",
+      'DROP DATABASE fixture_not_executed$$', 'DELIMITER ";"', 'SELECT 1;'].join('\n');
+    const { result, connectWorker, query } = runScript(sql, { scanOnly: true });
+    expect(await result).toMatchObject({ type: 'scan', stats: {
+      statements: 3, ddl: 2, session: 1, dml: 0, other: 0, hasDropDatabase: true, hasDelimiter: true,
+    } });
+    expect(connectWorker).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it.each(["''", '"private', '`private"', "'$$'private"])('引号无效的 %s 即使选择继续也在扫描时拒绝', async bad => {
+    const sql = 'SELECT 1;\r\n# comment\r\n  DELIMITER ' + bad + '\r\nSELECT 2$$';
+    const { result, messages, connectWorker, query } = runScript(sql, { onError: 'continue' });
+    const error = await result;
+    expect(error).toMatchObject({ type: 'error', message: expect.stringMatching(/第 3 行.*DELIMITER/) });
+    expect(error.message).not.toMatch(/private|SELECT|\$\$|\.sql|file-|\.tmp/);
+    expect(messages).toEqual([error]);
+    expect(connectWorker).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
+  });
+
   it('指令空白跨 256 KiB 后仍独立统计过程、语句分类和删库风险，取消不连接', async () => {
     const pad = ' \t'.repeat(132_000);
     const sql = ['-- 说明', 'dELimiter' + pad + '$$' + pad,

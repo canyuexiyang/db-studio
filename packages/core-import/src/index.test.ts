@@ -889,6 +889,54 @@ describe('createStatementSplitter', () => {
     }
   });
 
+  it.each(["'", '"', '`'])('DELIMITER 参数支持成对的 %s，保留语句内的同名分隔符和起始行', quote => {
+    for (const delimiter of ['//', '$$', ';;', '###', ']-', 'END!']) {
+      const head = "SELECT 'value " + delimiter + "' AS `id" + delimiter + "`";
+      const command = '  DeLimItEr\t' + quote + delimiter + quote + ' '.repeat(73);
+      const sql = [command, '/* ' + delimiter + ' */', head + delimiter, 'SELECT 2' + delimiter,
+        'DELIMITER ' + quote + ';' + quote, 'SELECT 3;'].join('\r\n');
+      for (const size of [1, 2, 5, 11, 53, sql.length]) {
+        const got: [string, number][] = [];
+        const sp = createStatementSplitter((text, line) => got.push([text, line]));
+        for (let i = 0; i < sql.length; i += size) sp.push(sql.slice(i, i + size));
+        expect(got).toEqual([[head, 3], ['SELECT 2', 4], ['SELECT 3', 6]]);
+        expect(sp.hasDelimiter).toBe(true);
+        expect(sp.delimiter).toBe(';');
+        sp.flush();
+        expect(got).toHaveLength(3);
+      }
+    }
+  });
+
+  it('外层引号不计入 256 个 UTF-16 单元，末行只在结束时确认指令', () => {
+    const marker = 'a'.repeat(254) + '𠀀';
+    const sp = createStatementSplitter(() => { throw new Error('不应产出语句'); });
+    for (const ch of ('DELIMITER "' + marker + '"').split('')) sp.push(ch);
+    expect(sp.hasDelimiter).toBe(false);
+    sp.flush();
+    expect(sp.delimiter).toBe(marker);
+    expect(sp.hasDelimiter).toBe(true);
+    expect(() => splitScript('DELIMITER "' + marker + 'x"', 1)).toThrow(/第 1 行.*DELIMITER.*256/);
+  });
+
+  it.each(["''", '"', '`$$', "'bad\"", 'a"b', '`x`y', "'a''b'", "' a'", '"x\t"', "a'"])(
+    '无效参数 %s 在本行停止，保留已完成语句，不能吞后文或产生剩余语句', bad => {
+      for (const suffix of ['', '\nSELECT 2//\nSELECT 3//']) {
+        const calls: string[] = [];
+        const sp = createStatementSplitter(sql => calls.push(sql));
+        sp.push('DELIMITER //\nSELECT 1//\n');
+        const read = () => {
+          for (const ch of 'DELIMITER ' + bad + suffix) sp.push(ch);
+          sp.flush();
+        };
+        expect(read).toThrow(/第 3 行.*DELIMITER/);
+        expect(sp.delimiter).toBe('//');
+        sp.flush();
+        expect(calls).toEqual(['SELECT 1']);
+      }
+    },
+  );
+
   it('8 MiB 指令间隔与尾部空白跨块后，逐批回调而不累积后续脚本', () => {
     const block = ' \t'.repeat(128 * 1024);
     let count = 0;
