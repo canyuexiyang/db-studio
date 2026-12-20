@@ -55,6 +55,51 @@ const ORDER_NO_BASE = 100_000;
 /** 下单用户循环分配。订单生成、外键候选和反向查询共用同一值域。 */
 export const DEMO_ORDER_USERS = { first: 1000, count: 900 } as const;
 
+/** 只识别支付状态的单项模板。返回一个生成周期内的命中位置，null 表示不处理。 */
+function statusOffsets(where: string, values: unknown[] = []): number[] | null {
+  let negate = false;
+  let arity = 1;
+  switch (where) {
+    case '`status` IS NULL': return [];
+    case '`status` IS NOT NULL': arity = 0; negate = true; break;
+    case '`status` = ?': break;
+    case '`status` <> ?':
+    case '`status` != ?': negate = true; break;
+    default: {
+      const list = /^`status` (NOT )?IN \((\?(?:, \?)*)\)$/.exec(where);
+      if (!list) return null;
+      negate = !!list[1];
+      // 第一个问号之后，每个「, ?」都对应一个绑定值。
+      arity = 1 + (list[2].length - 1) / 3;
+    }
+  }
+  if (!Array.isArray(values) || values.length !== arity) return [];
+  const matched = new Set<number>();
+  for (const value of values) {
+    // 列非空。IN 中的 NULL 不贡献命中，而 NOT IN 遇到 NULL 不可能为真。
+    if (value === null && !negate) continue;
+    if (typeof value !== 'string') return [];
+    // 演示列 utf8mb4_general_ci 的英文标签忽略大小写及尾部普通空格，不吃制表或换行。
+    let end = value.length;
+    while (end > 0 && value[end - 1] === ' ') end--;
+    const index = STATUSES.indexOf(value.slice(0, end).toLowerCase());
+    if (index >= 0) matched.add(index);
+  }
+  return STATUSES.flatMap((_, i) => matched.has(i) !== negate ? [i] : []);
+}
+
+/** 直接从筛选结果中的零基位置还原原始行号，表尾可能不足一个周期。 */
+export function demoStatusRows(where: string, params: unknown[] | undefined, rows: number) {
+  const offsets = statusOffsets(where, params);
+  if (!offsets) return null;
+  if (!offsets.length) return { total: 0, sourceIndex: undefined };
+  const cycle = STATUSES.length;
+  const total = Math.floor(rows / cycle) * offsets.length + offsets.filter(i => i < rows % cycle).length;
+  const sourceIndex = (position: number) =>
+    Math.floor(position / offsets.length) * cycle + offsets[position % offsets.length];
+  return { total, sourceIndex };
+}
+
 /** 在连续编号中定位。先验证小数位全为零，避免转成 Number 时非整数被舍入。 */
 export function demoIdOffset(value: unknown, count: number, first = 1): number | null {
   if (typeof value === 'string') {
@@ -146,16 +191,17 @@ export function demoOrderCandidates(rows: number, keyword: string, count: number
 }
 
 /** 造 rows。刻意让部分行为 NULL，用来验证 NULL 与空串的视觉区分 */
-export function buildDemoPayload(n: number, offset = 0, step = 1) {
+export function buildDemoPayload(n: number, offset = 0, step = 1, sourceIndex?: (position: number) => number) {
   const rows: unknown[][] = new Array(n);
   for (let i = 0; i < n; i++) {
-    const r = offset + i * step;
+    const position = offset + i * step;
+    const r = sourceIndex ? sourceIndex(position) : position;
     rows[i] = [
       String(r + 1), // R10 副作用：BIGINT 也是字符串
       `NO${ORDER_NO_BASE + r}`,
       String(DEMO_ORDER_USERS.first + (r % DEMO_ORDER_USERS.count)),
       (r % 5000) === 0 ? null : ((r * 37) % 100000 / 100).toFixed(2),
-      STATUSES[r % 3],
+      STATUSES[r % STATUSES.length],
       // 微秒随行号递增，任何「过一遍 Date」的实现都会把它抹成 .000 或四舍五入到毫秒
       `2026-09-${String(1 + (r % 28)).padStart(2, '0')} 15:04:05.${String(r % 1_000_000).padStart(6, '0')}`,
       r % 17 === 0 ? null : r % 5 === 0 ? '' : `备注 ${r}`,

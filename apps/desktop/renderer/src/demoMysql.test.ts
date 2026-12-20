@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { buildWhere, filterByCellValue } from '@dbstudio/core-filter';
+import { buildWhere, enumOptions, filterByCellValue } from '@dbstudio/core-filter';
 import { ColumnarReader } from '@dbstudio/core-ipc-codec';
 import type { OpenTableRequest } from '@dbstudio/shared-ipc';
 import { pickBackend } from './backend';
-import { DEMO_TABLE_META, DEMO_WIDE_TABLE_META, demoIdRange } from './demoData';
+import { DEMO_TABLE_META, DEMO_WIDE_TABLE_META, demoIdRange, demoStatusRows } from './demoData';
 
 const backend = pickBackend();
 const desc = { column: 'id', direction: 'DESC' } as const;
@@ -256,6 +256,110 @@ describe('MySQL 演示主键单项范围定位', () => {
   it('不从复合条件、其他列或 SQL 原文猜测范围', () => {
     for (const sql of ['`id` = ?', '`user_id` < ?', '`id` > 1', '`id` > ? OR `id` < ?', '`id` > ?;']) {
       expect(demoIdRange(sql, [2], 2000)).toBeNull();
+    }
+  });
+});
+
+describe('MySQL 演示支付状态的单项筛选', () => {
+  const where = '`status` IN (?, ?)';
+  const whereParams = ['refunded', 'paid'];
+
+  it('枚举定义、每轮原始数据和单元格快筛使用相同的状态顺序', async () => {
+    const labels = enumOptions(DEMO_TABLE_META.columns[4]);
+    expect(labels).toEqual(['paid', 'unpaid', 'refunded']);
+    const original = await open({ limit: 30 });
+    for (const [index, label] of labels.entries()) {
+      const cond = filterByCellValue('status', original.reader.decodeCell(index, 4));
+      const built = buildWhere({ groups: [{ id: 'g', logic: 'AND', conditions: [cond] }] });
+      expect(built.params).toEqual([label]);
+      const page = await open({ where: built.sql, whereParams: built.params });
+      expect(page.ids).toEqual([index + 1, index + 4, index + 7, index + 10]);
+    }
+    const both = await open({ where, whereParams, limit: 20 });
+    expect(both.reader.decodeRowRange(0, 20)).toEqual(original.reader.decodeRowRange(0, 30).filter((_, i) => i % 3 !== 1));
+  });
+
+  it.each([
+    ['eq', 'ReFUNDED  ', [], [3, 6, 9, 12]],
+    ['ne', 'PAID', [], [2, 3, 5, 6]],
+    ['in', '', ['unknown', 'unpaid', 'UNPAID  ', 'paid'], [1, 2, 4, 5]],
+    ['notIn', '', ['REFUNDED ', 'paid'], [2, 5, 8, 11]],
+    ['notIn', '', ['refunded', 'paid', 'unpaid'], []],
+    ['isNull', '', [], []],
+    ['isNotNull', '', [], [1, 2, 3, 4]],
+  ] as const)('筛选器生成的 %s 条件按命中记录返回，列表去重且不重排', async (operator, value, values, ids) => {
+    const built = buildWhere({ groups: [{ id: 'g', logic: 'AND', conditions: [
+      { id: 'c', column: 'status', operator, value, values: [...values], exactValue: 'literal' },
+    ] }] });
+    const page = await open({ where: built.sql, whereParams: built.params });
+    expect(page.ids).toEqual(ids);
+    expect(page.hasMore).toBe(ids.length > 0);
+    expect(page.reader.columnCount).toBe(7);
+  });
+
+  it.each([
+    ['order_db', 'order', 12_450_000],
+    ['order_db', 'order_item', 88_000_000],
+    ['order_db', 'user', 320_000],
+    ['order_db', 'v_order_summary', 50_000],
+    ['log_db', 'access_log', 5_400_000],
+  ] as const)('%s.%s 首尾不满一轮，正反页、零条和越界仍按命中总量计算', async (database, table, rows) => {
+    const request = { database, table, where, whereParams };
+    const total = rows - Math.floor((rows + 1) / 3);
+    const tail = Array.from({ length: 10 }, (_, i) => rows - i).filter(id => id % 3 !== 2).slice(0, 5);
+    for (const order of [asc, desc]) {
+      const orderBy = [order, { column: 'order_no', direction: 'ASC' as const }];
+      const first = await open({ ...request, orderBy, limit: 5 });
+      expect(first.ids).toEqual(order === asc ? [1, 3, 4, 6, 7] : tail);
+      expect(first.hasMore).toBe(true);
+      const last = await open({ ...request, orderBy, offset: total - 5, limit: 9 });
+      expect(last.ids).toEqual(order === asc ? [...tail].reverse() : [7, 6, 4, 3, 1]);
+      expect(last.hasMore).toBe(false);
+      for (const [offset, limit, more] of [[total - 1, 0, true], [total, 0, false], [total + 1, 9, false]] as const) {
+        const page = await open({ ...request, orderBy, offset, limit });
+        expect(page.ids).toEqual([]);
+        expect(page.hasMore).toBe(more);
+        expect(page.reader.payload.columns.map(c => c.name)).toEqual(DEMO_TABLE_META.columns.map(c => c.name));
+      }
+    }
+  });
+
+  it('未知字符串不命中，不把前导空格、制表、空串或数字当成员编号', async () => {
+    for (const raw of [' paid', 'paid\t', 'paid\n', '1', 'NULL', '', 'other']) {
+      expect((await open({ where: '`status` = ?', whereParams: [raw] })).ids).toEqual([]);
+      expect((await open({ where: '`status` <> ?', whereParams: [raw] })).ids).toEqual([1, 2, 3, 4]);
+    }
+    expect((await open({ where: '`status` <> ?', whereParams: ['paid'] })).ids).toEqual([2, 3, 5, 6]);
+  });
+
+  it('SQL NULL 不等于文字 NULL，参数异常也不会误返回全表或只筛选合法项', async () => {
+    expect((await open({ where, whereParams: [null, 'paid'] })).ids).toEqual([1, 4, 7, 10]);
+    expect((await open({ where: '`status` NOT IN (?, ?)', whereParams: ['NULL', 'paid'] })).ids).toEqual([2, 3, 5, 6]);
+    for (const op of ['= ?', '!= ?', '<> ?']) {
+      expect((await open({ where: '`status` ' + op, whereParams: [null] })).ids).toEqual([]);
+    }
+    for (const params of [undefined, [], ['paid'], [...whereParams, 'unpaid'], ...[false, undefined, 1, ['paid'], {}].map(v => ['paid', v])]) {
+      const page = await open({ where, whereParams: params });
+      expect(page.ids).toEqual([]);
+      expect(page.hasMore).toBe(false);
+    }
+    expect((await open({ where: '`status` NOT IN (?, ?)', whereParams: [null, 'paid'] })).ids).toEqual([]);
+    expect((await open({ where: '`status` IS NOT NULL', whereParams: ['paid'] })).ids).toEqual([]);
+  });
+
+  it('长清单重复值仍只命中一次，超长尾部普通空格不影响匹配', async () => {
+    const params = Array<string>(3500).fill('paid');
+    params[3499] = 'REFUNDED' + ' '.repeat(100_000);
+    const list = '`status` IN (' + params.map(() => '?').join(', ') + ')';
+    expect((await open({ where: list, whereParams: params, offset: 3001 })).ids).toEqual([4503, 4504, 4506, 4507]);
+  });
+
+  it('宽表不套用订单状态，普通列和组合表达式不被截取成单条件', async () => {
+    const wide = await open({ table: 'wide_metrics', where, whereParams, orderBy: [desc] });
+    expect(wide.ids).toEqual([2000, 1999, 1998, 1997]);
+    expect(wide.reader.columnCount).toBe(40);
+    for (const other of ['`remark` = ?', '`status` = ? OR `id` = ?', '`status` IN (?, ?) AND `id` = ?', '`status` = ?;']) {
+      expect(demoStatusRows(other, ['paid'], 5)).toBeNull();
     }
   });
 });

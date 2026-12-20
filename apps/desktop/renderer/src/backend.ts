@@ -93,6 +93,7 @@ import {
   demoIdRange,
   demoOrderCandidates,
   demoOrderOffset,
+  demoStatusRows,
   buildDemoPayload,
   buildDemoWidePayload,
   buildDemoEmptyPayload,
@@ -904,6 +905,7 @@ const demoBackend: Backend = {
     const rows = demoRowCount(req.database, req.table);
     const value = Array.isArray(req.whereParams) && req.whereParams.length === 1 ? req.whereParams[0] : null;
     let sourceOffset: number | null = 0;
+    let sourceIndex: ((position: number) => number) | undefined;
     let total = rows;
     let stride = 1;
     if (byOrderNo || req.where === '`id` = ?') {
@@ -914,11 +916,19 @@ const demoBackend: Backend = {
       stride = DEMO_ORDER_USERS.count;
       sourceOffset = demoIdOffset(value, stride, DEMO_ORDER_USERS.first);
       total = sourceOffset === null ? 0 : Math.max(0, Math.ceil((rows - sourceOffset) / stride));
-    } else if (req.where && demoTable(req.database, req.table)?.columns[0]?.name === 'id') {
-      const range = demoIdRange(req.where, req.whereParams, rows);
+    } else if (req.where) {
+      const columns = demoTable(req.database, req.table)?.columns;
+      const range = columns?.[0]?.name === 'id' && demoIdRange(req.where, req.whereParams, rows);
       if (range) {
         sourceOffset = range.start;
         total = range.total;
+      } else if (columns === DEMO_TABLE_META.columns) {
+        // 只有共享订单生成器的五张演示表具有该状态列。
+        const status = demoStatusRows(req.where, req.whereParams, rows);
+        if (status) {
+          sourceIndex = status.sourceIndex;
+          total = status.total;
+        }
       }
     }
     const pageOffset = Math.max(0, req.offset ?? 0);
@@ -931,7 +941,7 @@ const demoBackend: Backend = {
     const direction = descending ? -1 : 1;
     const payload = req.table === DEMO_WIDE_TABLE_NAME
       ? buildDemoWidePayload(count, start, direction)
-      : buildDemoPayload(count, start, direction * stride);
+      : buildDemoPayload(count, start, direction * stride, sourceIndex);
     return {
       payload,
       elapsedMs: 8,
