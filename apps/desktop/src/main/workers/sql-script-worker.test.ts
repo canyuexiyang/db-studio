@@ -147,6 +147,25 @@ describe('SQL 脚本 worker 的编码校验', () => {
   });
 });
 
+describe('SQL 脚本 worker 扫描确认页的 DELIMITER 提示', () => {
+  it.each([
+    ['DELIMITER //', true, []],
+    ['DELIMITER ;\r\nSELECT 1;\r\nDELIMITER ;', true, ['SELECT 1']],
+    ['  deLIMiter //\nSELECT 2//\nDELIMITER ;\nSELECT 3;', true, ['SELECT 2', 'SELECT 3']],
+    ["# DELIMITER //\nSELECT 'DELIMITER $$';", false, ["SELECT 'DELIMITER $$'"]],
+    ['/*\r\nDELIMITER ;\r\n*/\r\nSELECT 4;', false, ['SELECT 4']],
+  ] as const)('跨 256 KiB 与 BOM 的 %s 只按实际指令提示，保留原分割和分类', async (body, hasDelimiter, expected) => {
+    const sql = '\ufeff' + '#'.padEnd(256 * 1024 - 10) + '\r\n' + body;
+    const { messages, query, result } = runScript(sql);
+    expect(await result).toMatchObject({ type: 'done', executed: expected.length });
+    expect(messages[0]).toMatchObject({ type: 'scan', stats: {
+      statements: expected.length, session: expected.length, dml: 0, ddl: 0, other: 0,
+      hasDropDatabase: false, hasDelimiter, fileBytes: Buffer.byteLength(sql),
+    } });
+    expect(query.mock.calls.map(([statement]) => statement)).toEqual(expected);
+  });
+});
+
 describe('SQL 脚本 worker 的执行边界', () => {
   const insert = (table: string, id: number) => `INSERT INTO ${table} (id) VALUES (${id})`;
 

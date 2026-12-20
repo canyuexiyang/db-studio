@@ -263,6 +263,7 @@ const DELIM_WINDOW = 64;
 function createStatementSplitter(onStatement) {
   let state = ST_NORMAL;
   let delimiter = ';';
+  let hasDelimiter = false;
   let buf = '';
   let stmtHasContent = false; // 当前语句缓冲是否已有实质内容（跳过前导空白/注释行）
   let line = 1; // 当前行号（1 基），全状态统一计数
@@ -345,6 +346,7 @@ function createStatementSplitter(onStatement) {
               pending = text.slice(i);
               return;
             }
+            hasDelimiter = true;
             i = j; // 换行留给统一分支计数
             continue;
           }
@@ -562,6 +564,9 @@ function createStatementSplitter(onStatement) {
     /** 当前分隔符（DELIMITER 指令可改写；调试与提示用） */
     get delimiter() {
       return delimiter;
+    },
+    get hasDelimiter() {
+      return hasDelimiter;
     },
     get line() {
       return line;

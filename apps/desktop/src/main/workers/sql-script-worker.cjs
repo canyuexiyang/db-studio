@@ -46,11 +46,12 @@ async function forEachStatement(snapshot, encoding, handle) {
     if (!bytes) break;
     position += bytes;
     splitter.push(decode(buffer.subarray(0, bytes)));
-    if (!await drain()) return;
+    if (!await drain()) return splitter.hasDelimiter;
   }
   splitter.push(decode());
   splitter.flush();
   await drain();
+  return splitter.hasDelimiter;
 }
 
 function transactionKind(head, sql) {
@@ -249,7 +250,7 @@ port.once('message', async ({ data: job }) => {
     const stats = { statements: 0, ddl: 0, dml: 0, session: 0, other: 0, hasDropDatabase: false,
       hasDelimiter: false, fileBytes: source.size };
     let preserveOrder = false;
-    await forEachStatement(snapshot, job.encoding, ({ sql }) => {
+    stats.hasDelimiter = await forEachStatement(snapshot, job.encoding, ({ sql }) => {
       const heads = scriptStatementHeads(sql);
       const kind = classifyScriptStatement(sql, heads);
       if (kind === 'drop-db') stats.hasDropDatabase = true;

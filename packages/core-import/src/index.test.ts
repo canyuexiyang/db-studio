@@ -871,6 +871,43 @@ describe('createStatementSplitter', () => {
     ]);
   });
 
+  it('实际接受完整指令才记录 DELIMITER，恢复默认分隔符和重复 flush 不丢记录', () => {
+    const statements: [string, number][] = [];
+    const sp = createStatementSplitter((sql, line) => statements.push([sql, line]));
+    expect(sp.hasDelimiter).toBe(false);
+    sp.push('  DeLimItEr /');
+    expect(sp.hasDelimiter).toBe(false);
+    sp.push('/\r\nSELECT 1//\r\n');
+    expect(sp.hasDelimiter).toBe(true);
+    expect(sp.delimiter).toBe('//');
+    sp.push('DELIMITER ;\r\nSELECT 2;');
+    sp.flush();
+    sp.flush();
+    expect(sp.delimiter).toBe(';');
+    expect(sp.hasDelimiter).toBe(true);
+    expect(statements).toEqual([['SELECT 1', 2], ['SELECT 2', 4]]);
+  });
+
+  it.each([
+    ['DELIMITER ;', true],
+    ['\tdELimiter $$\nDELIMITER ;', true],
+    ['SELECT 1;\nDELIMITER //', true],
+    ['-- DELIMITER $$\r\n# DELIMITER ;\r\n/*\nDELIMITER //\n*/', false],
+    ["SELECT 'line\nDELIMITER //\nend',\n`A\nDELIMITER !!\nB`;", false],
+    ['SELECT "line\nDELIMITER $$\nend";', false],
+    ['DELIMITERfalse //\nSELECT 1;', false],
+    ['SELECT 1; DELIMITER //\nSELECT 2;', false],
+    ['SELECT\nDELIMITER //\nFROM t;', false],
+  ] as const)('任意分块后按指令位置报告 %s', (sql, expected) => {
+    for (let cut = 0; cut <= sql.length; cut++) {
+      const sp = runtimeSplit(() => {});
+      sp.push(sql.slice(0, cut));
+      sp.push(sql.slice(cut));
+      sp.flush();
+      expect(sp.hasDelimiter, '切点 ' + cut).toBe(expected);
+    }
+  });
+
   it.each([
     ['//', '/*', '*/'], ['///', '/*', '*/'], ['//;', '/*', '*/'],
     ['-!-', '-- ', ''], ['-!-', '--\f', ''], ['##!', '#', ''],
