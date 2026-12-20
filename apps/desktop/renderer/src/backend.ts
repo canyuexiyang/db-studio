@@ -93,6 +93,7 @@ import {
   demoIdRange,
   demoOrderCandidates,
   demoOrderOffset,
+  demoStatusOrder,
   demoStatusRows,
   buildDemoPayload,
   buildDemoWidePayload,
@@ -505,8 +506,9 @@ function demoTable(database: string, table: string) {
   return demoDatabases.find((db) => db.name === database)?.tables.find((meta) => meta.name === table);
 }
 
+const DEMO_FALLBACK_ROWS = 50_000;
 function demoRowCount(database: string, table: string): number {
-  return demoTable(database, table)?.estimatedRows ?? 50_000;
+  return demoTable(database, table)?.estimatedRows ?? DEMO_FALLBACK_ROWS;
 }
 
 /** 反引号里的标识符（`` 转 `` `` 的转义还原） */
@@ -902,10 +904,12 @@ const demoBackend: Backend = {
     // 只处理生成器能直接定位的单项条件。缺失或无效的参数保留空页列定义。
     const byOrderNo = req.database === 'order_db' && (req.table === 'order' || req.table === 'order_item')
       && req.where === '`order_no` = ?';
-    const rows = demoRowCount(req.database, req.table);
+    const table = demoTable(req.database, req.table);
+    const rows = table?.estimatedRows ?? DEMO_FALLBACK_ROWS;
+    const hasStatus = table?.columns === DEMO_TABLE_META.columns;
     const value = Array.isArray(req.whereParams) && req.whereParams.length === 1 ? req.whereParams[0] : null;
     let sourceOffset: number | null = 0;
-    let sourceIndex: ((position: number) => number) | undefined;
+    let status: ReturnType<typeof demoStatusRows> = null;
     let total = rows;
     let stride = 1;
     if (byOrderNo || req.where === '`id` = ?') {
@@ -917,18 +921,14 @@ const demoBackend: Backend = {
       sourceOffset = demoIdOffset(value, stride, DEMO_ORDER_USERS.first);
       total = sourceOffset === null ? 0 : Math.max(0, Math.ceil((rows - sourceOffset) / stride));
     } else if (req.where) {
-      const columns = demoTable(req.database, req.table)?.columns;
-      const range = columns?.[0]?.name === 'id' && demoIdRange(req.where, req.whereParams, rows);
+      const range = table?.columns[0]?.name === 'id' && demoIdRange(req.where, req.whereParams, rows);
       if (range) {
         sourceOffset = range.start;
         total = range.total;
-      } else if (columns === DEMO_TABLE_META.columns) {
+      } else if (hasStatus) {
         // 只有共享订单生成器的五张演示表具有该状态列。
-        const status = demoStatusRows(req.where, req.whereParams, rows);
-        if (status) {
-          sourceIndex = status.sourceIndex;
-          total = status.total;
-        }
+        status = demoStatusRows(req.where, req.whereParams, rows);
+        if (status) total = status.total;
       }
     }
     const pageOffset = Math.max(0, req.offset ?? 0);
@@ -939,9 +939,19 @@ const demoBackend: Backend = {
     const descending = first?.column === 'id' && first.direction === 'DESC';
     const start = (sourceOffset ?? 0) + (descending ? remaining - 1 : pageOffset) * stride;
     const direction = descending ? -1 : 1;
-    const payload = req.table === DEMO_WIDE_TABLE_NAME
-      ? buildDemoWidePayload(count, start, direction)
-      : buildDemoPayload(count, start, direction * stride, sourceIndex);
+    let payload;
+    if (req.table === DEMO_WIDE_TABLE_NAME) {
+      payload = buildDemoWidePayload(count, start, direction);
+    } else if (hasStatus && first?.column === 'status') {
+      const second = req.orderBy?.[1];
+      const ordered = demoStatusOrder(
+        { start: sourceOffset ?? 0, stride, total, offsets: status?.offsets },
+        first.direction === 'DESC', second?.column === 'id' && second.direction === 'DESC',
+      );
+      payload = buildDemoPayload(count, pageOffset, 1, ordered);
+    } else {
+      payload = buildDemoPayload(count, start, direction * stride, status?.sourceIndex);
+    }
     return {
       payload,
       elapsedMs: 8,

@@ -364,6 +364,94 @@ describe('MySQL 演示支付状态的单项筛选', () => {
   });
 });
 
+describe('MySQL 演示表按支付状态主排序', () => {
+  const statusAsc = { column: 'status', direction: 'ASC' } as const;
+  const statusDesc = { column: 'status', direction: 'DESC' } as const;
+
+  it.each([
+    ['order_db', 'order', 12_450_000],
+    ['order_db', 'order_item', 88_000_000],
+    ['order_db', 'user', 320_000],
+    ['order_db', 'v_order_summary', 50_000],
+    ['log_db', 'access_log', 5_400_000],
+  ] as const)('%s.%s 按声明顺序串接状态组，首尾及跨组分页不丢行', async (database, table, rows) => {
+    const request = { database, table };
+    const paid = Math.ceil(rows / 3);
+    const refunded = Math.floor(rows / 3);
+    expect((await open({ ...request, orderBy: [statusAsc] })).ids).toEqual([1, 4, 7, 10]);
+    expect((await open({ ...request, orderBy: [statusDesc] })).ids).toEqual([3, 6, 9, 12]);
+    const forward = await open({ ...request, orderBy: [statusAsc, asc], offset: paid - 1 });
+    expect(forward.ids).toEqual([paid * 3 - 2, 2, 5, 8]);
+    expect(forward.hasMore).toBe(true);
+    const backward = await open({ ...request, orderBy: [statusDesc, desc], offset: refunded - 1 });
+    const lastUnpaid = Math.floor((rows - 2) / 3) * 3 + 2;
+    expect(backward.ids).toEqual([3, lastUnpaid, lastUnpaid - 3, lastUnpaid - 6]);
+    const end = { ...request, orderBy: [statusDesc, desc] };
+    const tail = await open({ ...end, offset: rows - 2 });
+    expect(tail.ids).toEqual([4, 1]);
+    expect(tail.hasMore).toBe(false);
+    for (const [offset, limit, more] of [[rows - 1, 0, true], [rows, 1, false], [rows + 5, 5, false]] as const) {
+      const page = await open({ ...end, offset, limit });
+      expect(page.reader.columnCount).toBe(7);
+      expect(page.ids).toEqual([]);
+      expect(page.hasMore).toBe(more);
+    }
+  });
+
+  it('先限主键范围再稳定排序，起点在任一状态，显式 id 次序只在同组生效', async () => {
+    for (const start of [1, 2, 3]) {
+      const request = { where: '`id` BETWEEN ? AND ?', whereParams: [start, start + 33], limit: 34 };
+      const original = await open(request);
+      const rows = original.reader.decodeRowRange(0, 34);
+      const labels = ['paid', 'unpaid', 'refunded'];
+      for (const main of [statusAsc, statusDesc]) {
+        for (const secondary of [undefined, asc, desc]) {
+          const orderBy = secondary ? [main, secondary] : [main];
+          const sorted = [...rows].sort((a, b) => {
+            const byStatus = labels.indexOf(String(a[4])) - labels.indexOf(String(b[4]));
+            if (byStatus) return main === statusAsc ? byStatus : -byStatus;
+            return secondary === desc ? Number(b[0]) - Number(a[0]) : 0;
+          });
+          const page = await open({ ...request, orderBy });
+          expect(page.reader.decodeRowRange(0, 34)).toEqual(sorted);
+          const cross = await open({ ...request, orderBy, offset: 10, limit: 5 });
+          expect(cross.ids).toEqual(sorted.slice(10, 15).map(row => row[0]));
+          expect(cross.hasMore).toBe(true);
+        }
+      }
+    }
+  });
+
+  it('状态条件只重排命中组，保持主键第一列时的原顺序', async () => {
+    const request = { table: 'v_order_summary', where: '`status` IN (?, ?, ?)', whereParams: ['refunded', 'PAID ', 'paid'] };
+    const page = await open({ ...request, orderBy: [statusDesc, asc], offset: 16664 });
+    expect(page.ids).toEqual([49995, 49998, 1, 4]);
+    expect((await open({ ...request, orderBy: [statusAsc, desc] })).ids).toEqual([49999, 49996, 49993, 49990]);
+    expect((await open({ ...request, orderBy: [desc, statusAsc] })).ids).toEqual([49999, 49998, 49996, 49995]);
+    const only = { where: '`status` = ?', whereParams: ['unpaid'], orderBy: [statusDesc, desc] };
+    expect((await open(only)).ids).toEqual([12449999, 12449996, 12449993, 12449990]);
+    const empty = await open({ ...only, whereParams: ['unknown'] });
+    expect(empty.ids).toEqual([]);
+    expect(empty.hasMore).toBe(false);
+  });
+
+  it('用户关联的步长 900 保持不变，订单号定位与单行或空范围不会扩展', async () => {
+    const orderBy = [statusAsc, desc];
+    const request = { orderBy, where: '`user_id` = ?', whereParams: [1003] };
+    const latest = 4 + 13_833 * 900;
+    expect((await open(request)).ids).toEqual([latest, latest - 900, latest - 1800, latest - 2700]);
+    const last = await open({ ...request, offset: 13_832 });
+    expect(last.ids).toEqual([904, 4]);
+    expect(last.hasMore).toBe(false);
+    expect((await open({ ...request, orderBy: [statusDesc] })).ids).toEqual([4, 904, 1804, 2704]);
+    expect((await open({ orderBy, where: '`order_no` = ?', whereParams: ['NO100014'] })).ids).toEqual([15]);
+    expect((await open({ orderBy, where: '`id` = ?', whereParams: ['7'] })).ids).toEqual([7]);
+    expect((await open({ orderBy, where: '`id` BETWEEN ? AND ?', whereParams: [3, 4] })).ids).toEqual([4, 3]);
+    expect((await open({ orderBy, where: '`id` BETWEEN ? AND ?', whereParams: [9, 1] })).ids).toEqual([]);
+    expect((await open({ table: 'wide_metrics', orderBy })).ids).toEqual([1, 2, 3, 4]);
+  });
+});
+
 describe('MySQL 演示用户反查订单', () => {
   const where = '`user_id` = ?';
 

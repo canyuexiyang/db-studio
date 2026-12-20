@@ -92,12 +92,39 @@ function statusOffsets(where: string, values: unknown[] = []): number[] | null {
 export function demoStatusRows(where: string, params: unknown[] | undefined, rows: number) {
   const offsets = statusOffsets(where, params);
   if (!offsets) return null;
-  if (!offsets.length) return { total: 0, sourceIndex: undefined };
+  if (!offsets.length) return { total: 0, offsets, sourceIndex: undefined };
   const cycle = STATUSES.length;
   const total = Math.floor(rows / cycle) * offsets.length + offsets.filter(i => i < rows % cycle).length;
   const sourceIndex = (position: number) =>
     Math.floor(position / offsets.length) * cycle + offsets[position % offsets.length];
-  return { total, sourceIndex };
+  return { total, offsets, sourceIndex };
+}
+
+/** 支付状态主排序。每个状态只保存首行与组长，分页时从结果位置跳到原行。 */
+export function demoStatusOrder(
+  range: { start: number; stride: number; total: number; offsets?: readonly number[] },
+  statusDescending: boolean, idDescending: boolean,
+) {
+  const { start, stride, total, offsets } = range;
+  const cycle = STATUSES.length;
+  // 连续主键每三行重复，用户订单的步长 900 则始终属于同一个状态。
+  const period = stride % cycle === 0 ? 1 : cycle;
+  const step = period * stride;
+  // 若已筛选状态，首轮仅有命中的成员。主键范围则可能从任意状态起步。
+  const starts = offsets ?? Array.from({ length: period }, (_, i) => start + i * stride);
+  const groups = starts.slice(0, total).map((first, i) => ({
+    first, size: Math.ceil((total - i) / starts.length),
+  }));
+  groups.sort((a, b) => (a.first % cycle - b.first % cycle) * (statusDescending ? -1 : 1));
+  return (position: number) => {
+    for (const group of groups) {
+      if (position < group.size) {
+        return group.first + (idDescending ? group.size - 1 - position : position) * step;
+      }
+      position -= group.size;
+    }
+    throw new RangeError('演示支付状态排序位置越界');
+  };
 }
 
 /** 在连续编号中定位。先验证小数位全为零，避免转成 Number 时非整数被舍入。 */
