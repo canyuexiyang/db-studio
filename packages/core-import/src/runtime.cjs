@@ -242,8 +242,9 @@ const ST_COND_COMMENT = 6;
 /** 单条语句缓冲上限：mysqldump 的 extended-insert 单条可到几 MB，64MB 已远超正常脚本 */
 const MAX_STATEMENT_BYTES = 64 * 1024 * 1024;
 
-/** DELIMITER 指令检测窗口：指令行很短，64 字节足够，避免对整段文本做正则 */
-const DELIM_WINDOW = 64;
+const DELIMITER_KEYWORD = 'DELIMITER';
+/** 只限制分隔符本身，以便指令参数和后续分隔符跨块匹配时保留的尾巴都有界。 */
+const MAX_DELIMITER_LENGTH = 256;
 
 /**
  * 构造流式 SQL 语句分割器 —— 按块喂入文本（大文件不整读），产出完整语句。
@@ -264,6 +265,7 @@ function createStatementSplitter(onStatement) {
   let state = ST_NORMAL;
   let delimiter = ';';
   let hasDelimiter = false;
+  let directive = null; // 已确认行首关键词，分块收集参数，空白不入缓冲
   let buf = '';
   let stmtHasContent = false; // 当前语句缓冲是否已有实质内容（跳过前导空白/注释行）
   let line = 1; // 当前行号（1 基），全状态统一计数
@@ -287,8 +289,11 @@ function createStatementSplitter(onStatement) {
 
   /** 语句缓冲追加：从空到非空时记下语句起始行（注释/空行后的行号要准确）；统一护栏 */
   function bufAppend(s) {
-    if (!stmtHasContent && hasNonBlank(s)) stmtLine = line;
-    if (!stmtHasContent && s.length > 0) stmtHasContent = hasNonBlank(s);
+    if (!stmtHasContent) {
+      if (!hasNonBlank(s)) return;
+      stmtLine = line;
+      stmtHasContent = true;
+    }
     buf += s;
     if (buf.length > MAX_STATEMENT_BYTES) throwTooLong();
   }
@@ -308,6 +313,20 @@ function createStatementSplitter(onStatement) {
     return eofFlushing;
   }
 
+  function invalidDirective(reason) {
+    eof = true;
+    throw new Error(`第 ${line} 行 DELIMITER 指令${reason}，请检查脚本`);
+  }
+
+  function finishDirective() {
+    if (!directive.value) invalidDirective('缺少分隔符');
+    delimiter = directive.value;
+    boundaryRe = buildBoundaryRe(delimiter);
+    hasDelimiter = true;
+    directive = null;
+    atLineStart = false;
+  }
+
   function push(text) {
     if (eof) throw new Error('分割器已结束，不能再 push');
     if (pending) {
@@ -320,6 +339,25 @@ function createStatementSplitter(onStatement) {
     while (i < n) {
       const ch = text[i];
 
+      if (directive) {
+        if (ch === '\r' || ch === '\n') {
+          finishDirective();
+          continue; // 换行留给普通分支计数
+        }
+        if (ch === ' ' || ch === '\t') {
+          if (directive.value) directive.trailing = true;
+          do { i++; } while (text[i] === ' ' || text[i] === '\t');
+          continue;
+        }
+        if (directive.trailing || /\s/.test(ch)) invalidDirective('只允许一个无空白的分隔符');
+        if (directive.value.length >= MAX_DELIMITER_LENGTH) {
+          invalidDirective(`的分隔符超过 ${MAX_DELIMITER_LENGTH} 个 UTF-16 单元`);
+        }
+        directive.value += ch;
+        i++;
+        continue;
+      }
+
       if (state === ST_NORMAL) {
         if (ch === '\n') {
           line++;
@@ -329,31 +367,23 @@ function createStatementSplitter(onStatement) {
           continue;
         }
 
-        // 行首且语句为空 → 检查 DELIMITER 指令（mysql CLI 语义；容忍 \r\n 行尾）
-        if (atLineStart && !stmtHasContent && !isBlankOrEol(ch)) {
-          const win = text.slice(i, Math.min(n, i + DELIM_WINDOW));
-          const m = /^DELIMITER[ \t]+(\S+)[ \t]*(?=\r|\n|$)/i.exec(win);
-          if (m) {
-            // 指令必须完整落在窗口内（窗口截断的匹配不可信）→ 跨块尾巴留到下次
-            if (m[0].length === win.length && !atEof()) {
-              pending = text.slice(i);
-              return;
-            }
-            delimiter = m[1];
-            boundaryRe = buildBoundaryRe(delimiter);
-            const j = i + m[0].length;
-            if (j >= n && !atEof()) {
-              pending = text.slice(i);
-              return;
-            }
-            hasDelimiter = true;
-            i = j; // 换行留给统一分支计数
+        // 只需看完行首关键词和一个词界。非指令立即回到 SQL 分割，不等待整行。
+        if (atLineStart && !stmtHasContent) {
+          if (isBlankOrEol(ch)) {
+            do { i++; } while (text[i] === ' ' || text[i] === '\t' || text[i] === '\r');
             continue;
           }
-          // 行还没结束（窗口内无换行且已到块尾）→ 不能断定这行不是 DELIMITER，等下个块
-          if (!atEof() && i + win.length === n && !/[\r\n]/.test(win)) {
-            pending = text.slice(i);
-            return;
+          if (ch === 'D' || ch === 'd') {
+            const head = text.slice(i, i + DELIMITER_KEYWORD.length + 1);
+            if (!atEof() && head.length <= DELIMITER_KEYWORD.length && DELIMITER_KEYWORD.startsWith(head.toUpperCase())) {
+              pending = head;
+              return;
+            }
+            if (/^DELIMITER(?:\s|$)/i.test(head)) {
+              directive = { value: '', trailing: false };
+              i += DELIMITER_KEYWORD.length;
+              continue;
+            }
           }
           atLineStart = false;
         }
@@ -361,25 +391,10 @@ function createStatementSplitter(onStatement) {
         // 快进：定位下一个边界字符
         boundaryRe.lastIndex = i;
         const m = boundaryRe.exec(text);
-        let end = m ? m.index : n;
-        // 行首候选态（语句之间）：快进只吞空白 —— 第一个非空白字符必须交给
-        // 分支链做 DELIMITER 指令判定，一旦被快进吞进语句缓冲就永远认不出了
-        if (atLineStart && !stmtHasContent) {
-          let k = i;
-          while (k < end && isBlankOrEol(text[k]) && text[k] !== '\n') k++;
-          end = k;
-        }
+        const end = m ? m.index : n;
         if (end > i) {
           bufAppend(text.slice(i, end));
           i = end;
-          if (!m) {
-            // 候选态截断的尾巴（尚未判定是否 DELIMITER 行）留给下次 push
-            if (i < n) {
-              pending = text.slice(i);
-              return;
-            }
-            break;
-          }
           continue; // 回顶部刷新 ch，再以边界字符走下面的分支链
         }
 
@@ -392,6 +407,7 @@ function createStatementSplitter(onStatement) {
             return;
           }
           if (text.startsWith(delimiter, i)) {
+            atLineStart = false; // 跨行 SQL 结束后的同一行仍不能接 DELIMITER 指令
             emit();
             i += delimiter.length;
             continue;
@@ -547,6 +563,7 @@ function createStatementSplitter(onStatement) {
       // eofFlushing 已置位：peek 越界按文本结束处理，不会再产生 pending
       push(tail);
     }
+    if (directive) finishDirective();
     eof = true;
     eofFlushing = false;
     // 最后一个引号可能在 pending 中，必须处理完尾块后才能判断是否闭合。

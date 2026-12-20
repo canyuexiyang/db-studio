@@ -871,6 +871,76 @@ describe('createStatementSplitter', () => {
     ]);
   });
 
+  it('跨过旧检测窗口的前导、间隔与尾部空白不推迟完整语句，任意切块保留行号', () => {
+    for (const ending of ['\n', '\r\n']) {
+      const pad = ' \t'.repeat(55);
+      const script = [pad + 'dElImItEr' + pad + '//' + pad, "SELECT 'a//b'//", '-- skip //',
+        'SELECT 2//', '\tDELIMITER' + pad + ';' + pad, 'SELECT 3;'].join(ending);
+      for (const size of [1, 2, 9, 53, 63, 64, 65, 256, script.length]) {
+        const got: [string, number][] = [];
+        const sp = createStatementSplitter((sql, line) => got.push([sql, line]));
+        for (let i = 0; i < script.length; i += size) sp.push(script.slice(i, i + size));
+        expect(got, '分块 ' + size).toEqual([["SELECT 'a//b'", 2], ['SELECT 2', 4], ['SELECT 3', 6]]);
+        expect(sp.hasDelimiter).toBe(true);
+        expect(sp.delimiter).toBe(';');
+        sp.flush();
+        expect(got).toHaveLength(3);
+      }
+    }
+  });
+
+  it('8 MiB 指令间隔与尾部空白跨块后，逐批回调而不累积后续脚本', () => {
+    const block = ' \t'.repeat(128 * 1024);
+    let count = 0;
+    const sp = createStatementSplitter(() => { count++; });
+    sp.push('DELIMITER');
+    for (let i = 0; i < 16; i++) sp.push(block);
+    sp.push('$$');
+    for (let i = 0; i < 16; i++) sp.push(block);
+    expect(sp.hasDelimiter).toBe(false);
+    sp.push('\r\n');
+    expect(sp.delimiter).toBe('$$');
+    for (let i = 1; i <= 8; i++) {
+      sp.push('SELECT 1$$\n'.repeat(1000));
+      expect(count).toBe(1000 * i);
+    }
+    sp.flush();
+    expect(count).toBe(8000);
+  });
+
+  it('完整指令参数可达 256 个 UTF-16 单元，不会把块末或第 64 个字符当作参数结束', () => {
+    const marker = 'q'.repeat(254) + '𠀀';
+    const commands: [string, number][] = [];
+    const sp = createStatementSplitter((sql, line) => commands.push([sql, line]));
+    const input = 'DELIMITER ' + marker + '\nSELECT 1' + marker + '\nDELIMITER ' + '\t'.repeat(100) + ';';
+    for (const ch of input.split('')) sp.push(ch);
+    expect(sp.delimiter).toBe(marker);
+    expect(commands).toEqual([['SELECT 1', 2]]);
+    sp.flush();
+    expect(sp.delimiter).toBe(';');
+  });
+
+  it.each([
+    ['DELIMITER', /缺少/],
+    ['DELIMITER \t \r\n', /缺少/],
+    ['DELIMITER $$' + ' '.repeat(128) + 'private\n', /多余|一个/],
+    ['DELIMITER ' + 'x'.repeat(255) + '𠀀', /256/],
+  ] as const)('不完整或超界指令不切换、不发往执行端，报错只含位置和原因（%s）', (bad, reason) => {
+    const commands: string[] = [];
+    const sp = createStatementSplitter(sql => commands.push(sql));
+    sp.push('SELECT 1;\r\n-- skip\r\n  ');
+    const read = () => {
+      for (const ch of bad) sp.push(ch);
+      sp.flush();
+    };
+    expect(read).toThrow(new RegExp('第 3 行.*DELIMITER.*(' + reason.source + ')'));
+    expect(sp.delimiter).toBe(';');
+    expect(sp.hasDelimiter).toBe(false);
+    sp.flush();
+    expect(() => sp.push('SELECT 2;')).toThrow('已结束');
+    expect(commands).toEqual(['SELECT 1']);
+  });
+
   it('实际接受完整指令才记录 DELIMITER，恢复默认分隔符和重复 flush 不丢记录', () => {
     const statements: [string, number][] = [];
     const sp = createStatementSplitter((sql, line) => statements.push([sql, line]));
@@ -897,6 +967,7 @@ describe('createStatementSplitter', () => {
     ['SELECT "line\nDELIMITER $$\nend";', false],
     ['DELIMITERfalse //\nSELECT 1;', false],
     ['SELECT 1; DELIMITER //\nSELECT 2;', false],
+    ['SELECT\n2; DELIMITER //\nSELECT 7;', false],
     ['SELECT\nDELIMITER //\nFROM t;', false],
   ] as const)('任意分块后按指令位置报告 %s', (sql, expected) => {
     for (let cut = 0; cut <= sql.length; cut++) {

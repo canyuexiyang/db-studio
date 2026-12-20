@@ -26,6 +26,7 @@ interface ScriptEvent {
 }
 
 function runScript(sql: string | Uint8Array, options: {
+  scanOnly?: boolean;
   encoding?: 'utf8' | 'gbk';
   failRead?: boolean;
   onError?: 'stop' | 'continue';
@@ -69,7 +70,8 @@ function runScript(sql: string | Uint8Array, options: {
               queueMicrotask(() => {
                 try {
                   options.afterScan?.(filePath);
-                  confirm({ data: { type: 'execute' } });
+                  confirm({ data: { type: options.scanOnly ? 'cancel' : 'execute' } });
+                  if (options.scanOnly) resolve(message);
                 } catch (error) { reject(error); }
               });
             }
@@ -148,6 +150,30 @@ describe('SQL 脚本 worker 的编码校验', () => {
 });
 
 describe('SQL 脚本 worker 扫描确认页的 DELIMITER 提示', () => {
+  it('指令空白跨 256 KiB 后仍独立统计过程、语句分类和删库风险，取消不连接', async () => {
+    const pad = ' \t'.repeat(132_000);
+    const sql = ['-- 说明', 'dELimiter' + pad + '$$' + pad,
+      "CREATE PROCEDURE sample() BEGIN SELECT 'DROP SCHEMA'; END$$",
+      'DROP DATABASE fixture_not_executed$$', 'DELIMITER ;', 'SELECT 1;'].join('\r\n');
+    const { result, connectWorker, query } = runScript(sql, { scanOnly: true });
+    expect(await result).toMatchObject({ type: 'scan', stats: {
+      statements: 3, ddl: 2, session: 1, dml: 0, other: 0, hasDropDatabase: true, hasDelimiter: true,
+    } });
+    expect(connectWorker).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it('超长空白后的额外参数不能截断为有效指令，初扫报错且不泄露内容', async () => {
+    const sql = 'SELECT 1;\nDELIMITER $$' + '\t'.repeat(270_000) + 'private\nSELECT 2$$';
+    const { result, messages, connectWorker, query } = runScript(sql, { scanOnly: true });
+    const error = await result;
+    expect(error).toMatchObject({ type: 'error', message: expect.stringMatching(/第 2 行.*DELIMITER/) });
+    expect(error.message).not.toMatch(/private|SELECT|\$\$|\.sql|file-|\.tmp/);
+    expect(messages).toEqual([error]);
+    expect(connectWorker).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['DELIMITER //', true, []],
     ['DELIMITER ;\r\nSELECT 1;\r\nDELIMITER ;', true, ['SELECT 1']],
