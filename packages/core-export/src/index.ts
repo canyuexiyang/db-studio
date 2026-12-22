@@ -93,7 +93,7 @@ export interface ExportJob {
 /** Worker → 主进程的消息 */
 export type ExportMessage =
   | { type: 'progress'; jobId: string; rowsWritten: number; elapsedMs: number }
-  | { type: 'done'; jobId: string; rowsWritten: number; elapsedMs: number; bytes: number }
+  | ({ type: 'done'; jobId: string } & ExportResult)
   | { type: 'error'; jobId: string; message: string; fatal: boolean }
   | { type: 'cancelled'; jobId: string; rowsWritten: number };
 
@@ -101,6 +101,8 @@ export interface ExportResult {
   rowsWritten: number;
   elapsedMs: number;
   bytes: number;
+  /** 仅在 XLSX 清理或截断文本时发送。按实际单元格计数，坐标最多保留前三个。 */
+  xlsxCorrections?: { count: number; cells: readonly string[] };
 }
 
 /**
@@ -136,7 +138,8 @@ export class ExportTask {
   onDone(cb: (r: ExportResult) => void): void {
     this.child?.on('message', (msg: any) => {
       if (msg?.type === 'done' && msg.jobId === this.jobId) {
-        cb({ rowsWritten: msg.rowsWritten, elapsedMs: msg.elapsedMs, bytes: msg.bytes });
+        const { rowsWritten, elapsedMs, bytes, xlsxCorrections } = msg;
+        cb({ rowsWritten, elapsedMs, bytes, ...(xlsxCorrections && { xlsxCorrections }) });
       }
     });
   }
@@ -191,11 +194,48 @@ export class ExportTask {
 
 // ---------- 纯逻辑：可单测，不需 Electron ----------
 
+/**
+ * 仅用于生成可复制的 MySQL 文本，执行查询仍使用参数绑定。
+ * 特殊文本用带字符集的字面量，既不依赖 NO_BACKSLASH_ESCAPES，
+ * 也避免 CONVERT 与列的排序规则优先级相同而触发错误 1267。
+ */
+export function mysqlTextLiteral(text: string): string {
+  if (!/[\\\p{Cc}\u2028\u2029]/u.test(text)) return "'" + text.replaceAll("'", "''") + "'";
+  return "_utf8mb4 X'" + lowerHex(new TextEncoder().encode(text)) + "'";
+}
+
+/** 只访问当前视图，按字节数一次分配，渲染层也可使用。 */
+function lowerHex(bytes: Uint8Array): string {
+  const hex = new Uint8Array(bytes.length * 2);
+  const digits = '0123456789abcdef';
+  for (let i = 0; i < bytes.length; i++) {
+    hex[i * 2] = digits.charCodeAt(bytes[i] >> 4);
+    hex[i * 2 + 1] = digits.charCodeAt(bytes[i] & 15);
+  }
+  return new TextDecoder().decode(hex);
+}
+
+/** PostgreSQL 预览与剪贴板共用，保留文本原值并避免控制字符打断 SQL。 */
+export function pgTextLiteral(value: string): string {
+  if (/[\0\uD800-\uDFFF]/u.test(value)) throw new Error('PostgreSQL 文本包含 NUL 或不完整的 Unicode 字符');
+  const escaped = value.replaceAll("'", "''");
+  if (!/[\\\p{Cc}\u2028\u2029]/u.test(escaped)) return "'" + escaped + "'";
+  // 显式 E 字符串不依赖 standard_conforming_strings。反斜杠先双写，避免用户文本变为转义序列。
+  const text = escaped.replaceAll('\\', '\\\\').replace(/[\p{Cc}\u2028\u2029]/gu,
+    char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
+  return "E'" + text + "'";
+}
+
+/** 每张工作表的上限只计数据行，另加一行表头（PRD §6.6.1）。 */
+export const XLSX_DATA_ROWS_PER_SHEET = 1_000_000;
+
 /** xlsx 单元格上限（PRD Q6） */
 export const XLSX_MAX_CELL_CHARS = 32_767;
+// 扣除 0x 前缀，每字节占两位，末尾不能只留半个字节。
+const XLSX_MAX_BINARY_BYTES = Math.floor((XLSX_MAX_CELL_CHARS - 2) / 2);
 
-/** XML 1.0 非法控制字符 —— 不清会让 xlsx 损坏打不开（PRD Q6） */
-const ILLEGAL_XML_CHARS = /[\x00-\x08\x0B\x0C\x0E-\x1F]/g;
+// XML 1.0 非法字符及 ExcelJS 写盘时会移除的 DEL。u 模式只匹配孤立的代理项。
+const INVALID_XLSX_CHARS = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\uD800-\uDFFF\uFFFE\uFFFF]/gu;
 
 /**
  * 单元格值清洗（PRD Q6 的 B 方案：截断 + 非法字符清理）。
@@ -217,11 +257,18 @@ export function sanitizeCell(
   }
   if (typeof value === 'boolean') return { value, truncated: false };
   if (value instanceof Date) return { value, truncated: false };
+  if (value instanceof Uint8Array) {
+    const truncated = value.byteLength > XLSX_MAX_BINARY_BYTES;
+    const bytes = truncated ? value.subarray(0, XLSX_MAX_BINARY_BYTES) : value;
+    return { value: '0x' + lowerHex(bytes), truncated };
+  }
 
   const s = String(value);
-  const cleaned = s.replace(ILLEGAL_XML_CHARS, '');
+  const cleaned = s.replace(INVALID_XLSX_CHARS, '');
   if (cleaned.length > XLSX_MAX_CELL_CHARS) {
-    return { value: cleaned.slice(0, XLSX_MAX_CELL_CHARS), truncated: true };
+    const last = cleaned.charCodeAt(XLSX_MAX_CELL_CHARS - 1);
+    const end = last >= 0xd800 && last <= 0xdbff ? XLSX_MAX_CELL_CHARS - 1 : XLSX_MAX_CELL_CHARS;
+    return { value: cleaned.slice(0, end), truncated: true };
   }
   return { value: cleaned, truncated: cleaned !== s };
 }
@@ -246,22 +293,39 @@ export function columnName(index0: number): string {
   return s;
 }
 
-/** CSV 写入按格式编译转义规则，避免每一格创建正则。 */
-export function makeCsvCellWriter(delimiter: string, nullText: string): (value: unknown) => string {
-  const escaped = delimiter.replace(/[.*+?^${}()|[\]\\-]/g, '\\$&');
-  const needsQuote = new RegExp('["\\r\\n' + escaped + ']');
-  return (value) => {
-    if (value == null) return nullText;
-    const text = value instanceof Date ? value.toISOString() : String(value);
-    return needsQuote.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
-  };
+function cellText(value: unknown): string {
+  if (value instanceof Uint8Array) return '0x' + lowerHex(value);
+  return value instanceof Date ? value.toISOString() : String(value);
 }
 
-export function makePgCsvCellWriter(delimiter: string): (value: unknown) => string {
+/** NULL 标记与普通文本遵守相同的单元格规则，每次导出只转义一次标记。 */
+function makeTextCellWriter(nullText: string, escape: (text: string) => string): (value: unknown) => string {
+  const nullCell = escape(nullText);
+  return value => value == null ? nullCell : escape(cellText(value));
+}
+
+/** 与自定义分隔符输入框的 maxLength 一致。空格和 Tab 均是有效分隔符。 */
+export function csvDelimiterError(value: unknown): string | undefined {
+  if (value == null) return;
+  if (typeof value !== 'string' || !value.length) return '请输入分隔符';
+  if (value.length > 4) return '分隔符最多占 4 个 UTF-16 单元';
+  if (/["\r\n\0\uD800-\uDFFF]/u.test(value)) return '分隔符不能含双引号、换行、空字符或不完整字符';
+}
+
+/** CSV 写入按格式编译转义规则，避免每一格创建正则。 */
+export function makeCsvCellWriter(delimiter: string | null | undefined, nullText: string): (value: unknown) => string {
+  const error = csvDelimiterError(delimiter);
+  if (error) throw new Error(error);
+  const escaped = (delimiter ?? ',').replace(/[.*+?^${}()|[\]\\-]/g, '\\$&');
+  const needsQuote = new RegExp('["\\r\\n' + escaped + ']');
+  return makeTextCellWriter(nullText, text => needsQuote.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text);
+}
+
+export function makePgCsvCellWriter(delimiter: string | null | undefined): (value: unknown) => string {
   const escapeCsv = makeCsvCellWriter(delimiter, '');
   return value => {
     if (value == null) return escapeCsv('\\N');
-    if (value instanceof Uint8Array) return escapeCsv('\\x' + Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('hex'));
+    if (value instanceof Uint8Array) return escapeCsv('\\x' + lowerHex(value));
     return escapeCsv(typeof value === 'string' && value.startsWith('\\') ? '\\' + value : value);
   };
 }
@@ -303,9 +367,11 @@ export function markdownEscapeCell(s: string): string {
 }
 
 export function markdownCellText(value: unknown, nullText: string): string {
-  if (value == null) return nullText;
-  if (value instanceof Date) return value.toISOString();
-  return markdownEscapeCell(String(value));
+  return markdownEscapeCell(value == null ? nullText : cellText(value));
+}
+
+export function makeMarkdownCellWriter(nullText: string): (value: unknown) => string {
+  return makeTextCellWriter(nullText, markdownEscapeCell);
 }
 
 /**
@@ -319,11 +385,12 @@ export function toMarkdownTable(
   options?: MarkdownTableOptions,
 ): string {
   const nullText = options?.nullText == null ? '\\N' : String(options.nullText);
+  const writeCell = makeMarkdownCellWriter(nullText);
   const lines: string[] = [];
   lines.push(`| ${columns.map((c) => markdownEscapeCell(c.name)).join(' | ')} |`);
   lines.push(`| ${columns.map(() => '---').join(' | ')} |`);
   for (const r of rows) {
-    lines.push(`| ${columns.map((_, i) => markdownCellText(r[i], nullText)).join(' | ')} |`);
+    lines.push(`| ${columns.map((_, i) => writeCell(r[i])).join(' | ')} |`);
   }
   return lines.join('\n');
 }

@@ -5,7 +5,7 @@ const {
   sniffEncoding, decodeBytes, utf8BomLength,
 } = require('@dbstudio/core-import');
 const { JSON_MAX_BYTES, importFileExtension, readJsonRows, xlsxCellText, readXlsxWorkbookRows } = require('./import-file.cjs');
-const { openDelimitedReader } = require('./import-delimited.cjs');
+const { openDelimitedReader, PREVIEW_BYTES } = require('./import-delimited.cjs');
 
 const port = process.parentPort;
 
@@ -48,8 +48,16 @@ async function preview({ filePath, maxRows, encoding: requestedEncoding, delimit
     rows.push(row);
     if (rows.length >= maxRows) break;
   }
-  if (!rows.length && input.totalBytes > input.bytesRead) throw new Error('预览范围内没有完整的 CSV 或 TSV 记录');
-  return { rows, delimiter: input.delimiter, format: ext === '.tsv' ? 'tsv' : 'csv', encoding: input.encoding, bom: input.bom };
+  // 字节按块读取，最后一块里也可能先取够行数。文件恰好等于上限时仍按正常 EOF 处理。
+  const capped = rows.length < maxRows && input.bytesRead === PREVIEW_BYTES && input.totalBytes > PREVIEW_BYTES;
+  if (!rows.length && input.totalBytes > input.bytesRead) {
+    if (capped) throw new Error(`前 ${PREVIEW_BYTES / 1024 / 1024} MiB 没有完整的 CSV 或 TSV 记录，请缩短首条记录后重新选择文件。`);
+    throw new Error('预览范围内没有完整的 CSV 或 TSV 记录');
+  }
+  return {
+    rows, delimiter: input.delimiter, format: ext === '.tsv' ? 'tsv' : 'csv', encoding: input.encoding, bom: input.bom,
+    ...(capped ? { byteLimit: PREVIEW_BYTES } : {}),
+  };
 }
 
 port.once('message', ({ data }) => {

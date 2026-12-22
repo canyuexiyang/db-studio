@@ -17,15 +17,19 @@
  *     字面量 NULL 映射成参数 null，其余原样绑定。
  */
 
-import { IN_LIST_LIMIT } from '@dbstudio/core-clipboard';
+import { cellToDisplay, IN_LIST_LIMIT } from '@dbstudio/core-clipboard';
+import { formatChangeValue, quoteChangeText } from '@dbstudio/core-mutation';
 import {
-  buildWhere,
+  OPERATOR_LABELS,
+  effectiveConditionCount,
+  filterValueError,
   isConditionComplete,
   isListOperator,
   isRangeOperator,
   needsValue,
   nextId,
   operatorsForColumn,
+  stripPlaceholderConditions,
   type FilterCondition,
   type FilterGroup,
   type FilterModel,
@@ -33,11 +37,59 @@ import {
   type LogicOp,
 } from '@dbstudio/core-filter';
 import type { ColumnMeta } from '@dbstudio/core-schema-cache';
+import { openTableSqlPreview } from '../filter/preview';
 
 /** 多值 IN 的上限：直接复用 core-clipboard 的口径（T23），不另立一套 */
 export const QUICK_IN_LIMIT = IN_LIST_LIMIT;
 
 // ---------- 值解析 ----------
+
+export type CellFilterInput = string | null | Uint8Array;
+
+/** 单个完整 bytea 快筛值的预算，独立于详情面板的 HEX 预览长度。 */
+const QUICK_BYTEA_LIMIT = 64 * 1024;
+
+/** 先限长再格式化，不展开整段大文本。按码点缩短原文，避免切开代理对或转义串。 */
+function noticePart(text: string, limit: number): string {
+  // 每个码点最多占两个 UTF-16 单元。
+  const head = Array.from(text.slice(0, 2 * limit)).slice(0, limit);
+  for (;;) {
+    const part = head.join('');
+    const shown = /^\(二进制(?: \d+ B)?\)$/.test(part) ? quoteChangeText(part) : formatChangeValue(part);
+    if (shown.length <= limit) return shown + (part.length < text.length ? '…' : '');
+    head.length = Math.floor(head.length / 2);
+  }
+}
+
+/** 文案仅供提示，原值里即便有“错误”“失败”等字样，也不应变成常驻错误。 */
+export function cellFilterNotice(column: string, op: 'eq' | 'ne' | 'contains', label: string | null) {
+  const action = label === null
+    ? (op === 'ne' ? '不为 NULL' : '为 NULL')
+    : (op === 'eq' ? '= ' : op === 'ne' ? '≠ ' : '包含 ') + label;
+  return { text: '筛选：' + noticePart(column, 28) + ' ' + action, tone: 'ok' as const };
+}
+
+/** 只有点击 PostgreSQL 二进制快筛时才展开字节。提示仍用长度摘要。 */
+export function planCellFilterValue(input: CellFilterInput, bytea = false) {
+  if (!(input instanceof Uint8Array)) {
+    const label = input === null ? null : bytea ? '(二进制)' : noticePart(input, 44);
+    return { ok: true as const, value: input, label };
+  }
+  // 输入框和历史都必须能完整回读，截断后的值会错误匹配另一行。
+  if (input.byteLength > QUICK_BYTEA_LIMIT) return {
+    ok: false as const,
+    reason: '二进制值有 ' + input.byteLength + ' 字节，超过快筛上限 ' + QUICK_BYTEA_LIMIT + ' 字节，无法完整筛选',
+  };
+  // 直接写入两倍长度的 ASCII 缓冲区，避免先拼多行预览再删空白。
+  const digits = '0123456789abcdef';
+  const hex = new Uint8Array(input.byteLength * 2);
+  for (let i = 0; i < input.byteLength; i++) {
+    hex[i * 2] = digits.charCodeAt(input[i] >> 4);
+    hex[i * 2 + 1] = digits.charCodeAt(input[i] & 15);
+  }
+  // PostgreSQL 的 bytea 输入格式中，空二进制也保留前缀。切换运算符移除 exactValue 后仍可原样绑定。
+  return { ok: true as const, value: '\\x' + new TextDecoder().decode(hex), label: cellToDisplay(input) };
+}
 
 /** 字面量 NULL 的两种写法（与 core-filter 的 textToParam / 剪贴板口径一致） */
 export function isNullToken(raw: string): boolean {
@@ -127,14 +179,10 @@ export function planInValues(input: SplitInInput, limit: number = QUICK_IN_LIMIT
   });
 
   if (limit <= 0) return fail('上限设置无效');
-  if (input.values.length === 0) {
-    return fail(
-      input.hasNull
-        ? ''
-        : input.emptySkipped > 0
-          ? "只有空片段：请输入值，查空串要写成 ''"
-          : '请输入至少一个值（逗号或换行分隔）',
-    );
+  if (input.values.length === 0 && !input.hasNull) {
+    return fail(input.emptySkipped > 0
+      ? "只有空片段：请输入值，查空串要写成 ''"
+      : '请输入至少一个值（逗号或换行分隔）');
   }
 
   const seen = new Set<string>();
@@ -155,7 +203,6 @@ export function planInValues(input: SplitInInput, limit: number = QUICK_IN_LIMIT
     values.push(v);
   }
 
-  if (values.length === 0) return fail('可进入 IN 列表的值去重后为空');
   return {
     values,
     hasNull: input.hasNull,
@@ -168,12 +215,12 @@ export function planInValues(input: SplitInInput, limit: number = QUICK_IN_LIMIT
 }
 
 /** 给浮层用的中文摘要（去重 / NULL / 截断 / 空片段都必须说出来） */
-export function describeInPlan(plan: InValuePlan, limit: number = QUICK_IN_LIMIT): string {
+export function describeInPlan(plan: InValuePlan, limit: number = QUICK_IN_LIMIT, negated = false): string {
   if (!plan.ok) return plan.reason || '尚未输入值';
-  const parts = [`${plan.values.length} 个值`];
+  const parts = [plan.values.length ? `${plan.values.length} 个值` : negated ? 'IS NOT NULL' : 'IS NULL'];
   if (plan.deduped > 0) parts.push(`去重 ${plan.deduped} 个`);
   if (plan.emptySkipped > 0) parts.push(`忽略 ${plan.emptySkipped} 个空片段（查空串请写 ''）`);
-  if (plan.hasNull) parts.push('含 NULL → 拆成 OR IS NULL');
+  if (plan.hasNull && plan.values.length) parts.push(negated ? '含 NULL → AND IS NOT NULL' : '含 NULL → OR IS NULL');
   if (plan.truncated) parts.push(`已达上限 ${limit}，多余的值未包含`);
   return parts.join(' · ');
 }
@@ -248,10 +295,13 @@ export interface SingleValueResolution {
  */
 export function resolveSingleValue(operator: FilterOperator, raw: string): SingleValueResolution {
   if (!needsValue(operator)) return { ok: true, operator, value: null, reason: '' };
-  if (!isNullToken(raw)) {
-    // 空串是合法输入（查空串），与「没填」区分：这里由调用方判定是否填过
-    return { ok: true, operator, value: raw, reason: '' };
+  // 空串标记仅用于等值比较，不能把「包含」静默放宽为 LIKE '%%'。
+  if (isEmptyStringToken(raw)) {
+    return operator === 'eq' || operator === 'ne'
+      ? { ok: true, operator, value: '', reason: '' }
+      : { ok: false, operator, value: null, reason: '空串只能用于等于或不等于' };
   }
+  if (!isNullToken(raw)) return { ok: true, operator, value: raw, reason: '' };
   if (operator === 'eq') return { ok: true, operator: 'isNull', value: null, reason: '' };
   if (operator === 'ne') return { ok: true, operator: 'isNotNull', value: null, reason: '' };
   return {
@@ -265,10 +315,12 @@ export function resolveSingleValue(operator: FilterOperator, raw: string): Singl
 // ---------- 模型变换 ----------
 
 export interface PendingFilterGroup {
-  /** 组内条件的连接方式。IN + NULL 要同组用 OR，否则会撞上 AND/OR 优先级 */
+  /** 组内条件的连接方式。匹配 NULL 用 OR，排除 NULL 用 AND。 */
   logic?: LogicOp;
   /** 与上一组的连接方式（首组忽略） */
   join?: LogicOp;
+  /** 新增组是否与全部已有条件的整体结果连接 */
+  joinAllPrevious?: boolean;
   /** 条件（id 由 appendFilterGroups 统一发放，避免与既有 id 撞车） */
   conditions: Omit<FilterCondition, 'id'>[];
 }
@@ -294,9 +346,27 @@ export function appendFilterGroups(base: FilterModel | null, pending: PendingFil
     });
     const id = nextId('g', groupIds);
     groupIds = [...groupIds, id];
-    built.push({ id, logic: p.logic ?? 'AND', join: p.join, conditions });
+    const group: FilterGroup = { id, logic: p.logic ?? 'AND', join: p.join, conditions };
+    if (p.joinAllPrevious && (kept.length || built.length)) group.joinAllPrevious = true;
+    built.push(group);
   }
   return { groups: [...kept, ...built] };
+}
+
+/** 每个快筛组独立约束前面整体，删除中间快筛或启用旧条件时仍按此规则计算。 */
+export function planQuickFilterAppend(base: FilterModel | null) {
+  // 仅移除未选列的占位行。停用或未填完的条件仍可能启用，须按原组保留。
+  const current = stripPlaceholderConditions(base);
+  if (current?.groups.some(group => group.join !== undefined && group.join !== 'AND' && group.join !== 'OR')) {
+    return { ok: false as const, reason: '组间连接方式无效，请在完整筛选器中调整后再试。' };
+  }
+  return {
+    ok: true as const,
+    append(groups: PendingFilterGroup[]) {
+      // 保留每组内部的连接方式。新增组与已有条件一律使用默认的 AND 连接。
+      return appendFilterGroups(current, groups.map(({ logic, conditions }) => ({ logic, conditions, joinAllPrevious: true })));
+    },
+  };
 }
 
 /** 删除一条条件（跨组按 id 找）。返回是否被真的删掉了 —— UI 不能自己假设成功 */
@@ -326,7 +396,8 @@ export function removeConditionFromModel(
  * NULL 的处理是这里唯一有实质性复杂度的点：
  *  - 只有非 NULL 值 → 单条 `col IN (?, ?, …)`（参数化，值不进 SQL 文本）；
  *  - 全是 NULL → 单条 `col IS NULL`（绝不产出 `IN ()` 这种语法错误）；
- *  - 混合 → **同一组内 OR**：`(col IN (…) OR col IS NULL)`。
+ *  - 混合 → 匹配用 `(col IN (…) OR col IS NULL)`。排除要同时满足 NOT IN 和 IS NOT NULL，
+ *    否则所有非空值都能通过后半个条件。
  *    🔴 必须同组：拆成两组用 join:'OR' 会拼成 `a AND (col IN (…)) OR col IS NULL`，
  *    而 SQL 里 AND 优先级高于 OR —— 后半段会脱离其它条件，静默放宽结果集。
  */
@@ -350,7 +421,41 @@ export function buildInGroups(
   if (plan.hasNull) {
     conditions.push({ column, operator: negated ? 'isNotNull' : 'isNull' });
   }
-  return { ok: true, groups: [{ logic: 'OR', conditions }], reason: '' };
+  return { ok: true, groups: [{ logic: negated && plan.hasNull ? 'AND' : 'OR', conditions }], reason: '' };
+}
+
+/** 直接应用和转入完整筛选器共用同一份计划，仅在点击时追加条件。 */
+export function planColumnQuickFilter(base: FilterModel | null, column: string, operator: FilterOperator, raw: string, postgres = false) {
+  const quick = planQuickFilterAppend(base);
+  const list = isListOperator(operator) ? planInValues(splitInInput(raw)) : null;
+  const negate = operator === 'notIn';
+  const single = resolveSingleValue(operator, raw);
+  const summary = list ? describeInPlan(list, QUICK_IN_LIMIT, negate) : `${column} ${OPERATOR_LABELS[single.operator]}`;
+  const blank = needsValue(operator) && raw.trim() === '';
+  const missing = operator === 'eq' || operator === 'ne' ? "请输入值，查 NULL 写 NULL，查空串写 ''" : '请输入要匹配的值';
+  let blocked = !quick.ok ? quick.reason : !column ? '请先选择一列' : '';
+  if (!blocked) {
+    for (const value of list?.values ?? [single.value]) {
+      blocked = filterValueError(value, postgres);
+      if (blocked) break;
+    }
+  }
+  const applyReason = blocked || (list ? list.reason : blank ? missing : single.reason);
+  const draftReason = blocked || (list?.truncated
+    ? `清单超过 ${QUICK_IN_LIMIT} 个值，无法完整转入草稿，请缩小范围`
+    : blank ? '' : applyReason);
+
+  function build(action: 'apply' | 'draft'): FilterModel | null {
+    if (!quick.ok || (action === 'apply' ? applyReason : draftReason)) return null;
+    // 未输入时只预选字段与运算符。省略值才能与明确输入的空串区分。
+    if (blank) return quick.append([{ conditions: [{ column, operator }] }]);
+    if (list) {
+      const result = buildInGroups(column, list, negate);
+      return result.ok ? quick.append(result.groups) : null;
+    }
+    return quick.append([{ conditions: [{ column, operator: single.operator, value: single.value ?? undefined }] }]);
+  }
+  return { applyReason, draftReason, summary, build };
 }
 
 // ---------- 条件条（T26）----------
@@ -362,9 +467,14 @@ export function buildInGroups(
  * WHERE 是同一口径 —— 两套拼法迟早分叉，而分叉的那一侧就是「徽标说删了、SQL 没变」。
  * 未填完的条件 buildWhere 会静默跳过 → 返回 ''，正好用来标「未生效」。
  */
-export function conditionText(c: FilterCondition): string {
-  const built = buildWhere({ groups: [{ id: '__probe', logic: 'AND', conditions: [c] }] });
-  return built.preview.replace(/^WHERE /, '');
+function previewCondition(c: FilterCondition, postgresColumns?: readonly ColumnMeta[], mysqlView = false) {
+  const model: FilterModel = { groups: [{ id: '__probe', logic: 'AND', conditions: [c] }] };
+  const { label, error } = openTableSqlPreview(model, postgresColumns, mysqlView);
+  return { text: error ? '筛选条件无效' : label.replace(/^WHERE /, ''), invalid: !!error };
+}
+
+export function conditionText(c: FilterCondition, postgresColumns?: readonly ColumnMeta[], mysqlView = false): string {
+  return previewCondition(c, postgresColumns, mysqlView).text;
 }
 
 export type DraftKind = 'changed' | 'new' | 'removed';
@@ -372,10 +482,12 @@ export type DraftKind = 'changed' | 'new' | 'removed';
 export interface FilterChip {
   id: string;
   groupId: string;
-  /** 已生效条件的原文；null = 这条还没填完，不进 WHERE */
+  /** 已生效条件的原文或停用状态，null 表示未填完或草稿新增。 */
   text: string | null;
   /** 未填完（在筛选器里存在，但被 buildWhere 跳过） */
   incomplete: boolean;
+  /** 已填写但无法按当前列定义编译。 */
+  invalid?: boolean;
   /** 已写入 tab.filter，但这次查询还在路上 —— 不能显示成「已生效」 */
   pending: boolean;
   /** 与草稿的差异；草稿未打开或完全一致时为 null */
@@ -385,6 +497,9 @@ export interface FilterChip {
 }
 
 export interface ChipPlanInput {
+  /** PostgreSQL 用当前表的列定义，空数组也按 PostgreSQL 校验。 */
+  postgresColumns?: readonly ColumnMeta[];
+  mysqlView?: boolean;
   /** 真值：tab.filter */
   applied: FilterModel | null;
   /** 筛选弹窗里的草稿（未打开时为 null） */
@@ -407,49 +522,56 @@ function flatten(model: FilterModel | null): { groupId: string; cond: FilterCond
  *  · 已生效里有、草稿里没了 → 「草稿中已删除」。
  * 用「草稿里有没有」而不是「值等不等于」判，是为了让**改回原值**也能正确收敛成已生效。
  */
-export function planFilterChips({ applied, draft, loading = false }: ChipPlanInput): FilterChip[] {
+export function planFilterChips({ applied, draft, loading = false, postgresColumns, mysqlView }: ChipPlanInput): FilterChip[] {
   const appliedRows = flatten(applied);
   const draftRows = draft ? flatten(draft) : null;
   const draftById = new Map(draftRows?.map((r) => [r.cond.id, r.cond]) ?? []);
 
-  const chips: FilterChip[] = appliedRows.map(({ groupId, cond }) => {
+  const chips: FilterChip[] = [];
+  for (const { groupId, cond } of appliedRows) {
+    const dc = draftById.get(cond.id);
+    const disabled = cond.enabled === false;
+    // 停用条件不进入 WHERE。仅当草稿重新启用或删除时才显示其变更。
+    if (disabled && (!draftRows || dc?.enabled === false)) continue;
     const complete = isConditionComplete(cond);
-    const text = complete ? conditionText(cond) : null;
+    const preview = !disabled && complete ? previewCondition(cond, postgresColumns, mysqlView) : null;
+    const text = disabled ? '已停用' : preview?.text ?? null;
     let d: FilterChip['draft'] = null;
     if (draftRows) {
-      const dc = draftById.get(cond.id);
       if (!dc) {
         d = { text: null, kind: 'removed' };
+      } else if (dc.enabled === false) {
+        d = { text: '已停用', kind: 'changed' };
       } else {
-        const dt = isConditionComplete(dc) ? conditionText(dc) : null;
-        // 未填完的草稿原文是 null，未填完的已生效原文也是 null —— 都是「没生效」，
-        // 不算差异；只有**两边都能拼出 SQL 且原文不同**才算「草稿改了值」。
-        if (dt !== text) d = { text: dt, kind: 'changed' };
+        const dt = isConditionComplete(dc) ? conditionText(dc, postgresColumns, mysqlView) : null;
+        if (disabled) d = { text: `重新启用 ${dt ?? '未填完'}`, kind: 'changed' };
+        else if (dt !== text) d = { text: dt, kind: 'changed' };
       }
     }
-    return {
+    chips.push({
       id: cond.id,
       groupId,
       text,
-      incomplete: !complete,
+      incomplete: !disabled && !complete,
+      invalid: preview?.invalid,
       pending: loading,
       draft: d,
       isList: isListOperator(cond.operator),
-    };
-  });
+    });
+  }
 
   // 只在草稿里新增的条件：没有已生效值，但用户得看见「还没应用」
   if (draftRows) {
     const appliedIds = new Set(appliedRows.map((r) => r.cond.id));
     for (const { groupId, cond } of draftRows) {
-      if (appliedIds.has(cond.id)) continue;
+      if (cond.enabled === false || appliedIds.has(cond.id)) continue;
       chips.push({
         id: cond.id,
         groupId,
         text: null,
         incomplete: !isConditionComplete(cond),
         pending: false,
-        draft: { text: isConditionComplete(cond) ? conditionText(cond) : null, kind: 'new' },
+        draft: { text: isConditionComplete(cond) ? conditionText(cond, postgresColumns, mysqlView) : null, kind: 'new' },
         isList: isListOperator(cond.operator),
       });
     }
@@ -460,8 +582,8 @@ export function planFilterChips({ applied, draft, loading = false }: ChipPlanInp
 export interface BarStatus {
   /** 给用户看的整条状态文案 */
   label: string;
-  /** 'ok' 已生效 / 'pending' 重查在途 / 'draft' 有未应用的草稿 */
-  tone: 'ok' | 'pending' | 'draft';
+  /** 'ok' 已生效 / 'pending' 重查在途 / 'draft' 有未应用的草稿 / 'error' 条件无效 */
+  tone: 'ok' | 'pending' | 'draft' | 'error';
   /** 生效条件数（与 buildWhere 同口径，唯一的计数真值） */
   effective: number;
   /** 界面上的条件行总数（含未填完的） */
@@ -479,19 +601,23 @@ export interface BarStatus {
  *    不是靠「显示一个失败标签」，而是**让真值本身不发生漂移**。
  *    在途（loading）期间则一律标 pending：条件已写进去，但数据还没回来。
  */
-export function planBarStatus(input: ChipPlanInput): BarStatus {
-  const chips = planFilterChips(input);
+export function planBarStatus(input: ChipPlanInput, chips = planFilterChips(input)): BarStatus {
   const appliedRows = flatten(input.applied);
-  const effective = appliedRows.filter((r) => isConditionComplete(r.cond)).length;
+  const effective = input.applied ? effectiveConditionCount(input.applied) : 0;
+  const disabled = appliedRows.filter((r) => r.cond.enabled === false).length;
   const draftDiff = chips.filter((c) => c.draft != null).length;
   const total = appliedRows.length + chips.filter((c) => c.draft?.kind === 'new').length;
+  if (chips.some((c) => c.invalid)) {
+    return { label: '筛选条件无效', tone: 'error', effective: 0, total, draftDiff };
+  }
   const label = input.loading
     ? '正在应用筛选…'
     : draftDiff > 0
       ? `${draftDiff} 条改动尚未应用`
-      : effective > 0
-        ? `${effective} 条条件已生效`
-        : '无筛选条件';
+      : [
+          effective > 0 && `${effective} 条条件已生效`,
+          disabled > 0 && `${disabled} 条已停用`,
+        ].filter(Boolean).join(' · ') || '无筛选条件';
   return {
     label,
     tone: input.loading ? 'pending' : draftDiff > 0 ? 'draft' : 'ok',

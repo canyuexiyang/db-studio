@@ -495,12 +495,13 @@ export class SessionRegistry {
     this.passwordProvider = provider;
   }
 
-  /** 保存到同一目标时保留当前活动库，只刷新下次建连需要的设置。 */
+  /** 保存到同一目标时保留当前活动库，更新在线空闲计时和下次建连需要的设置。 */
   updateLoginSettings(config: ConnectionConfig): void {
     const session = this.sessions.get(config.id);
     if (!session) return;
-    const { passwordEnc, promptEveryTime, ssh, mysqlConnectTimeoutMs } = config;
-    session.cfg = { ...session.cfg, passwordEnc, promptEveryTime, ssh, mysqlConnectTimeoutMs };
+    const { passwordEnc, promptEveryTime, ssh, mysqlConnectTimeoutMs, idleTimeoutMs } = config;
+    session.cfg = { ...session.cfg, passwordEnc, promptEveryTime, ssh, mysqlConnectTimeoutMs, idleTimeoutMs };
+    session.runtime.setIdleTimeout(idleTimeoutMs);
   }
 
   /** 自动重连和已建会话都可能保留旧配置，写入权限必须在执行时读取。 */
@@ -1017,6 +1018,8 @@ export class SessionRegistry {
       this.sessions.set(cfg.id, s);
     }
     s.cfg = cfg;
+    // 断开后同 ID 重连会复用状态机，最新配置也要交给它。
+    s.runtime.setIdleTimeout(cfg.idleTimeoutMs);
     this.pgInvalidateConnection(cfg.id);
     if (cfg.type === 'redis') this.redis.invalidateConnection(cfg.id);
     // 代数 +1：本轮建连在飞期间，disconnect() 或另一次 connect() 会再次 +1，

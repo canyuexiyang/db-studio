@@ -51,18 +51,184 @@ export const DEMO_TABLE_META: TableMeta = {
 };
 
 const STATUSES = ['paid', 'unpaid', 'refunded'];
+const ORDER_NO_BASE = 100_000;
+/** 下单用户循环分配。订单生成、外键候选和反向查询共用同一值域。 */
+export const DEMO_ORDER_USERS = { first: 1000, count: 900 } as const;
+
+/** 只识别支付状态的单项模板。返回一个生成周期内的命中位置，null 表示不处理。 */
+function statusOffsets(where: string, values: unknown[] = []): number[] | null {
+  let negate = false;
+  let arity = 1;
+  switch (where) {
+    case '`status` IS NULL': return [];
+    case '`status` IS NOT NULL': arity = 0; negate = true; break;
+    case '`status` = ?': break;
+    case '`status` <> ?':
+    case '`status` != ?': negate = true; break;
+    default: {
+      const list = /^`status` (NOT )?IN \((\?(?:, \?)*)\)$/.exec(where);
+      if (!list) return null;
+      negate = !!list[1];
+      // 第一个问号之后，每个「, ?」都对应一个绑定值。
+      arity = 1 + (list[2].length - 1) / 3;
+    }
+  }
+  if (!Array.isArray(values) || values.length !== arity) return [];
+  const matched = new Set<number>();
+  for (const value of values) {
+    // 列非空。IN 中的 NULL 不贡献命中，而 NOT IN 遇到 NULL 不可能为真。
+    if (value === null && !negate) continue;
+    if (typeof value !== 'string') return [];
+    // 演示列 utf8mb4_general_ci 的英文标签忽略大小写及尾部普通空格，不吃制表或换行。
+    let end = value.length;
+    while (end > 0 && value[end - 1] === ' ') end--;
+    const index = STATUSES.indexOf(value.slice(0, end).toLowerCase());
+    if (index >= 0) matched.add(index);
+  }
+  return STATUSES.flatMap((_, i) => matched.has(i) !== negate ? [i] : []);
+}
+
+/** 直接从筛选结果中的零基位置还原原始行号，表尾可能不足一个周期。 */
+export function demoStatusRows(where: string, params: unknown[] | undefined, rows: number) {
+  const offsets = statusOffsets(where, params);
+  if (!offsets) return null;
+  if (!offsets.length) return { total: 0, offsets, sourceIndex: undefined };
+  const cycle = STATUSES.length;
+  const total = Math.floor(rows / cycle) * offsets.length + offsets.filter(i => i < rows % cycle).length;
+  const sourceIndex = (position: number) =>
+    Math.floor(position / offsets.length) * cycle + offsets[position % offsets.length];
+  return { total, offsets, sourceIndex };
+}
+
+/** 支付状态主排序。每个状态只保存首行与组长，分页时从结果位置跳到原行。 */
+export function demoStatusOrder(
+  range: { start: number; stride: number; total: number; offsets?: readonly number[] },
+  statusDescending: boolean, idDescending: boolean,
+) {
+  const { start, stride, total, offsets } = range;
+  const cycle = STATUSES.length;
+  // 连续主键每三行重复，用户订单的步长 900 则始终属于同一个状态。
+  const period = stride % cycle === 0 ? 1 : cycle;
+  const step = period * stride;
+  // 若已筛选状态，首轮仅有命中的成员。主键范围则可能从任意状态起步。
+  const starts = offsets ?? Array.from({ length: period }, (_, i) => start + i * stride);
+  const groups = starts.slice(0, total).map((first, i) => ({
+    first, size: Math.ceil((total - i) / starts.length),
+  }));
+  groups.sort((a, b) => (a.first % cycle - b.first % cycle) * (statusDescending ? -1 : 1));
+  return (position: number) => {
+    for (const group of groups) {
+      if (position < group.size) {
+        return group.first + (idDescending ? group.size - 1 - position : position) * step;
+      }
+      position -= group.size;
+    }
+    throw new RangeError('演示支付状态排序位置越界');
+  };
+}
+
+/** 在连续编号中定位。先验证小数位全为零，避免转成 Number 时非整数被舍入。 */
+export function demoIdOffset(value: unknown, count: number, first = 1): number | null {
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (!/^\+?\d+(?:\.0+)?$/.test(text)) return null;
+    value = Number(text);
+  }
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= first && value - first < count
+    ? value - first : null;
+}
+
+/** 连续主键 1..rows 中，小于（或小于等于）给定值的行数。 */
+function idRank(value: unknown, rows: number, inclusive: boolean): number | null {
+  let whole: number;
+  let fractional: boolean;
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    whole = Math.floor(value);
+    fractional = whole !== value;
+  } else if (typeof value === 'string') {
+    const match = /^([+-]?)(\d+)(?:\.(\d+))?$/.exec(value.trim());
+    if (!match) return null;
+    if (match[1] === '-') return 0;
+    // 只有可能落在表内的整数部分需要转换。小数只看是否非零，不能先转浮点。
+    const digits = match[2].replace(/^0+/, '');
+    if (digits.length > String(rows).length) return rows;
+    whole = Number(digits);
+    fractional = /[1-9]/.test(match[3] ?? '');
+  } else return null;
+  return Math.min(rows, Math.max(0, whole - (inclusive || fractional ? 0 : 1)));
+}
+
+/** 只认 core-filter 的单项模板。返回原表起始偏移和命中行数，null 表示不处理。 */
+export function demoIdRange(where: string, params: unknown[] | undefined, rows: number) {
+  const values = params === undefined ? [] : params;
+  let start: number | null = 0;
+  let end: number | null = rows;
+  let arity = 1;
+  switch (where) {
+    case '`id` > ?': start = idRank(values?.[0], rows, true); break;
+    case '`id` >= ?': start = idRank(values?.[0], rows, false); break;
+    case '`id` < ?': end = idRank(values?.[0], rows, false); break;
+    case '`id` <= ?': end = idRank(values?.[0], rows, true); break;
+    case '`id` BETWEEN ? AND ?':
+      arity = 2;
+      start = idRank(values?.[0], rows, false);
+      end = idRank(values?.[1], rows, true);
+      break;
+    case '`id` IS NULL': return { start: 0, total: 0 };
+    case '`id` IS NOT NULL': arity = 0; break;
+    default: return null;
+  }
+  if (!Array.isArray(values) || values.length !== arity || start === null || end === null) {
+    return { start: 0, total: 0 };
+  }
+  return { start, total: Math.max(0, end - start) };
+}
+
+/** 订单与明细使用同一编号规则，但两表行数不同。只接受生成器能产生的完整编号。 */
+export function demoOrderOffset(value: unknown, rows: number): number | null {
+  if (typeof value !== 'string' || !/^NO[1-9]\d{5,7}$/.test(value)) return null;
+  const offset = Number(value.slice(2)) - ORDER_NO_BASE;
+  return offset >= 0 && offset < rows ? offset : null;
+}
+
+/** 订单号按文本排序。先访问短号，再按 0..9 追加一位，只收集需要的候选。 */
+export function demoOrderCandidates(rows: number, keyword: string, count: number) {
+  const items: { value: string; label: string }[] = [];
+  const last = ORDER_NO_BASE + rows - 1;
+  if (keyword.length > String(last).length + 2) return items;
+  const term = keyword.toUpperCase();
+
+  // 后面只能再接数字。枚举关键词可拆成的「已匹配头部 + 待补数字」，
+  // 包括空头部（关键词整个落在后续位）。保留位数，不能把 005 当成一位。
+  const endings: { head: string; scale: number; tail: number }[] = [];
+  for (let i = term.length - 1; i >= 0 && /[0-9]/.test(term[i]); i--) {
+    endings.push({ head: term.slice(0, i), scale: 10 ** (term.length - i), tail: Number(term.slice(i)) });
+  }
+  function visit(n: number) {
+    const value = 'NO' + n;
+    const found = value.includes(term);
+    if (found && n >= ORDER_NO_BASE) items.push({ value, label: value });
+    if (n * 10 > last || items.length >= count) return;
+    // 若紧接着补齐关键词就越界，插入更多数字只会更大，整支无需展开。
+    if (!found && !endings.some(e => value.endsWith(e.head) && n * e.scale + e.tail <= last)) return;
+    for (let d = 0; d < 10 && n * 10 + d <= last && items.length < count; d++) visit(n * 10 + d);
+  }
+  for (let d = 1; d <= 9 && items.length < count; d++) visit(d);
+  return items;
+}
 
 /** 造 rows。刻意让部分行为 NULL，用来验证 NULL 与空串的视觉区分 */
-export function buildDemoPayload(n: number, offset = 0) {
+export function buildDemoPayload(n: number, offset = 0, step = 1, sourceIndex?: (position: number) => number) {
   const rows: unknown[][] = new Array(n);
   for (let i = 0; i < n; i++) {
-    const r = i + offset;
+    const position = offset + i * step;
+    const r = sourceIndex ? sourceIndex(position) : position;
     rows[i] = [
       String(r + 1), // R10 副作用：BIGINT 也是字符串
-      `NO${String(100000 + r)}`,
-      String(1000 + (r % 900)),
+      `NO${ORDER_NO_BASE + r}`,
+      String(DEMO_ORDER_USERS.first + (r % DEMO_ORDER_USERS.count)),
       (r % 5000) === 0 ? null : ((r * 37) % 100000 / 100).toFixed(2),
-      STATUSES[r % 3],
+      STATUSES[r % STATUSES.length],
       // 微秒随行号递增，任何「过一遍 Date」的实现都会把它抹成 .000 或四舍五入到毫秒
       `2026-09-${String(1 + (r % 28)).padStart(2, '0')} 15:04:05.${String(r % 1_000_000).padStart(6, '0')}`,
       r % 17 === 0 ? null : r % 5 === 0 ? '' : `备注 ${r}`,
@@ -140,10 +306,10 @@ export const DEMO_WIDE_TABLE_NAME = DEMO_WIDE_TABLE_META.name;
  * 行数刻意给 2000（不是 50000）：宽表的验证重点是横向，
  * 少一点行数让 e2e 打开更快，纵向虚拟滚动的压力测试已由 order 表覆盖。
  */
-export function buildDemoWidePayload(n = 2000, offset = 0) {
+export function buildDemoWidePayload(n = 2000, offset = 0, step: 1 | -1 = 1) {
   const rows: unknown[][] = new Array(n);
   for (let index = 0; index < n; index++) {
-    const r = index + offset;
+    const r = offset + index * step;
     const vals: unknown[] = [String(r + 1), `实体 ${r + 1}`];
     for (let i = 1; i <= 38; i++) {
       if (i % 3 === 0) vals.push(i % 7 === 0 ? null : `v${i}-${r % 100}`);

@@ -14,6 +14,8 @@
  */
 
 import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
+import { mysqlTextLiteral, pgTextLiteral } from '@dbstudio/core-export';
+import cellValidation from '@dbstudio/core-import/src/cell-validation.cjs';
 import { quoteIdentifier, quotePgIdentifier } from '@dbstudio/core-sql-ident';
 
 // ---------- 操作符 ----------
@@ -90,7 +92,7 @@ export function isListOperator(op: FilterOperator): boolean {
 // ---------- 操作符按字段类型动态变化 ----------
 
 function baseType(dataType: string): string {
-  return (dataType ?? '').replace(/\(.*\)$/, '').trim().toLowerCase();
+  return (dataType ?? '').trim().replace(/\([\s\S]*\)$/, '').trimEnd().toLowerCase();
 }
 
 function isNumericType(dataType: string): boolean {
@@ -174,12 +176,7 @@ export function suggestMultiSelect(col: ColumnMeta): boolean {
 
 export function enumOptions(col: ColumnMeta): string[] {
   if (col.postgres) return col.postgres.enumValues?.slice() ?? [];
-  const m = /^(?:enum|set)\((.*)\)$/i.exec((col.dataType ?? '').trim());
-  if (!m) return [];
-  return m[1]
-    .split(',')
-    .map((s) => s.trim().replace(/^'(.*)'$/, '$1').replace(/^"(.*)"$/, '$1'))
-    .filter((s) => s.length > 0);
+  return cellValidation.enumValues(col.dataType, true);
 }
 
 // ---------- 条件模型 ----------
@@ -192,7 +189,7 @@ export interface FilterCondition {
   operator: FilterOperator;
   /** 单值 / between 的第一个值 */
   value?: string;
-  /** 来自已加载单元格的精确值；二进制以十六进制保存。 */
+  /** 来自已加载单元格或枚举多选的精确值。二进制以十六进制保存。 */
   exactValue?: 'literal' | 'hex';
   /** between 的第二个值 */
   value2?: string;
@@ -217,6 +214,8 @@ export interface FilterGroup {
   conditions: FilterCondition[];
   /** 与前一个分组之间的连接符。首个分组的此字段被忽略 */
   join?: LogicOp;
+  /** 快筛与前面全部生效组的整体结果连接。未标记的手工组仍遵守 SQL 运算优先级。 */
+  joinAllPrevious?: boolean;
 }
 
 export interface FilterModel {
@@ -298,12 +297,61 @@ export function nextId(prefix: string, existing: string[]): string {
 
 // ---------- 值处理 ----------
 
-/** 把列表输入（逗号/换行分隔）拆成候选值 */
+/** 仅在整项为 @"..." 时解码 JSON 字符串。遇到未转义的双引号就停止，
+ * 因而一次试读不会跨过下一个 @" 前缀反复扫描后面的清单。 */
+function quotedListItem(text: string, start: number) {
+  for (let i = start + 2; i < text.length; i++) {
+    if (text[i] === '\n') return;
+    if (text[i] === '\\') {
+      i++;
+      continue;
+    }
+    if (text[i] !== '"') continue;
+    let end = i + 1;
+    while (end < text.length && text[end] !== '\n' && /\s/.test(text[end])) end++;
+    if (end < text.length && text[end] !== ',' && text[end] !== '\n') return;
+    try {
+      return { value: JSON.parse(text.slice(start + 1, i + 1)) as string, end };
+    } catch {
+      return; // 无效转义或尚未写完时，保留原有普通片段语义。
+    }
+  }
+}
+
+/** 完整筛选器自由清单。裸空片段跳过，两个单引号明确表示空串。 */
 export function parseListInput(text: string): string[] {
-  return (text ?? '')
-    .split(/[,\n]/)
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
+  const values: string[] = [];
+  if (!text) return values;
+  let start = 0;
+  while (start < text.length) {
+    if (text[start] === ',' || /\s/.test(text[start])) {
+      start++;
+      continue;
+    }
+    const quoted = text.startsWith('@"', start) && quotedListItem(text, start);
+    if (quoted) {
+      values.push(quoted.value);
+      start = quoted.end + 1;
+      continue;
+    }
+    let end = start + 1;
+    while (end < text.length && text[end] !== ',' && text[end] !== '\n') end++;
+    const value = text.slice(start, end).trimEnd();
+    values.push(value === "''" ? '' : value);
+    start = end + 1;
+  }
+  return values;
+}
+
+/** 仅对有歧义的原值加标记。单行输入框会去掉回车和换行，必须先转义。 */
+export function formatListInput(values: readonly string[]): string {
+  return values.map(value => {
+    if (value === '') return "''";
+    if (value === "''" || value.startsWith('@"') || value.trim() !== value || /[,\x00-\x1f\uD800-\uDFFF]/u.test(value)) {
+      return '@' + JSON.stringify(value);
+    }
+    return value;
+  }).join(',');
 }
 
 /**
@@ -360,119 +408,104 @@ export interface PgFilterOptions {
   maxIdentifierLength?: number;
 }
 
-function valueLiteral(v: unknown): string {
-  if (v === null) return 'NULL';
-  if (typeof v === 'number') return String(v);
-  return `'${String(v).replace(/'/g, "''")}'`;
+export interface MysqlFilterOptions {
+  dialect: 'mysql';
+  /** 仅用于有明确视图元数据时生成可复制的预览，不改变执行参数。 */
+  view?: boolean;
+  /** 表格查询、计数和重查导出共用的正则参数形式，默认仍用普通占位符。 */
+  regexpBinding?: 'concat';
 }
 
-function conditionSql(c: FilterCondition, colIdentifier: string, params: unknown[]): string | null {
-  switch (c.operator) {
-    case 'eq':
-    case 'ne': {
-      const operator = c.operator === 'eq' ? '=' : '!=';
-      const value = c.value ?? '';
-      const exact = c.exactValue === 'literal' || c.exactValue === 'hex';
-      params.push(exact ? value : textToParam(value));
-      return `${colIdentifier} ${operator} ${c.exactValue === 'hex' ? 'UNHEX(?)' : '?'}`;
-    }
-    case 'gt':
-      params.push(textToParam(c.value ?? ''));
-      return `${colIdentifier} > ?`;
-    case 'gte':
-      params.push(textToParam(c.value ?? ''));
-      return `${colIdentifier} >= ?`;
-    case 'lt':
-      params.push(textToParam(c.value ?? ''));
-      return `${colIdentifier} < ?`;
-    case 'lte':
-      params.push(textToParam(c.value ?? ''));
-      return `${colIdentifier} <= ?`;
-    case 'between':
-      params.push(textToParam(c.value ?? ''));
-      params.push(textToParam(c.value2 ?? ''));
-      return `${colIdentifier} BETWEEN ? AND ?`;
-    case 'contains':
-      params.push(`%${c.value ?? ''}%`);
-      return `${colIdentifier} LIKE ?`;
-    case 'notContains':
-      params.push(`%${c.value ?? ''}%`);
-      return `${colIdentifier} NOT LIKE ?`;
-    case 'startsWith':
-      params.push(`${c.value ?? ''}%`);
-      return `${colIdentifier} LIKE ?`;
-    case 'endsWith':
-      params.push(`%${c.value ?? ''}`);
-      return `${colIdentifier} LIKE ?`;
-    case 'regexp':
-      params.push(c.value ?? '');
-      return `${colIdentifier} REGEXP ?`;
-    case 'in': {
-      const vals = (c.values ?? []).map(textToParam);
-      if (vals.length === 0) return null;
-      params.push(...vals);
-      return `${colIdentifier} IN (${vals.map(() => '?').join(', ')})`;
-    }
-    case 'notIn': {
-      const vals = (c.values ?? []).map(textToParam);
-      if (vals.length === 0) return null;
-      params.push(...vals);
-      return `${colIdentifier} NOT IN (${vals.map(() => '?').join(', ')})`;
-    }
-    case 'isNull':
-      return `${colIdentifier} IS NULL`;
-    case 'isNotNull':
-      return `${colIdentifier} IS NOT NULL`;
-    default:
-      return null;
-  }
+/** 按 Unicode 码点匹配，只拦截未配对的代理项，避免 UTF-8 编码时被替换为 U+FFFD。 */
+export function filterValueError(value: string | null, postgres: boolean): string {
+  if (value === null) return '';
+  if (/[\uD800-\uDFFF]/u.test(value)) return '筛选值含不完整的 Unicode 字符，请修正后重试。';
+  if (postgres && value.includes('\0')) return 'PostgreSQL 筛选值不能包含 NUL 字符（U+0000），请删除后重试。';
+  return '';
 }
 
-function conditionPreview(c: FilterCondition, colIdentifier: string): string | null {
-  switch (c.operator) {
-    case 'isNull':
-      return `${colIdentifier} IS NULL`;
-    case 'isNotNull':
-      return `${colIdentifier} IS NOT NULL`;
-    case 'between':
-      return `${colIdentifier} BETWEEN ${valueLiteral(textToParam(c.value ?? ''))} AND ${valueLiteral(textToParam(c.value2 ?? ''))}`;
-    case 'in': {
-      const vals = (c.values ?? []).map(textToParam);
-      return vals.length === 0 ? null : `${colIdentifier} IN (${vals.map(valueLiteral).join(', ')})`;
+/** 仅在实际绑定时校验，不读取停用条件、未完成的范围或切换操作符后残留的值。 */
+function pushFilterParam(params: unknown[], value: string | null, postgres: boolean): number {
+  const error = filterValueError(value, postgres);
+  if (error) throw new Error(error);
+  return params.push(value);
+}
+
+/**
+ * MySQL 将视图条件下推到 UNION 分支时可能重新解析字面量，在 NO_BACKSLASH_ESCAPES
+ * 下改变引号、反斜杠和控制字符。CHAR 的参数只含十进制数字，仍由列决定比较排序规则。
+ */
+function mysqlViewText(value: string): string {
+  if (!/['\\\p{Cc}\u2028\u2029]/u.test(value)) return mysqlTextLiteral(value);
+  const bytes = new TextEncoder().encode(value);
+  const chunks: string[] = [];
+  const args: number[] = [];
+  for (let i = 0; i < bytes.length;) {
+    // CHAR 按大端展开每个整数的最少字节数，前导零需单独传。乘法避免 32 位有符号截断。
+    let n = bytes[i++];
+    if (n !== 0) {
+      const end = Math.min(i + 3, bytes.length);
+      while (i < end) n = n * 256 + bytes[i++];
     }
-    case 'notIn': {
-      const vals = (c.values ?? []).map(textToParam);
-      return vals.length === 0 ? null : `${colIdentifier} NOT IN (${vals.map(valueLiteral).join(', ')})`;
+    args.push(n);
+    // 分块转换，长字段不必同时保留所有参数及其十进制字符串。
+    if (args.length === 1024) {
+      chunks.push(args.join(','));
+      args.length = 0;
     }
-    case 'contains':
-      return `${colIdentifier} LIKE '%${c.value ?? ''}%'`;
-    case 'notContains':
-      return `${colIdentifier} NOT LIKE '%${c.value ?? ''}%'`;
-    case 'startsWith':
-      return `${colIdentifier} LIKE '${c.value ?? ''}%'`;
-    case 'endsWith':
-      return `${colIdentifier} LIKE '%${c.value ?? ''}'`;
-    case 'regexp':
-      return `${colIdentifier} REGEXP '${c.value ?? ''}'`;
-    case 'eq':
-    case 'ne': {
-      const operator = c.operator === 'eq' ? '=' : '!=';
-      const value = c.value ?? '';
-      const exact = c.exactValue === 'literal' || c.exactValue === 'hex';
-      const literal = valueLiteral(exact ? value : textToParam(value));
-      return `${colIdentifier} ${operator} ${c.exactValue === 'hex' ? `UNHEX(${literal})` : literal}`;
-    }
-    case 'gt':
-      return `${colIdentifier} > ${valueLiteral(textToParam(c.value ?? ''))}`;
-    case 'gte':
-      return `${colIdentifier} >= ${valueLiteral(textToParam(c.value ?? ''))}`;
-    case 'lt':
-      return `${colIdentifier} < ${valueLiteral(textToParam(c.value ?? ''))}`;
-    case 'lte':
-      return `${colIdentifier} <= ${valueLiteral(textToParam(c.value ?? ''))}`;
-    default:
-      return null;
   }
+  if (args.length) chunks.push(args.join(','));
+  return 'CHAR(' + chunks.join(',') + ' USING utf8mb4)';
+}
+
+function mysqlCondition(c: FilterCondition, params: unknown[], options?: MysqlFilterOptions) {
+  const literal = options?.view ? mysqlViewText : mysqlTextLiteral;
+  const name = quoteIdentifier(c.column);
+  const value = c.value ?? '';
+  // SQL 与预览共用同一个条件结构。直接替换 SQL 里的问号会误改带问号的列名。
+  const build = (bind: (v: string | null) => string): string | null => {
+    switch (c.operator) {
+      case 'isNull': return `${name} IS NULL`;
+      case 'isNotNull': return `${name} IS NOT NULL`;
+      case 'eq':
+      case 'ne': {
+        const exact = c.exactValue === 'literal' || c.exactValue === 'hex';
+        const operand = bind(exact ? value : textToParam(value));
+        return `${name} ${c.operator === 'eq' ? '=' : '!='} ${c.exactValue === 'hex' ? `UNHEX(${operand})` : operand}`;
+      }
+      case 'gt': return `${name} > ${bind(textToParam(value))}`;
+      case 'gte': return `${name} >= ${bind(textToParam(value))}`;
+      case 'lt': return `${name} < ${bind(textToParam(value))}`;
+      case 'lte': return `${name} <= ${bind(textToParam(value))}`;
+      case 'between': return `${name} BETWEEN ${bind(textToParam(value))} AND ${bind(textToParam(c.value2 ?? ''))}`;
+      case 'in':
+      case 'notIn': {
+        const values = c.values ?? [];
+        if (values.length === 0) return null;
+        const operands = values.map((v) => bind(c.exactValue === 'literal' ? v : textToParam(v))).join(', ');
+        return `${name} ${c.operator === 'in' ? 'IN' : 'NOT IN'} (${operands})`;
+      }
+      case 'contains': {
+        if (c.exactValue !== 'literal') return `${name} LIKE ${bind(`%${value}%`)}`;
+        // 单元格里的通配符按原文查找。显式指定转义符，反斜杠不再受会话模式影响。
+        const escaped = value.replace(/[!%_]/g, '!$&');
+        return `${name} LIKE ${bind(`%${escaped}%`)} ESCAPE '!'`;
+      }
+      case 'notContains': return `${name} NOT LIKE ${bind(`%${value}%`)}`;
+      case 'startsWith': return `${name} LIKE ${bind(`${value}%`)}`;
+      case 'endsWith': return `${name} LIKE ${bind(`%${value}`)}`;
+      case 'regexp': return `${name} REGEXP ${bind(value)}`;
+      default: return null;
+    }
+  };
+  return {
+    sql: build((entry) => {
+      pushFilterParam(params, entry, false);
+      // 只读 AST 无法解析 REGEXP ?。单参数 CONCAT 保持原始绑定，不改预览或其他操作符。
+      return c.operator === 'regexp' && options?.regexpBinding === 'concat' ? 'CONCAT(?)' : '?';
+    }),
+    preview: build(entry => entry === null ? 'NULL' : literal(entry)),
+  };
 }
 
 function pgCondition(c: FilterCondition, options: PgFilterOptions, params: unknown[]): { sql: string; preview: string } {
@@ -511,8 +544,8 @@ function pgCondition(c: FilterCondition, options: PgFilterOptions, params: unkno
     }
   };
   return {
-    sql: build((entry) => `$${(options.startAt ?? 1) + params.push(entry) - 1}`),
-    preview: build(valueLiteral),
+    sql: build((entry) => `$${(options.startAt ?? 1) + pushFilterParam(params, entry, true) - 1}`),
+    preview: build(pgTextLiteral),
   };
 }
 
@@ -522,13 +555,17 @@ function pgCondition(c: FilterCondition, options: PgFilterOptions, params: unkno
  * 不完整的条件被静默跳过（不是抛异常）—— 用户是边填边看的，
  * 半截条件不该让整个查询失败。
  */
-export function buildWhere(model: FilterModel, options?: PgFilterOptions): BuiltWhere {
-  if (options?.startAt !== undefined && (!Number.isSafeInteger(options.startAt) || options.startAt < 1)) {
+export function buildWhere(model: FilterModel, options?: PgFilterOptions | MysqlFilterOptions): BuiltWhere {
+  const pg = options?.dialect === 'postgresql' ? options : undefined;
+  const mysql = options?.dialect === 'mysql' ? options : undefined;
+  if (pg?.startAt !== undefined && (!Number.isSafeInteger(pg.startAt) || pg.startAt < 1)) {
     throw new Error('PostgreSQL 筛选的起始参数序号无效');
   }
   const params: unknown[] = [];
   const previewParts: string[] = [];
   const sqlParts: string[] = [];
+  let topLevelOr = false;
+  let openingParens = 0;
 
   const groups = model?.groups ?? [];
   for (let gi = 0; gi < groups.length; gi++) {
@@ -540,16 +577,12 @@ export function buildWhere(model: FilterModel, options?: PgFilterOptions): Built
       const c = g.conditions[ci];
       if (!c.column || !isConditionActive(c)) continue;
 
-      const ident = options ? null : quoteIdentifier(c.column);
-      const { sql, preview } = options ? pgCondition(c, options, params) : {
-        sql: conditionSql(c, ident!, params),
-        preview: conditionPreview(c, ident!),
-      };
+      const { sql, preview } = pg ? pgCondition(c, pg, params) : mysqlCondition(c, params, mysql);
       if (!sql || !preview) continue;
 
       if (innerSql.length > 0) {
         const logic = (ci > 0 ? c.logic : undefined) ?? g.logic ?? 'AND';
-        if (options && logic !== 'AND' && logic !== 'OR') throw new Error('PostgreSQL 筛选条件的连接符无效');
+        if (pg && logic !== 'AND' && logic !== 'OR') throw new Error('PostgreSQL 筛选条件的连接符无效');
         innerSql.push(logic);
         innerPreview.push(logic);
       }
@@ -570,7 +603,16 @@ export function buildWhere(model: FilterModel, options?: PgFilterOptions): Built
 
     if (sqlParts.length > 0) {
       const join = g.join ?? 'AND';
-      if (options && join !== 'AND' && join !== 'OR') throw new Error('PostgreSQL 筛选分组的连接符无效');
+      if (pg && join !== 'AND' && join !== 'OR') throw new Error('PostgreSQL 筛选分组的连接符无效');
+      if (join === 'OR') topLevelOr = true;
+      else if (g.joinAllPrevious === true && topLevelOr) {
+        // 只有 AND 会抢先于前面的 OR。左括号都位于表达式开头，最后统一补齐，
+        // 避免重复拼接整段 SQL，也让后续连续快筛共用已有括号。
+        openingParens++;
+        sqlParts[sqlParts.length - 1] += ')';
+        previewParts[previewParts.length - 1] += ')';
+        topLevelOr = false;
+      }
       sqlParts.push(join);
       previewParts.push(join);
     }
@@ -578,9 +620,10 @@ export function buildWhere(model: FilterModel, options?: PgFilterOptions): Built
     previewParts.push(needsParens ? `(${joinedPreview})` : joinedPreview);
   }
 
-  const preview = previewParts.join(' ');
+  const prefix = '('.repeat(openingParens);
+  const preview = prefix + previewParts.join(' ');
   return {
-    sql: sqlParts.join(' '),
+    sql: prefix + sqlParts.join(' '),
     params,
     preview: preview ? `WHERE ${preview}` : '',
   };
@@ -613,7 +656,7 @@ export function quickFiltersForColumn(col: ColumnMeta): FilterOperator[] {
  * 返回 null 表示无有效条件（调用方直接不加 WHERE）。
  */
 export function toOpenTableFilter(model: FilterModel, options?: PgFilterOptions): { where: string; params: unknown[] } | null {
-  const built = buildWhere(model, options);
+  const built = buildWhere(model, options ?? { dialect: 'mysql', regexpBinding: 'concat' });
   if (!built.sql) return null;
   return { where: built.sql, params: built.params };
 }

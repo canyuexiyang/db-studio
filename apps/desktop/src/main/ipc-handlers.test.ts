@@ -14,6 +14,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { createServer, type Socket } from 'node:net';
 import { createConnection as mysqlPeer } from 'mysql2';
 import { MongoDriverError } from '@dbstudio/core-driver-mongodb';
+import { toOpenTableFilter, type FilterModel } from '@dbstudio/core-filter';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -439,6 +440,36 @@ describe('连接 handler', () => {
     expect((await ipc.call(IPC.CONN_UPDATE, { config: cfg({ name: '新名字' }) })).ok).toBe(true);
     expect(await ipc.call(IPC.CONN_UPDATE, { config: cfg({ host: 'db.example.com' }) })).toMatchObject({ ok: false, error: { code: ERROR_CODES.BUSY } });
     expect(connections.get('c1')).toMatchObject({ host: '127.0.0.1', name: '新名字' });
+  });
+
+  it('更新空闲时长：保存成功才调整在线计时，不重开驱动或切走活动库', async () => {
+    vi.useFakeTimers();
+    try {
+      const connect = vi.spyOn(driver, 'connect');
+      const close = vi.spyOn(driver, 'close');
+      const original = await connections.save({ config: cfg({ idleTimeoutMs: 100 }), password: 'pwd' });
+      expect(await ipc.call(IPC.CONN_CONNECT, { id: 'c1' })).toMatchObject({ ok: true });
+      await sessions.runQuery('c1', 'SELECT 1', [], { database: 'app_db' });
+      const update = (idleTimeoutMs: number, name = 'test') =>
+        ipc.call(IPC.CONN_UPDATE, { config: cfg({ idleTimeoutMs, name }) });
+      expect(await update(0)).toMatchObject({ ok: true });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(sessions.stateOf('c1')).toBe('connected');
+      const result = await sessions.runQuery('c1', 'SELECT 2');
+      expect(result.currentDatabase).toBe('app_db');
+      expect(await update(100)).toMatchObject({ ok: true });
+      await vi.advanceTimersByTimeAsync(90);
+      expect(await update(0, '')).toMatchObject({ ok: false });
+      expect(connections.get('c1')).toMatchObject({ idleTimeoutMs: 100, passwordEnc: original.passwordEnc });
+      expect(connect).toHaveBeenCalledOnce();
+      expect(close).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(sessions.stateOf('c1')).toBe('closed');
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      await sessions.closeAll();
+      vi.useRealTimers();
+    }
   });
 
   it('换目标后断开驱动并丢弃旧快照，改名称保留当前会话', async () => {
@@ -1051,6 +1082,57 @@ describe('查询与历史', () => {
     });
     expect(r.ok).toBe(true);
     expect(r.data.truncated).toBe(false);
+  });
+
+  describe('只读表格正则筛选', () => {
+    const target = { connId: 'c1', database: 'app_db', table: 'order' };
+    const pattern = "^O'Reilly\\?中文$";
+    const filter: FilterModel = { groups: [{ id: 'g', logic: 'AND', conditions: [
+      { id: 'n', column: 'id', operator: 'gt', value: '42' },
+      { id: 'r', column: 'title', operator: 'regexp', value: pattern },
+    ] }] };
+    const from = ' FROM `app_db`.`order` WHERE (`id` > ? AND `title` REGEXP CONCAT(?))';
+
+    beforeEach(async () => {
+      expect((await ipc.call(IPC.CONN_UPDATE, { config: cfg({ readOnly: true }) })).ok).toBe(true);
+      driver.handler = () => ({
+        rows: [['3']], fields: [{ name: 'n', type: 8 }], elapsedMs: 1,
+        affectedRows: 0, insertId: null, info: null, warnings: 0,
+      });
+    });
+
+    it('原样交给只读守卫，查询的筛选参数先于分页参数且只发一次', async () => {
+      const built = toOpenTableFilter(filter)!;
+      const result = await ipc.call(IPC.QUERY_OPEN_TABLE, {
+        ...target, where: built.where, whereParams: built.params, limit: 10, offset: 2,
+      });
+      expect(result).toMatchObject({ ok: true, data: { rowCount: 1 } });
+      expect(driver.calls.filter(c => c.sql.startsWith('SELECT'))).toEqual([
+        { sql: 'SELECT *' + from + ' LIMIT ? OFFSET ?', values: ['42', pattern, 11, 2] },
+      ]);
+    });
+
+    it('计数使用相同绑定，逻辑不合法时拒绝且不发送', async () => {
+      const count = (model: FilterModel) => ipc.call(IPC.QUERY_COUNT_TABLE, { ...target, filter: model, queryId: 'rx-count' });
+      const group = filter.groups[0];
+      for (const invalid of [{ ...group, logic: 'BAD' }, { ...group, join: 'BAD' },
+        { ...group, conditions: [{ ...group.conditions[0], logic: 'BAD' }] }]) {
+        expect(await count({ groups: [invalid] } as FilterModel)).toMatchObject({
+          ok: false, error: { code: ERROR_CODES.VALIDATION },
+        });
+      }
+      expect(await count(filter)).toMatchObject({ ok: true, data: '3' });
+      expect(driver.calls.filter(c => c.sql.startsWith('SELECT'))).toEqual([
+        { sql: 'SELECT COUNT(*)' + from, values: ['42', pattern] },
+      ]);
+    });
+
+    it('驱动返回正则错误时保留原因且不重试', async () => {
+      driver.throwOn = sql => sql.includes('REGEXP') ? '正则格式无效' : null;
+      const result = await ipc.call(IPC.QUERY_COUNT_TABLE, { ...target, filter, queryId: 'bad-pattern' });
+      expect(result).toMatchObject({ ok: false, error: { message: expect.stringContaining('正则格式无效') } });
+      expect(driver.calls.filter(c => c.sql.includes('REGEXP'))).toHaveLength(1);
+    });
   });
 
   it('🔴 只读连接的写查询被拦（UI 置灰不算数，这里才是安全层）', async () => {

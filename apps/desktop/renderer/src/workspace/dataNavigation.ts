@@ -1,11 +1,22 @@
 import { stripPlaceholderConditions, type FilterModel } from '@dbstudio/core-filter';
+import { quotePgQualified } from '@dbstudio/core-sql-ident';
+import type { ColumnMeta } from '@dbstudio/core-schema-cache';
 import type { TableTabState } from './useWorkspaceTabs';
 import type { GridViewportSnapshot } from '../grid/DataGrid';
 import { openTableSqlPreview } from '../filter/preview';
 
+export function visitTargetLabel(connection: string, database: string, tableName: string, schema?: string | null): string {
+  // 只展示目录中已有的名称，按段引用，避免误拆名称里的点号或套用默认长度上限。
+  const target = schema
+    ? quotePgQualified([database, schema, tableName], Number.MAX_SAFE_INTEGER)
+    : `${database}.${tableName}`;
+  return `${connection} / ${target}`;
+}
+
 export interface Visit {
   id: string;
   filter: FilterModel | null;
+  filterLabel: string;
   sorts: TableTabState['sorts'];
   viewport: GridViewportSnapshot | null;
 }
@@ -25,7 +36,7 @@ export class DataNavigation {
   entries() {
     return this.visits.map((visit, i) => {
       const sort = visit.sorts.map(s => s.column + (s.direction === 'ASC' ? ' ↑' : ' ↓')).join('、');
-      const summary = [openTableSqlPreview(visit.filter).label, sort].filter(Boolean).join(' · ');
+      const summary = [visit.filterLabel, sort].filter(Boolean).join(' · ');
       return { current: i === this.index, visit, summary: summary || '无筛选或排序' };
     }).reverse();
   }
@@ -39,16 +50,17 @@ export class DataNavigation {
     return true;
   }
 
-  record(tab: Pick<Visit, 'id' | 'sorts' | 'filter'>) {
+  record(tab: Pick<Visit, 'id' | 'sorts' | 'filter'>, postgresColumns?: readonly ColumnMeta[], mysqlView = false) {
     if (this.current && sameView(this.current, tab)) return;
     const filter = stripPlaceholderConditions(tab.filter);
+    // 仅在记录时使用当时的列定义，历史和最近筛选共享生成的标签。
+    const { label, error } = openTableSqlPreview(filter, postgresColumns, mysqlView);
+    const filterLabel = error ? '筛选条件无效' : label;
     this.visits.splice(this.index + 1);
-    this.visits.push({ id: tab.id, sorts: tab.sorts, filter, viewport: null });
+    this.visits.push({ id: tab.id, sorts: tab.sorts, filter, filterLabel, viewport: null });
     if (this.visits.length > 60) this.visits.shift();
     this.index = this.visits.length - 1;
-    if (!filter) return;
-    const { label } = openTableSqlPreview(filter);
-    if (!label) return;
+    if (!filter || !label) return;
     const others = this.filters(tab.id).filter(f => f.label !== label);
     this.recent.set(tab.id, [{ label, model: filter }, ...others.slice(0, 9)]);
   }

@@ -1,13 +1,17 @@
 import { describe, it, expect } from 'vitest';
 import {
   cellToDisplay,
+  copyCellText,
   serializeCopy,
   parseClipboard,
+  buildPastePlan,
   validateCellText,
+  validateCellValue,
   planPasteFromText,
   toMutationInput,
   baseType,
   isNumericType,
+  isIntegerType,
   isTemporalType,
   enumValues,
   charMaxLength,
@@ -18,7 +22,10 @@ import {
   COPY_COLUMN_CELL_LIMIT,
   formatNeedsTableContext,
   sqlLiteral,
+  conditionLiteral,
+  pgConditionLiteral,
   buildInList,
+  planInList,
 } from './index.js';
 import type { ColumnMeta } from '@dbstudio/core-schema-cache';
 
@@ -80,15 +87,18 @@ describe('复制序列化', () => {
     expect(t.split('\n')[1]).toBe('1\t张三\ta');
   });
 
-  it('CSV：含逗号的字段加引号（默认无表头，行下标从数据起算）', () => {
+  it('CSV 中逗号与制表符均加引号，默认无表头，粘贴仍是原来的三列', () => {
     const t = serializeCopy({ format: 'csv', columns, rows });
-    expect(t.split('\n')[1]).toBe('2,含\t制表符,"b,c"');
+    expect(t).toBe('1,张三,a\n2,"含\t制表符","b,c"\n3,NULL,');
+    expect(parseClipboard(t)).toEqual({
+      source: 'csv', rows: rows.map(row => row.map(cellToDisplay)), rowCount: 3, colCount: 3,
+    });
   });
 
   it('CSV includeHeader:true → 首行列名，数据顺延', () => {
     const t = serializeCopy({ format: 'csv', columns, rows, includeHeader: true });
-    expect(t.split('\n')[0]).toBe('id,name,note');
-    expect(t.split('\n')[2]).toBe('2,含\t制表符,"b,c"');
+    expect(t).toBe('id,name,note\n1,张三,a\n2,"含\t制表符","b,c"\n3,NULL,');
+    expect(parseClipboard(t).rows).toEqual([columns, ...rows.map(row => row.map(cellToDisplay))]);
   });
 
   it('引号内部翻倍', () => {
@@ -112,7 +122,7 @@ describe('复制序列化', () => {
     const t = serializeCopy({ format: 'insert', columns, rows, database: 'db', table: 't' });
     expect(t).toBe(
       "INSERT INTO `db`.`t` (`id`, `name`, `note`) VALUES (1, '张三', 'a');\n" +
-        "INSERT INTO `db`.`t` (`id`, `name`, `note`) VALUES (2, '含\t制表符', 'b,c');\n" +
+        "INSERT INTO `db`.`t` (`id`, `name`, `note`) VALUES (2, _utf8mb4 X'e590ab09e588b6e8a1a8e7aca6', 'b,c');\n" +
         'INSERT INTO `db`.`t` (`id`, `name`, `note`) VALUES (3, NULL, \'\');',
     );
   });
@@ -132,7 +142,24 @@ describe('复制序列化', () => {
     });
     expect(t).toBe(
       "UPDATE `db`.`t` SET `name` = 'x' WHERE `id` = 1;\n" +
-        "UPDATE `db`.`t` SET `name` = 'O\\'Brien' WHERE `id` = 2;",
+        "UPDATE `db`.`t` SET `name` = 'O''Brien' WHERE `id` = 2;",
+    );
+  });
+
+  it('INSERT 和 UPDATE 同时保留特殊文本、普通引号、二进制和精确数值定位键', () => {
+    const common = {
+      table: 't', columns: ['path', 'id', 'note', 'author', 'data'],
+      rows: [['k\\1', '18446744073709551615', 'v\0\t', "O'Reilly", Uint8Array.of(0, 10, 255)]],
+    };
+    expect(serializeCopy({ format: 'insert', ...common })).toBe(
+      "INSERT INTO `t` (`path`, `id`, `note`, `author`, `data`) VALUES (" +
+      "_utf8mb4 X'6b5c31', '18446744073709551615', _utf8mb4 X'760009', 'O''Reilly', X'000aff');",
+    );
+    expect(serializeCopy({
+      format: 'update', ...common, locateColumns: ['id', 'path'], columnTypes: ['text', 'bigint unsigned'],
+    })).toBe(
+      "UPDATE `t` SET `note` = _utf8mb4 X'760009', `author` = 'O''Reilly', `data` = X'000aff' " +
+      "WHERE `id` = 18446744073709551615 AND `path` = _utf8mb4 X'6b5c31';",
     );
   });
 
@@ -177,12 +204,23 @@ describe('sqlLiteral（复制为 SQL 的值字面量）', () => {
   });
 
   it('字符串转义：单引号、反斜杠、换行、CR、NUL、Ctrl-Z', () => {
-    expect(sqlLiteral("O'Brien")).toBe(`'O\\'Brien'`);
-    expect(sqlLiteral('反斜杠\\后续')).toBe(`'反斜杠\\\\后续'`);
-    expect(sqlLiteral('a\nb')).toBe(`'a\\nb'`);
-    expect(sqlLiteral('a\rb')).toBe(`'a\\rb'`);
-    expect(sqlLiteral('a\0b')).toBe(`'a\\0b'`);
-    expect(sqlLiteral('a\x1ab')).toBe(`'a\\Zb'`);
+    expect(sqlLiteral("O'Brien")).toBe("'O''Brien'");
+    expect(sqlLiteral('反斜杠\\后续')).toBe("_utf8mb4 X'e58f8de6969ce69da05ce5908ee7bbad'");
+    expect(sqlLiteral('a\nb')).toBe("_utf8mb4 X'610a62'");
+    expect(sqlLiteral('a\rb')).toBe("_utf8mb4 X'610d62'");
+    expect(sqlLiteral('a\0b')).toBe("_utf8mb4 X'610062'");
+    expect(sqlLiteral('a\x1ab')).toBe("_utf8mb4 X'611a62'");
+    expect(sqlLiteral("x\\'tail\n")).toBe("_utf8mb4 X'785c277461696c0a'");
+  });
+
+  it('文本定位条件不把数字或 NULL 文字当成其他类型，含反斜杠的值不能漏转义', () => {
+    expect(conditionLiteral('text', '00001')).toBe("'00001'");
+    expect(conditionLiteral('bigint', '18446744073709551615')).toBe('18446744073709551615');
+    expect(conditionLiteral('decimal(30,8)', '-123456789123456789.01000000')).toBe('-123456789123456789.01000000');
+    expect(conditionLiteral('int', '1\\')).toBe("_utf8mb4 X'315c'");
+    expect(conditionLiteral('varchar(4)', 'NULL')).toBe("'NULL'");
+    expect(conditionLiteral('text', "x\\'tail\n")).toBe("_utf8mb4 X'785c277461696c0a'");
+    expect(conditionLiteral('text', '中文\\🌙')).toBe("_utf8mb4 X'e4b8ade696875cf09f8c99'");
   });
 
   it('数值 / 布尔 / 非有限数', () => {
@@ -280,6 +318,39 @@ describe('rowsFromSelection：行勾选优先', () => {
 });
 
 describe('剪贴板解析', () => {
+  it.each(['tsv', 'csv'] as const)('%s 单列空串、逗号和末尾空行可回读，空串有明确的剪贴板内容', format => {
+    const columns = ['标,题'];
+    expect(serializeCopy({ format, columns, rows: [['']] })).toBe('""');
+    const rows = [[''], ['a,b'], ['\t'], ['"'], ['原文\r\n原文'], ['NULL'], [' '], ['']];
+    const text = serializeCopy({ format, columns, rows, includeHeader: true });
+    expect(text).toBe('"标,题"\n""\n"a,b"\n"\t"\n""""\n"原文\r\n原文"\nNULL\n \n""');
+    expect(parseClipboard(text).rows).toEqual([columns, ...rows]);
+  });
+
+  it.each(['tsv', 'csv'] as const)('%s 引号内连续换行和分隔符逐字往返，不影响外部行列', format => {
+    const values = ['\r', '\n', '\r\n', '\r\n\n\r', '\t', 'a,b', '"', '""', '', '  ', '汉字🍵'];
+    const rows = values.flatMap(a => values.map(b => [a, b, a + b, b + '"' + a]));
+    const columns = ['a', 'b', 'c', 'd'];
+    const text = serializeCopy({ format, columns, rows });
+    expect(parseClipboard(text)).toEqual({ source: format, rows, rowCount: rows.length, colCount: 4 });
+  });
+
+  it('只用字段外的制表符判断 TSV，少数行有分隔符也按正确列数补齐', () => {
+    expect(parseClipboard('a,b\r\nc,d\r"e,\t""f"\tlast\nend\r\n')).toEqual({
+      source: 'tsv', rows: [['a,b', ''], ['c,d', ''], ['e,\t"f', 'last'], ['end', '']], rowCount: 4, colCount: 2,
+    });
+    expect(parseClipboard('"a\tb","c\td"\r"1\t2",3\n')).toEqual({
+      source: 'csv', rows: [['a\tb', 'c\td'], ['1\t2', '3']], rowCount: 2, colCount: 2,
+    });
+  });
+
+  it('普通字段中间的引号属于原文，不会吞掉后续列和行', () => {
+    for (const sep of ['\t', ',']) {
+      const rows = [['屏幕 14"', 'a""b', '尾'], [' 原"文', '3"4', ' ']];
+      expect(parseClipboard(rows.map(r => r.join(sep)).join('\r\n')).rows).toEqual(rows);
+    }
+  });
+
   it('TSV（Excel 复制的默认格式）', () => {
     const p = parseClipboard('1\t张三\n2\t李四\n');
     expect(p.source).toBe('tsv');
@@ -331,14 +402,259 @@ describe('剪贴板解析', () => {
     expect(parseClipboard('   ').colCount).toBe(1); // 单列纯空格，是合法的一格
   });
 
-  it('CRLF 统一为 LF', () => {
+  it('引号外的 CRLF 只换一次行', () => {
     const p = parseClipboard('1\ta\r\n2\tb\r\n');
     expect(p.rowCount).toBe(2);
     expect(p.rows[1]).toEqual(['2', 'b']);
   });
 });
 
+describe('仅识别占据整个剪贴板的 HTML 表格', () => {
+  const row = '<tr><td>4</td><td>内部值</td></tr>';
+  const table = `<table>${row}</table>`;
+  const fragment = `<!--StartFragment-->${table}<!--EndFragment-->`;
+  const document = `<html><body>${table}</body></html>`;
+
+  it('普通文本中的行和表格不改变原文，前后有记录时也不截取内部值', () => {
+    for (const value of [row, table, document, fragment]) {
+      for (const raw of ['示例 ' + value, value + ' 备注', value + table, value + '<tr>']) {
+        expect(parseClipboard(raw)).toEqual({ source: 'tsv', rows: [[raw]], rowCount: 1, colCount: 1 });
+      }
+      expect(parseClipboard(value + '\n下一行').rows).toEqual([[value], ['下一行']]);
+      expect(parseClipboard('上一行\r\n' + value).rows).toEqual([['上一行'], [value]]);
+    }
+  });
+
+  it.each(['tsv', 'csv'] as const)('%s 表格字面值可出现在首列、末列及单独一列，空的相邻列也保留', format => {
+    const sep = format === 'tsv' ? '\t' : ',';
+    for (const value of [row, table, fragment, document, '  ' + table, table.toUpperCase()]) {
+      const encoded = serializeCopy({ format, columns: ['memo'], rows: [[value]] });
+      expect(encoded).toBe(`"${value}"`);
+      expect(parseClipboard(encoded).rows).toEqual([[value]]);
+      for (const rows of [[[value, '']], [['', value]], [[value, '2'], ['3', value]], [['1', value], [value, '2']]]) {
+        const raw = rows.map(r => r.join(sep)).join('\n');
+        expect(parseClipboard(raw)).toEqual({ source: format, rows, rowCount: rows.length, colCount: 2 });
+        expect(parseClipboard(serializeCopy({ format, columns: ['id', 'memo'], rows })).rows).toEqual(rows);
+      }
+    }
+  });
+
+  it('分隔文本里的表格不会替换外层目标主键或内容', () => {
+    const target = { startRow: 4, startCol: 0, loadedRows: 8, columns: [
+      col('id', { dataType: 'int', isPrimaryKey: true }), col('memo', { dataType: 'text' }),
+    ], editable: true };
+    const plan = planPasteFromText('1\t' + table + '\n2\t正常', target);
+    expect(plan.cells.map(c => [c.row, c.column, c.value])).toEqual([
+      [4, 'id', '1'], [4, 'memo', table], [5, 'id', '2'], [5, 'memo', '正常'],
+    ]);
+    expect(plan.issues).toEqual([]);
+  });
+
+  it('单独的文档或片段后接其他记录时不拼成一张表，普通版本号与 HTML 说明照原样复制', () => {
+    for (const value of [`<html><body>${row}</body></html>`, `<!--StartFragment-->${row}<!--EndFragment-->`]) {
+      expect(parseClipboard(value + '\n' + row).rows).toEqual([[value], [row]]);
+    }
+    for (const value of ['Version:1.0', '<html>无表格</html>', '<table>']) {
+      expect(serializeCopy({ columns: ['memo'], format: 'tsv', rows: [[value]] })).toBe(value);
+    }
+  });
+
+  it('支持带 BOM、缩进、文档外壳、片段注释和 CF_HTML 头的完整表格', () => {
+    const prefix = '<!doctype html><html><head><meta charset="utf-8"></head><body><!--StartFragment-->';
+    const doc = prefix + table + '<!--EndFragment--></body></html>';
+    const header = (offsets: number[]) => 'Version:1.0\r\n' +
+      ['StartHTML', 'EndHTML', 'StartFragment', 'EndFragment'].map((key, i) =>
+        key + ':' + String(offsets[i]).padStart(10, '0') + '\r\n').join('');
+    const start = header([0, 0, 0, 0]).length;
+    const offsets = ['', doc, prefix, prefix + table].map(s => start + Buffer.byteLength(s));
+    const values = [row, table, fragment, document, '<html>' + table + '</html>', '\uFEFF \n' + table + ' \r\n',
+      doc, header(offsets) + doc, '<TABLE><TBODY>\n\t' + row + '\n</TBODY></TABLE>'];
+    for (const raw of values) {
+      expect(parseClipboard(raw)).toEqual({ source: 'html', rows: [['4', '内部值']], rowCount: 1, colCount: 2 });
+    }
+    expect(parseClipboard(row + '\n<tr><th>末行</th></tr>').rows).toEqual([['4', '内部值'], ['末行', '']]);
+  });
+
+  it('保留单元格首尾空格、行内样式的可见文字和换行，忽略注释及脚本样式内容', () => {
+    const raw = '<table><thead><tr><th title="a > b">  表头  </th></tr></thead><tbody>' +
+      '<tr><td>&nbsp;<span>甲<b>乙</b></span><BR class="nl"/>丙<br>丁&nbsp;</td></tr>' +
+      '<tr><td><!--无效内容--><style>td {color:red}</style>正文<script>ignored()</script><img src="about:blank"></td></tr>' +
+      '</tbody></table>';
+    expect(parseClipboard(raw).rows).toEqual([['  表头  '], [' 甲乙\n丙\n丁 '], ['正文']]);
+  });
+
+  it('实体按原文只解码一层，支持十六进制、十进制与补充平面字符，非法码点不生成非法文本', () => {
+    const invalid = '&#0;&#55296;&#xDFFF;&#x110000;&#999999999999999999999;&#xGG;&unknown;';
+    const raw = '<tr><td>&lt;p&gt;&amp;&quot;&apos;&#39;</td><td>&amp;quot;&amp;#x2a;&amp;lt;</td>' +
+      '<td>&#x4E2D;&#25991;&#X1F34F;&#128079;</td><td>' + invalid + '</td></tr>';
+    expect(parseClipboard(raw).rows).toEqual([['<p>&"\'\'', '&quot;&#x2a;&lt;', '中文🍏👏', invalid]]);
+  });
+
+  it('不提取未闭合表格和混入表格的残缺标签中的部分行', () => {
+    for (const raw of ['<table>' + row, '<table>' + row + '<tr><td>5</table>', '<table><tr><td>1</th></tr></table>']) {
+      expect(parseClipboard(raw).rows).toEqual([[raw]]);
+    }
+  });
+});
+
 describe('类型校验', () => {
+  it('粘贴按列校验 TIME、YEAR 和日历时间，保留原文与网格已有的函数输入约定', () => {
+    const columns = ['time(6)', 'year', 'date', 'datetime(6)', 'timestamp(6)'].map(type => col(type, { dataType: type }));
+    const target = { startRow: 0, startCol: 0, loadedRows: 1, columns, editable: true };
+    const good = ['-838:59:59', '0000', '2000-02-29', '2026-12-19T23:59:59.999999', '2024-02-29 00:00'];
+    const bad = ['839:00:00', '2156', '1900-02-29', '2026-12-19 11:60:00', '2026-12-19 12:59:60'];
+    const plan = planPasteFromText(good.join('\t') + '\n' + bad.join('\t'), target);
+    expect(plan.cells.map(cell => cell.value)).toEqual(good);
+    expect(plan.issues.map(issue => issue.raw)).toEqual(bad);
+    for (const column of columns) {
+      for (const expression of ['NOW()', 'current_timestamp', 'CURRENT_TIMESTAMP()']) {
+        expect(validateCellText(expression, column)).toBeNull();
+      }
+      expect(validateCellValue(null, column)).toBeNull();
+    }
+  });
+
+  it('PostgreSQL 日期列不使用 MySQL 年份和小数秒范围', () => {
+    const postgres = { oid: 1082, attributeNumber: 1, typeKind: 'b', generated: false, insertable: true, updatable: true };
+    expect(validateCellValue('0900-01-01', col('d', { dataType: 'date', postgres }))).toBeNull();
+    expect(validateCellValue('2026-01-01 01:02:03.123456', col('d', { dataType: 'timestamp', postgres }))).toBeNull();
+  });
+
+  it('定点数只扣除整数前导零和小数末尾零，不能静默截断或舍入', () => {
+    const dataType = 'NuMeRiC(5, 2) unsigned zerofill';
+    const column = col('price', { dataType });
+    expect(baseType(dataType)).toBe('numeric');
+    expect(isNumericType(dataType)).toBe(true);
+    const target = { startRow: 0, startCol: 0, loadedRows: 2, columns: [column], editable: true };
+    const plan = planPasteFromText('0000999.9900\n-0.00\n1000\n0.001\n-0.1\nNULL\n""', target);
+    expect(plan.cells.map(cell => cell.value)).toEqual(['0000999.9900', '-0.00', null]);
+    expect(plan.issues.map(cell => cell.row)).toEqual([2, 3, 4, 6]);
+    expect(plan.issues[0].reason).toMatch(/整数.*3/);
+    expect(plan.issues[1].reason).toMatch(/小数.*2/);
+    expect(plan.issues[2].reason).toMatch(/非负|负数/);
+    expect(validateCellValue('0.00100', column)).toBe(plan.issues[1].reason);
+  });
+
+  it('无精度声明、浮点数、PostgreSQL 与枚举列不套用 MySQL 定点数限制', () => {
+    const postgres = { oid: 1700, attributeNumber: 1, typeKind: 'b', generated: false, insertable: true, updatable: true };
+    const value = '9'.repeat(70) + '.001';
+    for (const dataType of ['numeric', 'decimal', 'float', 'double(5,2)', 'real']) {
+      expect(validateCellValue(value, col('n', { dataType }))).toBeNull();
+    }
+    expect(validateCellValue(value, col('n', { dataType: 'numeric(100,10)', postgres }))).toBeNull();
+    expect(validateCellValue(value, col('n', { dataType: 'numeric', postgres }))).toBeNull();
+    expect(validateCellValue('ok', col('n', { dataType: "enum('decimal(3,2)','ok')" }))).toBeNull();
+  });
+
+  it('无符号整数的网格粘贴保留精确值，越界值只进入错误草稿', () => {
+    const dataType = 'BiGiNt(20) UnSiGnEd ZeRoFiLL';
+    const column = col('key', { dataType });
+    expect(baseType(dataType)).toBe('bigint');
+    expect(isNumericType(dataType)).toBe(true);
+    expect(isIntegerType(dataType)).toBe(true);
+    const target = { startRow: 0, startCol: 0, loadedRows: 2, columns: [column], editable: true };
+    const values = ['-0', '18446744073709551615', '-1', '18446744073709551616', 'NULL', '000001', '""', '1.5'];
+    const plan = planPasteFromText(values.join('\n'), target);
+    expect(plan.cells.map(cell => cell.value)).toEqual(['-0', '18446744073709551615', null, '000001']);
+    expect(plan.issues.map(cell => cell.row)).toEqual([2, 3, 6, 7]);
+    expect(plan.issues[0].reason).toContain('0 至 18446744073709551615');
+    expect(plan.issues[1].reason).not.toContain('18446744073709551616');
+    expect(validateCellValue('-1', column)).toBe(plan.issues[0].reason);
+    expect(validateCellText('1.5', column)).toMatch(/不接受小数/);
+  });
+
+  it('显示宽度为 1 的整数仍按类型取值，其他类型不推断为 MySQL 整数', () => {
+    expect(validateCellValue('-128', col('n', { dataType: 'tinyint(1)' }))).toBeNull();
+    expect(validateCellValue('128', col('n', { dataType: 'tinyint(1)' }))).toMatch(/-128 至 127/);
+    const pg = { oid: 1700, attributeNumber: 1, typeKind: 'b', generated: false, insertable: true, updatable: true };
+    const large = '9'.repeat(60);
+    for (const dataType of ['integer[]', 'int4range', 'numeric(65,0)', 'text']) {
+      expect(validateCellValue(large, col('n', { dataType, postgres: pg }))).toBeNull();
+    }
+    expect(validateCellValue('red', col('s', { dataType: "enum('int unsigned','red')" }))).toBeNull();
+    expect(validateCellValue('42', col('s', { dataType: "enum('int unsigned','red')" }))).toMatch(/ENUM/);
+  });
+
+  it('枚举声明只在引号外拆分，保留空串和空白，网格按真实成员校验', () => {
+    const dataType = String.raw` EnUm ( 'a,b', 'it''s', 'a\'b', "a""b", 'C:\\temp', '', ' 前 后 ', '🐋', 'NULL' ) `;
+    const items = ['a,b', "it's", "a'b", 'a"b', 'C:\\temp', '', ' 前 后 ', '🐋', 'NULL'];
+    const column = col('s', { dataType, nullable: false });
+    expect(enumValues(dataType)).toEqual(items);
+    for (const item of items) expect(validateCellValue(item, column)).toBeNull();
+    for (const bad of ['a', 'b', "it''s", '前 后']) expect(validateCellValue(bad, column)).toMatch(/ENUM/);
+    const plan = planPasteFromText('"a,b"\n""\n"NULL"\nNULL\na', {
+      startRow: 0, startCol: 0, loadedRows: 5, editable: true, columns: [column],
+    });
+    expect(plan.cells.map(cell => cell.value)).toEqual(['a,b', '', 'NULL']);
+    expect(plan.issues.map(cell => cell.row)).toEqual([3, 4]);
+    expect(enumValues("set('a','b')")).toEqual([]);
+  });
+
+  it('复用列元数据时缓存不泄漏选项，声明更新后立即使用新列表', () => {
+    const dataType = "enum('old','a,b')";
+    const column = col('s', { dataType });
+    expect(validateCellValue('old', column)).toBeNull();
+    const options = enumValues(dataType);
+    options[0] = 'tampered';
+    expect(enumValues(dataType)).toEqual(['old', 'a,b']);
+    expect(validateCellValue('tampered', column)).toMatch(/ENUM/);
+    column.dataType = "enum('new','')";
+    expect(validateCellValue('old', column)).toMatch(/ENUM/);
+    expect(validateCellValue('new', column)).toBeNull();
+    expect(validateCellValue('', column)).toBeNull();
+  });
+
+  it.each(["enum('a,b',)", "enum('a',bad)", "enum('a','b'x)", "enum('a', 'b)", 'enum()',
+    "enum('a', ,'b')", "enum('a' 'b')", "enum('a','b')))"])('不完整定义不形成部分选项 %s', dataType => {
+    expect(enumValues(dataType)).toEqual([]);
+    expect(validateCellValue('自定义', col('s', { dataType }))).toBeNull();
+  });
+
+  it.each(['text', 'varchar(2)', 'integer', 'date', 'json', "enum('a','b')"])(
+    '%s 在类型判断前拒绝孤立代理码元，错误说明不带原文', dataType => {
+      const meta = col('v', { dataType });
+      for (const bad of ['隐私\ud800', '\udfff隐私', '隐私\udc00\ud800', '\ud800😺']) {
+        for (const validate of [validateCellText, validateCellValue]) {
+          const reason = validate(bad, meta);
+          expect(reason).toMatch(/Unicode/);
+          expect(reason).not.toMatch(/隐私|[\ud800-\udfff]/u);
+        }
+      }
+    },
+  );
+
+  it('粘贴保留合法码点和真正的替换字符，错误的原文只用于草稿修订', () => {
+    const target = { startRow: 0, startCol: 0, loadedRows: 2, columns: [col('v')], editable: true };
+    const valid = ['�', '😺', '\0', 'A𐐷', '\\ud800'];
+    const plan = planPasteFromText(['隐私\ud800', '"\udffe"', ...valid].join('\n'), target);
+    expect(plan.cells.map(cell => cell.value)).toEqual(valid);
+    expect(plan.issues.map(issue => issue.raw)).toEqual(['隐私\ud800', '\udffe']);
+    expect(plan.issues.every(issue => issue.reason.includes('Unicode') && !issue.reason.includes('隐私'))).toBe(true);
+  });
+
+  it('手动修订区分真实 NULL 和字符串，保留粘贴约定及长度上限', () => {
+    const required = col('order_no', { dataType: 'varchar(4)', nullable: false });
+    expect(validateCellValue(null, required)).toMatch(/NOT NULL/);
+    for (const raw of ['NULL', 'null', '\\N', '']) {
+      expect(validateCellText(raw, required)).toMatch(/NOT NULL/);
+      expect(validateCellValue(raw, required)).toBeNull();
+    }
+    expect(validateCellValue(' NULL ', required)).toMatch(/超长/);
+    expect(validateCellValue('NULL', { ...required, dataType: 'varchar(3)' })).toMatch(/超长/);
+  });
+
+  it.each([
+    ['integer', /不是合法数值/], ['decimal(12,2)', /不是合法数值/],
+    ['date', /不是合法日期时间/], ["enum('paid','done')", /可选值/],
+  ] as const)('可空 %s 手动输入仍须通过类型校验', (dataType, reason) => {
+    const nullable = col('v', { dataType, nullable: true });
+    expect(validateCellValue(null, nullable)).toBeNull();
+    for (const raw of ['NULL', '\\N', '']) {
+      expect(validateCellText(raw, nullable)).toBeNull();
+      expect(validateCellValue(raw, nullable)).toMatch(reason);
+    }
+  });
+
   it('数值列拒绝非数值', () => {
     const c = col('n', { dataType: 'int' });
     expect(validateCellText('123', c)).toBeNull();
@@ -401,9 +717,92 @@ describe('类型校验', () => {
   });
 });
 
+describe('粘贴区分明确引用的文字与 SQL NULL', () => {
+  const target = { startRow: 0, startCol: 0, loadedRows: 1, columns: [col('memo')], editable: true };
+
+  it.each(['tsv', 'csv'] as const)('%s 网格复制为可能与空值混淆的字符串加引号，真正空值仍输出裸标记', format => {
+    const row = [null, 'NULL', '  nUll\n', '\\N', '\u00a0\\N ', '', ' ', '\\n', '普通'];
+    const columns = row.map((_, i) => `c${i}`);
+    const text = serializeCopy({ format, columns, rows: [row, row], preserveNullLiterals: true });
+    const line = ['NULL', '"NULL"', '"  nUll\n"', '"\\N"', '"\u00a0\\N "', '""', ' ', '\\n', '普通'].join(format === 'csv' ? ',' : '\t');
+    expect(text).toBe(line + '\n' + line);
+    const all = { ...target, columns: columns.map(name => col(name)) };
+    const parsed = parseClipboard(text);
+    expect(parsed.rows).toEqual([row.map(cellToDisplay), row.map(cellToDisplay)]);
+    const plan = buildPastePlan(parsed, all);
+    expect(planPasteFromText(text, all)).toEqual(plan);
+    expect(plan.issues).toEqual([]);
+    expect(plan.cells.map(c => c.value)).toEqual([...row, ...row]);
+    const mutation = toMutationInput(plan);
+    expect(mutation.updates[0].edits.map(e => e.newValue)).toEqual(row);
+    expect(mutation.inserts[0].values).toEqual(Object.fromEntries(columns.map((c, i) => [c, row[i]])));
+  });
+
+  it('右键单独复制值时保护空串及标记，其余文本仍按原文复制', () => {
+    for (const text of ['NULL', ' nuLl ', '\\N', ' \r\\N\t', '']) {
+      expect(copyCellText(text)).toBe(`"${text}"`);
+    }
+    for (const text of ['\\n', ' NULL!', '普通', 'a,b', 'x\ny\t"z"']) expect(copyCellText(text)).toBe(text);
+    expect(copyCellText(null)).toBe('NULL');
+    expect(copyCellText(0)).toBe('0');
+  });
+
+  it('旧复制 API、未引用标记和 HTML 单元格仍按原规则处理', () => {
+    const options = { format: 'tsv' as const, columns: ['a'], rows: [['NULL'], ['\\N'], [' null '], [null]] };
+    for (const preserveNullLiterals of [undefined, false]) {
+      const text = serializeCopy({ ...options, preserveNullLiterals });
+      expect(text).toBe('NULL\n\\N\n null \nNULL');
+      expect(planPasteFromText(text, target).cells.map(c => c.value)).toEqual([null, null, null, null]);
+    }
+    expect(planPasteFromText('<tr><td>NULL</td></tr>', target).cells[0].value).toBeNull();
+    expect(planPasteFromText('<tr><td>&quot;NULL&quot;</td></tr>', target).cells[0].value).toBe('"NULL"');
+  });
+
+  it('非空文本接受显式空串和标记，裸空字段、缺列及裸标记仍报错，列重排不改变引用坐标', () => {
+    const text = '""\tNULL\n\t"\\N"\n" null "\n\\N\t""';
+    const all = { ...target, columns: [col('a', { nullable: false }), col('b', { nullable: false })],
+      startCol: 1, columnIndexes: [1, 0] };
+    const plan = planPasteFromText(text, all);
+    expect(buildPastePlan(parseClipboard(text), all)).toEqual(plan);
+    expect(plan.cells.map(c => [c.row, c.column, c.value])).toEqual([[0, 'b', ''], [1, 'a', '\\N'], [2, 'b', ' null '], [3, 'a', '']]);
+    expect(plan.issues.map(c => [c.row, c.column, c.raw])).toEqual([[0, 'a', 'NULL'], [1, 'b', ''], [2, 'a', ''], [3, 'b', '\\N']]);
+    expect(plan.issues.every(c => c.reason.includes('NOT NULL'))).toBe(true);
+  });
+
+  it('明确引用不绕开数字和长度规则，非法文字不得传给修改计划', () => {
+    const numeric = { ...target, columns: [col('n', { dataType: 'int', nullable: true })] };
+    const plan = planPasteFromText('""\n"NULL"\n"\\N"\n"123"\nNULL', numeric);
+    expect(plan.cells.map(c => c.value)).toEqual(['123', null]);
+    expect(plan.issues.map(c => c.raw)).toEqual(['', 'NULL', '\\N']);
+    expect(plan.issues.every(c => c.reason.includes('不是合法数值'))).toBe(true);
+    expect(planPasteFromText('"NULL"', { ...target, columns: [col('v', { dataType: 'varchar(3)' })] }).issues[0].reason).toContain('超长');
+  });
+});
+
 describe('粘贴计划', () => {
   const columns = [col('id', { dataType: 'int', isPrimaryKey: true }), col('name', { dataType: 'varchar(64)' }), col('age', { dataType: 'int' })];
   const target = { startRow: 0, startCol: 0, loadedRows: 100, columns, editable: true };
+
+  it.each(['tsv', 'csv'] as const)('%s 按实际记录数限制粘贴，空字符串与空值标记仍不同', format => {
+    const text = serializeCopy({
+      format, columns: ['id', 'name', 'age'],
+      rows: [[1, '甲\t"乙"\r\n\n\r丙', 30], [2, '', null], [3, '\\N', 31]],
+    });
+    const plan = planPasteFromText(text, target, 3);
+    expect(plan).toMatchObject({ rejected: null, rows: 3, cols: 3, droppedColumns: 0, issues: [] });
+    expect(plan.cells.map(cell => cell.value)).toEqual(['1', '甲\t"乙"\r\n\n\r丙', '30', '2', '', null, '3', null, '31']);
+    expect(planPasteFromText(text, target, 2).rejected).toMatch(/上限 2 行，本次 3 行/);
+  });
+
+  it('未闭合或错误结束的引用字段整批拒绝，提示不带值', () => {
+    for (const text of ['1\t正常\t20\n2\t"隐私\r\n下一行', '1,正常,20\r2,"隐私"错误,30', '1,"隐私""']) {
+      const plan = planPasteFromText(text, target);
+      expect(plan).toMatchObject({ cells: [], issues: [], appendedRows: 0, rows: 0, cols: 0 });
+      expect(plan.rejected).toMatch(/引号/);
+      expect(plan.summary).toBe(plan.rejected);
+      expect(plan.summary).not.toContain('隐私');
+    }
+  });
 
   it('正常粘贴：全列对齐，产出脏单元格', () => {
     const plan = planPasteFromText('1\t张三\t20\n2\t李四\t30\n', target);
@@ -449,6 +848,45 @@ describe('粘贴计划', () => {
     const plan2 = planPasteFromText('1\ta\t1\n2\tb\t2\n', { ...target, startRow: 99, loadedRows: 100 });
     expect(plan2.appendedRows).toBe(1);
     expect(plan2.cells.some((c) => c.isNewRow && c.row === 100)).toBe(true);
+  });
+
+  it('覆盖第二条起的待新增行不重计追加，原列顺序按可见列映射，保存仍走 INSERT', () => {
+    const plan = planPasteFromText('20\t4\n21\t5', {
+      ...target, loadedRows: 2, draftRows: 3, startRow: 3, startCol: 2, columnIndexes: [2, 0],
+    });
+    expect(plan.rejected).toBeNull();
+    expect(plan.appendedRows).toBe(0);
+    expect(plan.summary).not.toContain('新追加');
+    expect(plan.cells.map(({ row, col, value, isNewRow }) => [row, col, value, isNewRow])).toEqual([
+      [3, 2, '20', true], [3, 0, '4', true], [4, 2, '21', true], [4, 0, '5', true],
+    ]);
+    expect(toMutationInput(plan)).toEqual({ updates: [], inserts: [
+      { tempId: 'paste-3', values: { id: '4', age: '20' } },
+      { tempId: 'paste-4', values: { id: '5', age: '21' } },
+    ] });
+  });
+
+  it('跨已有行和草稿行时，只把超过末尾的部分算作本次新增', () => {
+    const plan = planPasteFromText('2\n3\n4\n5\n6', { ...target, startRow: 1, loadedRows: 2, draftRows: 2 });
+    expect(plan.rejected).toBeNull();
+    expect(plan.appendedRows).toBe(2);
+    expect(plan.summary).toContain('其中 2 行为新追加');
+    expect(plan.cells.map(c => c.isNewRow)).toEqual([false, true, true, true, true]);
+    const mutations = toMutationInput(plan);
+    expect(mutations.updates.map(u => u.rowId)).toEqual(['1']);
+    expect(mutations.inserts.map(i => i.values.id)).toEqual(['3', '4', '5', '6']);
+  });
+
+  it('空表可以在已有草稿末尾紧接着追加，禁止越界、异常行数和只读目标', () => {
+    const pending = { ...target, loadedRows: 0, draftRows: 2, startRow: 2 };
+    expect(planPasteFromText('3', pending)).toMatchObject({ rejected: null, appendedRows: 1, cells: [{ row: 2, isNewRow: true }] });
+    for (const invalid of [
+      { startRow: 3 }, { startRow: 1.5 }, { startRow: NaN }, { draftRows: -1 }, { draftRows: Infinity }, { editable: false },
+    ]) {
+      const plan = planPasteFromText('3', { ...pending, ...invalid });
+      expect(plan.rejected).toBeTruthy();
+      expect(plan).toMatchObject({ cells: [], issues: [], appendedRows: 0 });
+    }
   });
 
   it('类型不匹配的格子被标出且不进入脏单元格', () => {
@@ -706,7 +1144,12 @@ describe('T23 buildInList（单列 IN 清单）', () => {
 
   it('字符串里的引号/反斜杠按 sqlLiteral 口径转义（不另写一套）', () => {
     const r = buildInList({ column: 'name', values: ["O'Brien", 'a\\b'] });
-    expect(r.condition).toBe("`name` IN ('O\\'Brien', 'a\\\\b')");
+    expect(r.condition).toBe("`name` IN ('O''Brien', _utf8mb4 X'615c62')");
+    const mixed = buildInList({ column: 'name', values: ['a\r\n', 'a\r\n', '', null, 'NULL', Uint8Array.of(0, 255)] });
+    expect(mixed).toMatchObject({
+      condition: "(`name` IN (_utf8mb4 X'610d0a', '', 'NULL', X'00ff') OR `name` IS NULL)",
+      used: 4, deduped: 1, nullCount: 1, truncated: false,
+    });
   });
 
   it('列名里的反引号被翻倍转义（列名本身也是注入面）', () => {
@@ -840,4 +1283,144 @@ describe('整列复制（rowsFromSelection + selectedColumns）', () => {
     expect(res.omittedRows).toBe(0);
     expect(res.rows.length).toBe(2);
   });
+});
+
+describe('UPDATE 文本的整批定位校验', () => {
+  const options = {
+    format: 'update' as const, table: 't', columns: ['id', 'name'], locateColumns: ['id'],
+  };
+
+  it.each([null, undefined, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1])(
+    '只要一行的定位值 %s 无法可靠匹配，整批不输出', (key) => {
+      expect(serializeCopy({ ...options, rows: [[1, 'a'], [key, 'b']] })).toBe('');
+    },
+  );
+
+  it('拒绝定位列重复、拷贝列歧义及不完整行', () => {
+    const rows = [[1, 'a']];
+    expect(serializeCopy({ ...options, rows, locateColumns: ['id', 'id'] })).toBe('');
+    expect(serializeCopy({ ...options, rows: [[1, 2, 'a']], columns: ['id', 'id', 'name'] })).toBe('');
+    expect(serializeCopy({ ...options, rows: [[1]] })).toBe('');
+  });
+
+  it('原始空文本、空二进制和 0 都不等同于 NULL', () => {
+    const rows = [['', 'x'], [new Uint8Array(0), 'y'], [0, 'z']];
+    expect(serializeCopy({ ...options, rows })).toBe(
+      "UPDATE `t` SET `name` = 'x' WHERE `id` = '';\n" +
+      "UPDATE `t` SET `name` = 'y' WHERE `id` = _binary'';\n" +
+      "UPDATE `t` SET `name` = 'z' WHERE `id` = 0;",
+    );
+  });
+});
+
+describe('PostgreSQL 剪贴板条件字面量', () => {
+  it('普通文本加倍单引号，反斜杠和控制符使用 E 字符串，保留时间微秒', () => {
+    expect(pgConditionLiteral("O'Reilly")).toBe("'O''Reilly'");
+    expect(pgConditionLiteral("a\\n\\'b\n\t\r")).toBe("E'a\\\\n\\\\''b\\u000a\\u0009\\u000d'");
+    expect(pgConditionLiteral('2026-12-14 01:02:03.123456+00')).toBe("'2026-12-14 01:02:03.123456+00'");
+    expect(pgConditionLiteral('')).toBe("''");
+    expect(pgConditionLiteral('NULL')).toBe("'NULL'");
+    expect(pgConditionLiteral(null)).toBe('NULL');
+    expect(pgConditionLiteral(true)).toBe('TRUE');
+    expect(pgConditionLiteral(false)).toBe('FALSE');
+  });
+
+  it('精确数字按类型与格式双重判定，文本保持引号', () => {
+    expect(pgConditionLiteral('9007199254740993.01', { oid: 1700 })).toBe('9007199254740993.01');
+    expect(pgConditionLiteral('-9007199254740993', { dataType: 'bigint' })).toBe('-9007199254740993');
+    expect(pgConditionLiteral('0012', { dataType: 'text' })).toBe("'0012'");
+    expect(pgConditionLiteral('0012', { oid: 25, dataType: 'integer' })).toBe("'0012'");
+    expect(pgConditionLiteral("12' OR '1", { oid: 20 })).toBe("'12'' OR ''1'");
+  });
+
+  it('原始字节按视图范围无损转换，空字节不同于 NULL', () => {
+    expect(pgConditionLiteral(new Uint8Array([1, 0, 255, 2]).subarray(1, 3))).toBe("pg_catalog.decode('00ff', 'hex')");
+    expect(pgConditionLiteral(new Uint8Array())).toBe("pg_catalog.decode('', 'hex')");
+  });
+
+  it.each([undefined, '\0', 'bad\ud800', NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1, new Date(NaN)])(
+    '拒绝不可无损表示的值 %s', value => expect(pgConditionLiteral(value)).toBeNull(),
+  );
+
+  it('json 不支持等值比较，jsonb 和 IS NULL 可用', () => {
+    expect(pgConditionLiteral('{}', { oid: 114 })).toBeNull();
+    expect(pgConditionLiteral('{}', { dataType: 'json' })).toBeNull();
+    expect(pgConditionLiteral('{}', { oid: 3802 })).toBe("'{}'");
+    expect(pgConditionLiteral(null, { oid: 114 })).toBe('NULL');
+  });
+});
+
+describe('PostgreSQL 单列 IN 清单', () => {
+  const column = ' a.b"c ';
+  const postgres = { oid: 25 };
+
+  it('逐字引用标识符，保留空白、单引号、反斜杠、空串和文本 NULL', () => {
+    const result = buildInList({ column, postgres, values: ["O'Brien", 'a\\b', '', 'NULL', null, 'NULL'] });
+    expect(result).toMatchObject({
+      ok: true, used: 4, deduped: 1, nullCount: 1, truncated: false,
+      condition: '(" a.b""c " IN (\'O\'\'Brien\', E\'a\\\\b\', \'\', \'NULL\') OR " a.b""c " IS NULL)',
+    });
+    expect(buildInList({ column: '  ', postgres, values: [null] }).condition).toBe('"  " IS NULL');
+    expect(buildInList({ column: ' a.b ', values: ['x'] }).condition).toBe("` a.b ` IN ('x')");
+  });
+
+  it('读取原始二进制和零字节，NULL 独立分组', () => {
+    const data = Uint8Array.of(0, 255);
+    const result = buildInList({ column: 'bytes', postgres: { oid: 17 }, values: [data, new Uint8Array(), data, null] });
+    expect(result).toMatchObject({
+      ok: true, used: 2, deduped: 1, nullCount: 1,
+      condition: '("bytes" IN (pg_catalog.decode(\'00ff\', \'hex\'), pg_catalog.decode(\'\', \'hex\')) OR "bytes" IS NULL)',
+    });
+    expect(buildInList({ column: 'bytes', postgres: { oid: 17 }, values: [null, null] }).condition).toBe('"bytes" IS NULL');
+  });
+
+  it('按 OID 或表结构保留精确数值，布尔和 jsonb 沿用行条件口径', () => {
+    const values = ['9007199254740993.01', '0.12345678901234567890'];
+    for (const type of [{ oid: 1700 }, { dataType: 'numeric(48,20)' }]) {
+      expect(buildInList({ column: 'n', postgres: type, values }).condition)
+        .toBe('"n" IN (9007199254740993.01, 0.12345678901234567890)');
+    }
+    expect(buildInList({ column: 'b', postgres: { oid: 16 }, values: [true, false] }).condition).toBe('"b" IN (TRUE, FALSE)');
+    expect(buildInList({ column: 'd', postgres: { oid: 3802 }, values: ['{}'] }).condition).toBe('"d" IN (\'{}\')');
+  });
+
+  it('无法完整表达的一个值使整条失败，不能静默省略或降级到 NULL', () => {
+    for (const value of [undefined, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1, 'NUL\0']) {
+      expect(buildInList({ column, postgres, values: ['a', value, null] })).toMatchObject({ ok: false, condition: '' });
+    }
+    expect(buildInList({ column, postgres: { oid: 114 }, values: [null, '{}'] })).toMatchObject({ ok: false, condition: '' });
+    for (const name of ['a\0b', '超'.repeat(22)]) {
+      expect(buildInList({ column: name, postgres, values: ['x'] })).toMatchObject({ ok: false, condition: '' });
+    }
+    expect(buildInList({ column: 'x\0y', values: [1] })).toMatchObject({ ok: false, condition: '' });
+  });
+
+  it('达到上限后仍计入 SQL NULL，菜单预告与实际清单一致', () => {
+    const plan = planInList({ column: 'id', postgres: { oid: 23 }, values: [2, 2, 3, 4, null], limit: 2 });
+    if (!plan.ok) throw new Error(plan.reason);
+    const stats = { used: 2, deduped: 1, nullCount: 1, truncated: true };
+    expect(plan).toMatchObject(stats);
+    expect(plan.build()).toMatchObject({ ...stats, condition: '("id" IN (2, 3) OR "id" IS NULL)' });
+  });
+
+  it('菜单统计不展开二进制，点击复制时才调用字面量构造', () => {
+    let reads = 0;
+    const bytes = Uint8Array.of(255);
+    const iterator = bytes[Symbol.iterator].bind(bytes);
+    bytes[Symbol.iterator] = () => { reads++; return iterator(); };
+    for (const pg of [undefined, { oid: 17 }]) {
+      reads = 0;
+      const plan = planInList({ column: 'b', postgres: pg, values: [bytes] });
+      if (!plan.ok) throw new Error(plan.reason);
+      expect(plan.used).toBe(1);
+      expect(reads).toBe(0);
+      expect(plan.build().condition).toContain("'ff'");
+      expect(reads).toBe(1);
+    }
+  });
+});
+
+it('单列 IN 迭代器没有提供值时拒绝生成 IS NULL', () => {
+  const empty = new Set<string>().values();
+  expect(planInList({ column: 'id', values: empty })).toMatchObject({ ok: false, condition: '' });
 });

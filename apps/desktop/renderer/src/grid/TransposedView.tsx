@@ -223,7 +223,7 @@ export function TransposedView({
     });
     if (res.rows.length === 0) return false;
     const names = res.columnIndexes.map((i) => columns[i]?.name ?? `列${i + 1}`);
-    const text = serializeCopy({ format: 'tsv', columns: names, rows: res.rows, database, table: tableName });
+    const text = serializeCopy({ format: 'tsv', columns: names, rows: res.rows, database, table: tableName, preserveNullLiterals: true });
     if (!text) return false;
     void navigator.clipboard?.writeText(text).catch(() => undefined);
     return true;

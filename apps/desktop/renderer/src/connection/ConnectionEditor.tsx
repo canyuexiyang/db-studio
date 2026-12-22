@@ -56,6 +56,17 @@ import { useConfirm } from '../ui/ConfirmDialog';
 import { resolveConnectionGroup, type ConnectionGroupSelection } from '../workspace/connectionGroups';
 import { databaseAuthTargetChanged, sshAuthTargetChanged } from '../../../src/shared/connection-target';
 
+export function connectTimeoutMs(value: string): number | undefined {
+  if (!value) return undefined;
+  // 先移动十进制小数点再转 Number，避免 1.001 * 1000 的二进制误差。
+  const [seconds, exponent = '0'] = value.split(/[eE]/);
+  const digits = seconds.replace('.', '');
+  const shift = 3 + Number(exponent) - (seconds.split('.')[1]?.length ?? 0);
+  // 毫秒以下有非零数字就交由表单拦截，不能通过舍入变成合法整数。
+  if (shift < 0 && /[1-9]/.test(digits.slice(shift))) return NaN;
+  return Number(`${digits}e${shift}`);
+}
+
 export interface ConnectionEditorProps {
   /** null = 新建；否则预填这条已有连接（创建副本时传的是源连接） */
   editing: ConnectionConfig | null;
@@ -248,6 +259,8 @@ export function ConnectionEditor({
   const [tab, setTab] = useState<Tab>('basic');
   const [showAdvanced, setShowAdvanced] = useState(() =>
     Boolean(form.colorTag || form.note || form.mysqlConnectTimeoutMs || form.idleTimeoutMs !== DEFAULT_IDLE_TIMEOUT_MS));
+  const [seconds, setSeconds] = useState(form.mysqlConnectTimeoutMs == null ? '' : String(form.mysqlConnectTimeoutMs / 1000));
+  const [minutes, setMinutes] = useState(String(form.idleTimeoutMs / 60000));
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
   const testRevision = useRef(0);
@@ -307,6 +320,7 @@ export function ConnectionEditor({
    * 用户已改过端口则不动 —— 不覆盖手工输入。
    */
   const patchType = (type: DbType) => {
+    setSeconds('');
     const defaults = defaultConnectionConfig({ type });
     patch({
       type, port: form.port === DEFAULT_PORTS[form.type] ? DEFAULT_PORTS[type] : form.port,
@@ -672,13 +686,18 @@ export function ConnectionEditor({
                     {form.type === 'mysql' && <Field label="建连超时（秒）" field="mysqlConnectTimeoutMs" issues={errorList} showIssues={showIssues}
                       hint="业务和管理连接分别计时。留空使用默认值。">
                       <input type="number" min="0.001" step="0.001" placeholder={String(DEFAULT_MYSQL_CONNECT_TIMEOUT_MS / 1000)}
-                        value={form.mysqlConnectTimeoutMs == null ? '' : form.mysqlConnectTimeoutMs / 1000}
-                        onChange={e => patch({ mysqlConnectTimeoutMs: e.target.value === '' ? undefined : Number(e.target.value) * 1000 })} />
+                        value={seconds} onChange={({ target }) => {
+                          setSeconds(target.value);
+                          patch({ mysqlConnectTimeoutMs: target.validity.badInput ? NaN : connectTimeoutMs(target.value) });
+                        }} />
                     </Field>}
                     <Field label="空闲超时（分钟）" field="idleTimeoutMs" issues={errorList} showIssues={showIssues}
                       hint={`默认 ${DEFAULT_IDLE_TIMEOUT_MS / 60000} 分钟，0 表示保持连接。`}>
-                      <input type="number" min={0} value={Math.floor(form.idleTimeoutMs / 60000)}
-                        onChange={(e) => patch({ idleTimeoutMs: Math.max(0, Number(e.target.value)) * 60000 })} />
+                      <input type="number" min={0} step="any" value={minutes} placeholder={String(DEFAULT_IDLE_TIMEOUT_MS / 60000)}
+                        onChange={({ target }) => {
+                          setMinutes(target.value);
+                          patch({ idleTimeoutMs: target.value || target.validity.badInput ? target.valueAsNumber * 60000 : DEFAULT_IDLE_TIMEOUT_MS });
+                        }} />
                       {form.idleTimeoutMs === 0 && <span className="ce-hint ce-hint-warn">持续占用服务端连接名额。</span>}
                     </Field>
                   </div>

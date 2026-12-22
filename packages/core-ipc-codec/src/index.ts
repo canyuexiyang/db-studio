@@ -159,6 +159,48 @@ export const MYSQL_FIELD_TYPE = {
   GEOMETRY: 255,
 } as const;
 
+/** 二进制协议把单精度数提升为 JS 双精度。只接受能回读为同一 FLOAT 的显示值。 */
+function restoreFloat(value: number, decimals: number): number {
+  if (!Number.isFinite(value) || value === 0) return value;
+  if (decimals >= 0 && decimals <= 30) {
+    const fixed = Number(value.toFixed(decimals));
+    return Math.fround(fixed) === value ? fixed : value;
+  }
+  // 未指定小数位（31）。普通 FLOAT 有至少 6 位有效数字，次正规数则须从 1 位尝试。
+  if (Number.isInteger(value) && Math.abs(value) < 2 ** 24) return value;
+  const first = Math.abs(value) < 2 ** -126 ? 1 : 6;
+  for (let precision = first; precision <= 9; precision++) {
+    const candidate = Number(value.toPrecision(precision));
+    if (Math.fround(candidate) === value) return candidate;
+  }
+  return value;
+}
+
+/** 每批只检查一次字段。mysql2 的二进制时间解码会省掉整秒的小数部分和 TIME 尾零。 */
+export function mysqlBinaryRowFixer(fields: unknown) {
+  if (!Array.isArray(fields)) return;
+  const columns: { index: number; decimals: number; float: boolean }[] = [];
+  fields.forEach((field: { columnType?: number; type?: number; decimals: number }, index) => {
+    const type = field?.columnType ?? field?.type;
+    const decimals = field?.decimals;
+    const float = type === MYSQL_FIELD_TYPE.FLOAT;
+    const time = type === MYSQL_FIELD_TYPE.TIME || type === MYSQL_FIELD_TYPE.DATETIME || type === MYSQL_FIELD_TYPE.TIMESTAMP;
+    if (float || (time && decimals >= 1 && decimals <= 6)) columns.push({ index, decimals, float });
+  });
+  if (!columns.length) return;
+  return (row: unknown[]) => {
+    for (const { index, decimals, float } of columns) {
+      const value = row[index];
+      if (float) {
+        if (typeof value === 'number') row[index] = restoreFloat(value, decimals);
+      } else if (typeof value === 'string') {
+        const dot = value.indexOf('.');
+        row[index] = dot < 0 ? value + '.000000'.slice(0, decimals + 1) : value.padEnd(dot + decimals + 1, '0');
+      }
+    }
+  };
+}
+
 /**
  * 按列定义的 dataType（如 "bigint unsigned" / "decimal(12,2)"）判断数值语义。
  * 这是【唯一可靠】的判据 —— 别拿运行时值的 typeof 猜。

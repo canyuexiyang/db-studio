@@ -32,20 +32,16 @@ import { IconFilter, IconPlus, IconX } from '../ui/icons';
 import { isImeComposing } from '../ui/imeGuard';
 import type { ColumnFilterMode } from './headerFilterBridge';
 import {
-  QUICK_IN_LIMIT,
-  appendFilterGroups,
-  buildInGroups,
+  planColumnQuickFilter,
   columnFilterCapability,
-  describeInPlan,
   planBarStatus,
   planFilterChips,
-  planInValues,
-  resolveSingleValue,
-  splitInInput,
   type FilterChip,
 } from './filterBarModel';
 
 export interface FilterBarProps {
+  postgres?: boolean;
+  mysqlView?: boolean;
   /** 🔴 真值：tab.filter */
   applied: FilterModel | null;
   /** 筛选弹窗里的草稿（弹窗没开时为 null） */
@@ -62,8 +58,10 @@ export interface FilterBarProps {
   onClearAll: () => void;
   /** 快筛浮层的应用：把追加后的完整模型交给宿主（追加 AND、去重/NULL/上限规则都在 model 里） */
   onApplyModel: (next: FilterModel, note: string) => void;
-  /** 「在完整筛选器里继续」：预选该列打开既有筛选构建器。没接 → 该按钮禁用并说明 */
-  onOpenBuilder?: ((column: string) => void) | null;
+  /** 仅打开完整模型草稿，不触发查询。宿主发现表已变化时可返回 false。 */
+  onOpenBuilder?: ((draft: FilterModel, conditionId?: string) => void | boolean) | null;
+  builderColumns?: readonly ColumnMeta[];
+  builderBlocked?: string;
   /** 快筛浮层的受控开关（列头菜单传入列名 + 模式）；null = 关闭 */
   quick?: { column: string; mode: ColumnFilterMode } | null;
   /** 关闭快筛浮层 */
@@ -72,6 +70,7 @@ export interface FilterBarProps {
 
 /** 徽标的状态标签（e2e 按 data-state 断言，别改字面量） */
 function chipState(c: FilterChip): string {
+  if (c.invalid) return 'invalid';
   if (c.draft) return `draft-${c.draft.kind}`;
   if (c.incomplete) return 'incomplete';
   if (c.pending) return 'pending';
@@ -79,6 +78,8 @@ function chipState(c: FilterChip): string {
 }
 
 export function FilterBar({
+  postgres = false,
+  mysqlView = false,
   applied,
   draft = null,
   loading = false,
@@ -88,11 +89,25 @@ export function FilterBar({
   onClearAll,
   onApplyModel,
   onOpenBuilder,
+  builderColumns = columns,
+  builderBlocked,
   quick = null,
   onCloseQuick,
 }: FilterBarProps) {
-  const chips = useMemo(() => planFilterChips({ applied, draft, loading }), [applied, draft, loading]);
-  const status = useMemo(() => planBarStatus({ applied, draft, loading }), [applied, draft, loading]);
+  const { chips, status } = useMemo(() => {
+    const input = { applied, draft, loading, postgresColumns: postgres ? columns : undefined, mysqlView };
+    const chips = planFilterChips(input);
+    return { chips, status: planBarStatus(input, chips) };
+  }, [applied, draft, loading, postgres, columns, mysqlView]);
+
+  // 直接复用弹窗草稿入口。快筛浮层、未应用的草稿或尚未完成的重查都不能成为编辑来源。
+  const edit = applied && onOpenBuilder && !builderBlocked && !draft && !quick && status.tone === 'ok' && status.effective > 0
+    ? (button: HTMLButtonElement, id?: string) => {
+        // 鼠标点击按钮在部分平台不会自动聚焦。让通用弹窗机制可以在取消后回到原按钮。
+        button.focus({ preventScroll: true });
+        onOpenBuilder(applied, id);
+      }
+    : null;
 
   return (
     <div className="filter-bar" data-testid="fb-bar" data-tone={status.tone}>
@@ -104,62 +119,90 @@ export function FilterBar({
         {status.label}
       </span>
 
-      {chips.map((c) => (
-        <span
-          key={c.id}
-          className="fbbar-chip"
-          data-testid="fb-bar-chip"
-          data-cond-id={c.id}
-          data-state={chipState(c)}
+      {chips.length > 0 ? (
+        <div
+          className="fbbar-chips"
+          data-testid="fb-bar-chips"
+          role="group"
+          aria-label="筛选条件"
+          tabIndex={chips.length > 1 ? 0 : undefined}
         >
-          {c.isList ? (
-            <span className="fbbar-tag" title="多值 IN 条件">
-              IN
-            </span>
-          ) : null}
-          {c.incomplete ? (
-            <span className="fbbar-chip-text incomplete" data-testid="fb-bar-chip-text" title="这条还没填完，不会进入 WHERE">
-              未填完
-            </span>
-          ) : (
-            <span className="fbbar-chip-text" data-testid="fb-bar-chip-text">
-              {c.text ?? '—'}
-            </span>
-          )}
-          {/* T26：草稿改了值 → 必须把「草稿值」和「已生效值」分开显示 */}
-          {c.draft ? (
+          {chips.map((c, index) => (
             <span
-              className="fbbar-chip-draft"
-              data-testid="fb-bar-chip-draft"
-              data-kind={c.draft.kind}
-              title={
-                c.draft.kind === 'changed'
-                  ? '筛选器里改了值，尚未应用'
-                  : c.draft.kind === 'new'
-                    ? '只在筛选器草稿里，尚未应用'
-                    : '筛选器草稿里已删除，尚未应用'
-              }
+              key={c.id}
+              className="fbbar-chip"
+              data-testid="fb-bar-chip"
+              data-cond-id={c.id}
+              data-state={chipState(c)}
             >
-              {c.draft.kind === 'changed' ? `草稿：${c.draft.text ?? '未填完'}` : c.draft.kind === 'new' ? `草稿新增：${c.draft.text ?? '未填完'}` : '草稿中已移除'}
+              {c.isList ? (
+                <span className="fbbar-tag" title="多值 IN 条件">
+                  IN
+                </span>
+              ) : null}
+              {c.incomplete ? (
+                <span className="fbbar-chip-text incomplete" data-testid="fb-bar-chip-text" title="这条还没填完，不会进入 WHERE">
+                  未填完
+                </span>
+              ) : edit && c.text ? (
+                <button
+                  type="button" className="fbbar-chip-text" data-testid="fb-bar-chip-text"
+                  aria-label={`编辑第 ${index + 1} 条筛选条件`} title={c.text}
+                  onClick={event => edit(event.currentTarget, c.id)}
+                >
+                  {c.text}
+                </button>
+              ) : (
+                <span className="fbbar-chip-text" data-testid="fb-bar-chip-text" title={c.text ?? undefined}>
+                  {c.text ?? '—'}
+                </span>
+              )}
+              {/* T26：草稿改了值 → 必须把「草稿值」和「已生效值」分开显示 */}
+              {c.draft ? (
+                <span
+                  className="fbbar-chip-draft"
+                  data-testid="fb-bar-chip-draft"
+                  data-kind={c.draft.kind}
+                  title={
+                    c.draft.kind === 'changed'
+                      ? `筛选器里改了值，尚未应用\n${c.draft.text ?? '未填完'}`
+                      : c.draft.kind === 'new'
+                        ? `只在筛选器草稿里，尚未应用\n${c.draft.text ?? '未填完'}`
+                        : '筛选器草稿里已删除，尚未应用'
+                  }
+                >
+                  {c.draft.kind === 'changed' ? `草稿：${c.draft.text ?? '未填完'}` : c.draft.kind === 'new' ? `草稿新增：${c.draft.text ?? '未填完'}` : '草稿中已移除'}
+                </span>
+              ) : null}
+              <button
+                type="button"
+                className="fbbar-del"
+                data-testid="fb-bar-chip-del"
+                title="删除这条条件并立即重新查询（服务端重查，不是只藏起徽标）"
+                aria-label={`删除条件 ${c.id}`}
+                onClick={() => onRemoveCondition(c.id)}
+              >
+                <IconX size={10} />
+              </button>
             </span>
-          ) : null}
-          <button
-            type="button"
-            className="fbbar-del"
-            data-testid="fb-bar-chip-del"
-            title="删除这条条件并立即重新查询（服务端重查，不是只藏起徽标）"
-            aria-label={`删除条件 ${c.id}`}
-            onClick={() => onRemoveCondition(c.id)}
-          >
-            <IconX size={10} />
-          </button>
-        </span>
-      ))}
+          ))}
+        </div>
+      ) : null}
 
       {/* 既有结构保留：scripts/e2e-ui.mjs 断言 .filter-bar .preview 的文案 */}
-      <span className="preview" data-testid="fb-bar-preview" title={previewLabel}>
-        {previewLabel}
-      </span>
+      {edit && previewLabel ? (
+        <button
+          type="button" className="preview" data-testid="fb-bar-preview"
+          aria-label="编辑全部筛选条件" title={previewLabel}
+          onClick={event => edit(event.currentTarget)}
+        >
+          {previewLabel}
+        </button>
+      ) : (
+        <span className="preview" data-testid="fb-bar-preview" title={previewLabel}>
+          {previewLabel}
+        </span>
+      )}
 
       <button
         type="button"
@@ -175,12 +218,15 @@ export function FilterBar({
         <QuickFilter
           // 🔴 快筛是「在已生效条件上再加一条」（AND），所以必须拿到真值模型
           base={applied}
+          postgres={postgres}
           columns={columns}
           initialColumn={quick.column}
           initialMode={quick.mode}
           onClose={() => onCloseQuick?.()}
           onApplyModel={onApplyModel}
           onOpenBuilder={onOpenBuilder}
+          builderColumns={builderColumns}
+          builderBlocked={loading ? '正在加载表数据，请稍后再编辑' : builderBlocked}
         />
       ) : null}
     </div>
@@ -192,12 +238,15 @@ export function FilterBar({
 function QuickFilter(props: {
   /** 要往哪份模型上追加（真值 tab.filter；null = 当前没有筛选） */
   base: FilterModel | null;
+  postgres: boolean;
   columns: readonly ColumnMeta[];
   initialColumn: string;
   initialMode: ColumnFilterMode;
   onClose: () => void;
   onApplyModel: (next: FilterModel, note: string) => void;
-  onOpenBuilder?: ((column: string) => void) | null;
+  onOpenBuilder: FilterBarProps['onOpenBuilder'];
+  builderColumns: readonly ColumnMeta[];
+  builderBlocked?: string;
 }) {
   const { base, columns, initialColumn, initialMode, onClose, onApplyModel, onOpenBuilder } = props;
 
@@ -215,44 +264,15 @@ function QuickFilter(props: {
   const operators = cap.operators.length > 0 ? cap.operators : (['eq'] as FilterOperator[]);
   const effectiveOp = operators.includes(operator) ? operator : operators[0];
 
-  const single = resolveSingleValue(effectiveOp, value);
-  const plan = planInValues(splitInInput(valuesText), QUICK_IN_LIMIT);
-
-  /** 当前输入能不能应用（不能应用时按钮禁用并说明，绝不静默什么都不做） */
-  const gate: { ok: boolean; reason: string } = !column
-    ? { ok: false, reason: '请先选择一列' }
-    : inMode
-      ? plan.ok
-        ? { ok: true, reason: '' }
-        : { ok: false, reason: plan.reason || '请输入至少一个值（逗号或换行分隔）' }
-      : needsValue(effectiveOp)
-        ? single.ok
-          ? value.trim() === ''
-            ? { ok: false, reason: "请输入值；查 NULL 写 NULL，查空串写 ''" }
-            : { ok: true, reason: '' }
-          : { ok: false, reason: single.reason }
-        : { ok: true, reason: '' };
+  const equality = effectiveOp === 'eq' || effectiveOp === 'ne';
+  const plan = planColumnQuickFilter(base, column, inMode ? negate ? 'notIn' : 'in' : effectiveOp, inMode ? valuesText : value, props.postgres);
+  const builderReason = !onOpenBuilder ? '宿主未接入筛选构建器'
+    : props.builderBlocked || plan.draftReason ||
+      (props.builderColumns.some(c => c.name === column) ? '' : '完整筛选器中没有这一列，请使用快筛');
 
   function apply(): void {
-    if (!gate.ok) return;
-    if (inMode) {
-      const r = buildInGroups(column, plan, negate);
-      if (!r.ok) return;
-      onApplyModel(appendFilterGroups(base, r.groups), describeInPlan(plan));
-      return;
-    }
-    const next = appendFilterGroups(base, [
-      {
-        conditions: [
-          {
-            column,
-            operator: single.operator,
-            value: single.value === null ? undefined : single.value,
-          },
-        ],
-      },
-    ]);
-    onApplyModel(next, `${column} ${OPERATOR_LABELS[single.operator]}`);
+    const next = plan.build('apply');
+    if (next) onApplyModel(next, plan.summary);
   }
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>): void => {
@@ -335,7 +355,7 @@ function QuickFilter(props: {
             排除这些值（NOT IN）
           </label>
           <div className="fbbar-summary" data-testid="fb-qf-summary">
-            {describeInPlan(plan)}
+            {plan.summary}
           </div>
         </>
       ) : (
@@ -358,15 +378,16 @@ function QuickFilter(props: {
             data-testid="fb-qf-value"
             value={value}
             disabled={!needsValue(effectiveOp)}
-            placeholder={needsValue(effectiveOp) ? "值：写 NULL 筛 NULL，写 '' 筛空串" : '该条件不需要值'}
+            title={needsValue(effectiveOp) ? undefined : '该条件不需要值'}
+            placeholder={equality ? "写 NULL 筛 NULL，写 '' 筛空串" : needsValue(effectiveOp) ? '输入要匹配的值' : '该条件不需要值'}
             onChange={(e) => setValue(e.target.value)}
           />
         </div>
       )}
 
-      {gate.reason ? (
+      {plan.applyReason || (onOpenBuilder && builderReason) ? (
         <div className="fbbar-reason" data-testid="fb-qf-reason">
-          {gate.reason}
+          {plan.applyReason || builderReason}
         </div>
       ) : null}
 
@@ -374,24 +395,19 @@ function QuickFilter(props: {
         <button
           type="button"
           data-testid="fb-qf-builder"
-          disabled={!onOpenBuilder || !column}
-          title={
-            onOpenBuilder && column
-              ? '在完整筛选构建器里继续编辑（已预选这一列）'
-              : onOpenBuilder
-                ? '请先选择一列'
-                : '宿主未接入筛选构建器'
-          }
+          disabled={!!builderReason}
+          title={builderReason || '带入当前条件和输入，继续编辑筛选草稿'}
           onClick={() => {
-            if (column) onOpenBuilder?.(column);
-            onClose();
+            if (!onOpenBuilder || builderReason) return;
+            const draft = plan.build('draft');
+            if (draft && onOpenBuilder(draft) !== false) onClose();
           }}
         >
           <IconPlus size={10} />
           在完整筛选器中编辑
         </button>
         <span className="spacer" />
-        <button type="button" className="primary" data-testid="fb-qf-apply" disabled={!gate.ok} title={gate.ok ? '加入条件并立即重新查询' : gate.reason} onClick={apply}>
+        <button type="button" className="primary" data-testid="fb-qf-apply" disabled={!!plan.applyReason} title={plan.applyReason || '加入条件并立即重新查询'} onClick={apply}>
           应用
         </button>
       </div>

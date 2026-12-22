@@ -19,6 +19,7 @@ import type { FilterModel } from '@dbstudio/core-filter';
 import type { TableMeta } from '@dbstudio/core-schema-cache';
 import type { MongoCollectionRef } from '@dbstudio/core-driver-mongodb/protocol';
 import type { PgWorkspaceTarget } from './postgresWorkspace';
+import type { TableLoadError } from './tableReload';
 // P1-7：排序 / 固定的纯逻辑（单测在 workspace/tabOrder.test.ts）
 import { applyPin, moveTabOrder } from './tabOrder';
 
@@ -61,7 +62,7 @@ export interface TableTabState {
    * 只靠 toast 的话，用户关掉提示后面对空白网格无从判断，切走再切回来
    * 更是完全看不到失败过。
    */
-  loadError: string | null;
+  loadError: TableLoadError | null;
   /** 脏单元格计数（关闭拦截用） */
   dirtyCount: number;
 }

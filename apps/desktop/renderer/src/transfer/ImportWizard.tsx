@@ -15,11 +15,11 @@
  *  - 取消 = kill worker（真取消）；已插入的批次不回滚（D3 语义，UI 提示）
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Backend } from '../backend';
-import type { ImportDoneResult } from '../../../src/shared/ipc-channels.js';
+import type { ImportDoneResult, ImportPeekResult } from '../../../src/shared/ipc-channels.js';
 import type { TableMeta, ColumnMeta } from '@dbstudio/core-schema-cache';
-import { buildInsertBatches, filterRetryRows, guessMapping, issuesToCsv, validatePreview, type ImportCell, type ImportParseAs } from '@dbstudio/core-import/preview';
+import { buildInsertBatches, filterRetryRows, guessMapping, issuesToCsv, validatePreview, type ImportParseAs } from '@dbstudio/core-import/preview';
 import { IconAlert, IconCheck, IconExport, IconX } from '../ui/icons';
 import { useEscapeClose } from '../ui/useEscapeClose';
 import { startTransferTask, type TransferTasks } from './transferTasks';
@@ -53,7 +53,48 @@ type ImportProgress = Pick<ImportMsg, 'bytesRead' | 'totalBytes'> & { rowsDone: 
 
 type ImportFileFormat = 'csv' | 'tsv' | 'xlsx' | 'json';
 
-export function ImportWizard({ backend, connId, database, table, initialFilePath, onClose, onToast, onImported, tasks }: ImportWizardProps) {
+/** 只检查列结构。空字段仍可映射，JSON 键名行不占数据行号。 */
+export function importSample(peek: ImportPeekResult) {
+  const headers = peek.rows[0];
+  if (!headers?.length) return null;
+  const json = peek.format === 'json';
+  return { headers, rows: json ? peek.rows.slice(1) : peek.rows, json, byteLimit: peek.byteLimit };
+}
+
+function emptySampleNotice(count: number, hasHeader: boolean, byteLimit?: number) {
+  if (count !== 0) return;
+  if (byteLimit) return `预览已达 ${byteLimit / 1024 / 1024} MiB 上限，未读到完整数据行。请缩短过长的记录后重新选择文件。`;
+  return '预览中没有完整数据行。' +
+    (hasHeader ? '若首行是数据，请取消勾选「首行是表头」。' : '请重新选择文件。');
+}
+
+export function renderImportSqlPreview(previewCount: number, sqlPreview: string) {
+  return (
+    <div className="import-sql-wrap" data-testid="import-sql-preview">
+      <div className="import-sql-note">
+        预览前 {Math.min(20, previewCount)} 行，导入时按相同规则分批写入。
+        <label><input type="checkbox" />换行</label>
+      </div>
+      <pre className="import-sql">{sqlPreview || '未映射列或全部行校验失败'}</pre>
+    </div>
+  );
+}
+
+export function renderImportNextButton(
+  step: 2 | 3, mappedCount: number, reparsing: boolean, allInvalid: boolean, setStep: (next: 3 | 4) => void,
+  previewCount = 1, hasHeader = false, byteLimit?: number,
+) {
+  const next = step === 2 ? 3 : 4;
+  const title = reparsing ? '正在重新解析文件' : emptySampleNotice(previewCount, hasHeader, byteLimit) ??
+    (step === 2 ? mappedCount ? undefined : '请至少映射一列' : allInvalid ? '预览行全部校验失败' : undefined);
+  return (
+    <button key={step} className="primary" disabled={!!title} title={title} onClick={() => setStep(next)} data-testid={`import-next-${next}`}>
+      下一步
+    </button>
+  );
+}
+
+export function ImportWizard({ backend, connId, database, table, initialFilePath, onClose: close, onToast, onImported, tasks }: ImportWizardProps) {
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [filePath, setFilePath] = useState<string | null>(null);
   const [fileFormat, setFileFormat] = useState<ImportFileFormat>('csv');
@@ -68,12 +109,15 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
   const [detectedEncoding, setDetectedEncoding] = useState<'utf8' | 'gbk' | null>(null);
   /** 文件带 UTF-8 BOM（提示用：BOM 会让首列表头多一个看不见的字符） */
   const [bom, setBom] = useState(false);
-  /** 改编码/分隔符后的重新解析中（按钮禁用，避免连点） */
+  /** 选文件和重读共用序号，旧响应不得覆盖更新的选择或提前解除等待状态。 */
+  const previewRequest = useRef(0);
+  const mounted = useRef(true);
+  const lastDrop = useRef<string | null>(null);
   const [reparsing, setReparsing] = useState(false);
-  const [previewRows, setPreviewRows] = useState<ImportCell[][]>([]);
+  // undefined 表示尚未采样，null 表示没有可映射的列。
+  const [sample, setSample] = useState<ReturnType<typeof importSample>>();
+  const previewRows = sample?.rows ?? [];
   const [hasHeader, setHasHeader] = useState(true);
-  /** E3：json 的键序（映射左列）。peek 的首行伪表头拆出来放这里，不占数据行 */
-  const [jsonKeys, setJsonKeys] = useState<string[]>([]);
   const [mapping, setMapping] = useState<(string | null)[]>([]);
   /**
    * 0.10.0 P0-03：空字段语义与逐列解析。
@@ -112,111 +156,102 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
         });
         setPhase('done');
         if (!tasks) onImported();
-      } else if (msg.type === 'error') {
+      } else if (msg.type === 'error' || msg.type === 'cancelled') {
         setProgress((prev) => ({ ...prev, rowsDone: Math.max(prev.rowsDone, msg.rowsDone ?? 0) }));
-        setError(msg.message ?? '导入失败');
-        setNeedsRecheck(msg.code === 'SOURCE_CHANGED');
-        setPhase('error');
-      } else if (msg.type === 'cancelled') {
-        setProgress((prev) => ({ ...prev, rowsDone: Math.max(prev.rowsDone, msg.rowsDone ?? 0) }));
-        setError('已取消');
+        setError(msg.type === 'cancelled' ? '已取消' : msg.message ?? '导入失败');
+        if (msg.type === 'error') setNeedsRecheck(msg.code === 'SOURCE_CHANGED');
         setPhase('error');
       }
   }, [tasks, onImported]);
   useEffect(() => backend.onTransferEvent('import', (payload) => receiveEvent(payload as ImportMsg)), [backend, receiveEvent]);
 
   // ---------- Step 1：选文件 ----------
-  /** 0.10.0 P2-09：把「选路径」与「读路径」拆开，拖入文件复用同一段解析 */
-  const loadPath = useCallback(async (path: string) => {
+  const autoMap = useCallback((headers: string[]) => {
+    const suggestion = guessMapping(headers, table.columns);
+    setMapping(suggestion.mapping);
+    setNotes(suggestion.notes);
+  }, [table.columns]);
+
+  async function loadPath(path: string | null = null, changes?: { encoding?: 'utf8' | 'gbk'; delimiter?: string }) {
+    const request = ++previewRequest.current;
+    const current = () => mounted.current && request === previewRequest.current;
+    setReparsing(true);
     try {
-      const peek = await backend.importPeek(path, 50);
-      const fmt = peek.format;
-      const json = fmt === 'json';
+      path ??= await backend.importPickPath();
+      if (!path || !current()) return;
+      // 取消选取保留已有映射。路径确认后先撤下旧样本，等待期间仍可改选其他文件。
+      if (!changes) {
+        setFilePath(null);
+        setSample(undefined);
+        setStep(1);
+      }
+      const options = changes && { encoding: changes.encoding ?? encoding, delimiter: (changes.delimiter ?? delimiter) || null };
+      const peek = await backend.importPeek(path, 50, options);
+      if (!current()) return;
+      const next = importSample(peek);
+      setSample(next);
+      if (!next) {
+        setFilePath(null);
+        setStep(1);
+        return;
+      }
+      const { headers, json } = next;
       setFilePath(path);
-      setFileFormat(fmt);
+      setFileFormat(peek.format);
       setDelimiter(peek.delimiter);
-      // P1-10：探测值只负责**预选**，用户随时可以改成别的
-      setEncoding(peek.encoding ?? 'utf8');
-      setDetectedEncoding(peek.encoding ?? null);
+      setEncoding(peek.encoding ?? options?.encoding ?? 'utf8');
       setBom(peek.bom ?? false);
-      // JSON 首行是映射用的键名，错误报告中的文件行号从第一条数据开始。
-      const headers = peek.rows[0] ?? [];
-      setJsonKeys(json ? headers : []);
-      setPreviewRows(json ? peek.rows.slice(1) : peek.rows);
-      setHasHeader(!json);
-      setEmptyAsNull(!json);
-      const suggestion = guessMapping(headers, table.columns);
-      setMapping(suggestion.mapping);
-      setParsers(headers.map(() => 'auto'));
-      setNotes(suggestion.notes);
+      if (!changes) {
+        setDetectedEncoding(peek.encoding ?? null);
+        setHasHeader(!json);
+        setEmptyAsNull(!json);
+      }
+      // 分隔符改变字段边界，基于新列重新映射。仅改编码时保留仍可见的手工选择。
+      if (!changes || peek.delimiter !== delimiter) {
+        autoMap(changes && !hasHeader ? headers.map((_, i) => `列 ${i + 1}`) : headers);
+        setParsers(headers.map(() => 'auto'));
+      } else {
+        setMapping(previous => headers.map((_, i) => previous[i] ?? null));
+      }
       setStep(2);
     } catch (e) {
-      onToast(`读取文件失败：${e instanceof Error ? e.message : String(e)}`);
+      if (!current()) return;
+      onToast(`${changes ? '重新解析' : '读取文件'}失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      if (current()) setReparsing(false);
     }
-  }, [backend, table, onToast]);
+  }
 
-  const pickFile = useCallback(async () => {
-    try {
-      const path = await backend.importPickPath();
-      if (!path) return; // 用户取消
-      await loadPath(path);
-    } catch (e) {
-      onToast(`读取文件失败：${e instanceof Error ? e.message : String(e)}`);
-    }
-  }, [backend, loadPath, onToast]);
+  function onClose() {
+    previewRequest.current++;
+    close();
+  }
 
-  /** 拖入文件：只在首次挂载/路径变化时自动读一次，不覆盖用户已选好的其他文件 */
-  const initialLoadedRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (!initialFilePath || initialLoadedRef.current === initialFilePath) return;
-    initialLoadedRef.current = initialFilePath;
-    void loadPath(initialFilePath);
-  }, [initialFilePath, loadPath]);
-
-  // ---------- Step 2：列映射 ----------
-  /** 分隔符改变字段边界，基于新列重新映射。仅改编码时保留仍可见的手工选择。 */
-  const reparse = useCallback(
-    async (next: { encoding?: 'utf8' | 'gbk'; delimiter?: string }) => {
-      if (!filePath) return;
-      const enc = next.encoding ?? encoding;
-      const delim = next.delimiter ?? delimiter;
-      setReparsing(true);
-      try {
-        const peek = await backend.importPeek(filePath, 50, { encoding: enc, delimiter: delim || null });
-        setEncoding(peek.encoding ?? enc);
-        setDelimiter(peek.delimiter);
-        const columns = peek.rows[0] ?? [];
-        if (peek.format === 'json') {
-          // json 首行仍是键序伪表头：换编码后要跟着刷新，否则映射左列还是旧的
-          setJsonKeys(peek.rows[0]);
-          setPreviewRows(peek.rows.slice(1));
-        } else {
-          setPreviewRows(peek.rows);
-        }
-        if (peek.delimiter !== delimiter) {
-          const suggestion = guessMapping(hasHeader ? columns : columns.map((_, i) => `列 ${i + 1}`), table.columns);
-          setMapping(suggestion.mapping);
-          setParsers(columns.map(() => 'auto'));
-          setNotes(suggestion.notes);
-        } else {
-          setMapping((previous) => columns.map((_, i) => previous[i] ?? null));
-        }
-        setBom(peek.bom ?? false);
-      } catch (e) {
-        onToast(`重新解析失败：${e instanceof Error ? e.message : String(e)}`);
-      } finally {
+  // StrictMode 可能在读取开始后重放挂载。只按拖入路径变化发请求，卸载期间不接收结果。
+  useLayoutEffect(() => {
+    mounted.current = true;
+    const path = initialFilePath ?? null;
+    if (path !== lastDrop.current) {
+      lastDrop.current = path;
+      if (path && phase === 'idle') void loadPath(path);
+      else {
+        previewRequest.current++;
         setReparsing(false);
       }
-    },
-    [backend, filePath, encoding, delimiter, hasHeader, table.columns, onToast],
-  );
+    }
+    return () => { mounted.current = false; };
+  }, [initialFilePath]);
+
+  // ---------- Step 2：列映射 ----------
+  function reparse(changes: { encoding?: 'utf8' | 'gbk'; delimiter?: string }) {
+    if (filePath) void loadPath(filePath, changes);
+  }
 
   const fileHeaders = useMemo(() => {
-    if (fileFormat === 'json') return jsonKeys;
-    if (previewRows.length === 0) return [];
-    if (!hasHeader) return previewRows[0].map((_, i) => `列 ${i + 1}`);
-    return previewRows[0].map((cell) => cell ?? '');
-  }, [fileFormat, jsonKeys, previewRows, hasHeader]);
+    if (!sample) return [];
+    if (sample.json || hasHeader) return sample.headers;
+    return sample.headers.map((_, i) => `列 ${i + 1}`);
+  }, [sample, hasHeader]);
 
   // 列数变化（换分隔符/编码后重解析）时补齐解析方式；已有选择不重置
   useEffect(() => {
@@ -227,39 +262,33 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
     });
   }, [fileHeaders.length]);
 
-  const changeParsers = useCallback((fileIdx: number, value: ImportParseAs) => {
+  function changeParsers(fileIdx: number, value: ImportParseAs) {
     setParsers((prev) => {
       const next = [...prev];
       next[fileIdx] = value;
       return next;
     });
-  }, []);
+  }
 
-  const changeMapping = useCallback((fileIdx: number, value: string | null) => {
+  function changeMapping(fileIdx: number, value: string | null) {
     setMapping((prev) => {
-      const next = [...prev];
       // 互斥：同一表列只能被一个文件列占用
-      if (value !== null) {
-        for (let i = 0; i < next.length; i++) {
-          if (i !== fileIdx && next[i] === value) next[i] = null;
-        }
-      }
+      const next = prev.map((column) => column === value ? null : column);
       next[fileIdx] = value;
       return next;
     });
-  }, []);
-
-  const remap = useCallback(() => {
-    const suggestion = guessMapping(fileHeaders, table.columns);
-    setMapping(suggestion.mapping);
-    setNotes(suggestion.notes);
-  }, [fileHeaders, table]);
+  }
 
   // ---------- Step 3：预览校验（本地前 50 行跑 validateCellText） ----------
   // json 没有伪表头要跳（pickFile 已把数据行拆出来），强制按无表头校验
   const json = fileFormat === 'json';
+  const streaming = fileFormat === 'csv' || fileFormat === 'tsv';
   const previewHeader = !json && hasHeader;
-  const previewIssues = useMemo(() => validatePreview(
+  const headerRows = Number(previewHeader);
+  const previewCount = Math.max(0, previewRows.length - headerRows);
+  const noData = emptySampleNotice(previewCount, previewHeader, sample?.byteLimit);
+  const mappedCount = mapping.filter((m) => m !== null).length;
+  const { issues, invalidRowCount } = useMemo(() => validatePreview(
     previewRows, mapping, table.columns, previewHeader, { emptyAsNull, parsers, json },
   ), [previewRows, mapping, table, previewHeader, emptyAsNull, parsers, json]);
 
@@ -269,9 +298,8 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
    * 不在这里假装能一次展示 5 万条 INSERT。
    */
   const sqlPreview = useMemo(() => {
-    if (previewRows.length === 0) return '';
-    if (!mapping.some((m) => m !== null)) return '';
-    const plan = buildInsertBatches(database, table.name, previewRows.slice(0, previewHeader ? 21 : 20), mapping, table.columns, {
+    if (!previewRows.length || !mappedCount) return '';
+    const plan = buildInsertBatches(database, table.name, previewRows.slice(0, headerRows + 20), mapping, table.columns, {
       hasHeader: previewHeader,
       emptyAsNull,
       parsers,
@@ -280,14 +308,12 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
       withPreview: true,
     });
     return plan.statements.map((st) => st.previewSql).filter(Boolean).join('\n');
-  }, [previewRows, database, table, mapping, previewHeader, emptyAsNull, parsers, json]);
-
-  const mappedCount = mapping.filter((m) => m !== null).length;
+  }, [previewRows, database, table, mapping, mappedCount, headerRows, previewHeader, emptyAsNull, parsers, json]);
 
   // ---------- Step 4：执行 ----------
   const startImport = useCallback(
     async (retryRows?: number[]) => {
-      if (!filePath) return;
+      if (!filePath || !previewCount) return;
       const sourceVersion = retryRows ? result?.sourceVersion : undefined;
       if (retryRows && !sourceVersion) return;
       try {
@@ -306,7 +332,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
           connId,
           filePath,
           format: fileFormat,
-          delimiter: fileFormat === 'csv' || fileFormat === 'tsv' ? delimiter : null,
+          delimiter: streaming ? delimiter : null,
           // P1-10：worker 必须用**用户看到并确认过**的编码解码，不能再按 utf8 硬读
           encoding: fileFormat === 'xlsx' ? null : encoding,
           // json 强制无表头（worker 侧同口径兜底，这里传值只为请求类型完整）
@@ -335,7 +361,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
         setPhase('error');
       }
     },
-    [backend, connId, database, delimiter, encoding, fileFormat, filePath, previewHeader, mapping, table, emptyAsNull, parsers, tasks, onImported, receiveEvent, result],
+    [backend, connId, database, delimiter, encoding, fileFormat, streaming, filePath, previewCount, previewHeader, mapping, table, emptyAsNull, parsers, tasks, onImported, receiveEvent, result],
   );
 
   const recheckSource = () => {
@@ -387,15 +413,15 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
   //   → retryIndex = fileRow - (有表头 ? 1 : 0) - 1；json 永远无表头，只差 1
   const retryRows = useMemo(() => {
     if (!result) return [];
-    const offset = previewHeader ? 2 : 1;
+    const offset = headerRows + 1;
     const rows = filterRetryRows(result.totalRows, result.invalidDetail.map((d) => d.fileRow - offset));
     return rows.length === result.invalidRows ? rows : [];
-  }, [result, previewHeader]);
+  }, [result, headerRows]);
 
   // ---------- 渲染 ----------
   const steps = ['选择文件', '列映射', '预览校验', '执行'];
-  const mappingLeftLabel = fileFormat === 'json' ? '对象键' : '文件列';
-  const streaming = fileFormat === 'csv' || fileFormat === 'tsv';
+  const mappingLeftLabel = json ? '对象键' : '文件列';
+  const starting = jobReady ? undefined : '正在启动导入';
   const progressRatio = streaming ? (progress.totalBytes ? (progress.bytesRead ?? 0) / progress.totalBytes : 0)
     : (progress.rowsRead ? progress.rowsDone / progress.rowsRead : 0);
 
@@ -421,9 +447,10 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
                 支持 CSV / TSV / Excel (.xlsx) / JSON（对象数组）。导入模式为<b>追加 INSERT</b>：
                 只新增行，不修改或删除已有数据。错误行不会写入，导入完成后可查看明细并重试。
               </p>
-              <button className="primary" onClick={() => void pickFile()} data-testid="import-pick-file">
+              <button className="primary" onClick={() => void loadPath()} data-testid="import-pick-file">
                 选择文件…
               </button>
+              {sample === null ? <p className="export-hint" role="status"><b className="bad">预览中没有可映射的列，请重新选择文件。</b></p> : null}
             </div>
           ) : null}
 
@@ -440,7 +467,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
                   json 也吃编码（旧系统导出的 JSON 常带 BOM）；xlsx 自带编码，隐藏。
                 */}
                 {fileFormat !== 'xlsx' ? (
-                  <label className="ce-check import-enc" title="文本编码：GBK 是中文旧系统导出的常见编码">
+                  <label className="ce-check import-enc" title="旧版中文系统常用 GBK">
                     编码
                     <select
                       value={encoding}
@@ -453,8 +480,8 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
                     </select>
                   </label>
                 ) : null}
-                {fileFormat === 'csv' || fileFormat === 'tsv' ? (
-                  <label className="ce-check import-delim" title="字段分隔符（探测错了就改这里）">
+                {streaming ? (
+                  <label className="ce-check import-delim" title="手动修正分隔符">
                     分隔符
                     <select
                       value={delimiter}
@@ -470,7 +497,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
                   </label>
                 ) : null}
                 {/* json 无表头概念（键序伪表头已在 pickFile 拆出），隐藏该开关 */}
-                {fileFormat !== 'json' ? (
+                {!json ? (
                   <label className="ce-check">
                     <input
                       type="checkbox"
@@ -481,8 +508,9 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
                     首行是表头
                   </label>
                 ) : null}
-                <button onClick={remap}>重新自动映射</button>
+                <button onClick={() => autoMap(fileHeaders)}>重新自动映射</button>
               </div>
+              {noData && !reparsing ? <p className="export-hint" role="status"><b className="bad">{noData}</b></p> : null}
               {/* 探测结论只在"猜过"的时候说清楚：用户得知道当前值是猜的还是自己选的 */}
               {detectedEncoding || bom ? (
                 <ul className="import-notes" data-testid="import-encoding-hint">
@@ -519,7 +547,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
                         <select
                           value={parsers[i] ?? 'auto'}
                           onChange={(e) => changeParsers(i, e.target.value as ImportParseAs)}
-                          title="只做无歧义归一化：数字去千分位、日期统一 - 分隔、布尔转 1/0"
+                          title="数字去千分位，日期用 - 分隔，布尔转 1/0"
                           data-testid={`import-parse-${i}`}
                         >
                           <option value="auto">自动</option>
@@ -560,12 +588,12 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
             <div className="import-step3">
               <div className="import-preview-head">
                 <p className="export-hint">
-                  前 {Math.max(0, previewRows.length - (previewHeader ? 1 : 0))} 行预演校验：
-                  {previewIssues.issues.length === 0 ? (
+                  {noData ? <b className="bad">{noData}</b> : <>前 {previewCount} 行预演校验：
+                  {issues.length === 0 ? (
                     <b className="ok">全部通过</b>
                   ) : (
-                    <b className="bad">{previewIssues.issues.length} 处问题（这些行不会导入）</b>
-                  )}
+                    <b className="bad">{issues.length} 处问题（这些行不会导入）</b>
+                  )}</>}
                 </p>
                 <div className="import-preview-tabs" role="tablist" aria-label="导入预览">
                   <button
@@ -590,14 +618,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
                   </button>
                 </div>
               </div>
-              {previewMode === 'sql' ? (
-                <div className="import-sql-wrap" data-testid="import-sql-preview">
-                  <div className="import-sql-note">
-                    预览前 {Math.min(20, Math.max(0, previewRows.length - (previewHeader ? 1 : 0)))} 行；实际执行由 worker 按同一语义分批生成。
-                  </div>
-                  <pre className="import-sql">{sqlPreview || '（没有可预览的 SQL：列映射为空或全部行校验失败）'}</pre>
-                </div>
-              ) : (
+              {previewMode === 'sql' ? renderImportSqlPreview(previewCount, sqlPreview) : (
               <div className="import-preview-grid" data-testid="import-preview">
                 <table>
                   <thead>
@@ -609,11 +630,12 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
                     </tr>
                   </thead>
                   <tbody>
-                    {previewRows.slice(previewHeader ? 1 : 0, previewHeader ? 9 : 8).map((row, ri) => {
-                      const rowIssues = previewIssues.issues.filter((x) => x.fileRow === (previewHeader ? 1 : 0) + ri + 1);
+                    {previewRows.slice(headerRows, headerRows + 8).map((row, ri) => {
+                      const fileRow = headerRows + ri + 1;
+                      const rowIssues = issues.filter((x) => x.fileRow === fileRow);
                       return (
                         <tr key={ri} className={rowIssues.length > 0 ? 'has-error' : ''}>
-                          <td className="row-no">{(previewHeader ? 1 : 0) + ri + 1}</td>
+                          <td className="row-no">{fileRow}</td>
                           {fileHeaders.map((_, ci) => (
                             <td key={ci} title={rowIssues.find((x) => x.column === mapping[ci])?.reason}>
                               {row[ci] === null ? <i>null</i> : row[ci]}
@@ -626,9 +648,9 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
                 </table>
               </div>
               )}
-              {previewIssues.issues.length > 0 ? (
+              {issues.length > 0 ? (
                 <ul className="import-notes">
-                  {previewIssues.issues.slice(0, 5).map((x, i) => (
+                  {issues.slice(0, 5).map((x, i) => (
                     <li key={i} className="bad">
                       第 {x.fileRow} 行 · {x.column}：{x.reason}
                     </li>
@@ -683,7 +705,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
                           className="xf-retry"
                           onClick={() => void startImport(retryRows)}
                           data-testid="import-retry"
-                          title="只重新导入这些失败行（其余行不再处理）"
+                          title="仅重试失败行"
                         >
                           重试失败行（{retryRows.length}）
                         </button>
@@ -692,7 +714,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
                         className="xf-retry"
                         onClick={() => void exportIssuesCsv()}
                         data-testid="import-issues-csv"
-                        title="把失败明细存成 CSV（带 UTF-8 BOM，Excel 直接打开不乱码）"
+                        title="导出含 UTF-8 BOM 的 CSV，便于 Excel 打开"
                       >
                         <IconExport /> 导出失败明细 CSV（{result.invalidDetail.length}）
                       </button>
@@ -712,33 +734,17 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
         </div>
 
         <footer>
-          {step === 1 ? <button onClick={onClose}>取消</button> : null}
-          {step === 2 ? (
-            <>
-              <button onClick={onClose}>取消</button>
-              <button className="primary" disabled={reparsing || mappedCount === 0} onClick={() => setStep(3)} data-testid="import-next-3">
-                下一步
-              </button>
-            </>
-          ) : null}
-          {step === 3 ? (
-            <>
-              <button onClick={() => setStep(2)}>上一步</button>
-              <button
-                className="primary"
-                disabled={previewIssues.invalidRowCount > 0 && previewIssues.invalidRowCount === previewRows.length - (previewHeader ? 1 : 0)}
-                onClick={() => setStep(4)}
-                data-testid="import-next-4"
-              >
-                下一步
-              </button>
-            </>
+          {step <= 2 ? <button onClick={onClose}>取消</button> : null}
+          {step === 2 && noData && !reparsing ? <button onClick={() => void loadPath()}>重新选择文件…</button> : null}
+          {step === 3 ? <button onClick={() => setStep(2)}>上一步</button> : null}
+          {step === 2 || step === 3 ? renderImportNextButton(
+            step, mappedCount, reparsing, invalidRowCount > 0 && invalidRowCount === previewCount, setStep, previewCount, previewHeader, sample?.byteLimit,
           ) : null}
           {step === 4 ? (
             phase === 'running' ? (
               <>
-                {tasks ? <button type="button" disabled={!jobReady} onClick={onClose}>转到后台</button> : null}
-                <button disabled={!jobReady} onClick={() => void cancelImport()} data-testid="import-cancel">取消导入</button>
+                {tasks ? <button type="button" disabled={!jobReady} title={starting} onClick={onClose}>转到后台</button> : null}
+                <button disabled={!jobReady} title={starting} onClick={() => void cancelImport()} data-testid="import-cancel">取消导入</button>
               </>
             ) : phase === 'idle' ? (
               <>

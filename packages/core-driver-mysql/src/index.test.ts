@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import {
@@ -20,11 +20,12 @@ import type { DriverConn, MySqlModuleLike, TunnelHandle } from './index.js';
 import type { ObjectKind } from '@dbstudio/core-schema-cache';
 
 // ---------- 测试替身：不连真库也能测驱动逻辑 ----------
-function fakeModule(responder: (sql: string) => [unknown, unknown]): MySqlModuleLike {
+function fakeModule(responder: (sql: string, values: unknown[]) => [unknown, unknown]): MySqlModuleLike {
   return {
     createConnection: async () => {
       const conn: DriverConn = {
-        query: async (sql) => responder(sql),
+        query: async (sql, values = []) => responder(sql, values),
+        execute: async (sql, values) => responder(sql, values),
         end: async () => undefined,
       };
       return conn;
@@ -36,6 +37,8 @@ const versionOnly = (): [unknown, unknown] => [
   [['8.0.46', 42]],
   [{ name: 'v' }, { name: 'id' }],
 ];
+
+const unexpectedExecute = (): never => { throw new Error('无参语句不应进入预处理路径'); };
 
 describe('R10 驱动参数（数据正确性）', () => {
   it('BIGINT 精度：supportBigNumbers + bigNumberStrings 必须开', () => {
@@ -126,7 +129,7 @@ describe('驱动生命周期', () => {
           createConnection: async (options) => {
             timeouts.push(options.connectTimeout);
             if (stage === (timeouts.length === 1 ? '业务连接' : '管理连接')) throw failure;
-            return { query: async () => { throw failure; }, end: async () => { closed++; } };
+            return { query: async () => { throw failure; }, execute: unexpectedExecute, end: async () => { closed++; } };
           },
         }),
       });
@@ -155,6 +158,7 @@ describe('驱动生命周期', () => {
     const stream = new PassThrough({ objectMode: true, highWaterMark: 2 });
     const queries: string[] = [];
     const raw = Object.assign(new EventEmitter(), {
+      execute: unexpectedExecute,
       query: (sql: string) => {
         queries.push(sql);
         return { stream: ({ highWaterMark }: { highWaterMark: number }) => {
@@ -165,7 +169,7 @@ describe('驱动生命周期', () => {
       stream: { destroy: () => {} },
     });
     const module: MySqlModuleLike = {
-      createConnection: async () => ({ connection: raw, query: async () => versionOnly(), end: async () => {} }),
+      createConnection: async () => ({ connection: raw, query: async () => versionOnly(), execute: unexpectedExecute, end: async () => {} }),
     };
     const driver = new MySqlDriver({ host: 'test', port: 3306, user: 'user', password: null }, {}, { loadModule: async () => module });
     await driver.connect();
@@ -274,6 +278,7 @@ describe('驱动生命周期', () => {
         loadModule: () =>
           Promise.resolve({
             createConnection: async () => ({
+              execute: unexpectedExecute,
               query: async (sql: string) => {
                 if (sql.startsWith('SET SESSION')) throw new Error('unknown variable');
                 return versionOnly();
@@ -767,6 +772,7 @@ describe('C2：showCreateObject（SHOW CREATE 列名逐类型适配）', () => {
         loadModule: () =>
           Promise.resolve({
             createConnection: async () => ({
+              execute: unexpectedExecute,
               query: async (sql: string) => {
                 if (sql.includes('SELECT VERSION()')) return versionOnly();
                 throw Object.assign(new Error("Table 'db.ghost' doesn't exist"), {
@@ -923,18 +929,33 @@ describe('V9：buildReferencedValuesSql（候选值查询构造）', () => {
     const { sql, params } = buildReferencedValuesSql({
       database: 'd', table: 't', valueColumn: 'id', displayColumn: 'name', keyword: '张',
     });
-    expect(sql).toContain('WHERE `name` LIKE ? ESCAPE');
+    expect(sql).toBe("SELECT `id`, `name` FROM `d`.`t` WHERE `name` LIKE ? ESCAPE X'5C' ORDER BY `id` LIMIT ?");
     // 🔴 顺序契约：keyword 在前、LIMIT 在后（与 buildOpenTableSql 同源教训）
     expect(params).toEqual(['%张%', REFERENCED_VALUE_LIMIT_DEFAULT + 1]);
   });
 
   it('无 displayColumn 时 LIKE 打在值列上', () => {
-    const { sql } = buildReferencedValuesSql({ database: 'd', table: 't', valueColumn: 'id', keyword: 'ab' });
-    expect(sql).toContain('WHERE `id` LIKE ?');
+    const { sql, params } = buildReferencedValuesSql({ database: 'd', table: 't', valueColumn: 'id', keyword: 'ab' });
+    expect(sql).toBe("SELECT `id` FROM `d`.`t` WHERE `id` LIKE ? ESCAPE X'5C' ORDER BY `id` LIMIT ?");
+    expect(params).toEqual(['%ab%', REFERENCED_VALUE_LIMIT_DEFAULT + 1]);
+  });
+
+  it.each([
+    [' 100% ', '%100\\%%'],
+    ['a_b', '%a\\_b%'],
+    ['x\\', '%x\\\\%'],
+    ["O'Reilly!%_中文", "%O'Reilly!\\%\\_中文%"],
+  ])('NO_BACKSLASH_ESCAPES 下单字节转义符不改变关键字 %s 的包含匹配', (keyword, pattern) => {
+    const { sql, params } = buildReferencedValuesSql({
+      database: 'd', table: 't', valueColumn: 'id', displayColumn: 'label', keyword, limit: 3,
+    });
+    expect(sql).toBe("SELECT `id`, `label` FROM `d`.`t` WHERE `label` LIKE ? ESCAPE X'5C' ORDER BY `id` LIMIT ?");
+    expect(params).toEqual([pattern, 4]);
   });
 
   it('纯空白 keyword 视为无过滤（不给用户一个查不到的空结果）', () => {
-    const { params } = buildReferencedValuesSql({ database: 'd', table: 't', valueColumn: 'id', keyword: '   ' });
+    const { sql, params } = buildReferencedValuesSql({ database: 'd', table: 't', valueColumn: 'id', keyword: '   ' });
+    expect(sql).toBe('SELECT `id` FROM `d`.`t` ORDER BY `id` LIMIT ?');
     expect(params).toEqual([REFERENCED_VALUE_LIMIT_DEFAULT + 1]);
   });
 });
@@ -1060,7 +1081,7 @@ describe('V9：listForeignKeys（外键元数据装配）', () => {
 });
 
 describe('V9：lookupReferencedValues（结果整形与截断判定）', () => {
-  /** 自建替身（不用 fakeModule）：需要同时捕获 sql 与 values 才能断言参数绑定 */
+  /** 同时捕获 sql 与 values，核对参数绑定。 */
   function driverWithRows(rows: unknown[][]): {
     d: MySqlDriver;
     seen: { sql: string; values: unknown[] }[];
@@ -1070,17 +1091,11 @@ describe('V9：lookupReferencedValues（结果整形与截断判定）', () => {
       { host: 'h', port: 3306, user: 'u', password: null },
       {},
       {
-        loadModule: () =>
-          Promise.resolve({
-            createConnection: async () => ({
-              query: async (sql: string, values?: unknown[]) => {
-                seen.push({ sql, values: values ?? [] });
-                if (sql.includes('SELECT VERSION()')) return versionOnly();
-                return [rows, []];
-              },
-              end: async () => undefined,
-            }),
-          }),
+        loadModule: async () => fakeModule((sql, values) => {
+          seen.push({ sql, values });
+          if (sql.includes('SELECT VERSION()')) return versionOnly();
+          return [rows, []];
+        }),
       },
     );
     return { d, seen };
@@ -1181,6 +1196,7 @@ describe('驱动走 SSH 隧道', () => {
         seen.push(opts);
         const conn: DriverConn = {
           query: async (sql) => (sql.includes('SELECT VERSION()') ? versionOnly() : [[], []]),
+          execute: unexpectedExecute,
           end: async () => undefined,
         };
         return conn;
@@ -1205,6 +1221,7 @@ describe('驱动走 SSH 隧道', () => {
         seen.push(opts);
         const conn: DriverConn = {
           query: async (sql) => (sql.includes('SELECT VERSION()') ? versionOnly() : [[], []]),
+          execute: unexpectedExecute,
           end: async () => undefined,
         };
         return conn;
@@ -1338,6 +1355,7 @@ describe('驱动层 SSL 透传（捕获 createConnection 收到的 opts）', () 
         seen.push(opts);
         const conn: DriverConn = {
           query: async (sql) => (sql.includes('SELECT VERSION()') ? versionOnly() : [[], []]),
+          execute: unexpectedExecute,
           end: async () => undefined,
         };
         return conn;
@@ -1490,3 +1508,251 @@ describe('0.7.1 影响行数口径（OkPacket → QueryResult）', () => {
   });
 });
 
+
+describe('MySQL 有参执行与无参查询分流', () => {
+  async function connected(hasUnsigned = true) {
+    const stream = new PassThrough({ objectMode: true });
+    const command = { stream: vi.fn(() => stream) };
+    const raw = Object.assign(new EventEmitter(), {
+      query: vi.fn(() => command),
+      execute: vi.fn(() => command),
+      stream: { destroy: () => {} },
+    });
+    const query = vi.fn(async () => versionOnly());
+    const execute = vi.fn(async (): Promise<[unknown, unknown]> => [[], []]);
+    const unsignedBigInt = vi.fn((value: bigint) => ({ type: 8, value, unsigned: true }));
+    const driver = new MySqlDriver({ host: 'test', port: 3306, user: 'user', password: null }, {}, {
+      loadModule: async () => ({
+        unsignedBigInt: hasUnsigned ? unsignedBigInt : undefined,
+        createConnection: async () => ({ query, execute, connection: raw, end: async () => {} }),
+      }),
+    });
+    await driver.connect();
+    expect(query).toHaveBeenCalledWith('SELECT VERSION() AS v, CONNECTION_ID() AS id');
+    query.mockClear();
+    return { driver, query, execute, raw, stream, command, unsignedBigInt };
+  }
+
+  const queryOptions = () => buildOpenTableSql({
+    database: 'd', table: '订单?', limit: 20, offset: 40,
+    where: 'note IN (?, ?, ?, ?, ?) AND data = ?',
+    whereParams: ["O'Reilly", 'C:\\docs\\report', '\0\n?', '', null, Buffer.from([0, 255])],
+  });
+
+  it('使用小型有界预处理缓存，避免每个连接占满全局语句预算', () => {
+    const options = mysqlConnectionOptions({ host: 'test', port: 3306, user: 'user', password: null });
+    expect(options.maxPreparedStatements).toBeGreaterThan(0);
+    expect(options.maxPreparedStatements).toBeLessThanOrEqual(128);
+  });
+
+  it.each(['普通', '流式'])('%s结果只归一可无损回读的 FLOAT，DOUBLE、空值和负零不变', async (path) => {
+    const { driver, execute, query, stream } = await connected();
+    const fields = [
+      { name: 'f', type: 4, decimals: 31 }, { name: 'fixed', columnType: 4, decimals: 8 },
+      { name: 'd', type: 5, decimals: 31 }, { name: 'null', type: 4, decimals: 31 },
+    ];
+    const values = [0.1234, 1.2345678, -3.4028235e38, 1e-45, 1.0000001, -0, 0, 1.5, Infinity, NaN];
+    const original = values.map(v => [Math.fround(v), Math.fround(1.2345678), Math.fround(v), null]);
+    let rows: unknown[][] = [];
+    if (path === '普通') {
+      execute.mockResolvedValueOnce([original, fields]);
+      query.mockResolvedValueOnce([original, fields]);
+      rows = (await driver.query('SELECT * FROM t LIMIT ?', [10])).rows;
+    } else {
+      const reading = driver.queryRows('SELECT * FROM t LIMIT ?', [10], {
+        onFields: vi.fn(), onRow: value => rows.push(value),
+      });
+      stream.emit('fields', fields);
+      for (const row of original) stream.write(row);
+      stream.end();
+      await reading;
+    }
+    expect(rows).toEqual(values.map(v => [v, 1.23456776, Math.fround(v), null]));
+    for (const [f, fixed, original] of rows) {
+      expect(Math.fround(Number(f))).toBe(original);
+      expect(Math.fround(Number(fixed))).toBe(Math.fround(1.2345678));
+    }
+    await driver.close();
+  });
+
+  it('有参查询原样绑定引号、反斜杠、空串、NULL、二进制及数字分页参数', async () => {
+    const { driver, query, execute } = await connected();
+    const { sql, params } = queryOptions();
+    expect(sql).toBe('SELECT * FROM `d`.`订单?` WHERE note IN (?, ?, ?, ?, ?) AND data = ? LIMIT ? OFFSET ?');
+    expect(params).toEqual(["O'Reilly", 'C:\\docs\\report', '\0\n?', '', null, Buffer.from([0, 255]), 20, 40]);
+    await driver.query(sql, params);
+    expect(execute).toHaveBeenCalledExactlyOnceWith(sql, params);
+    expect(query).not.toHaveBeenCalled();
+    await driver.close();
+  });
+
+  it('无参普通及流式语句仍用查询协议，不解释问号或修改返回值', async () => {
+    const { driver, query, execute, raw, stream } = await connected();
+    const sql = "SELECT '?' AS text";
+    const fields = [{ name: 't', type: 11, decimals: 6 }];
+    query.mockResolvedValueOnce([[['00:00:00.12']], fields]);
+    expect((await driver.query(sql)).rows).toEqual([['00:00:00.12']]);
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(execute).not.toHaveBeenCalled();
+    const onRow = vi.fn();
+    const result = driver.queryRows(sql, [], { onFields: vi.fn(), onRow });
+    stream.emit('fields', fields);
+    stream.end(['00:00:00.12']);
+    await result;
+    expect(raw.query).toHaveBeenCalledTimes(1);
+    expect(raw.execute).not.toHaveBeenCalled();
+    expect(onRow).toHaveBeenCalledExactlyOnceWith(['00:00:00.12']);
+    await driver.close();
+  });
+
+  it('IPC 字节视图作为二进制参数，不把数组或未定义值当成单个绑定值', async () => {
+    const { driver, query, execute } = await connected();
+    const bytes = new Uint8Array([1, 0, 255, 2]).subarray(1, 3);
+    await driver.query('SELECT ?, ?', [bytes, new Uint8Array()]);
+    expect(execute).toHaveBeenCalledExactlyOnceWith('SELECT ?, ?', [Buffer.from([0, 255]), Buffer.alloc(0)]);
+    for (const bad of [undefined, ['a', 'b'], { a: 1 }]) {
+      await expect(driver.query('SELECT ?', [bad])).rejects.toThrow('参数');
+    }
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(query).not.toHaveBeenCalled();
+    await driver.close();
+  });
+
+  it.each(['普通', '流式'])('%s执行只为超出有符号范围的合法 BigInt 声明无符号类型', async path => {
+    const { driver, query, execute, raw, stream, unsignedBigInt } = await connected();
+    const sql = 'SELECT CAST(? AS UNSIGNED), ?, ?, ?, ?, ?';
+    const max = 18446744073709551615n;
+    const first = 9223372036854775808n;
+    const others = [-first, first - 1n, String(max), '0001'];
+    const params = [max, first, ...others];
+    if (path === '普通') await driver.query(sql, params);
+    else {
+      const reading = driver.queryRows(sql, params, { onFields: vi.fn(), onRow: vi.fn() });
+      stream.end();
+      await reading;
+    }
+    expect(unsignedBigInt.mock.calls).toEqual([[max], [first]]);
+    expect(path === '普通' ? execute : raw.execute).toHaveBeenCalledExactlyOnceWith(sql, [
+      { type: 8, value: max, unsigned: true }, { type: 8, value: first, unsigned: true }, ...others,
+    ]);
+    expect(query).not.toHaveBeenCalled();
+    expect(raw.query).not.toHaveBeenCalled();
+    expect(params).toEqual([max, first, ...others]);
+    await driver.close();
+  });
+
+  it.each([-9223372036854775809n, 18446744073709551616n])('拒绝超出 BIGINT 范围的 %s，不截断或发送', async value => {
+    const { driver, query, execute, raw, stream } = await connected();
+    await expect(driver.query('SELECT ?', [value])).rejects.toThrow('BIGINT');
+    const reading = driver.queryRows('SELECT ?', [value], { onFields: vi.fn(), onRow: vi.fn() });
+    stream.end();
+    await expect(reading).rejects.toThrow('BIGINT');
+    expect(execute).not.toHaveBeenCalled();
+    expect(raw.execute).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
+    expect(raw.query).not.toHaveBeenCalled();
+    expect(raw.listenerCount('error')).toBe(0);
+    await driver.close();
+  });
+
+  it('驱动缺少无符号参数工厂时明确拒绝，不能退回默认绑定', async () => {
+    const { driver, query, execute } = await connected(false);
+    await expect(driver.query('SELECT ?', [18446744073709551615n])).rejects.toThrow('无符号');
+    expect(execute).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
+    await driver.close();
+  });
+
+  it('流式有参执行保留列来源、高水位和原始值，正常结束移除监听', async () => {
+    const { driver, raw, command, stream } = await connected();
+    const { sql, params } = queryOptions();
+    const onFields = vi.fn();
+    const onRow = vi.fn();
+    const reading = driver.queryRows(sql, params, { onFields, onRow });
+    stream.emit('fields', [{ name: 'alias', columnType: 8, schema: 'd', orgTable: '订单?', orgName: 'id' }]);
+    stream.end(['9007199254740993']);
+    await reading;
+    expect(raw.execute).toHaveBeenCalledExactlyOnceWith(sql, params);
+    expect(raw.query).not.toHaveBeenCalled();
+    expect(command.stream).toHaveBeenCalledExactlyOnceWith({ highWaterMark: 32 });
+    expect(onFields).toHaveBeenCalledExactlyOnceWith([{
+      name: 'alias', type: 8, sourceDatabase: 'd', sourceTable: '订单?', sourceColumn: 'id',
+    }]);
+    expect(onRow).toHaveBeenCalledExactlyOnceWith(['9007199254740993']);
+    expect(raw.listenerCount('error')).toBe(0);
+    await driver.close();
+  });
+
+  it('预处理写入保留 OK 包，失败不重试或切换为拼接 SQL', async () => {
+    const { driver, query, execute } = await connected();
+    execute.mockResolvedValueOnce([{ affectedRows: 1, warningStatus: 2, insertId: '-2', info: 'ok' }, undefined]);
+    const sql = 'INSERT INTO t (data) VALUES (?)';
+    const params = [Buffer.alloc(0)];
+    expect(await driver.query(sql, params)).toMatchObject({
+      affectedRows: 1, insertId: '18446744073709551614', info: 'ok', warnings: 2,
+    });
+    expect(execute).toHaveBeenCalledExactlyOnceWith(sql, params);
+    execute.mockClear();
+    execute.mockRejectedValueOnce(Object.assign(new Error('执行失败'), { code: 'ER_WRONG_ARGUMENTS', errno: 1210 }));
+    await expect(driver.query(sql, params)).rejects.toMatchObject({ code: 'ER_WRONG_ARGUMENTS', errno: 1210 });
+    expect(execute).toHaveBeenCalledExactlyOnceWith(sql, params);
+    expect(query).not.toHaveBeenCalled();
+    await driver.close();
+  });
+
+  it.each(['预处理失败', '连接断开', '取消'])('流式有参执行%s时只执行一次并释放监听', async (reason) => {
+    const { driver, query, raw, stream } = await connected();
+    const code = { 预处理失败: 'ER_PARSE_ERROR', 连接断开: 'PROTOCOL_CONNECTION_LOST', 取消: 'ER_QUERY_INTERRUPTED' }[reason];
+    const failure = Object.assign(new Error(reason), { code });
+    if (reason === '预处理失败') raw.execute.mockImplementationOnce(() => { throw failure; });
+    const reading = driver.queryRows('SELECT ?', [1], { onFields: vi.fn(), onRow: vi.fn() });
+    if (reason === '取消') {
+      await expect(driver.cancel()).resolves.toBe(true);
+      expect(query).toHaveBeenCalledExactlyOnceWith('KILL QUERY 42');
+      stream.destroy(failure);
+    } else if (reason === '连接断开') {
+      raw.emit('error', failure);
+    } else {
+      stream.end();
+    }
+    await expect(reading).rejects.toMatchObject({ code });
+    expect(raw.execute).toHaveBeenCalledTimes(1);
+    expect(raw.query).not.toHaveBeenCalled();
+    expect(raw.listenerCount('error')).toBe(0);
+    await driver.close();
+  });
+
+  it.each(['普通', '流式'])('%s预处理结果按时间列精度补回末尾零，精确值和其他列不变', async (path) => {
+    const { driver, execute, query, stream } = await connected();
+    const fields = [
+      { name: 'a', type: 11, decimals: 3 }, { name: 'b', columnType: 11, decimals: 6 },
+      { name: 'c', type: 12, decimals: 6 }, { name: 'd', type: 7, decimals: 3 },
+      { name: 'e', type: 12, decimals: 6 }, { name: 'f', type: 11, decimals: 0 },
+      { name: 'g', type: 253, decimals: 3 }, { name: 'h', type: 246, decimals: 6 },
+      { name: 'i', type: 8 }, { name: 'j', type: 252 }, { name: 'k', type: 245 },
+    ];
+    const rest = ['2026-12-01 00:00:00.001002', '00:00:00', '10:30:00.1', '9007199254740993.123400',
+      '9007199254740993', Buffer.alloc(0), '{"a":9007199254740993}'];
+    const row = ['-123:00:00.1', '00:00:00.00001', '2026-12-01 00:00:00', '2026-12-01 12:13:14', ...rest];
+    const empty = fields.map(() => null);
+    let rows: unknown[][] = [];
+    if (path === '普通') {
+      execute.mockResolvedValueOnce([[row, empty], fields]);
+      query.mockResolvedValueOnce([[row, empty], fields]);
+      rows = (await driver.query('SELECT * FROM t LIMIT ?', [2])).rows;
+    } else {
+      const reading = driver.queryRows('SELECT * FROM t LIMIT ?', [2], {
+        onFields: vi.fn(), onRow: value => rows.push(value),
+      });
+      stream.emit('fields', fields);
+      stream.write(row);
+      stream.end(empty);
+      await reading;
+    }
+    expect(rows).toEqual([
+      ['-123:00:00.100', '00:00:00.000010', '2026-12-01 00:00:00.000000', '2026-12-01 12:13:14.000', ...rest],
+      fields.map(() => null),
+    ]);
+    await driver.close();
+  });
+});

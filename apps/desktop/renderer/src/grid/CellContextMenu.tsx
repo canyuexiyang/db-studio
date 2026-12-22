@@ -21,6 +21,7 @@ import { IconCopy, IconInfo, IconFn, IconLink, IconBatchEdit } from '../ui/icons
 // T11/T50：键位提示从动作目录取（原手写的 ⇧⌘E 已被裁定让位给「导出数据」）
 import { displayOf } from '../../../src/shared/action-catalog.js';
 import { useMenuBehavior } from '../ui/useMenuBehavior';
+import { useHeaderFilterBridge } from './headerFilterBridge';
 import type { MenuItemState } from './editors/valueEditorModel';
 
 export interface CellContextMenuState {
@@ -39,6 +40,12 @@ export interface CellContextMenuState {
 }
 
 export type QuickFilterOp = 'eq' | 'ne' | 'contains';
+
+const QUICK_FILTER_ITEMS: { op: QuickFilterOp; label: string }[] = [
+  { op: 'eq', label: '等于此值' },
+  { op: 'ne', label: '不等于此值' },
+  { op: 'contains', label: '包含此值' },
+];
 
 export interface CellContextMenuProps {
   menu: CellContextMenuState;
@@ -266,6 +273,7 @@ export function CellContextMenu({
    * 行号右键正是最自然的入口。
    */
   const isGutter = menu.column === '';
+  const filterBridge = useHeaderFilterBridge();
 
   if (section === 'relations') {
     return (
@@ -407,6 +415,11 @@ export function CellContextMenu({
     );
   }
 
+  // 打开单元格菜单才查列能力。真实 NULL 由宿主把 eq 映射到 isNull。
+  const allowed = canQuickFilter && !isGutter ? filterBridge?.capability(menu.column).operators : undefined;
+  const quickFilters = QUICK_FILTER_ITEMS.filter(({ op }) =>
+    menu.cellValue === null ? op === 'eq' && allowed?.includes('isNull') : allowed?.includes(op));
+
   return (
     <div className="gd-ctx-menu" ref={rootRef} role="menu" style={{ left: pos.x, top: pos.y }}>
       <div className="gd-ctx-title">{title}</div>
@@ -546,30 +559,15 @@ export function CellContextMenu({
 
       {/* A22：快速筛选（走既有 FilterModel 链路，值进 ? 占位参数）
           T20：单元格专属 —— 行号上没有「这一格的值」可言 */}
-      {canQuickFilter && !isGutter ? (
+      {quickFilters.length > 0 ? (
         <>
           <div className="gd-ctx-group">筛选</div>
-          {menu.cellValue === null ? (
-            <button type="button" className="gd-ctx-item gd-ctx-sub" role="menuitem" onClick={() => onQuickFilter('eq')}>
+          {quickFilters.map(({ op, label }) => (
+            <button key={op} type="button" className="gd-ctx-item gd-ctx-sub" role="menuitem" onClick={() => onQuickFilter(op)}>
               <span className="gd-ctx-ico" />
-              <span className="gd-ctx-label">为 NULL</span>
+              <span className="gd-ctx-label">{menu.cellValue === null ? '为 NULL' : label}</span>
             </button>
-          ) : (
-            <>
-              <button type="button" className="gd-ctx-item gd-ctx-sub" role="menuitem" onClick={() => onQuickFilter('eq')}>
-                <span className="gd-ctx-ico" />
-                <span className="gd-ctx-label">等于此值</span>
-              </button>
-              <button type="button" className="gd-ctx-item gd-ctx-sub" role="menuitem" onClick={() => onQuickFilter('ne')}>
-                <span className="gd-ctx-ico" />
-                <span className="gd-ctx-label">不等于此值</span>
-              </button>
-              <button type="button" className="gd-ctx-item gd-ctx-sub" role="menuitem" onClick={() => onQuickFilter('contains')}>
-                <span className="gd-ctx-ico" />
-                <span className="gd-ctx-label">包含此值</span>
-              </button>
-            </>
-          )}
+          ))}
         </>
       ) : null}
 

@@ -50,6 +50,7 @@ export default defineConfig({
       '@dbstudio/core-sql-editor': resolve(__dirname, 'packages/core-sql-editor/src/index.ts'),
       '@dbstudio/core-ssh-tunnel': resolve(__dirname, 'packages/core-ssh-tunnel/src/index.ts'),
       '@dbstudio/core-table-designer': resolve(__dirname, 'packages/core-table-designer/src/index.ts'),
+      '@dbstudio/core-import/src/cell-validation.cjs': resolve(__dirname, 'packages/core-import/src/cell-validation.cjs'),
       '@dbstudio/core-import/preview': resolve(__dirname, 'packages/core-import/src/preview.ts'),
       '@dbstudio/core-import': resolve(__dirname, 'packages/core-import/src/index.ts'),
     },

@@ -1,9 +1,12 @@
-import { locateColumns } from '@dbstudio/core-mutation';
+import { locateColumns, quoteChangeText, type BlankRowEdit } from '@dbstudio/core-mutation';
+import { validateCellValue, type PastePlan } from '@dbstudio/core-clipboard';
+import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
 import type { CellValue } from '@dbstudio/core-ipc-codec';
 import { displayValue } from '../grid/conflictProbe';
 import { applyEditEntry, type CellChange, type CellState, type CellValueKind, type EditEntry } from '../grid/editHistory';
 import { cellKey, type GridDataSource } from '../grid/useGridData';
 import type { WorkspaceTab } from './useWorkspaceTabs';
+import { canWritePgCell } from './editability';
 
 export interface PendingChangeTarget {
   tabId: string;
@@ -104,7 +107,9 @@ export function collectPendingChanges(
       if (row.kind === 'insert' || !keys.length) continue;
       row.identity = keys.map(({ name, col }) => {
         const value = source.raw(row.row, col);
-        return `${name} = ${value === null ? 'NULL' : JSON.stringify(displayValue(value))}`;
+        const text = typeof value === 'string' ? quoteChangeText(value)
+          : value === null || value instanceof Uint8Array ? displayValue(value) : JSON.stringify(displayValue(value));
+        return `${name} = ${text}`;
       }).join(' · ');
     }
     const name = tab.table.postgres ? `${tab.table.postgres.schema}.${tab.tableName}` : tab.tableName;
@@ -164,7 +169,7 @@ export function formatPendingChangeValue(
   valueKind: CellValueKind = 'literal',
 ): { label?: string; text?: string } {
   if (value === undefined) return { label: '无原值' };
-  if (valueKind === 'sql-expr') return { label: 'SQL 表达式', text: displayValue(value) };
+  if (valueKind === 'sql-expr') return { label: 'SQL 表达式', text: typeof value === 'string' ? value : displayValue(value) };
   if (value === null) return { label: 'NULL' };
   if (value === '') return { label: '空字符串' };
   if (value === 'NULL') return { label: '字符串', text: value };
@@ -200,8 +205,8 @@ export function revertPendingChange(source: GridDataSource, target: PendingChang
     };
     for (const draft of dirty) {
       if (draft.row < row || draft.row >= source.totalRows) continue;
-      const { row: r, col: c, value, invalid } = draft;
-      const state: CellState = { row: r, col: c, value, invalid, valueKind: draft.valueKind ?? 'literal' };
+      const { row: r, col: c, value, invalid, pasteIssue } = draft;
+      const state: CellState = { row: r, col: c, value, invalid, pasteIssue, valueKind: draft.valueKind ?? 'literal' };
       changeAt(r, c).before = state;
       if (r > row) changeAt(r - 1, c).after = { ...state, row: r - 1 };
     }
@@ -211,10 +216,10 @@ export function revertPendingChange(source: GridDataSource, target: PendingChang
     entry.rowDelta = { before: source.extraRows, after: source.extraRows - 1 };
     entry.blankMarks = [...new Set([...before, ...after])].map((r) => ({ row: r, before: before.has(r), after: after.has(r) }));
   } else {
-    entry.changes = selected.map(({ col: c, value, invalid, valueKind = 'literal' }) => ({
+    entry.changes = selected.map(({ col: c, value, invalid, pasteIssue, valueKind = 'literal' }) => ({
       row,
       col: c,
-      before: { row, col: c, value, invalid, valueKind },
+      before: { row, col: c, value, invalid, pasteIssue, valueKind },
       after: null,
     }));
     if (marked && col === undefined) entry.blankMarks = [{ row, before: true, after: false }];
@@ -224,23 +229,108 @@ export function revertPendingChange(source: GridDataSource, target: PendingChang
   return entry;
 }
 
+export interface BlankRowFocus {
+  tabId: string;
+  source: GridDataSource;
+  row: number;
+  edits: readonly BlankRowEdit[];
+}
+
+/** 网格定位会显示隐藏列，因此只在渲染后的可见列中选取原始下标。 */
+export function blankRowFocusColumn(
+  target: BlankRowFocus,
+  activeTabId: string,
+  currentSource: GridDataSource | undefined,
+  visible: readonly number[],
+): number | undefined {
+  const { tabId, source, row, edits } = target;
+  if (tabId !== activeTabId || source !== currentSource || row !== source.totalRows - 1 || !source.isBlankRow(row)) {
+    return undefined;
+  }
+  // PostgreSQL 生成列等可能完全没有动作，不能用列下标直接索引 edits。
+  const kinds = new Map(edits.map(({ col, kind }) => [col, kind]));
+  let writable: number | undefined;
+  for (const col of visible) {
+    const kind = kinds.get(col);
+    if (kind === 'needs-input') return col;
+    if (kind === 'set-null' || kind === 'use-default') writable ??= col;
+  }
+  return writable ?? visible[0];
+}
+
+/** 初次新增与重做共用同一份记录，必填原因随显式 NULL 一起回放。 */
+export function applyBlankRowDraft(source: GridDataSource, edits: readonly BlankRowEdit[]): EditEntry {
+  const row = source.totalRows;
+  const entry: EditEntry = {
+    label: '新增空白行',
+    changes: [],
+    rowDelta: { before: source.extraRows, after: source.extraRows + 1 },
+    // 即使所有列都使用默认值，新增行也要独立记账。
+    blankMarks: [{ row, before: false, after: true }],
+  };
+  for (const { kind, col, reason } of edits) {
+    if (kind === 'auto-skip' || kind === 'use-default') continue;
+    entry.changes.push({
+      row, col, before: null,
+      after: { row, col, value: null, valueKind: 'literal', invalid: reason },
+    });
+  }
+  applyEditEntry(entry, 'redo', source);
+  return entry;
+}
+
+export function applyPasteDraft(source: GridDataSource, table: TableMeta, plan: PastePlan) {
+  if (plan.rejected) return { ok: false as const, reason: plan.rejected };
+  // 错误格仍占原位置，保留用户输入原文。不能把校验未通过的 NULL 字样改成空值。
+  const cells = plan.issues.length ? [...plan.cells, ...plan.issues.map(({ row, col, raw, reason }) =>
+    ({ row, col, value: raw, invalid: reason }))] : plan.cells;
+  if (table.postgres && cells.some(({ row, col }) => !canWritePgCell(table, col, row >= source.rowCount))) {
+    return { ok: false as const, reason: '粘贴范围包含 PostgreSQL 只读字段' };
+  }
+  return { ok: true as const, entry: applyDraftBatch(source, cells, source.extraRows + plan.appendedRows) };
+}
+
+/** 错误草稿不能拆出可执行的子集。新增空白行和复制行仍由原有预演逐列拒绝。 */
+export function pasteSaveError(dirty: readonly { pasteIssue?: true }[]): string | null {
+  let count = 0;
+  for (const cell of dirty) if (cell.pasteIssue) count++;
+  return count ? `粘贴数据有 ${count} 处错误，请修正标红的单元格后再保存` : null;
+}
+
+/** 单格与批量修订共用。只重验尚未修正的粘贴问题，手动编辑的值不经粘贴转换。 */
+export function applyCellDraft(
+  source: GridDataSource, column: ColumnMeta | undefined,
+  row: number, col: number, value: string | null, valueKind: CellValueKind = 'literal',
+): CellChange {
+  const before = source.snapshotCell(row, col);
+  const invalid = before?.pasteIssue && valueKind === 'literal'
+    ? (column ? validateCellValue(value, column) : before.invalid) : null;
+  const after: CellState = { row, col, value, valueKind };
+  if (invalid) {
+    after.invalid = invalid;
+    after.pasteIssue = true;
+  }
+  source.setDirty(row, col, value, after.invalid, valueKind, after.pasteIssue);
+  return { row, col, before: before ? { row, col, ...before } : null, after };
+}
+
 /** 粘贴或清除一批草稿。仅采集受影响的坐标，保留撤销所需的校验错误和表达式类型。 */
 export function applyDraftBatch(
   source: GridDataSource,
-  cells: readonly { row: number; col: number; value?: string | null }[],
-  appendedRows?: number,
+  cells: readonly { row: number; col: number; value?: string | null; invalid?: string }[],
+  extraRowsAfter?: number,
 ): EditEntry {
-  const entry: EditEntry = { label: appendedRows === undefined ? '放弃批量改动' : '粘贴数据', changes: [] };
-  if (appendedRows !== undefined && appendedRows > source.extraRows) {
-    entry.rowDelta = { before: source.extraRows, after: appendedRows };
+  const entry: EditEntry = { label: extraRowsAfter === undefined ? '放弃批量改动' : '粘贴数据', changes: [] };
+  if (extraRowsAfter !== undefined && extraRowsAfter > source.extraRows) {
+    entry.rowDelta = { before: source.extraRows, after: extraRowsAfter };
   }
-  for (const { row, col, value } of cells) {
+  for (const { row, col, value, invalid } of cells) {
     const old = source.dirtyCellAt(row, col);
     if (!old && value === undefined) continue;
     entry.changes.push({
       row, col,
       before: old ? { row, col, ...old, valueKind: old.valueKind ?? 'literal' } : null,
-      after: value === undefined ? null : { row, col, value, valueKind: 'literal' },
+      after: value === undefined ? null : { row, col, value, valueKind: 'literal', ...(invalid ? { invalid, pasteIssue: true } : {}) },
     });
   }
   applyEditEntry(entry, 'redo', source);

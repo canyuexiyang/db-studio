@@ -24,6 +24,9 @@ if (!executablePath) {
 const server = await createServer({
   configFile: join(root, 'apps/desktop/renderer/vite.config.ts'),
   cacheDir: process.env.DB_STUDIO_QUERY_VITE_CACHE ?? join(root, '.tmp/e2e-query-workspace/vite'),
+  // 仅改工作区里的 preview-runtime.cjs 时，Vite 可能沿用上次的 core-import/preview。
+  // 每次查询回归都重新预构建依赖，让浏览器验证当前源码。
+  optimizeDeps: { force: true },
   server: { host: '127.0.0.1', port: 0, hmr: false, watch: null },
 });
 const outcomeHarness = `
@@ -248,8 +251,9 @@ try {
     const steps = page.getByTestId('wizard-steps');
     assert.ok((await steps.boundingBox()).y > title.y + title.height, '步骤须与库表名分行显示');
     assert.match(await steps.locator('[aria-current="step"]').innerText(), /预览校验/);
-    const sql = await page.getByTestId('import-sql-preview').innerText();
-    assert.ok(sql.includes("('9007199254740993', NULL), ('177', ''), ('178', 'NULL'), ('179', '\\\\N')"), sql);
+    const sql = await page.getByTestId('import-sql-preview').locator('pre').innerText();
+    assert.equal(sql, "INSERT INTO `order_db`.`order` (`user_id`, `remark`) VALUES " +
+      "('9007199254740993', NULL), ('177', ''), ('178', 'NULL'), ('179', _utf8mb4 X'5c4e');");
     await page.getByTestId('import-next-4').click();
     await page.getByTestId('import-confirm').click();
     await page.waitForFunction(() => window.importRequest);

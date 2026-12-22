@@ -42,7 +42,7 @@ if (workers.length === 0) {
 console.log(`[copy-workers] 完成：${workers.length} 个 worker`);
 
 // Worker 原样发布为 CJS，直接复用无本地子模块的 TypeScript 实现。
-for (const name of ['sql-ident', 'ssh-tunnel', 'export']) {
+for (const name of ['sql-ident', 'ssh-tunnel', 'export', 'ipc-codec']) {
   const source = join(root, 'packages', `core-${name}`, 'src/index.ts');
   const { outputText } = ts.transpileModule(readFileSync(source, 'utf8'), {
     fileName: source,

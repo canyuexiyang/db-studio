@@ -214,7 +214,7 @@ function editDistanceAtMostOne(a: string, b: string): boolean {
 }
 
 /** 字面量是否闭合（只看单个 token 的原文，代价 O(token) 且与 tokenizer 同口径） */
-function isClosedLiteral(raw: string, quote: string): boolean {
+export function isClosedLiteral(raw: string, quote: string): boolean {
   const backtick = quote === '`';
   for (let i = 1; i < raw.length; i++) {
     const c = raw[i];
@@ -580,9 +580,12 @@ function lintStatement(tokens: SqlToken[], range: StmtRange, schema: Schema, out
       for (const ref of refs) {
         if (ref.alias) aliasToTable.set(ref.alias.toLowerCase(), ref.name);
       }
+      // 按已有深度记录各层最近的左括号，嵌套调用里无需为每个 USING 反向扫描。
+      const openAtDepth: number[] = [];
       for (let k = 0; k < sig.length; k++) {
         if (consumed.has(k)) continue;
         const t = at(k);
+        if (isPunct(t, '(')) openAtDepth[depth[k] + 1] = k;
         if (!isName(t)) continue;
         const name = nameOf(t);
         const lower = name.toLowerCase();
@@ -617,6 +620,18 @@ function lintStatement(tokens: SqlToken[], range: StmtRange, schema: Schema, out
         // 裸列：必须处在「列引用位置」，且不是别名 / 表名 / 函数调用
         if (prev === undefined) continue;
         if (isPunct(prev, '.') || isPunct(next, '(')) continue;
+        // 只跳过筛选预览里充当字符集的裸词，不豁免同名列、带引号的标识符或函数参数。
+        if (t.kind === 'ident' && lower === '_utf8mb4' && next?.kind === 'ident' && upperOf(next) === 'X') {
+          const literal = at(k + 2);
+          if (literal?.kind === 'string' && next.to === literal.from &&
+              literal.raw.length % 2 === 0 && /^'[0-9a-f]*'$/i.test(literal.raw)) continue;
+        }
+        if (t.kind === 'ident' && lower === 'utf8mb4' && depth[k] > 0 && isKw(prev, 'USING') && isPunct(next, ')')) {
+          const open = openAtDepth[depth[k]];
+          const fn = at(open - 1);
+          if (k > open + 2 && (fn?.kind === 'function' || fn?.kind === 'ident') &&
+              upperOf(fn) === 'CHAR' && !isPunct(at(open - 2), '.')) continue;
+        }
         const inColPosition =
           (prev.kind === 'keyword' && COL_PREV_KEYWORDS.has(upperOf(prev)) && !NOT_COL_PREV.has(upperOf(prev))) ||
           isPunct(prev, ',') ||

@@ -43,15 +43,18 @@ import {
   needsValue,
   isRangeOperator,
   isListOperator,
+  isConditionActive,
   isConditionComplete,
   suggestMultiSelect,
   enumOptions,
+  formatListInput,
   parseListInput,
   nextId,
   emptyFilter,
   conditionCount,
   effectiveConditionCount,
   type FilterModel,
+  type FilterGroup,
   type FilterCondition,
   type FilterOperator,
   type LogicOp,
@@ -67,7 +70,7 @@ import {
   searchSavedFilters,
   type SavedFilter,
 } from './savedFilters';
-import { openTableSqlPreview } from './preview';
+import { openTableSqlPreview, type OpenTablePreview } from './preview';
 import { pgWorkspaceTableKey } from '../workspace/postgresWorkspace';
 import { IconPlus, IconX, IconTrash } from '../ui/icons';
 // P1-15：命名对话框的组合期守卫（中文输入法 Enter 是「确认候选词」不是「提交」）
@@ -76,6 +79,11 @@ import { isModalEscape } from '../ui/modalFocus';
 
 export interface FilterBuilderProps {
   model: FilterModel;
+  /** 仅从已生效条件文字进入时，首次挂载定位到该条的值。 */
+  initialConditionId?: string;
+  /** 宿主有应用按钮时，传入同一份草稿的编译结果。 */
+  preview?: OpenTablePreview;
+  mysqlView?: boolean;
   onChange: (next: FilterModel) => void;
   columns: ColumnMeta[];
   /**
@@ -108,7 +116,7 @@ function LogicChips({
   onChange,
   titlePrefix,
 }: {
-  value: LogicOp;
+  value: LogicOp | null;
   onChange: (v: LogicOp) => void;
   titlePrefix: string;
 }) {
@@ -136,8 +144,86 @@ function LogicChips({
   );
 }
 
-export function FilterBuilder({ model, onChange, columns, connId, database, table, schema, onToast }: FilterBuilderProps) {
-  const preview = useMemo(() => openTableSqlPreview(model, schema !== undefined ? columns : undefined), [model, columns, schema]);
+export function setGroupLogic(model: FilterModel, id: string, logic: LogicOp): FilterModel {
+  // 点击组内按钮时同步所有行，包含暂时停用或未填完的条件。
+  return {
+    groups: model.groups.map((g) => g.id !== id ? g : {
+      ...g,
+      logic,
+      conditions: g.conditions.map((c) => c.logic === undefined ? c : { ...c, logic: undefined }),
+    }),
+  };
+}
+
+export function editFilterCondition(c: FilterCondition, patch: Partial<FilterCondition>, columns: ColumnMeta[]): FilterCondition {
+  const next = { ...c, ...patch };
+  if (next.column !== c.column || (next.operator !== c.operator &&
+      !(isListOperator(c.operator) && isListOperator(next.operator)))) delete next.exactValue;
+  if (patch.column !== undefined || patch.values !== undefined) {
+    const col = columns.find(x => x.name === next.column);
+    // 换列时操作符可能不再合法（如文本列换成数值列）。
+    if (col && patch.column !== undefined) {
+      const ops = operatorsForColumn(col);
+      if (!ops.includes(next.operator)) next.operator = ops[0] ?? 'eq';
+    }
+    // 只有实际从 MySQL 多选框选出的列表按字面值绑定，旧清单和自由输入仍识别空值标记。
+    if (patch.values !== undefined && isListOperator(next.operator)) {
+      if (col && !col.postgres && enumOptions(col).length) next.exactValue = 'literal';
+      else delete next.exactValue;
+    }
+  }
+  return next;
+}
+
+function GroupLogic({ group, onChange }: { group: FilterGroup; onChange: (v: LogicOp) => void }) {
+  // 首行没有连接符。组头反馈其余各行的实际选择，混合时不高亮任何一侧。
+  const inherited = group.logic ?? 'AND';
+  const links = group.conditions.slice(1).map((c) => c.logic ?? inherited);
+  const mixed = links.some((logic) => logic !== links[0]);
+  return (
+    <div className="fb-group-head">
+      <span className="fb-group-label">组内条件的连接方式{mixed ? '（混合）' : ''}</span>
+      <LogicChips value={mixed ? null : links[0]} titlePrefix="组内条件" onChange={onChange} />
+    </div>
+  );
+}
+
+export function filterFocusTarget(model: FilterModel, id?: string): { id: string; selector: string } | null {
+  if (id === undefined) return null;
+  const matches = model.groups.flatMap(g => g.conditions).filter(c => c.id === id);
+  if (matches.length !== 1 || !isConditionActive(matches[0])) return null;
+  return { id, selector: needsValue(matches[0].operator) ? '.fb-value input, .fb-value select' : 'select.fb-op' };
+}
+
+/** 只有普通 MySQL 表可切换显示方式，宿主的应用、保存与绑定仍使用原草稿。 */
+export function previewForBuilder(
+  { model, columns, schema, mysqlView, preview }: Pick<FilterBuilderProps, 'model' | 'columns' | 'schema' | 'mysqlView' | 'preview'>,
+  forUnion: boolean,
+): OpenTablePreview {
+  if (forUnion && schema === undefined && !mysqlView) return openTableSqlPreview(model, undefined, true);
+  return preview ?? openTableSqlPreview(model, schema !== undefined ? columns : undefined, mysqlView);
+}
+
+export async function copyWherePreview(
+  preview: OpenTablePreview,
+  getClipboard: () => Pick<Clipboard, 'writeText'> | undefined = () => navigator.clipboard,
+): Promise<string | undefined> {
+  if (preview.error || !preview.where || !preview.label) return;
+  try {
+    const clipboard = getClipboard();
+    if (!clipboard?.writeText) return '复制失败：剪贴板不可用，请手动复制预览';
+    await clipboard.writeText(preview.label);
+    return '已复制 WHERE';
+  } catch {
+    return '复制失败：无法写入剪贴板，请检查权限或手动复制预览';
+  }
+}
+
+export function FilterBuilder({ model, initialConditionId, preview: supplied, mysqlView, onChange, columns, connId, database, table, schema, onToast }: FilterBuilderProps) {
+  const [forUnion, setForUnion] = useState(false);
+  const [copying, setCopying] = useState(false);
+  const preview = useMemo(() => previewForBuilder({ model, columns, schema, mysqlView, preview: supplied }, forUnion),
+    [supplied, model, columns, schema, mysqlView, forUnion]);
   /**
    * 🔴 两个计数刻意不同源：
    *  - `effective` = **会真进 WHERE** 的条件数（`effectiveConditionCount`，与 buildWhere 同判据）
@@ -158,21 +244,17 @@ export function FilterBuilder({ model, onChange, columns, connId, database, tabl
   );
   const skippedCount = Math.max(0, total - effective - disabledCount);
 
-  /**
-   * 新增条件后把焦点送到它的字段下拉（缺陷 4「点击过多」的直接对策）。
-   * 用条件 id 标记目标行，渲染完成后由 effect 查 DOM 聚焦 ——
-   * setState 之后立刻查会拿到旧 DOM（新节点还没挂载）。
-   */
-  const [focusColOf, setFocusColOf] = useState<string | null>(null);
+  // 初次编辑定位到值，新加条件定位到列。消费一次后不随草稿或最近方案变化而抢焦点。
+  const [focusTarget, setFocusTarget] = useState(() => filterFocusTarget(model, initialConditionId));
   const rootRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
-    if (!focusColOf) return;
-    const el = rootRef.current?.querySelector<HTMLSelectElement>(
-      `[data-cond-id="${focusColOf}"] select.fb-col`,
-    );
-    el?.focus();
-    setFocusColOf(null);
-  }, [focusColOf]);
+    if (!focusTarget || !rootRef.current) return;
+    // 条件 id 可来自已保存的方案，只比对属性，不插入选择器。
+    const row = Array.from(rootRef.current.querySelectorAll<HTMLElement>('.filter-cond'))
+      .find(el => el.dataset.condId === focusTarget.id);
+    row?.querySelector<HTMLElement>(focusTarget.selector)?.focus();
+    setFocusTarget(null);
+  }, [focusTarget]);
 
   const patchCondition = useCallback(
     (groupId: string, condId: string, patch: Partial<FilterCondition>) => {
@@ -182,20 +264,7 @@ export function FilterBuilder({ model, onChange, columns, connId, database, tabl
             ? g
             : {
                 ...g,
-                conditions: g.conditions.map((c) => {
-                  if (c.id !== condId) return c;
-                  const next = { ...c, ...patch };
-                  if ((patch.column !== undefined && patch.column !== c.column) ||
-                    (patch.operator !== undefined && patch.operator !== c.operator)) delete next.exactValue;
-                  // 换列时操作符可能不再合法（数值列 → 文本列）→ 回落到"等于"
-                  if (patch.column !== undefined) {
-                    const col = columns.find((x) => x.name === patch.column);
-                    if (col && !operatorsForColumn(col).includes(next.operator)) {
-                      next.operator = operatorsForColumn(col)[0] ?? 'eq';
-                    }
-                  }
-                  return next;
-                }),
+                conditions: g.conditions.map(c => c.id === condId ? editFilterCondition(c, patch, columns) : c),
               },
         ),
       });
@@ -228,7 +297,7 @@ export function FilterBuilder({ model, onChange, columns, connId, database, tabl
               },
         ),
       });
-      setFocusColOf(id);
+      setFocusTarget({ id, selector: 'select.fb-col' });
     },
     [model, onChange, columns, allCondIds],
   );
@@ -264,10 +333,20 @@ export function FilterBuilder({ model, onChange, columns, connId, database, tabl
         },
       ],
     });
-    setFocusColOf(id);
+    setFocusTarget({ id, selector: 'select.fb-col' });
   }, [model, onChange, columns, allCondIds]);
 
   const reset = useCallback(() => onChange(emptyFilter()), [onChange]);
+  const copyBlocked = copying ? '正在复制 WHERE' : preview.error ? '条件无效，请先修正'
+    : !effective || !preview.where || !preview.label ? '无有效条件可复制' : '';
+  const copyPreview = async () => {
+    if (copyBlocked) return;
+    setCopying(true);
+    const message = await copyWherePreview(preview);
+    if (!rootRef.current) return;
+    setCopying(false);
+    if (message) onToast?.(message);
+  };
 
   return (
     <div className="filter-builder" ref={rootRef}>
@@ -277,14 +356,14 @@ export function FilterBuilder({ model, onChange, columns, connId, database, tabl
             <div className="fb-group-join">
               <LogicChips
                 value={g.join ?? 'AND'}
-                titlePrefix="与上一组的连接方式"
+                titlePrefix={g.joinAllPrevious === true ? '与前面整体的连接方式' : '与上一组的连接方式'}
                 onChange={(v) =>
                   onChange({
                     groups: model.groups.map((x) => (x.id === g.id ? { ...x, join: v } : x)),
                   })
                 }
               />
-              <span className="fb-group-index">条件组 {gi + 1}</span>
+              <span className="fb-group-index">条件组 {gi + 1}{g.joinAllPrevious === true ? ' · 连接前面整体' : ''}</span>
             </div>
           ) : model.groups.length > 1 ? (
             <div className="fb-group-join">
@@ -294,18 +373,7 @@ export function FilterBuilder({ model, onChange, columns, connId, database, tabl
 
           {/* 组内逻辑：只在有多于一条条件时才需要（单条时 AND/OR 无意义，藏起来降噪） */}
           {g.conditions.length > 1 ? (
-            <div className="fb-group-head">
-              <span className="fb-group-label">组内条件的连接方式</span>
-              <LogicChips
-                value={g.logic}
-                titlePrefix="组内条件"
-                onChange={(v) =>
-                  onChange({
-                    groups: model.groups.map((x) => (x.id === g.id ? { ...x, logic: v } : x)),
-                  })
-                }
-              />
-            </div>
+            <GroupLogic group={g} onChange={(v) => onChange(setGroupLogic(model, g.id, v))} />
           ) : null}
 
           {g.conditions.length > 0 ? (
@@ -327,6 +395,8 @@ export function FilterBuilder({ model, onChange, columns, connId, database, tabl
                 <ConditionRow
                   key={c.id}
                   cond={c}
+                  postgres={schema !== undefined}
+                  groupLogic={g.logic}
                   index={ci}
                   columns={columns}
                   onChange={(patch) => patchCondition(g.id, c.id, patch)}
@@ -373,15 +443,26 @@ export function FilterBuilder({ model, onChange, columns, connId, database, tabl
         </button>
       </div>
 
-      {/* WHERE 预览：参数化 SQL 原文（红线 2 的可视化证据 —— 值不进文本） */}
+      {/* 展示和复制共用预览全文，应用时仍按模型参数化执行。 */}
       <div className="fb-preview">
         <div className="fb-preview-head">
           <span>WHERE 预览</span>
           <span className="fb-preview-count" data-testid="fb-preview-count">
-            {effective > 0 ? `${effective} 条有效条件` : '无有效条件'}
+            {preview.error ? '条件无效，无法应用' : effective > 0 ? `${effective} 条有效条件` : '无有效条件'}
             {disabledCount > 0 ? ` · ${disabledCount} 条已停用` : ''}
             {skippedCount > 0 ? ` · ${skippedCount} 条未填完已跳过` : ''}
           </span>
+          {schema === undefined && !mysqlView && (
+            <label className="fb-preview-union" title="使用适合 UNION 派生查询的文本写法，不改变筛选的执行方式">
+              <input type="checkbox" data-testid="fb-preview-union" checked={forUnion}
+                onChange={e => setForUnion(e.target.checked)} />
+              用于 UNION（仅预览和复制）
+            </label>
+          )}
+          <button type="button" className="fb-btn sm" data-testid="fb-copy-where"
+            disabled={!!copyBlocked} title={copyBlocked || '复制下方完整 WHERE 预览'} onClick={copyPreview}>
+            {copying ? <><span className="spinner" aria-hidden="true" />复制中</> : '复制 WHERE'}
+          </button>
         </div>
         <pre className="filter-preview" data-testid="fb-preview">
           {preview.error || preview.label || '（无有效条件 → 不加 WHERE，返回全部行）'}
@@ -677,14 +758,93 @@ function SavedFilterBlock(props: {
   );
 }
 
+interface ListEdit {
+  text: string;
+  values: string[];
+  column: string;
+  operator: FilterOperator;
+}
+
+export function listInputValue(cond: FilterCondition, draft?: ListEdit): string {
+  // 仅回显本次编辑产生的数组。最近记录和保存方案可能复用同一个条件 ID。
+  if (draft && draft.values === cond.values && draft.column === cond.column && draft.operator === cond.operator) {
+    return draft.text;
+  }
+  return formatListInput(cond.values ?? []);
+}
+
+interface LineEdit {
+  text: string;
+  value: string;
+}
+
+/** 单行 input 会丢弃 CR 和 LF。只有原值含换行时才转义，路径等普通文字直接回显。 */
+export function lineInputValue(value = '', draft?: LineEdit) {
+  if (draft && draft.value === value) return { text: draft.text, escaped: true };
+  if (!/[\r\n]/.test(value)) return { text: value, escaped: false };
+  const text = value.replace(/[\\\r\n]/g, c => c === '\\' ? '\\\\' : c === '\r' ? '\\r' : '\\n');
+  return { text, escaped: true };
+}
+
+export function editLineInput(text: string): LineEdit {
+  // 一次解码，避免把字面量 \\n 再解成换行。未写完的反斜杠和其他组合保留原文。
+  const value = text.replace(/\\([\\rn])/g, (_, c: string) => c === '\\' ? '\\' : c === 'r' ? '\r' : '\n');
+  return { text, value };
+}
+
+function useLineInput(value: string | undefined, onChange: (value: string) => void) {
+  // 每个端点独立保留输入中的原文，清空重填不切换模式，失焦后按实际值重新判断。
+  const [draft, setDraft] = useState<LineEdit>();
+  const { text, escaped } = lineInputValue(value, draft);
+  const input = {
+    value: text,
+    onChange(e: React.ChangeEvent<HTMLInputElement>) {
+      const next = e.target.value;
+      const edit = escaped ? editLineInput(next) : undefined;
+      setDraft(edit);
+      onChange(edit?.value ?? next);
+    },
+    onBlur: () => setDraft(undefined),
+  };
+  return { input, escaped };
+}
+
+/** 与 core-filter 的绑定规则一致。范围和列表始终按各自的操作符解释。 */
+function inputHint(cond: FilterCondition, postgres: boolean, textColumn: boolean) {
+  const { operator, exactValue } = cond;
+  const equality = operator === 'eq' || operator === 'ne';
+  if (equality && exactValue === 'hex') {
+    return { placeholder: '十六进制，如 00ff', note: '每两个十六进制数字表示一个字节，NULL 不是有效的十六进制值。' };
+  }
+  if (postgres && !textColumn) {
+    return { placeholder: '按字段类型输入', note: 'NULL 也会作为输入值传入，必须符合字段类型。' };
+  }
+  if (postgres || (equality && exactValue === 'literal') ||
+      ['contains', 'notContains', 'startsWith', 'endsWith', 'regexp'].includes(operator)) {
+    const literalContains = !postgres && operator === 'contains' && exactValue === 'literal';
+    return {
+      placeholder: '输入值，NULL 按文本处理',
+      note: literalContains ? '单元格快筛中 % 和 _ 按原文匹配。NULL 按文本传入。' : 'NULL 按文本传入。',
+    };
+  }
+  return {
+    placeholder: '查空值请选择「为空」',
+    note: 'NULL 或 \\N 会转为 SQL NULL。= NULL 和 != NULL 都不会匹配任何行。' +
+      (operator === 'notIn' ? 'NOT IN 列表含 NULL 时也不会匹配任何行。' : ''),
+  };
+}
+
 function ConditionRow(props: {
   cond: FilterCondition;
+  postgres: boolean;
+  groupLogic: LogicOp;
   index: number;
   columns: ColumnMeta[];
   onChange: (patch: Partial<FilterCondition>) => void;
   onRemove: () => void;
 }) {
   const { cond, index, columns, onChange, onRemove } = props;
+  const [listEdit, setListEdit] = useState<ListEdit>();
   const col = columns.find((c) => c.name === cond.column);
   // 🔴 操作符列表来自 core-filter，UI 不自己造 —— 数值列天然没有"包含"
   const ops = col ? operatorsForColumn(col) : (['eq', 'ne'] as FilterOperator[]);
@@ -693,10 +853,18 @@ function ConditionRow(props: {
   const isList = isListOperator(cond.operator);
   const complete = isConditionComplete(cond);
   const enabled = cond.enabled !== false;
-  const multi = col ? suggestMultiSelect(col) : false;
-  const options = col ? enumOptions(col) : [];
+  const options = isList && col && suggestMultiSelect(col) ? enumOptions(col) : [];
+  const hint = inputHint(cond, props.postgres, ops.includes('contains'));
+  const note = options.length && !props.postgres ? '选项中的 NULL 按文本传入。' : hint.note;
+  const title = note + '查询或排除空值请选择「为空」或「不为空」。' +
+    (col?.comment ? '\n' + col.comment : '');
+  const first = useLineInput(showValue && !isList ? cond.value : undefined, value => onChange({ value }));
+  const last = useLineInput(isRange ? cond.value2 : undefined, value2 => onChange({ value2 }));
+  const escapedFields = isRange
+    ? [first.escaped && '起始值', last.escaped && '结束值'].filter(Boolean).join('和')
+    : first.escaped && '当前值';
 
-  return (
+  const row = (
     <div
       className={`filter-cond${complete ? '' : ' incomplete'}${enabled ? '' : ' disabled'}`}
       data-cond-id={cond.id}
@@ -717,7 +885,7 @@ function ConditionRow(props: {
       {/* 逻辑连接符：第一条前面没有东西可连，但要占位以保持网格对齐 */}
       {index > 0 ? (
         <LogicChips
-          value={cond.logic ?? 'AND'}
+          value={cond.logic ?? props.groupLogic ?? 'AND'}
           titlePrefix="与上一条的连接方式"
           onChange={(v) => onChange({ logic: v })}
         />
@@ -759,26 +927,33 @@ function ConditionRow(props: {
         {!showValue ? (
           <span className="fb-value-none">无需填值</span>
         ) : isList ? (
-          multi && options.length > 0 ? (
+          options.length > 0 ? (
             <select
               className="fb-select fb-multi"
               multiple
               value={cond.values ?? []}
-              title="多选：按住 ⌘ 逐个点选"
+              title={`按住 ⌘ 逐个点选。${title}`}
               onChange={(e) => onChange({ values: Array.from(e.target.selectedOptions).map((o) => o.value) })}
             >
               {options.map((o) => (
                 <option key={o} value={o}>
-                  {o}
+                  {o === '' ? '空字符串' : o}
                 </option>
               ))}
             </select>
           ) : (
             <input
               className="fb-input"
-              placeholder="逗号分隔，如 a,b,c"
-              value={(cond.values ?? []).join(',')}
-              onChange={(e) => onChange({ values: parseListInput(e.target.value) })}
+              placeholder="逗号分隔，空串写 ''"
+              title={"空串写 ''，空片段忽略。含逗号、首尾空格或换行时，在 JSON 字符串前加 @，如 @\"a,b\"、@\"a\\nb\"。两个单引号原文写 @\"''\"。\n" + title}
+              value={listInputValue(cond, listEdit)}
+              onChange={(e) => {
+                const text = e.target.value;
+                const values = parseListInput(text);
+                setListEdit({ text, values, column: cond.column, operator: cond.operator });
+                onChange({ values });
+              }}
+              onBlur={() => setListEdit(undefined)}
             />
           )
         ) : isRange ? (
@@ -786,29 +961,23 @@ function ConditionRow(props: {
             <input
               className="fb-input"
               placeholder="起始值"
-              title="区间起始（填 NULL 表示真 NULL）"
-              value={cond.value ?? ''}
-              onChange={(e) => onChange({ value: e.target.value })}
+              title={`区间起始值。${title}`}
+              {...first.input}
             />
             <span className="fb-range-sep">至</span>
             <input
               className="fb-input"
               placeholder="结束值"
-              title="区间结束"
-              value={cond.value2 ?? ''}
-              onChange={(e) => onChange({ value2: e.target.value })}
+              title={`区间结束值。${title}`}
+              {...last.input}
             />
           </>
         ) : (
           <input
             className="fb-input"
-            placeholder={
-              col?.comment
-                ? `${OPERATOR_LABELS[cond.operator]}：${col.comment}`
-                : '输入值（NULL 表示真 NULL）'
-            }
-            value={cond.value ?? ''}
-            onChange={(e) => onChange({ value: e.target.value })}
+            placeholder={hint.placeholder}
+            title={title}
+            {...first.input}
           />
         )}
       </span>
@@ -820,5 +989,13 @@ function ConditionRow(props: {
         <IconX size={11} />
       </button>
     </div>
+  );
+  return (
+    <>
+      {row}
+      {escapedFields && (
+        <div className="fb-group-label">{escapedFields}使用转义输入。{'\\r 回车，\\n 换行，\\\\ 反斜杠。'}</div>
+      )}
+    </>
   );
 }

@@ -35,7 +35,7 @@ export function useDataNavigation(
           });
         }
       } else {
-        history.record(active);
+        history.record(active, active.table.postgres ? active.table.columns : undefined, active.table.kind === 'view');
       }
     }
     // 历史本身不保存 React 状态，只有切换或刷新后才需要重算按钮。

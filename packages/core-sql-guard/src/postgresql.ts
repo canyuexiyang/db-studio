@@ -7,6 +7,7 @@ type IdentifierMap = ReadonlyMap<string, string>;
 
 interface ParsedStatement {
   original: string;
+  text: string;
   ast: Node;
   identifiers: IdentifierMap;
 }
@@ -121,10 +122,66 @@ function parseStatement(original: string): ParsedStatement | null {
     const result = parser.astify(text, { database: 'PostgreSQL' });
     if (Array.isArray(result)) return null;
     const ast = record(result);
-    return typeof ast.type === 'string' ? { original, ast, identifiers } : null;
+    return typeof ast.type === 'string' ? { original, text, ast, identifiers } : null;
   } catch {
     return null;
   }
+}
+
+/**
+ * 解析器会把 int04 归成 INT4，还可能将 ::int8x 拆成 INT8 和别名 x。
+ * 只在 scanPgSql 已替换注释和引号内容的副本上核对目标词。CAST 内只看本层 AS，
+ * 不干扰子查询的列别名。此处只能拒绝，语句与表达式仍须完整通过 AST 检查。
+ */
+function knownCastNames(text: string): boolean {
+  if (!/::|cast\s*\(/i.test(text)) return true;
+  const tokens = /::|[\w$\u0080-\uffff]+|[^ \t\n\r\f]/g;
+  const next = () => tokens.exec(text)?.[0];
+  const nesting: boolean[] = [];
+  let previous = '';
+  for (let word = next(); word; word = next()) {
+    if (word === '(') nesting.push(/^cast$/i.test(previous));
+    else if (word === ')') nesting.pop();
+    else if (word === '::' || (nesting.at(-1) && /^as$/i.test(word))) {
+      const target = next();
+      if (!target || !/^[a-z0-9]+$/i.test(target)) return false;
+      let name = target.toUpperCase();
+      if (name === 'DOUBLE' && /^precision$/i.test(next() ?? '')) name = 'DOUBLE PRECISION';
+      if (!castTypes.has(name)) return false;
+    }
+    previous = word;
+  }
+  return true;
+}
+
+function safeCastType(value: unknown): boolean {
+  const target = record(value);
+  const { dataType, suffix, length, scale } = target;
+  if (!keysOnly(target, '|dataType|suffix|length|scale|parentheses|') || typeof dataType !== 'string'
+    || ('suffix' in target && (!Array.isArray(suffix) || suffix.length !== 0))) return false;
+
+  if (!('parentheses' in target)) {
+    if ('scale' in target) return false;
+    if (!('length' in target)) return castTypes.has(dataType);
+    // INT2/4/8、FLOAT4/8 的数字被单独保存为 length，不是括号中的类型修饰。
+    return (dataType === 'INT' || dataType === 'FLOAT') && Number.isSafeInteger(length)
+      && castTypes.has(dataType + length);
+  }
+  if (target.parentheses !== true || typeof length !== 'number' || !Number.isSafeInteger(length)) return false;
+  if (dataType === 'NUMERIC' || dataType === 'DECIMAL') {
+    // PostgreSQL 允许小数位多于总精度。当前解析器仅支持非负的小数位。
+    return length >= 1 && length <= 1000
+      && (scale === null || (typeof scale === 'number' && Number.isSafeInteger(scale) && scale >= 0 && scale <= 1000));
+  }
+  if ('scale' in target) return false;
+  if (dataType === 'VARCHAR') return length >= 1 && length <= 10_485_760;
+  return (dataType === 'TIME' || dataType === 'TIMESTAMP' || dataType === 'TIMESTAMPTZ') && length >= 0 && length <= 6;
+}
+
+function safeCastTargets(node: Node): boolean {
+  return Array.isArray(node.target) && node.target.length > 0
+    && (node.symbol === '::' || (node.symbol === 'as' && node.target.length === 1))
+    && node.target.every(safeCastType);
 }
 
 function pureFunction(node: Node, statement: ParsedStatement, options: ReadScope): boolean {
@@ -189,12 +246,8 @@ function safeExpr(value: unknown, statement: ParsedStatement, options: ReadScope
             && (branch.type === 'when' ? expr(branch.cond) : branch.type === 'else');
         });
     case 'cast':
-      return keysOnly(node, '|type|expr|target|keyword|symbol|parentheses|') && expr(node.expr)
-        && listOf(node.target, (part) => {
-          const target = record(part);
-          return keysOnly(target, '|dataType|suffix|length|scale|') && typeof target.dataType === 'string'
-            && castTypes.has(target.dataType) && Array.isArray(target.suffix) && target.suffix.length === 0;
-        });
+      return keysOnly(node, '|type|expr|target|keyword|symbol|parentheses|') && node.keyword === 'cast'
+        && safeCastTargets(node) && expr(node.expr);
     default:
       return false;
   }
@@ -236,6 +289,11 @@ function safeSelect(ast: Node, statement: ParsedStatement, options: ReadScope): 
     && keysOnly(limit, '|seperator|value|') && (ast.limit == null || listOf(limit.value, expr))
     && listOf(ast.columns, (column) => {
       const item = record(column);
+      // 参数、引号列名、子查询或 CAST(...) 后接 :: 时，结果列本身是 cast，tail 必须为空。
+      if (item.type === 'cast') {
+        return keysOnly(item, '|type|expr|symbol|target|as|tail|') && item.symbol === '::' && item.tail === undefined
+          && (item.as === null || typeof item.as === 'string') && safeCastTargets(item) && expr(item.expr);
+      }
       return keysOnly(item, '|type|expr|as|') && expr(item.expr);
     })
     && (ast.where == null || expr(ast.where))
@@ -275,7 +333,8 @@ export function checkPgReadOnly(sql: string, options: PgReadOnlyOptions): GuardR
     const { ast, identifiers } = statement;
     const type = String(ast.type);
     try {
-      if (!(type === 'select' && safeSelect(ast, statement, options)) && !(type === 'show' && safeShow(ast, identifiers))) {
+      if (!(type === 'select' && safeSelect(ast, statement, options) && knownCastNames(statement.text))
+        && !(type === 'show' && safeShow(ast, identifiers))) {
         return {
           ...denied(spans.length > 1 ? 'multi-statement-rejected' : 'not-in-whitelist',
             options.requireQualifiedRelations

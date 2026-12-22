@@ -24,8 +24,9 @@
  *  - xlsx/json/sql：忽略 options（列名行是 Excel 结构必需 / JSON 自带键 / SQL 无表头概念）
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { Backend } from '../backend';
+import { csvDelimiterError, type ExportResult } from '@dbstudio/core-export';
 import type { TableMeta } from '@dbstudio/core-schema-cache';
 import { toOpenTableFilter, type FilterModel } from '@dbstudio/core-filter';
 import {
@@ -36,7 +37,7 @@ import {
   type ScopeFacts,
 } from './exportScope';
 import type { GridSnapshotSource } from '../grid/exportSnapshot';
-import { startTransferTask, type TransferTasks } from './transferTasks';
+import { startTransferTask, xlsxCorrectionText, type TransferTasks } from './transferTasks';
 import { IconCheck, IconGear, IconX } from '../ui/icons';
 import { useEscapeClose } from '../ui/useEscapeClose';
 
@@ -59,12 +60,9 @@ const DELIMITER_PRESETS: { label: string; value: string }[] = [
   { label: '竖线 |', value: '|' },
 ];
 
-interface ExportMsg {
+interface ExportMsg extends Partial<ExportResult> {
   type: 'progress' | 'done' | 'error' | 'cancelled';
   jobId: string;
-  rowsWritten?: number;
-  elapsedMs?: number;
-  bytes?: number;
   message?: string;
   /** E4 整库进度扩展：当前表与表序号（单表导出不下发） */
   table?: string;
@@ -108,6 +106,18 @@ export interface ExportModalProps {
   onToast: (msg: string) => void;
 }
 
+export function ExportDone({ result }: { result: Partial<ExportResult> }) {
+  const { rowsWritten = 0, elapsedMs = 0, bytes = 0, xlsxCorrections } = result;
+  const size = bytes > 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : bytes > 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`;
+  return (
+    <div className="export-done" data-testid="export-done">
+      <p><IconCheck /> 导出完成</p>
+      <p>共 {rowsWritten.toLocaleString()} 行 · {(elapsedMs / 1000).toFixed(1)}s · {size}</p>
+      {xlsxCorrections ? <p>{xlsxCorrectionText(xlsxCorrections)}</p> : null}
+    </div>
+  );
+}
+
 export function ExportModal({
   backend,
   connId,
@@ -140,14 +150,13 @@ export function ExportModal({
   const [onlyVisibleColumns, setOnlyVisibleColumns] = useState(locallyFiltered);
   const [advOpen, setAdvOpen] = useState(false);
   const [delimiter, setDelimiter] = useState<string>(',');
+  const issueId = useId();
+  const delimiterError = format === 'csv' ? csvDelimiterError(delimiter) : undefined;
   const [encoding, setEncoding] = useState<'utf8' | 'utf8-bom'>('utf8');
   const [nullText, setNullText] = useState<string>('\\N');
   const [includeHeader, setIncludeHeader] = useState<boolean>(true);
   const [phase, setPhase] = useState<'pick' | 'running' | 'done' | 'error'>('pick');
-  const [rows, setRows] = useState(0);
-  const [elapsed, setElapsed] = useState(0);
-  const [bytes, setBytes] = useState(0);
-  const [tableProgress, setTableProgress] = useState<{ name: string; index: number; count: number } | null>(null);
+  const [progress, setProgress] = useState<ExportMsg | null>(null);
   const [error, setError] = useState<string | null>(null);
   const jobIdRef = useRef<string | null>(null);
   const [jobReady, setJobReady] = useState(false);
@@ -187,15 +196,9 @@ export function ExportModal({
   // 订阅进度推送（挂载一次）
   const receiveEvent = useCallback((msg: ExportMsg) => {
       if (!jobIdRef.current || msg.jobId !== jobIdRef.current) return;
-      if (msg.type === 'progress') {
-        setRows(msg.rowsWritten ?? 0);
-        setElapsed(msg.elapsedMs ?? 0);
-        setTableProgress(msg.table ? { name: msg.table, index: msg.tableIndex ?? 0, count: msg.tableCount ?? 0 } : null);
-      } else if (msg.type === 'done') {
-        setRows(msg.rowsWritten ?? 0);
-        setElapsed(msg.elapsedMs ?? 0);
-        setBytes(msg.bytes ?? 0);
-        setPhase('done');
+      if (msg.type === 'progress' || msg.type === 'done') {
+        setProgress(current => current?.type === 'done' ? current : msg);
+        if (msg.type === 'done') setPhase('done');
       } else if (msg.type === 'error') {
         setError(msg.message ?? '导出失败');
         setPhase('error');
@@ -224,7 +227,7 @@ export function ExportModal({
   );
 
   const start = useCallback(async () => {
-    if (startingRef.current) return;
+    if (startingRef.current || delimiterError) return;
     startingRef.current = true;
     let jobId: string | null = null;
     try {
@@ -257,9 +260,7 @@ export function ExportModal({
       }
 
       setPhase('running');
-      setRows(0);
-      setElapsed(0);
-      setTableProgress(null);
+      setProgress(null);
       setError(null);
 
       const started = await startTransferTask(tasks, { kind: 'export', title: targetName }, () => backend.exportStart({
@@ -306,7 +307,7 @@ export function ExportModal({
     } finally {
       startingRef.current = false;
     }
-  }, [backend, connId, database, format, table, sql, columns, hasSql, dbScope, delimiter, encoding, nullText, includeHeader, scope, exportFilter, resultColumns, snapshot, visibleColumns, onlyVisible, onToast, tasks, receiveEvent, postgres, snapshotQueryId]);
+  }, [backend, connId, database, format, table, sql, columns, hasSql, dbScope, delimiter, delimiterError, encoding, nullText, includeHeader, scope, exportFilter, resultColumns, snapshot, visibleColumns, onlyVisible, onToast, tasks, receiveEvent, postgres, snapshotQueryId]);
 
   const cancel = useCallback(async () => {
     if (!jobIdRef.current) return;
@@ -316,8 +317,6 @@ export function ExportModal({
 
   // Esc 关闭退路：与遮罩点击 /「取消」按钮共用 onClose；running 阶段遮罩都不关，Esc 同样不绕过。
   useEscapeClose(onClose, phase !== 'running', ':has(> .export-modal)');
-
-  const fmtBytes = (n: number) => (n > 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n > 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`);
 
   // 标题里的导出对象（B7：自定义 SQL 时隐藏表名语义）
   const targetLabel = hasSql ? `查询结果（${database || '未指定库'}）` : dbScope ? `${database}（整库）` : `${database}.${table?.name ?? ''}`;
@@ -445,6 +444,8 @@ export function ExportModal({
                               placeholder="自定义"
                               title="自定义分隔符（1~4 个字符）"
                               aria-label="自定义分隔符"
+                              aria-invalid={!!delimiterError}
+                              aria-describedby={delimiterError ? issueId : undefined}
                             />
                           </div>
                         </div>
@@ -500,32 +501,31 @@ export function ExportModal({
           ) : phase === 'running' ? (
             <div className="export-progress" data-testid="export-progress">
               <div className="export-stat">
-                已导出 {rows.toLocaleString()} 行
-                {tableProgress ? ` · ${tableProgress.name}（${tableProgress.index}/${tableProgress.count}）` : ''} ·{' '}
-                {(elapsed / 1000).toFixed(1)}s
+                已导出 {(progress?.rowsWritten ?? 0).toLocaleString()} 行
+                {progress?.table ? ` · ${progress.table}（${progress.tableIndex ?? 0}/${progress.tableCount ?? 0}）` : ''} ·{' '}
+                {((progress?.elapsedMs ?? 0) / 1000).toFixed(1)}s
               </div>
               <div className="export-bar">
                 <div className="export-bar-fill indeterminate" />
               </div>
             </div>
           ) : phase === 'done' ? (
-            <div className="export-done" data-testid="export-done">
-              <p><IconCheck /> 导出完成</p>
-              <p>
-                共 {rows.toLocaleString()} 行 · {(elapsed / 1000).toFixed(1)}s · {fmtBytes(bytes)}
-              </p>
-            </div>
+            <ExportDone result={progress ?? {}} />
           ) : (
             <div className="export-error" data-testid="export-error">
               <p><IconX /> {error}</p>
             </div>
           )}
         </div>
+        {phase === 'pick' && delimiterError && (
+          <span className="export-hint" id={issueId} role="alert"><b className="bad">{delimiterError}</b></span>
+        )}
         <footer>
           {phase === 'pick' ? (
             <>
               <button onClick={onClose}>取消</button>
-              <button className="primary" disabled={!selectedScope?.enabled} onClick={() => void start()} data-testid="export-start">
+              <button className="primary" disabled={!selectedScope?.enabled || !!delimiterError}
+                title={delimiterError ?? selectedScope?.disabledReason ?? undefined} onClick={() => void start()} data-testid="export-start">
                 选择位置并导出
               </button>
             </>

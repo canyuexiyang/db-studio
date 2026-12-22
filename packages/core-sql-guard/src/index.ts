@@ -16,6 +16,8 @@
  */
 
 import pkg from 'node-sql-parser';
+import { jsonExplainSelect } from './mysql-explain';
+import { mysqlFilterSelect } from './mysql-filter';
 import {
   checkPgMutation, checkPgReadOnly, extractPgSingleTable, pgStatementKind, type PgReadOnlyOptions, type PgSqlTarget,
 } from './postgresql';
@@ -149,6 +151,20 @@ function parseStatements(sql: string, dialect: Dialect): { asts: any[] } | { err
   }
 }
 
+/** 仅补充只读判定与结果分类，不向写入口或源表检测暴露解析副本。 */
+function parseMysqlRead(sql: string): ReturnType<typeof parseStatements> {
+  const parsed = parseStatements(sql, 'mysql');
+  if ('error' in parsed && /\bEXPLAIN\b/i.test(sql)) {
+    const expr = jsonExplainSelect(sql, body => parser.astify(body, { database: 'MySQL' }));
+    if (expr) return { asts: [{ type: 'explain', expr }] };
+  }
+  if ('error' in parsed && /(?:_utf8mb4|char\()/i.test(sql)) {
+    const select = mysqlFilterSelect(sql, body => parser.astify(body, { database: 'MySQL' }));
+    if (select) return { asts: [select] };
+  }
+  return parsed;
+}
+
 /** 去掉注释与多余空白，用于 FOR UPDATE 等解析器未覆盖的副作用检测 */
 function stripCommentsAndNormalize(s: string): string {
   return s
@@ -245,7 +261,7 @@ export function checkReadOnly(sql: string, dialect: Dialect, options: PgReadOnly
     return reject('empty', '空语句');
   }
 
-  const parsed = parseStatements(sql, dialect);
+  const parsed = parseMysqlRead(sql);
 
   if ('error' in parsed) {
     // fail-closed：解析失败一律拒绝。
@@ -596,7 +612,7 @@ export function statementKindOf(sql: string, dialect: Dialect = 'mysql'): Statem
   if (dialect === 'postgresql') return pgStatementKind(sql);
   if (!sql || !sql.trim()) return 'other';
 
-  const parsed = parseStatements(sql, dialect);
+  const parsed = parseMysqlRead(sql);
   if ('error' in parsed) return 'other';
 
   const type = String(parsed.asts[0]?.type ?? '').toLowerCase();

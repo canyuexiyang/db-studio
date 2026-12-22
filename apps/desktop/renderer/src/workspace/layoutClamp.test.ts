@@ -1,11 +1,69 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   clampLayoutJoint,
   clampW,
+  detailExpandWidth,
+  SIDEBAR_RESERVE_W,
   SIDEBAR_W,
   DETAIL_W,
   WORKSPACE_MIN_W,
 } from './layoutClamp';
+
+describe('缩窗首帧与 React 的详情栏折叠门槛', () => {
+  it('默认 1080px 恰好展开，900 到 1079px 必须直接给主区留出折叠后的空间', () => {
+    const layout = { sidebarW: 240, detailW: 320 };
+    const threshold = detailExpandWidth(layout);
+    expect(threshold).toBe(1080);
+    for (let w = 900; w < threshold; w++) {
+      expect(detailExpandWidth(clampLayoutJoint(layout, w))).toBeGreaterThan(w);
+    }
+  });
+
+  it('偏好宽度、联合收口及拖动后的非整百宽度，都与主区 520px 原判据一致', () => {
+    for (const sidebarW of [180, 239, 358, 405, 520]) {
+      for (const detailW of [220, 276, 320, 490, 600]) {
+        const layout = { sidebarW, detailW };
+        const edge = sidebarW + detailW + 520;
+        for (const w of [900, 1040, edge - 1, edge, edge + 1, 1810]) {
+          const effective = clampLayoutJoint(layout, w);
+          const expanded = w - effective.sidebarW - effective.detailW >= 520;
+          expect(w >= detailExpandWidth(layout)).toBe(expanded);
+          expect(w >= detailExpandWidth(effective)).toBe(expanded);
+        }
+      }
+    }
+  });
+
+  it('从大窗口缩窄到 900px 时，第一帧侧栏即让位，和联合收口结果一致', () => {
+    expect(SIDEBAR_RESERVE_W).toBe(320 + 220);
+    for (const sidebarW of [180, 240, 345, 395, 440, 480, 520, 249]) {
+      for (const w of [900, 920, 1059, 1060, 1520]) {
+        const firstFrame = Math.min(sidebarW, Math.max(SIDEBAR_W.min, w - SIDEBAR_RESERVE_W));
+        expect(firstFrame).toBe(clampLayoutJoint({ sidebarW, detailW: 600 }, w).sidebarW);
+      }
+    }
+    const css = readFileSync(new URL('../styles.css', import.meta.url), 'utf8');
+    expect(css).toContain(`--sidebar-min-w: ${SIDEBAR_W.min}px;`);
+    expect(css).toContain(`--sidebar-reserve: ${SIDEBAR_RESERVE_W}px;`);
+    expect(css).toContain('max-width: max(var(--sidebar-min-w), 100vw - var(--sidebar-reserve));');
+    const app = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
+    expect(app).toContain("'--sidebar-min-w': `${SIDEBAR_W.min}px`");
+    expect(app).toContain("'--sidebar-reserve': `${SIDEBAR_RESERVE_W}px`");
+  });
+
+  it('不等 resize 回调，用视口而非缩放后的容器宽度约束停靠详情，排除浮层与手动收起', () => {
+    const css = readFileSync(new URL('../styles.css', import.meta.url), 'utf8');
+    const rule = css.match(/\.app > \.detail-panel:not\(\.collapsed\):not\(\.detail-floating\)\s*\{([^}]*)\}/)?.[1];
+    expect(rule).toBeDefined();
+    expect(rule).toContain('max-width: max(var(--detail-rail-w), sign(100vw - var(--detail-expand-at) + 0.5px) * var(--detail-w))');
+    expect(css).toContain('--detail-rail-w: 32px;');
+    expect(css).toContain('.detail-panel.collapsed { flex-basis: var(--detail-rail-w);');
+    const app = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
+    expect(app).toContain('const narrow = winW < detailExpandAt;');
+    expect(app).toContain("'--detail-expand-at': `${detailExpandAt}px`");
+  });
+});
 
 describe('clampW', () => {
   it('落在区间内不变、越界收到边界、小数四舍五入', () => {

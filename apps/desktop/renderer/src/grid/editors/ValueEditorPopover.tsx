@@ -21,6 +21,7 @@ import { DateTimeCellEditor } from './DateTimeCellEditor';
 import { TextCellEditor } from './TextCellEditor';
 import {
   DEFAULT_KEYWORD,
+  enumNullReason,
   validateEnumValue,
   type ColumnTypeInfo,
   type GridValueKind,
@@ -45,6 +46,8 @@ export interface ValueEditorPopoverProps {
   emptyState: MenuItemState;
   /** 「设为 NULL」可用性（宿主的 canSetNull） */
   canSetNull: boolean;
+  /** 宿主列的真实可空性，未知时保留原行为。 */
+  nullable?: boolean | null;
   /** 「使用默认值」可用性 + 原因 */
   useDefaultState: MenuItemState;
   /** 「使用默认值」的语境说明（INSERT 省略列 vs UPDATE DEFAULT） */
@@ -75,6 +78,7 @@ export function ValueEditorPopover({
   isInsertRow,
   emptyState,
   canSetNull,
+  nullable,
   useDefaultState,
   useDefaultHint,
   originalValue,
@@ -98,15 +102,15 @@ export function ValueEditorPopover({
    * 把非法值带到「好」按钮：① 打开浮层时本格数据就比 schema 新（历史遗留值）；
    * ② `TextCellEditor` 分支没有出现枚举时（定义值缺失退回文本编辑）。
    * 这两条若直接提交，非法枚举就会落进脏格 —— 与「不合法枚举不写入」的验收冲突。
-   * 校验用 valueEditorModel 的 `validateEnumValue`（唯一口径），null 不在这里拦：
-   * 「设为 NULL」是独立按钮的显式动作，语义本来就是写 NULL。
+   * 成员校验和 SQL NULL 约束分开，文字 NULL 仍然是普通成员。
    */
+  const nullReason = enumNullReason(info.kind, nullable);
   const enumError = useMemo(() => {
     if (info.kind !== 'enum') return '';
-    if (value === null) return '';
+    if (value === null) return nullReason;
     const r = validateEnumValue(info.enumValues, value);
     return r.ok ? '' : r.reason;
-  }, [info, value]);
+  }, [info, value, nullReason]);
 
   /**
    * 提交当前工作值。
@@ -120,7 +124,9 @@ export function ValueEditorPopover({
     onCommit(value, 'literal');
   };
   const commitEmpty = () => onCommit('', 'literal');
-  const commitNull = () => onCommit(null, 'literal');
+  const commitNull = () => {
+    if (canSetNull && !nullReason) onCommit(null, 'literal');
+  };
 
   /**
    * T25：「使用默认值」的两条路（与 resolveValueEdit 同一口径）。
@@ -193,7 +199,7 @@ export function ValueEditorPopover({
            而不是给一个只能瞎猜的下拉（红线 6）。
       */}
       {isEnum ? (
-        <EnumCellEditor values={info.enumValues ?? []} value={value} onChange={setValue} />
+        <EnumCellEditor values={info.enumValues ?? []} value={value} nullable={nullable} onChange={setValue} />
       ) : isDateTime ? (
         <DateTimeCellEditor value={value} info={info} onChange={setValue} />
       ) : (
@@ -219,8 +225,8 @@ export function ValueEditorPopover({
           type="button"
           className="ce-pop-btn"
           data-testid="ce-btn-null"
-          disabled={!canSetNull}
-          title={canSetNull ? '写入 SQL NULL（不是空串）' : '不可编辑，或本格原始值已是 NULL'}
+          disabled={!canSetNull || !!nullReason}
+          title={nullReason || (canSetNull ? '写入 SQL NULL（不是空串）' : '不可编辑，或本格原始值已是 NULL')}
           onClick={commitNull}
         >
           设为 NULL

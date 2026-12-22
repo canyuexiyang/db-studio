@@ -6,14 +6,75 @@ import {
   dateToExcelSerial,
   columnName,
   csvRow,
+  makeCsvCellWriter,
   makePgCsvCellWriter,
+  mysqlTextLiteral,
+  pgTextLiteral,
   excelWriterOptions,
   markdownEscapeCell,
+  markdownCellText,
+  makeMarkdownCellWriter,
   toMarkdownTable,
   XLSX_MAX_CELL_CHARS,
 } from './index.js';
 
+describe('PostgreSQL 文本字面量不依赖 standard_conforming_strings', () => {
+  it('普通单引号双写，保留空串、真实替换字符、补充平面字符与前后空格', () => {
+    expect(pgTextLiteral('')).toBe("''");
+    expect(pgTextLiteral(" O'Neill�🌙 ")).toBe("' O''Neill�🌙 '");
+    expect(pgTextLiteral('NULL')).toBe("'NULL'");
+  });
+
+  it('真实控制字符与反斜杠开头的普通文本互不混淆', () => {
+    expect(pgTextLiteral("a\\n\\'b\n\t\r\\")).toBe(String.raw`E'a\\n\\''b\u000a\u0009\u000d\\'`);
+    for (const code of [...Array.from({ length: 159 }, (_, i) => i + 1), 0x2028, 0x2029]) {
+      const character = String.fromCodePoint(code);
+      if (code < 32 || code >= 127) {
+        expect(pgTextLiteral(character)).toBe("E'\\u" + code.toString(16).padStart(4, '0') + "'");
+      } else if (character === '\\') {
+        expect(pgTextLiteral(character)).toBe("E'\\\\'");
+      } else {
+        expect(pgTextLiteral(character)).toBe(character === "'" ? "''''" : "'" + character + "'");
+      }
+    }
+  });
+
+  it.each(['\0', '\ud800', '\udfff'])('拒绝不可表示的字符 %j，不泄露内容', value => {
+    expect(() => pgTextLiteral('机密' + value)).toThrow(/PostgreSQL/);
+    expect(() => pgTextLiteral('机密' + value)).not.toThrow(/机密/);
+  });
+});
+
+describe('MySQL 文本字面量在两种反斜杠模式下都能还原', () => {
+  it('普通文本只双写单引号，保留空串、空格、问号和补充平面字符', () => {
+    expect(mysqlTextLiteral('')).toBe("''");
+    expect(mysqlTextLiteral(" O'Reilly'?中文🌙 ")).toBe("' O''Reilly''?中文🌙 '");
+    expect(mysqlTextLiteral('NULL')).toBe("'NULL'");
+  });
+
+  it.each(['\\', '\0', '\b', '\t', '\n', '\r', '\x1a', '\x1f', '\x7f', '\u0085', '\u2028', '\u2029'])(
+    '特殊字符 %j 连同整个文本按 UTF-8 编码为小写十六进制字面量', separator => {
+      const text = "首'🌙" + separator + "𠮷'尾";
+      expect(mysqlTextLiteral(text)).toBe("_utf8mb4 X'" + Buffer.from(text).toString('hex') + "'");
+    },
+  );
+});
+
 describe('sanitizeCell（PRD Q6：超长文本与非法字符）', () => {
+  it('剔除 XML 禁用字符和孤立代理项，保留合法补充平面、空白和替换字符', () => {
+    const valid = '字\t\n\r�\u{10000}\u{1fffe}\u{10ffff}';
+    expect(sanitizeCell(valid)).toEqual({ value: valid, truncated: false });
+    expect(sanitizeCell('a\x7fb')).toEqual({ value: 'ab', truncated: true });
+    expect(sanitizeCell('\ud800' + valid + '\udfff\ufffe\uffff')).toEqual({ value: valid, truncated: true });
+  });
+
+  it('先清理再按 UTF-16 容量截断，末尾仅余一个单元时不保留半个补充字符', () => {
+    const prefix = '长'.repeat(32_765);
+    expect(sanitizeCell(prefix + '𠀀')).toEqual({ value: prefix + '𠀀', truncated: false });
+    expect(sanitizeCell('\uffff' + prefix + '𠀀x')).toEqual({ value: prefix + '𠀀', truncated: true });
+    expect(sanitizeCell(prefix + '文𠀀x')).toEqual({ value: prefix + '文', truncated: true });
+  });
+
   it('超长文本截断到 32767 并标记 truncated', () => {
     const long = 'x'.repeat(XLSX_MAX_CELL_CHARS + 500);
     const r = sanitizeCell(long);
@@ -93,6 +154,21 @@ describe('columnName（A1 列名）', () => {
 });
 
 describe('csvRow（RFC 4180）', () => {
+  it.each([
+    [',', '空,值', '"空,值"'],
+    [';', '空,值', '空,值'],
+    [';', '缺;"失"', '"缺;""失"""'],
+    ['\t', 'a\tb', '"a\tb"'],
+    ['|', '未|填', '"未|填"'],
+    [',', '"', '""""'],
+    [',', 'a\rb\nc\r\nd', '"a\rb\nc\r\nd"'],
+    [',', '\\N', '\\N'],
+    [',', '', ''],
+  ])('自定义 NULL 文本按当前分隔符转义（%j，%j）', (delimiter, nullText, expected) => {
+    const write = makeCsvCellWriter(delimiter, nullText);
+    expect([null, undefined, nullText, '', false, 0].map(write)).toEqual([expected, expected, expected, '', 'false', '0']);
+  });
+
   it('普通值逗号连接', () => {
     expect(csvRow([1, 'a', true])).toBe('1,a,true');
   });
@@ -130,6 +206,54 @@ describe('csvRow（RFC 4180）', () => {
   });
 });
 
+describe('二进制导出按有效视图保留字节', () => {
+  it.each(['Buffer', 'Uint8Array'])('%s 的 CSV、Markdown、Excel 统一为小写十六进制，空字节独立于空串和 NULL', type => {
+    const bytes = [0x56, 0, 255, 10, 128, 34, 124, 0x67];
+    const view = (type === 'Buffer' ? Buffer.from(bytes) : Uint8Array.from(bytes)).subarray(1, 7);
+    const empty = view.subarray(3, 3);
+    const values = [view, empty, null, '', '0xFF'];
+    const cells = ['0x00ff0a80227c', '0x', '空', '', '0xFF'];
+    expect(csvRow(values)).toBe('0x00ff0a80227c,0x,,,0xFF');
+    expect(values.map(makeCsvCellWriter('x', '空'))).toEqual(['"0x00ff0a80227c"', '"0x"', '空', '', '"0xFF"']);
+    expect(values.map(makeMarkdownCellWriter('空'))).toEqual(cells);
+    expect(values.map(value => markdownCellText(value, '空'))).toEqual(cells);
+    expect(toMarkdownTable([{ name: '甲' }, { name: '乙' }], [[view, empty]])).toBe(
+      '| 甲 | 乙 |\n| --- | --- |\n| 0x00ff0a80227c | 0x |');
+    expect(sanitizeCell(view)).toEqual({ value: cells[0], truncated: false });
+    expect(sanitizeCell(empty)).toEqual({ value: '0x', truncated: false });
+    expect(values.map(makePgCsvCellWriter('x'))).toEqual(['"\\x00ff0a80227c"', '"\\x"', '\\N', '', '"0xFF"']);
+  });
+
+  it.each([16_381, 16_382, 16_383, 1_048_576])('Excel %i 字节只保留前 16,382 个完整字节，按实际情况提示', size => {
+    const storage = new Uint8Array(size + 9).fill(0x7e);
+    const view = storage.subarray(3, size + 3);
+    view[0] = 0;
+    view[Math.min(size, 16_382) - 1] = 0xff;
+    expect(sanitizeCell(view)).toEqual({
+      value: '0x00' + '7e'.repeat(Math.min(size, 16_382) - 2) + 'ff', truncated: size > 16_382,
+    });
+  });
+});
+
+describe('CSV 分隔符校验', () => {
+  it.each(['', '"', ';"', '\r', '\n', 'a\0b', '\ud800', '\udfff', 'a\ud800b', '12345', '𠀀𠀀1', 0, false, {}, []]
+    .map(value => [value] as const))(
+    '拒绝无法使用的分隔符 %j', input => {
+      for (const build of [makeCsvCellWriter, makePgCsvCellWriter]) {
+        expect(() => build(input as string, '\\N')).toThrow('分隔符');
+      }
+    },
+  );
+
+  it.each([undefined, null, ' ', '\t', 'a', '[]', '||', '𠀀𠀀', '💡,', 'a\u0300', '\\', '中'])(
+    '保留有效分隔符 %j 及其引号规则，空选项默认逗号', delimiter => {
+      const d = delimiter ?? ',';
+      expect(makeCsvCellWriter(delimiter, '空')('b' + d + 'c')).toBe('"b' + d + 'c"');
+      expect(makePgCsvCellWriter(delimiter)('b' + d + 'c')).toBe('"b' + d + 'c"');
+    },
+  );
+});
+
 describe('PostgreSQL 快照 CSV', () => {
   it('在 CSV 转义前区分 NULL、空串和空字节，并保持精确文本与字节切片', () => {
     const encode = makePgCsvCellWriter(',');
@@ -151,6 +275,16 @@ describe('excelWriterOptions（S3 实测强制项）', () => {
 
 describe('toMarkdownTable（E1）', () => {
   const cols = [{ name: 'id' }, { name: 'name' }];
+
+  it('NULL 标记与普通文本同样转义竖线和三种换行，空缺列也不能增加行列', () => {
+    const nullText = '未|填\r\n换\r行\n|';
+    const escaped = '未\\|填<br>换<br>行<br>\\|';
+    for (const value of [null, undefined, nullText]) expect(markdownCellText(value, nullText)).toBe(escaped);
+    expect(toMarkdownTable(cols, [[1, null], [2], [3, nullText], [4, '']], { nullText })).toBe([
+      '| id | name |', '| --- | --- |', '| 1 | ' + escaped + ' |', '| 2 | ' + escaped + ' |',
+      '| 3 | ' + escaped + ' |', '| 4 |  |',
+    ].join('\n'));
+  });
 
   it('表头行 + |---| 分隔行 + 值行', () => {
     const md = toMarkdownTable(cols, [
@@ -224,6 +358,15 @@ describe('ExportTask — 取消是真取消', () => {
   it('未 attach 时 cancel 安全返回 false', () => {
     const t = new ExportTask('job-x', '/tmp/x');
     expect(t.cancel()).toBe(false);
+  });
+
+  it('完成回执保留 XLSX 修正计数和有限坐标', () => {
+    const { t, child } = makeTask();
+    const result = { rowsWritten: 1, elapsedMs: 9, bytes: 6000, xlsxCorrections: { count: 1, cells: ['Sheet1!B2'] } };
+    let done: unknown;
+    t.onDone(value => { done = value; });
+    child.emit('message', { type: 'done', jobId: 'job-1', ...result });
+    expect(done).toEqual(result);
   });
 
   it('进度/完成/错误回调按 jobId 过滤', () => {

@@ -20,7 +20,7 @@ import { utilityProcess, dialog, type BrowserWindow, type WebContents } from 'el
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import { basename, dirname, extname, join, resolve } from 'node:path';
-import type { ExportJob } from '@dbstudio/core-export';
+import { csvDelimiterError, type ExportJob } from '@dbstudio/core-export';
 import { checkReadOnly } from '@dbstudio/core-sql-guard';
 import { DEFAULT_MYSQL_CONNECT_TIMEOUT_MS } from '@dbstudio/core-connection';
 import { connectionCredentialsChanged } from '../shared/connection-target.js';
@@ -306,7 +306,9 @@ export class TransferManager {
 
   // ---------- 导出 ----------
 
-  exportStart(req: ExportRequest, owner?: WebContents, authorizedPgSnapshot = false): Promise<{ jobId: string }> {
+  async exportStart(req: ExportRequest, owner?: WebContents, authorizedPgSnapshot = false): Promise<{ jobId: string }> {
+    const error = req.format === 'csv' && csvDelimiterError(req.options?.delimiter);
+    if (error) throw Object.assign(new Error(error), { code: 'VALIDATION' });
     return this.startOnConnection(req.connId, () => this.startExport(req, owner, authorizedPgSnapshot));
   }
 

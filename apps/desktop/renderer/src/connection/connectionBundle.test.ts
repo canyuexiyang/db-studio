@@ -17,7 +17,7 @@ import {
   uniqueConnectionName,
   CONNECTION_BUNDLE_FORMAT,
 } from './connectionBundle.js';
-import type { ConnectionConfig } from '@dbstudio/core-connection';
+import { emptySsh, validateConnectionConfig, type ConnectionConfig } from '@dbstudio/core-connection';
 
 function cfg(over: Partial<ConnectionConfig> = {}): ConnectionConfig {
   return {
@@ -303,4 +303,98 @@ it('MySQL 自定义握手超时随脱敏备份恢复，非法值直接拒绝', (
   expect(planConnectionImport(parsed.bundle, []).toCreate[0].mysqlConnectTimeoutMs).toBe(34567);
   bundle.connections[0].mysqlConnectTimeoutMs = -1;
   expect(parseConnectionBundle(serializeConnectionBundle(bundle)).ok).toBe(false);
+});
+
+describe('导入前按整包校验连接', () => {
+  const legacy = { name: '旧连接', host: 'local.test', user: 'user', port: 3306 };
+  const jump = { enabled: true, host: 'jump.test', user: 'jump', port: 22, authType: 'privateKey' };
+  const file = (connections: unknown[], metadata = {}) =>
+    JSON.stringify({ format: CONNECTION_BUNDLE_FORMAT, version: 1, connections, ...metadata });
+
+  it.each([
+    ['host', { host: ' ' }], ['user', { user: '' }], ['port', { port: 0 }],
+    ['port', { port: 65536 }], ['port', { port: 2.5 }], ['idleTimeoutMs', { idleTimeoutMs: -1 }],
+    ['idleTimeoutMs', { idleTimeoutMs: '0' }], ['readOnly', { readOnly: 'false' }],
+    ['promptEveryTime', { promptEveryTime: 0 }], ['group', { group: 5 }],
+    ['group', { group: '开发:测试' }], ['group', { group: '///' }], ['note', { note: {} }],
+    ['colorTag', { colorTag: 'invalid' }], ['defaultDatabase', { defaultDatabase: [] }],
+    ['ssh', { ssh: [] }], ['ssh.enabled', { ssh: { enabled: 'false' } }],
+    ['ssh.host', { ssh: { enabled: true, authType: 'password' } }],
+    ['ssh.user', { ssh: { ...jump, user: [] } }], ['ssh.port', { ssh: { ...jump, port: -1 } }],
+    ['ssh.authType', { ssh: { ...jump, authType: 'other' } }],
+    ['ssh.promptEveryTime', { ssh: { ...jump, promptEveryTime: 'true' } }],
+    ['ssl', { ssl: null }], ['ssl', { ssl: [] }], ['ssl.enabled', { ssl: { enabled: 1 } }],
+    ['ssl.rejectUnauthorized', { ssl: { enabled: true, rejectUnauthorized: 'false' } }],
+    ['postgres', { type: 'postgresql', postgres: [] }],
+    ['postgres.schema', { type: 'postgresql', postgres: { schema: '名'.repeat(22) } }],
+    ['host', { type: 'redis', redisAuth: 'acl', host: 'a,b' }],
+    ['redisDb', { type: 'redis', redisAuth: 'acl', redisDb: null }],
+    ['ssl.rejectUnauthorized', { type: 'redis', redisAuth: 'acl', ssl: { enabled: true } }],
+    ['host', { type: 'mongodb', mongoAuth: 'password', host: 'a/b' }],
+    ['mongoAuthSource', { type: 'mongodb', mongoAuth: 'password', mongoAuthSource: '' }],
+  ] as const)('第 2 条含无效 %s，整包拒绝并隐藏记录内容（%#）', (field, patch) => {
+    const result = parseConnectionBundle(file([legacy, { ...legacy, name: 'SENSITIVE', ...patch }]));
+    expect(result).toEqual({ ok: false, reason: expect.stringContaining('第 2 条') });
+    if (!result.ok) {
+      expect(result.reason).toContain(field);
+      expect(result.reason).not.toContain('SENSITIVE');
+    }
+  });
+
+  it('关闭 SSH 后保留已清空的端口，重新启用时必须校验范围', () => {
+    const entry = cfg({ ssh: { ...emptySsh(), enabled: false, port: 0 } });
+    expect(validateConnectionConfig(entry)).toEqual([]);
+    const result = parseConnectionBundle(serializeConnectionBundle(buildConnectionBundle([entry], 0)));
+    if (!result.ok) throw new Error(result.reason);
+    expect(planConnectionImport(result.bundle, []).toCreate[0].ssh).toMatchObject({ enabled: false, port: 0 });
+    for (const port of [0, 65536, 2.5]) {
+      const invalid = parseConnectionBundle(file([{ ...legacy, ssh: { ...jump, port } }]));
+      expect(invalid).toEqual({ ok: false, reason: expect.stringContaining('ssh.port') });
+    }
+    expect(parseConnectionBundle(file([{ ...legacy, ssh: { enabled: false, port: '0' } }])).ok).toBe(false);
+  });
+
+  it('扫描后续记录并分别报告字段和位置', () => {
+    const result = parseConnectionBundle(file([[], legacy, { ...legacy, port: -5 }]));
+    expect(result).toEqual({ ok: false, reason: expect.stringMatching(/第 1 条.*第 3 条.*port/) });
+  });
+
+  it.each([{ count: 2 }, { count: '1' }, { version: 0 }, { version: { toString: false } }])(
+    '拒绝无效文件头 %j', (header) => {
+      expect(parseConnectionBundle(file([legacy], header)).ok).toBe(false);
+    },
+  );
+
+  it('旧包补默认值，保留显式 0 和 false，混合引擎沿用安全默认值', () => {
+    const result = parseConnectionBundle(file([
+      legacy,
+      { ...legacy, idleTimeoutMs: 0, readOnly: false, ssl: { enabled: true, rejectUnauthorized: false } },
+      { ...legacy, type: 'postgresql', readOnly: false },
+      { ...legacy, type: 'redis', redisAuth: 'none', user: '' },
+      { ...legacy, type: 'mongodb', mongoAuth: 'none', user: '' },
+    ]));
+    if (!result.ok) throw new Error(result.reason);
+    const plan = planConnectionImport(result.bundle, []);
+    expect(plan.toCreate).toMatchObject([
+      { type: 'mysql', idleTimeoutMs: 7_200_000, readOnly: false, defaultDatabase: null,
+        promptEveryTime: true, ssl: { enabled: false }, ssh: { enabled: false } },
+      { idleTimeoutMs: 0, readOnly: false, ssl: { enabled: true, rejectUnauthorized: false } },
+      { readOnly: true, postgres: { sslMode: 'verify-full' }, ssl: { enabled: true } },
+      { readOnly: true, promptEveryTime: false, redisDb: 0, ssl: { enabled: true, rejectUnauthorized: true } },
+      { readOnly: true, promptEveryTime: false, ssl: { enabled: true, rejectUnauthorized: true } },
+    ]);
+  });
+
+  it('解析即丢弃附带的敏感字段，私钥留给本机重选，密码认证强制手输', () => {
+    const result = parseConnectionBundle(file([
+      { ...legacy, ssh: { ...jump, privateKeyPath: 'SENSITIVE' }, passwordEnc: 'SENSITIVE' },
+      { ...legacy, ssh: { ...jump, authType: 'password', passwordEnc: 'SENSITIVE' }, uri: 'SENSITIVE' },
+    ]));
+    if (!result.ok) throw new Error(result.reason);
+    expect(JSON.stringify(result.bundle)).not.toContain('SENSITIVE');
+    expect(planConnectionImport(result.bundle, []).toCreate).toMatchObject([
+      { ssh: { privateKeyPath: null, authType: 'privateKey', promptEveryTime: true } },
+      { ssh: { passwordEnc: null, authType: 'password', promptEveryTime: true } },
+    ]);
+  });
 });

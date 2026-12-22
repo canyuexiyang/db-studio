@@ -12,10 +12,11 @@
  */
 
 import { createElement as h } from 'react';
+import { readFileSync } from 'node:fs';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { encodeColumnar, type ColumnDescriptor } from '@dbstudio/core-ipc-codec';
-import { DataGrid, type GridColumn, rowStripeSuffix } from './DataGrid';
+import { DataGrid, type GridColumn, rowStripeSuffix, scrollTopAfterResize } from './DataGrid';
 import { GridDataSource, SHOW_COLUMN_TYPES_KEY } from './useGridData';
 import { buildGroupStripes } from './groupStripe';
 
@@ -43,6 +44,40 @@ function installWindowStorage(initial: Record<string, string> = {}) {
 }
 
 const REAL_WINDOW = (globalThis as { window?: unknown }).window;
+
+it('批量编辑应用和回车共用列校验，出错先返回，不构造部分草稿或关闭输入框', () => {
+  const grid = readFileSync(new URL('./DataGrid.tsx', import.meta.url), 'utf8');
+  const bar = grid.slice(grid.indexOf('data-testid="batch-bar"'), grid.indexOf('data-testid="batch-discard"'));
+  const apply = grid.slice(grid.indexOf('const applyBatch ='), grid.indexOf('const discardBatch ='));
+  expect(grid.includes('resolveBatchLiteral(batchInfo, batchColumn?.nullable, batchValue)')).toBe(true);
+  expect(apply).toMatch(/if \(batchExprMode\)[\s\S]*?validateSqlExpression\([\s\S]*?if \(!batchLiteral\.ok\) \{\s*setBatchError\(batchLiteral\.reason\);\s*return;/);
+  expect(apply).toMatch(/value = batchLiteral\.value;[\s\S]*?planBatchEdit\([\s\S]*?onBatchEdit\(cells\);\s*closeBatch\(\);/);
+  expect(bar).toContain('batchLiteral.hint');
+  expect(bar).toMatch(/data-testid="batch-expr-toggle"\s+disabled=\{postgres\}/);
+  expect(bar).toMatch(/e.key === 'Enter'\) \{\s*applyBatch\(\)/);
+  expect(bar).toContain('data-testid="batch-apply" onClick={applyBatch}');
+});
+
+it('格内 ENUM 聚焦真实下拉，表达式模式改用可编辑文本，确认与取消走网格现有入口', () => {
+  const grid = readFileSync(new URL('./DataGrid.tsx', import.meta.url), 'utf8');
+  const select = grid.match(/editingIsEnum && !editExprMode \? \(\s*<EnumCellEditor([\s\S]*?)\/>/)?.[1];
+  expect(select).toBeDefined();
+  expect(select).toContain('autoFocus');
+  expect(select).toContain('onBlur=');
+  expect(select).toContain('onChange={(v) => void finishEdit(v)}');
+  expect(grid).toMatch(/const commitEdit = useCallback\([\s\S]*?if \(!shouldCommitEditorText\([\s\S]*?return finishEdit\(\)/);
+  expect(grid).toMatch(/const beginEdit = useCallback\([\s\S]*?inlineEditorSeed\(/);
+});
+
+it('表元数据的 nullable 传至网格，下拉、值浮层与菜单/快捷键都使用同列约束', () => {
+  const pane = readFileSync(new URL('../workspace/TablePane.tsx', import.meta.url), 'utf8');
+  expect(pane).toMatch(/const columns = useMemo<GridColumn\[\]>[\s\S]*?nullable:\s*c\.nullable,/);
+  const grid = readFileSync(new URL('./DataGrid.tsx', import.meta.url), 'utf8');
+  expect(grid).toMatch(/<EnumCellEditor\s[^>]*?nullable=\{columns\[editing!\.col\]\?\.nullable/);
+  expect(grid).toMatch(/<ValueEditorPopover\s[^<]*?nullable=\{ctx\.nullable\}/);
+  expect(grid).toMatch(/const setCellNull = useCallback\([\s\S]*?if \(enumNullReason\([^;]*?\)\) return;\s+onCellEdited\(row, col, null\)/);
+  expect(grid).toMatch(/canSetNull=\{[^}]*!ctxEnumNullReason/);
+});
 
 beforeEach(() => {
   installWindowStorage();
@@ -81,6 +116,7 @@ const QUERY_COLUMNS: GridColumn[] = [
 ];
 
 interface ExtraProps {
+  source?: GridDataSource;
   truncated?: boolean;
   estimatedRows?: number | null;
   hasMore?: boolean;
@@ -106,6 +142,110 @@ function render(extra: ExtraProps = {}): string {
   };
   return renderToStaticMarkup(h(DataGrid, props));
 }
+
+describe('网格工具、校验和统计栏独立占位', () => {
+  const css = readFileSync(new URL('../styles.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  const rule = (name: string) => {
+    const blocks = [...css.matchAll(new RegExp(`^\\.${name}\\s*\\{([^}]*)\\}`, 'gm'))];
+    expect(blocks.length, name).toBeGreaterThan(0);
+    return blocks.map(m => m[1]).join('\n');
+  };
+
+  it('各栏参与纵向布局，滚动和虚拟行高度计算只占剩余空间', () => {
+    expect(rule('grid')).toMatch(/display:\s*flex;/);
+    expect(rule('grid')).toMatch(/flex-direction:\s*column;/);
+    const viewport = rule('grid-viewport');
+    expect(viewport).toMatch(/flex:\s*1 1 0;/);
+    expect(viewport).toMatch(/min-height:\s*0;/);
+    expect(viewport).toMatch(/overflow:\s*auto;/);
+    expect(viewport).not.toMatch(/position:\s*absolute|inset:/);
+    expect(css).not.toMatch(/>\s*\.grid-viewport\s*\{[^}]*(?:top|bottom|inset):/);
+  });
+
+  it('格内输入框与枚举下拉都可缩窄，fx、外键和日期按钮保留完整宽度', () => {
+    for (const name of ['gd-editor-wrap', 'grid-cell-editor', 'gd-editor-wrap \\.ce-enum-select']) {
+      const block = rule(name);
+      expect(block, name).toMatch(/flex:\s*1 1 auto;/);
+      expect(block, name).toMatch(/height:\s*100%;/);
+      expect(block, name).toMatch(/min-width:\s*0;/);
+    }
+    for (const name of ['gd-expr-toggle,\\s*\\.gd-fk-toggle', 'gd-editor-wrap \\.gd-dt-toggle']) {
+      const block = rule(name);
+      expect(block, name).toMatch(/width:\s*16px;/);
+      expect(block, name).toMatch(/flex-shrink:\s*0;/);
+    }
+  });
+
+  it('批量栏按自身可用宽度换行，列名与置空提示不能挤走操作按钮', () => {
+    const bar = rule('gd-batch-bar');
+    expect(bar).toMatch(/container:\s*gd-batch\s*\/\s*inline-size;/);
+    expect(bar).toMatch(/flex-wrap:\s*wrap;/);
+    expect(bar).toMatch(/min-height:\s*34px;/);
+    expect(rule('gd-batch-input')).toMatch(/flex:\s*1 1 80px;/);
+    expect(css).toMatch(/@container gd-batch \(max-width: \d+px\)\s*\{\s*\.gd-batch-label\s*\{[^}]*flex-basis:\s*100%;/);
+    for (const name of ['gd-batch-kind', 'gd-batch-btn', 'gd-tool-btn']) {
+      expect(rule(name), name).toMatch(/flex-shrink:\s*0;/);
+    }
+  });
+
+  it('窄栏的提示可以换行，列名单独保持单行省略并保留完整标题', () => {
+    expect(css).toMatch(/@container gd-batch \(max-width: \d+px\)\s*\{\s*\.gd-batch-label\s*\{[^}]*white-space:\s*normal;/);
+    const name = rule('gd-batch-label strong');
+    expect(name).toMatch(/white-space:\s*nowrap;/);
+    expect(name).toMatch(/max-width:\s*18ch;/);
+    expect(name).toMatch(/text-overflow:\s*ellipsis;/);
+    const grid = readFileSync(new URL('./DataGrid.tsx', import.meta.url), 'utf8');
+    expect(grid.includes('<strong title={batchColumn?.name}>')).toBe(true);
+  });
+
+  it('批量校验错误在空间不足时独占操作行下方，允许完整说明折行', () => {
+    const error = rule('gd-batch-error');
+    expect(error).not.toMatch(/white-space:\s*nowrap|overflow:\s*hidden|text-overflow:\s*ellipsis/);
+    expect(error).toMatch(/overflow-wrap:\s*anywhere;/);
+    const narrow = css.match(/@container gd-batch \(max-width: \d+px\)\s*\{\s*\.gd-batch-error\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(narrow).toMatch(/order:\s*1;/);
+    expect(narrow).toMatch(/flex-basis:\s*100%;/);
+    expect(narrow).toMatch(/max-width:\s*100%;/);
+  });
+
+  it.each(['gd-toolbar', 'gd-batch-bar', 'gd-search', 'gd-expr-hint', 'gd-invalid-bar', 'gd-aggregate', 'gd-load-bar'])(
+    '%s 保留自身高度，不再浮于视口上方', name => {
+      const styles = rule(name);
+      expect(styles).not.toMatch(/position:\s*(absolute|fixed)|(?:^|[;\s])(?:top|bottom|inset):/);
+      expect(styles).toMatch(/flex:\s*none;/);
+    },
+  );
+
+  it('长列名只截断显示，保留定位按钮和整条原因，窄栏容纳不下时换行', () => {
+    const name = '长列'.repeat(30) + '尾部';
+    const source = new GridDataSource(encodeColumnar([['值']], [{ name, typeCode: 3 }]));
+    const reason = `列 ${name} 为 NOT NULL 且无默认值，必须填写`;
+    source.setDirty(0, 0, null, reason);
+    const html = render({ source, columns: [{ name, width: 100, dataType: 'text' }] });
+    expect(html).toContain(`title="${reason}">第 1 行 · ${name}</button>`);
+    source.setDirty(0, 0, '无效', '不是合法数字');
+    const corrected = render({ source, columns: [{ name, width: 100, dataType: 'int' }] });
+    expect(corrected).toContain(`title="${name}：不是合法数字">第 1 行 · ${name}</button>`);
+    expect(rule('gd-invalid-bar')).toMatch(/flex-wrap:\s*wrap;/);
+    expect(rule('gd-invalid-chip')).toMatch(/max-width:[^;]*100%/);
+    for (const name of ['gd-invalid-chip', 'gd-batch-label strong']) {
+      expect(rule(name)).toMatch(/overflow:\s*hidden;/);
+      expect(rule(name)).toMatch(/text-overflow:\s*ellipsis;/);
+    }
+  });
+
+  it.each([28, 32, 36])('行高 %i 时只给原先完整可见的焦点让位，手动滚离的选区不抢位置', height => {
+    const oldHeight = height * 10;
+    const top = 2990 * height;
+    expect(scrollTopAfterResize(2999, height, top, oldHeight, oldHeight - 25)).toBe(top + 25);
+    expect(scrollTopAfterResize(2998, height, top, oldHeight, oldHeight - 25)).toBe(top);
+    expect(scrollTopAfterResize(2999, height, top, oldHeight, oldHeight + 25)).toBe(top);
+    expect(scrollTopAfterResize(2999, height, top, oldHeight, 0)).toBe(top);
+    expect(scrollTopAfterResize(2999, height, top - 20, oldHeight, oldHeight - 25)).toBe(top - 20);
+    expect(scrollTopAfterResize(0, height, top, oldHeight, oldHeight - 25)).toBe(top);
+    expect(scrollTopAfterResize(2999, height, 0, 0, oldHeight)).toBe(0);
+  });
+});
 
 // ---------- V14：列头显示数据类型（默认关） ----------
 
@@ -254,6 +394,7 @@ describe('V22 加载更多提示条', () => {
     const html = render({ hasMore: true, onLoadMore: () => undefined });
     expect(html).toContain('data-testid="load-more-bar"');
     expect(html).toContain('已加载 3 行，还有更多');
+    expect(html).toContain('<span class="gd-load-text" title="已加载 3 行，还有更多">已加载 3 行，还有更多</span>');
     expect(html).toContain('data-testid="btn-load-more"');
     expect(html).toContain('>加载更多<');
   });

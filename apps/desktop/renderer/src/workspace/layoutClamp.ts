@@ -22,6 +22,13 @@ export const DETAIL_W = { min: 220, max: 600, def: 320 };
  *    工作区会被压成 0，网格/编辑器整个消失且拖不回来（宽度还持久化了，重开仍复现）。
  */
 export const WORKSPACE_MIN_W = 320;
+/** 详情收到最小宽度后，侧栏须给主区和详情预留的总宽。 */
+export const SIDEBAR_RESERVE_W = WORKSPACE_MIN_W + DETAIL_W.min;
+
+/** 详情停靠展开时主区须至少 520px。供 CSS 首帧布局与 React 共用。 */
+export function detailExpandWidth(layout: LayoutState): number {
+  return layout.sidebarW + layout.detailW + 520;
+}
 
 export const clampW = (w: number, min: number, max: number): number =>
   Math.min(max, Math.max(min, Math.round(w)));

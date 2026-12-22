@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { createRequire } from 'node:module';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+import { mysqlTextLiteral } from '@dbstudio/core-export';
 import {
   parseDelimited,
   createDelimitedParser,
@@ -36,6 +39,170 @@ const C = (over: Partial<ColumnMeta> = {}): ColumnMeta => ({
   charset: null,
   collation: null,
   ...over,
+});
+
+describe('导入预演与执行的 Unicode 边界', () => {
+  const columns = [C({ nullable: false })];
+  const opts = { json: true, hasHeader: false, withPreview: true };
+  it('拒绝未配对的代理码元，整行排除且问题报告不回显原文', () => {
+    const good = ['�', '\0', '😺', '𐐷', '\\ud800', '', 'NULL', '\\N'];
+    const bad = ['隐私\ud800', '\udfff隐私', '\udfff\ud800', '\ud83d😺'];
+    const rows = [...good, ...bad].map(v => [v]);
+    const preview = validatePreview(rows, ['c'], columns, false, opts);
+    const plan = buildInsertBatches('db', 't', rows, ['c'], columns, opts);
+    expect(preview.invalidRowCount).toBe(bad.length);
+    expect(preview.issues.map(issue => issue.fileRow)).toEqual([9, 10, 11, 12]);
+    for (const issue of preview.issues) {
+      expect(issue).toMatchObject({ column: 'c', raw: '', reasonCode: 'unicode', reason: expect.stringMatching(/Unicode/) });
+      expect(issue.reason).not.toMatch(/隐私|[\ud800-\udfff]/u);
+    }
+    expect(issuesToCsv(preview.issues)).not.toMatch(/隐私|[\ud800-\udfff]/u);
+    expect(plan.invalidRows).toEqual(preview.issues);
+    expect(plan.invalidRowCount).toBe(bad.length);
+    expect(plan.statements[0].params).toEqual(good);
+    expect(plan.statements[0].previewSql).not.toMatch(/隐私|[\ud800-\udfff]/u);
+    expect(runtime.buildInsertBatches('db', 't', rows, ['c'], columns, opts)).toEqual(plan);
+  });
+
+  it('仅校验映射字段，不能通过去掉数字千分位意外拼合两个孤立码元', () => {
+    const rows = [['\ud800', '123'], ['a', '\ud83d,\ude03']];
+    const plan = buildInsertBatches('db', 't', rows, [null, 'c'], columns, { ...opts, parsers: ['auto', 'number'] });
+    expect(plan.statements[0].params).toEqual(['123']);
+    expect(plan.invalidRows).toMatchObject([{ fileRow: 2, column: 'c', reasonCode: 'unicode', raw: '' }]);
+  });
+});
+
+describe('MySQL 整数的预演与绑定范围', () => {
+  const opts = { hasHeader: false, json: true, withPreview: true };
+  it.each([
+    ['tinyint', 8], ['smallint', 16], ['mediumint', 24], ['int', 32], ['integer', 32], ['bigint', 64],
+  ] as const)('%s 不以显示宽度限定数值，按符号与位数判界', (kind, bits) => {
+    const half = 2n ** BigInt(bits - 1);
+    for (const suffix of ['', '(1)', '(20) unsigned', ' ZEROFILL', ' ( 11 ) UnSiGnEd ZeRoFiLL']) {
+      const unsigned = /unsigned|zerofill/i.test(suffix);
+      const columns = [C({ dataType: kind.toUpperCase() + suffix, nullable: false })];
+      const min = unsigned ? 0n : -half;
+      const max = unsigned ? half * 2n - 1n : half - 1n;
+      const good = [String(min), '  000' + max + '  ', '-0000', '0', String(max)];
+      const bad = [String(min - 1n), '000' + (max + 1n), '1.0', '1e2', 'x', ''];
+      const rows = [...good, ...bad].map(v => [v]);
+      const pre = validatePreview(rows, ['c'], columns, false, opts);
+      const plan = buildInsertBatches('db', 't', rows, ['c'], columns, opts);
+      expect(plan.statements.flatMap(s => s.params)).toEqual(good);
+      expect(pre.invalidRowCount).toBe(bad.length);
+      expect(plan.invalidRows).toEqual(pre.issues);
+      expect(pre.issues.slice(0, 2)).toMatchObject([
+        { fileRow: 6, reasonCode: 'range' }, { fileRow: 7, reasonCode: 'range' },
+      ]);
+      for (const issue of pre.issues.slice(0, 2)) {
+        expect(issue.reason).toContain(min + ' 至 ' + max);
+        expect(issue.reason.toLowerCase()).toContain(kind);
+      }
+    }
+  });
+
+  it('超长输入不丢前导零，负零允许，越界和格式错误均不生成超长说明', () => {
+    const zero = '0'.repeat(262144);
+    const good = [zero + '18446744073709551615', '-' + zero, null];
+    const rows = [...good, zero + '18446744073709551616', '9'.repeat(262144), zero + 'x', zero + '.1'].map(v => [v]);
+    const columns = [C({ dataType: 'bigint unsigned' })];
+    const plan = buildInsertBatches('db', 't', rows, ['c'], columns, opts);
+    expect(plan.statements[0].params).toEqual(good);
+    expect(plan.invalidRowCount).toBe(4);
+    expect(plan.invalidRows.every(issue => issue.reason.length < 130)).toBe(true);
+    expect(validatePreview(rows, ['c'], columns, false, opts).issues).toEqual(plan.invalidRows);
+  });
+});
+
+describe('MySQL 定点数的预演与绑定', () => {
+  const opts = { hasHeader: false, json: true, withPreview: true };
+  it.each([
+    ['decimal(5,2)', ['0', '999.99', '-999.99', ' 000999.9900 ', '-0.0000'], ['1000', '1.001', '-9000.01', '0.00001']],
+    ['NuMeRiC (10, 4) UNSIGNED', ['-0', '999999.9999', '0.00010', '-000.000'], ['1000000.00', '-0.01', '0.00105']],
+    ['decimal(3,3)', ['0.999', '-0.1000', '00.000'], ['1.0', '10', '0.0009']],
+    ['numeric(3)', ['999.0000', '-001'], ['1000', '1.01']],
+    ['decimal(2,0) zerofill', ['99', '-0.00'], ['-1', '100', '0.2']],
+    ['decimal(65,30)', ['9'.repeat(35) + '.' + '9'.repeat(30)], ['1' + '0'.repeat(35), '0.' + '0'.repeat(30) + '1']],
+  ] as const)('%s 只允许可精确表示的值，执行参数保留原文', (dataType, ok, bad) => {
+    const rows = [...ok, ...bad].map(value => [value]);
+    const columns = [C({ dataType })];
+    const preview = validatePreview(rows, ['c'], columns, false, opts);
+    const plan = buildInsertBatches('db', 't', rows, ['c'], columns, opts);
+    expect(plan.statements.flatMap(s => s.params)).toEqual(ok);
+    expect(plan.invalidRows).toEqual(preview.issues);
+    expect(preview.invalidRowCount).toBe(bad.length);
+    expect(plan.invalidRows).toMatchObject(bad.map((_, i) => ({ fileRow: ok.length + i + 1, reasonCode: 'decimal' })));
+    expect(runtime.buildInsertBatches('db', 't', rows, ['c'], columns, opts)).toEqual(plan);
+  });
+
+  it('可忽略的长前后零保留，极远处非零的小数位不四舍五入', () => {
+    const zeros = '0'.repeat(400000);
+    const ok = [zeros + '123.000', '-0.' + zeros, null];
+    const rows = [...ok, '0.' + zeros + '1', '9'.repeat(400000), zeros + 'x'].map(v => [v]);
+    const plan = buildInsertBatches('db', 't', rows, ['c'], [C({ dataType: 'decimal(65,30) unsigned' })], opts);
+    expect(plan.statements[0].params).toEqual(ok);
+    expect(plan.invalidRowCount).toBe(3);
+    expect(plan.invalidRows.every(issue => issue.reason.length < 130)).toBe(true);
+  });
+});
+
+describe('MySQL 枚举的预演与写入', () => {
+  it.each([
+    [String.raw`enum('a,b','it''s','',' 前 后 ','\\N','NULL','🐋')`,
+      ['a,b', "it's", '', ' 前 后 ', '\\N', 'NULL', '🐋'], ['a', 'b', "it''s", '前 后']],
+    [" ENUM ( 'ok',\n 'done' ) ", ['ok', 'done'], ['', 'unlisted']],
+  ] as const)('%s 只接收完整成员，空串也需要列声明', (dataType, good, bad) => {
+    const cols = [C({ dataType, nullable: false })];
+    const opts = { hasHeader: false, emptyAsNull: false, json: true, withPreview: true };
+    const rows = [...good, ...bad].map(value => [value]);
+    const preview = validatePreview(rows, ['c'], cols, false, opts);
+    const plan = buildInsertBatches('db', 't', rows, ['c'], cols, opts);
+    expect(plan.statements.flatMap(s => s.params)).toEqual(good);
+    expect(plan.invalidRows).toEqual(preview.issues);
+    expect(preview.invalidRowCount).toBe(bad.length);
+    expect(plan.invalidRows).toMatchObject(bad.map((_, i) => ({ fileRow: good.length + i + 1, reasonCode: 'enum' })));
+    expect(runtime.buildInsertBatches('db', 't', rows, ['c'], cols, opts)).toEqual(plan);
+  });
+});
+
+describe('MySQL 各日期时间类型的预演与写入', () => {
+  it('无须系统时钟或本地时区也能校验部分地区曾跳过的公历日期', () => {
+    const module = { exports: {} };
+    runInNewContext(readFileSync(new URL('./cell-validation.cjs', import.meta.url), 'utf8'), { module, Date: undefined });
+    const { validateValue } = module.exports as typeof import('./cell-validation.cjs');
+    for (const source of ['grid', 'import'] as const) {
+      for (const date of ['2011-12-30', '1993-08-21', '1994-12-31']) {
+        expect(validateValue(date, C({ dataType: 'date' }), source)).toBeNull();
+        expect(validateValue(date + ' 02:30:00.123456', C({ dataType: 'datetime(6)' }), source)).toBeNull();
+      }
+    }
+  });
+
+  it.each([
+    ['time(6)', ['00:00', '09:45', '-12:34:56.000003', '102:01:02.12000', '838:59:59.000000', '-838:59:59'],
+      ['2026-01-02', '99:60:00', '01:20:60', '839:00:00', '-839:00:00', '838:59:59.000001', '-838:59:59.01', '01:02:03.0000001']],
+    ['YEAR(4)', ['0000', '1901', '2026', '2155'], ['1900', '2156', '-3000', '2026-12-19', '0', '99']],
+    ['date', ['1000-01-01', '1200-02-29', '2000-02-29', '2024-02-29 00:00:00', '9999-12-31'],
+      ['0999-12-31', '1700-02-29', '1900-02-29', '2100-02-29', '2026-11-31', '2026-01-01 00:00:01']],
+    ['DATETIME(6)', ['2000-01-02', '2024-02-29T00:00:01', '2026-12-19 13:05:09.123456', '9999-12-31 23:59:59.999999'],
+      ['2024-02-30', '2026-12-19 13:60:00', '2026-12-19 10:15:60', '2026-12-19 24:00:00', '2026-12-19 00:00:00.1234567']],
+    ['timestamp(6)', ['2024-02-29', '2026-12-19 09:00:00.000123'], ['2025-02-29', '2026-12-19 02:60:00', '2026-12-19 12:00:60']],
+    ['time(3)', ['02:01:01.123000'], ['02:01:01.123001']],
+    ['datetime(2)', ['2026-12-19 15:10:00.120000'], ['2026-12-19 15:10:00.120100']],
+    ['timestamp(0)', ['2026-12-19 15:10:00.000000'], ['2026-12-19 15:10:00.100000']],
+  ] as const)('%s 独立判界并拒绝绑定文本中的函数表达式', (dataType, good, bad) => {
+    const cols = [C({ dataType })];
+    const invalid = [...bad, 'NOW()', 'current_timestamp', 'CURRENT_TIMESTAMP()'];
+    const rows = [...good, ...invalid].map(value => [value]);
+    const opts = { hasHeader: false, json: true, withPreview: true };
+    const pre = validatePreview(rows, ['c'], cols, false, opts);
+    const plan = buildInsertBatches('db', 't', rows, ['c'], cols, opts);
+    expect(plan.statements.flatMap(s => s.params)).toEqual(good);
+    expect(plan.invalidRows).toEqual(pre.issues);
+    expect(pre.invalidRowCount).toBe(invalid.length);
+    expect(plan.invalidRows).toMatchObject(invalid.map((_, index) => ({ fileRow: good.length + index + 1, reasonCode: 'datetime' })));
+    expect(runtime.buildInsertBatches('db', 't', rows, ['c'], cols, opts)).toEqual(plan);
+  });
 });
 
 describe('parseDelimited', () => {
@@ -236,6 +403,49 @@ describe('buildInsertBatches', () => {
     expect(r.statements[0].previewSql).toBe("INSERT INTO `db`.`t` (`id`, `name`) VALUES ('1', 'o''brien');");
   });
 
+  it('JSON 预览区分 NULL、空串与文本标记，路径和控制符仅在预览时编码', () => {
+    const values = [null, '', 'NULL', '\\N', "O'Reilly", 'C:\\a\\b', "x\\'?", 'A\r\nB', 'p\0q', '中\\🌙'];
+    const rows = values.map((v) => [v]);
+    const opts = { hasHeader: false, json: true };
+    const preview = buildInsertBatches('db', 't', rows, ['c'], [C()], { ...opts, withPreview: true });
+    const execution = buildInsertBatches('db', 't', rows, ['c'], [C()], opts);
+    const expected = {
+      sql: 'INSERT INTO `db`.`t` (`c`) VALUES ' + values.map(() => '(?)').join(', '),
+      params: values, rowCount: values.length,
+    };
+    expect(execution.statements).toEqual([expected]);
+    expect(preview.statements).toEqual([{
+      ...expected,
+      previewSql: "INSERT INTO `db`.`t` (`c`) VALUES (NULL), (''), ('NULL'), (_utf8mb4 X'5c4e'), ('O''Reilly'), " +
+        "(_utf8mb4 X'433a5c615c62'), (_utf8mb4 X'785c273f'), (_utf8mb4 X'410d0a42'), " +
+        "(_utf8mb4 X'700071'), (_utf8mb4 X'e4b8ad5cf09f8c99');",
+    }]);
+  });
+
+  it.each([true, false])('CSV 按空值设置 %s 保留空字段规则，区分 NULL 标记与其他反斜杠文本', (emptyAsNull) => {
+    const rows = [['c'], [''], [' NULL '], ['\\N'], ['\\n'], ['A\nB']];
+    const plan = buildInsertBatches('db', 't', rows, ['c'], [C()], { emptyAsNull, withPreview: true });
+    expect(plan.statements).toEqual([{
+      sql: 'INSERT INTO `db`.`t` (`c`) VALUES (?), (?), (?), (?), (?)',
+      params: [emptyAsNull ? null : '', null, null, '\\n', 'A\nB'], rowCount: 5,
+      previewSql: 'INSERT INTO `db`.`t` (`c`) VALUES (' + (emptyAsNull ? 'NULL' : "''") +
+        "), (NULL), (NULL), (_utf8mb4 X'5c6e'), (_utf8mb4 X'410a42');",
+    }]);
+  });
+
+  it('独立加载的预览模块与导出规则逐项一致，覆盖 C0、C1、行分隔符和多字节文本', () => {
+    const preview = require_('./preview-runtime.cjs') as { buildInsertBatches: typeof buildInsertBatches };
+    const values = [
+      ...Array.from({ length: 160 }, (_, i) => '中' + String.fromCharCode(i) + '🌙'),
+      '行\u2028尾', '段\u2029尾', " O''Reilly ", "引号\\'组合", '\uFEFF', 'a\\b'.repeat(4096),
+    ];
+    const plan = preview.buildInsertBatches('db', 't', values.map((v) => [v]), ['c'], [C({ dataType: 'text' })],
+      { hasHeader: false, json: true, withPreview: true, batchSize: 1 });
+    expect(plan.statements.map((s) => s.params)).toEqual(values.map((v) => [v]));
+    expect(plan.statements.map((s) => s.previewSql)).toEqual(values.map((v) =>
+      'INSERT INTO `db`.`t` (`c`) VALUES (' + mysqlTextLiteral(v) + ');'));
+  });
+
   it('NOT NULL 空值被拒', () => {
     const rows = [
       ['id', 'name'],
@@ -253,6 +463,41 @@ describe('buildInsertBatches', () => {
     expect(r.statements).toHaveLength(3);
     expect(r.statements[0].rowCount).toBe(1000);
     expect(r.statements[2].rowCount).toBe(500);
+  });
+
+  it('重试按原顺序拆批，未映射或缺失的列不占参数，预览与执行的行界一致', () => {
+    const columns = Array.from({ length: 255 }, (_, i) => C({ name: 'field' + i }));
+    const mapping = [null, ...columns.map((c) => c.name), 'missing'];
+    const rows = Array.from({ length: 260 }, (_, i) => ['跳过', ...columns.map(() => String(i)), '缺列']);
+    const retryRows = [...rows.keys()].filter((i) => i !== 2).reverse();
+    const plan = buildInsertBatches('db', 't', rows, mapping, columns, {
+      hasHeader: false, batchSize: 999, withPreview: true, retryRows: [...retryRows, 0, 1000],
+    });
+    expect(plan.statements.map((s) => s.rowCount)).toEqual([257, 2]);
+    expect(plan.statements.map((s) => s.params.length)).toEqual([65535, 510]);
+    expect(plan.statements[0].params.at(-1)).toBe('257');
+    expect(plan.statements[1].params[0]).toBe('258');
+    expect(plan.statements[1].params.at(-1)).toBe('259');
+    for (const statement of plan.statements) {
+      expect(statement.sql.split('?').length - 1).toBe(statement.params.length);
+      expect(statement.previewSql?.split('), (')).toHaveLength(statement.rowCount);
+    }
+  });
+
+  it('65536 个参数不能同批，小批长仍优先', () => {
+    const columns = Array.from({ length: 256 }, (_, i) => C({ name: 'field' + i }));
+    const mapping = columns.map((c) => c.name);
+    const rows = Array.from({ length: 256 }, () => mapping);
+    const plan = (batchSize?: number) => buildInsertBatches('db', 't', rows, mapping, columns,
+      { hasHeader: false, batchSize }).statements.map((s) => s.rowCount);
+    expect(plan()).toEqual([255, 1]);
+    expect(plan(128)).toEqual([128, 128]);
+  });
+
+  it('有效列为零或单行已超出绑定上限时拒绝生成语句', () => {
+    for (const mapping of [[null], ['missing'], Array<string>(65536).fill('c')]) {
+      expect(() => buildInsertBatches('db', 't', [['1']], mapping, [C()], { hasHeader: false })).toThrow(/导入列/);
+    }
   });
 
   it('自增列显式给值也进列清单（导入语义：用户明确给了就写）', () => {
@@ -562,6 +807,42 @@ describe('createStatementSplitter', () => {
     expect(splitScript(text, 1)).toEqual(splitScript(text, 1000));
   });
 
+  it('双减号后所有 ASCII 空白及控制字符均开启行注释，跨块时仍保留有效语句和行号', () => {
+    for (const code of [...Array.from({ length: 33 }, (_, i) => i), 127]) {
+      const comment = code === 10 ? '--\n' : '--' + String.fromCharCode(code) + ' note; SELECT 90; $$\r\n';
+      const sql = comment + 'SELECT 2 AS n ' + comment + ';\nDELIMITER $$\n' + comment +
+        'SELECT 3$$\nDELIMITER ;\nSELECT 4;--';
+      const expected = [['SELECT 2 AS n', 2], ['SELECT 3', 6], ['SELECT 4', 8]];
+      for (const size of [1, 2, 3, 7, 19, sql.length]) {
+        expect(splitScript(sql, size), '字符 ' + code + '，分块 ' + size).toEqual(expected);
+      }
+    }
+  });
+
+  it('双减号跨任意切点的注释不能拆出额外语句，真正文件结尾的双减号也作注释', () => {
+    const sql = 'SELECT 2 AS n --\f note; SELECT 90; \n;\nSELECT 3;--';
+    for (let cut = 0; cut <= sql.length; cut++) {
+      const out: [string, number][] = [];
+      const splitter = runtimeSplit((text, line) => out.push([text, line]));
+      splitter.push(sql.slice(0, cut));
+      splitter.push('');
+      splitter.push(sql.slice(cut));
+      splitter.flush();
+      expect(out, '切点 ' + cut).toEqual([['SELECT 2 AS n', 1], ['SELECT 3', 3]]);
+    }
+    expect(splitScript('--', 1)).toEqual([]);
+    expect(splitScript('SELECT 1--', 1)).toEqual([['SELECT 1', 1]]);
+  });
+
+  it('双减号在算式、引号和需保留的注释中维持原文，普通空白判断不扩展至非 ASCII', () => {
+    const statements = ['SELECT 2--1', 'SELECT 2--a', 'SELECT 2--\u00a0a', 'SELECT 2--\u0080a',
+      'SELECT \'--\f;\' AS "--\u007f;", `--\t;`', 'SELECT /*+ --\f; */ 3', '/*!80000 SELECT 4 --\f; */'];
+    const sql = statements.join(';\n') + ';';
+    for (const size of [1, 2, 5, 64, sql.length]) {
+      expect(splitScript(sql, size)).toEqual(statements.map((text, i) => [text, i + 1]));
+    }
+  });
+
   it('条件注释 /*!nnnn ...*/ 是语句内容（mysqldump 头部依赖）', () => {
     const text = '/*!40101 SET NAMES utf8 */;';
     expect(splitScript(text, 100)).toEqual([['/*!40101 SET NAMES utf8 */', 1]]);
@@ -590,6 +871,200 @@ describe('createStatementSplitter', () => {
     ]);
   });
 
+  it('跨过旧检测窗口的前导、间隔与尾部空白不推迟完整语句，任意切块保留行号', () => {
+    for (const ending of ['\n', '\r\n']) {
+      const pad = ' \t'.repeat(55);
+      const script = [pad + 'dElImItEr' + pad + '//' + pad, "SELECT 'a//b'//", '-- skip //',
+        'SELECT 2//', '\tDELIMITER' + pad + ';' + pad, 'SELECT 3;'].join(ending);
+      for (const size of [1, 2, 9, 53, 63, 64, 65, 256, script.length]) {
+        const got: [string, number][] = [];
+        const sp = createStatementSplitter((sql, line) => got.push([sql, line]));
+        for (let i = 0; i < script.length; i += size) sp.push(script.slice(i, i + size));
+        expect(got, '分块 ' + size).toEqual([["SELECT 'a//b'", 2], ['SELECT 2', 4], ['SELECT 3', 6]]);
+        expect(sp.hasDelimiter).toBe(true);
+        expect(sp.delimiter).toBe(';');
+        sp.flush();
+        expect(got).toHaveLength(3);
+      }
+    }
+  });
+
+  it.each(["'", '"', '`'])('DELIMITER 参数支持成对的 %s，保留语句内的同名分隔符和起始行', quote => {
+    for (const delimiter of ['//', '$$', ';;', '###', ']-', 'END!']) {
+      const head = "SELECT 'value " + delimiter + "' AS `id" + delimiter + "`";
+      const command = '  DeLimItEr\t' + quote + delimiter + quote + ' '.repeat(73);
+      const sql = [command, '/* ' + delimiter + ' */', head + delimiter, 'SELECT 2' + delimiter,
+        'DELIMITER ' + quote + ';' + quote, 'SELECT 3;'].join('\r\n');
+      for (const size of [1, 2, 5, 11, 53, sql.length]) {
+        const got: [string, number][] = [];
+        const sp = createStatementSplitter((text, line) => got.push([text, line]));
+        for (let i = 0; i < sql.length; i += size) sp.push(sql.slice(i, i + size));
+        expect(got).toEqual([[head, 3], ['SELECT 2', 4], ['SELECT 3', 6]]);
+        expect(sp.hasDelimiter).toBe(true);
+        expect(sp.delimiter).toBe(';');
+        sp.flush();
+        expect(got).toHaveLength(3);
+      }
+    }
+  });
+
+  it('外层引号不计入 256 个 UTF-16 单元，末行只在结束时确认指令', () => {
+    const marker = 'a'.repeat(254) + '𠀀';
+    const sp = createStatementSplitter(() => { throw new Error('不应产出语句'); });
+    for (const ch of ('DELIMITER "' + marker + '"').split('')) sp.push(ch);
+    expect(sp.hasDelimiter).toBe(false);
+    sp.flush();
+    expect(sp.delimiter).toBe(marker);
+    expect(sp.hasDelimiter).toBe(true);
+    expect(() => splitScript('DELIMITER "' + marker + 'x"', 1)).toThrow(/第 1 行.*DELIMITER.*256/);
+  });
+
+  it.each(["''", '"', '`$$', "'bad\"", 'a"b', '`x`y', "'a''b'", "' a'", '"x\t"', "a'"])(
+    '无效参数 %s 在本行停止，保留已完成语句，不能吞后文或产生剩余语句', bad => {
+      for (const suffix of ['', '\nSELECT 2//\nSELECT 3//']) {
+        const calls: string[] = [];
+        const sp = createStatementSplitter(sql => calls.push(sql));
+        sp.push('DELIMITER //\nSELECT 1//\n');
+        const read = () => {
+          for (const ch of 'DELIMITER ' + bad + suffix) sp.push(ch);
+          sp.flush();
+        };
+        expect(read).toThrow(/第 3 行.*DELIMITER/);
+        expect(sp.delimiter).toBe('//');
+        sp.flush();
+        expect(calls).toEqual(['SELECT 1']);
+      }
+    },
+  );
+
+  it('8 MiB 指令间隔与尾部空白跨块后，逐批回调而不累积后续脚本', () => {
+    const block = ' \t'.repeat(128 * 1024);
+    let count = 0;
+    const sp = createStatementSplitter(() => { count++; });
+    sp.push('DELIMITER');
+    for (let i = 0; i < 16; i++) sp.push(block);
+    sp.push('$$');
+    for (let i = 0; i < 16; i++) sp.push(block);
+    expect(sp.hasDelimiter).toBe(false);
+    sp.push('\r\n');
+    expect(sp.delimiter).toBe('$$');
+    for (let i = 1; i <= 8; i++) {
+      sp.push('SELECT 1$$\n'.repeat(1000));
+      expect(count).toBe(1000 * i);
+    }
+    sp.flush();
+    expect(count).toBe(8000);
+  });
+
+  it('完整指令参数可达 256 个 UTF-16 单元，不会把块末或第 64 个字符当作参数结束', () => {
+    const marker = 'q'.repeat(254) + '𠀀';
+    const commands: [string, number][] = [];
+    const sp = createStatementSplitter((sql, line) => commands.push([sql, line]));
+    const input = 'DELIMITER ' + marker + '\nSELECT 1' + marker + '\nDELIMITER ' + '\t'.repeat(100) + ';';
+    for (const ch of input.split('')) sp.push(ch);
+    expect(sp.delimiter).toBe(marker);
+    expect(commands).toEqual([['SELECT 1', 2]]);
+    sp.flush();
+    expect(sp.delimiter).toBe(';');
+  });
+
+  it.each([
+    ['DELIMITER', /缺少/],
+    ['DELIMITER \t \r\n', /缺少/],
+    ['DELIMITER $$' + ' '.repeat(128) + 'private\n', /多余|一个/],
+    ['DELIMITER ' + 'x'.repeat(255) + '𠀀', /256/],
+  ] as const)('不完整或超界指令不切换、不发往执行端，报错只含位置和原因（%s）', (bad, reason) => {
+    const commands: string[] = [];
+    const sp = createStatementSplitter(sql => commands.push(sql));
+    sp.push('SELECT 1;\r\n-- skip\r\n  ');
+    const read = () => {
+      for (const ch of bad) sp.push(ch);
+      sp.flush();
+    };
+    expect(read).toThrow(new RegExp('第 3 行.*DELIMITER.*(' + reason.source + ')'));
+    expect(sp.delimiter).toBe(';');
+    expect(sp.hasDelimiter).toBe(false);
+    sp.flush();
+    expect(() => sp.push('SELECT 2;')).toThrow('已结束');
+    expect(commands).toEqual(['SELECT 1']);
+  });
+
+  it('实际接受完整指令才记录 DELIMITER，恢复默认分隔符和重复 flush 不丢记录', () => {
+    const statements: [string, number][] = [];
+    const sp = createStatementSplitter((sql, line) => statements.push([sql, line]));
+    expect(sp.hasDelimiter).toBe(false);
+    sp.push('  DeLimItEr /');
+    expect(sp.hasDelimiter).toBe(false);
+    sp.push('/\r\nSELECT 1//\r\n');
+    expect(sp.hasDelimiter).toBe(true);
+    expect(sp.delimiter).toBe('//');
+    sp.push('DELIMITER ;\r\nSELECT 2;');
+    sp.flush();
+    sp.flush();
+    expect(sp.delimiter).toBe(';');
+    expect(sp.hasDelimiter).toBe(true);
+    expect(statements).toEqual([['SELECT 1', 2], ['SELECT 2', 4]]);
+  });
+
+  it.each([
+    ['DELIMITER ;', true],
+    ['\tdELimiter $$\nDELIMITER ;', true],
+    ['SELECT 1;\nDELIMITER //', true],
+    ['-- DELIMITER $$\r\n# DELIMITER ;\r\n/*\nDELIMITER //\n*/', false],
+    ["SELECT 'line\nDELIMITER //\nend',\n`A\nDELIMITER !!\nB`;", false],
+    ['SELECT "line\nDELIMITER $$\nend";', false],
+    ['DELIMITERfalse //\nSELECT 1;', false],
+    ['SELECT 1; DELIMITER //\nSELECT 2;', false],
+    ['SELECT\n2; DELIMITER //\nSELECT 7;', false],
+    ['SELECT\nDELIMITER //\nFROM t;', false],
+  ] as const)('任意分块后按指令位置报告 %s', (sql, expected) => {
+    for (let cut = 0; cut <= sql.length; cut++) {
+      const sp = runtimeSplit(() => {});
+      sp.push(sql.slice(0, cut));
+      sp.push(sql.slice(cut));
+      sp.flush();
+      expect(sp.hasDelimiter, '切点 ' + cut).toBe(expected);
+    }
+  });
+
+  it.each([
+    ['//', '/*', '*/'], ['///', '/*', '*/'], ['//;', '/*', '*/'],
+    ['-!-', '-- ', ''], ['-!-', '--\f', ''], ['##!', '#', ''],
+  ])('分隔符 %s 与注释 %s 仅首字符相同，任意切点均不能产出注释内语句', (delimiter, start, end) => {
+    const second = "SELECT '" + delimiter + "' AS value";
+    const sql = ['DELIMITER ' + delimiter, 'SELECT 1' + delimiter,
+      start + ' 说明 ' + delimiter + ' SELECT 99' + delimiter + end,
+      second + delimiter, 'DELIMITER ;', 'SELECT 3;'].join('\r\n');
+    const expected = [['SELECT 1', 2], [second, 4], ['SELECT 3', 6]];
+    expect(splitScript(sql, 1)).toEqual(expected);
+    for (let cut = 0; cut <= sql.length; cut++) {
+      const out: [string, number][] = [];
+      const splitter = runtimeSplit((text, line) => out.push([text, line]));
+      splitter.push(sql.slice(0, cut));
+      splitter.push(sql.slice(cut));
+      splitter.flush();
+      expect(out, '切点 ' + cut).toEqual(expected);
+      expect(splitter.delimiter).toBe(';');
+    }
+  });
+
+  it('以斜线开头的分隔符保留提示、版本注释、除法与普通注释前后的词元边界', () => {
+    const hint = "SELECT /*+ SET_VAR(a='//') */ 12/3";
+    const version = "/*!80000 SELECT '//' */";
+    const sql = ['DELIMITER //', hint + '//', version + '//', 'SELECT/* 忽略 // */4//', 'SELECT 5/'].join('\n');
+    for (const size of [1, 2, 3, 11, sql.length]) {
+      expect(splitScript(sql, size)).toEqual([[hint, 2], [version, 3], ['SELECT 4', 4], ['SELECT 5/', 5]]);
+    }
+  });
+
+  it.each(['--', '##', '/*', ';;', '$$'])('完整分隔符 %s 优先匹配，字符串和重置后原分号不受影响', delimiter => {
+    const first = "SELECT '" + delimiter + "'";
+    const sql = ['DELIMITER ' + delimiter, first + delimiter + ' SELECT 2' + delimiter, 'DELIMITER ;', 'SELECT 2--1;'].join('\n');
+    for (const size of [1, 2, 5, sql.length]) {
+      expect(splitScript(sql, size)).toEqual([[first, 2], ['SELECT 2', 2], ['SELECT 2--1', 4]]);
+    }
+  });
+
   it('字符串转义：双写引号与反斜杠转义；反引号内只有双写转义', () => {
     expect(splitScript("SELECT 'x''y';", 1)).toEqual([["SELECT 'x''y'", 1]]);
     expect(splitScript("SELECT 'a\\'b;c';", 1)).toEqual([["SELECT 'a\\'b;c'", 1]]);
@@ -615,6 +1090,39 @@ describe('createStatementSplitter', () => {
         ['SELECT 1', 2],
         ['SELECT 2', 4],
       ]);
+    }
+  });
+
+  it.each([
+    ["'", '单引号'], ['"', '双引号'], ['`', '反引号'],
+    ['/*', '块注释'], ['/*!', '条件注释'], ['/*+', '优化器提示'],
+  ])('%s 未闭合时在任意切分点均报告起始行，不输出残文', (start, kind) => {
+    const text = 'DELIMITER //\r\nSELECT 1//\r\nSELECT 2\r\n  ' + start + 'private;\r\nSELECT 3//';
+    for (let cut = 0; cut <= text.length; cut++) {
+      const out: [string, number][] = [];
+      const sp = createStatementSplitter((sql, line) => out.push([sql, line]));
+      sp.push(text.slice(0, cut));
+      sp.push(text.slice(cut));
+      expect(() => sp.flush()).toThrow(new RegExp('第 4 行.*' + kind + '.*未闭合'));
+      sp.flush();
+      expect(out).toEqual([['SELECT 1', 2]]);
+      expect(() => sp.push('SELECT 4//')).toThrow('已结束');
+    }
+  });
+
+  it('文件尾只有起始符、双写转义或转义前缀也不能当作闭合', () => {
+    for (const tail of ["'", "'x''", "'x\\", "'x\\'", '"x""', '`x``', '/*', '/*!', '/*+', '/* note*']) {
+      expect(() => splitScript('SELECT 1;\n' + tail, 1)).toThrow(/第 2 行.*未闭合/);
+    }
+  });
+
+  it('文件尾闭合的引号、注释和无需换行的行注释允许正常结束', () => {
+    for (const value of ["'a''b'", "'a\\'b'", '"a""b"', '"a\\"b"', '`a``b`', '/*!80000 1 */', '/*+ H */ 1']) {
+      const text = 'SELECT ' + value;
+      expect(splitScript(text, 1)).toEqual([[text, 1]]);
+    }
+    for (const note of ['--', '-- /*', '# "', '/* ` */']) {
+      expect(splitScript('SELECT 1 ' + note, 1)).toEqual([['SELECT 1', 1]]);
     }
   });
 

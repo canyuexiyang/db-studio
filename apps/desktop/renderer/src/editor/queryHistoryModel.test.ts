@@ -9,6 +9,8 @@ describe('查询历史复用', () => {
     ['SELECT 1; ', '\n\nSELECT 2'],
     ['SELECT 1 -- 还在编辑', '\n;\n\nSELECT 2'],
     ['SELECT 1 --\t行尾注释', '\n;\n\nSELECT 2'],
+    ['SELECT 1 --\x7f行尾注释', '\n;\n\nSELECT 2'],
+    ['SELECT 1 --\x01行尾注释', '\n;\n\nSELECT 2'],
     ['SELECT 1; -- 已完成', '\n\nSELECT 2'],
   ])('保留原文，把历史 SQL 追加为另一条语句：%s', (draft, suffix) => {
     const append = historyAppendText(draft, 'SELECT 2');

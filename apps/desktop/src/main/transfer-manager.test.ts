@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -12,16 +12,18 @@ describe('导出任务派发', () => {
   let directory: string;
   let transfers: TransferManager;
   const postMessage = vi.fn<(job: unknown) => void>();
+  const passwordFor = vi.fn(async () => null);
   let worker: EventEmitter;
 
   beforeEach(() => {
     directory = mkdtempSync(join(tmpdir(), 'dbstudio-export-test-'));
     postMessage.mockClear();
+    passwordFor.mockClear();
     worker = new EventEmitter();
     transfers = new TransferManager({
       connections: {
         get: () => defaultConnectionConfig({ defaultDatabase: 'connection_default' }),
-        passwordFor: async () => null,
+        passwordFor,
       },
       sessions: { isLive: () => true, isChangingTarget: () => false },
       getWindow: () => null,
@@ -45,6 +47,26 @@ describe('导出任务派发', () => {
       params: ["a'?中"],
     };
   }
+
+  it('无效 CSV 分隔符在取凭据、建暂存目录和启动导出任务前拒绝，原文件不变', async () => {
+    const req = request('records_db', 'SELECT 1 AS id');
+    writeFileSync(req.outputPath, '原文件');
+    for (const value of ['', '"', ',"', '\r', '\n', '\0', '\ud800', '\udfff', 'abcde', false, 1, {}]) {
+      const options = { delimiter: value as string };
+      await expect(transfers.exportStart({ ...req, options })).rejects.toThrow('分隔符');
+      await expect(transfers.exportStart({ ...req, sql: null, rows: [[1]], options })).rejects.toThrow('分隔符');
+    }
+    expect(passwordFor).not.toHaveBeenCalled();
+    expect(postMessage).not.toHaveBeenCalled();
+    expect(readdirSync(directory)).toEqual(['rows.csv']);
+    expect(readFileSync(req.outputPath, 'utf8')).toBe('原文件');
+  });
+
+  it.each(['csv', 'markdown', 'xlsx', 'json', 'sql'] as const)('%s 仅对 CSV 检查分隔符', async format => {
+    const options = { delimiter: format === 'csv' ? '𠀀𠀀' : '"' };
+    await transfers.exportStart({ ...request('records_db', 'SELECT 1'), format, options });
+    expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ format, options }));
+  });
 
   it('SQL 占位符和参数值分别派发给导出 worker', async () => {
     const req = request('records_db', 'SELECT `name` FROM `records` WHERE `name` = ?');

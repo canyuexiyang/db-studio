@@ -148,6 +148,8 @@ export interface ScriptStatementSplitter {
   flush(): void;
   /** 当前分隔符（DELIMITER 指令可改写） */
   readonly delimiter: string;
+  /** 是否识别过 DELIMITER 指令，显式设为默认分号也计入。 */
+  readonly hasDelimiter: boolean;
   /** 当前行号（1 基；错误定位用） */
   readonly line: number;
 }

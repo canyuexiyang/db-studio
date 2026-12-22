@@ -31,6 +31,8 @@ export interface CellState {
   value: string | null;
   valueKind: CellValueKind;
   invalid?: string;
+  /** 粘贴出错要先修正整批，区别于新增或复制行的必填占位。 */
+  pasteIssue?: true;
 }
 
 /** 一次改动：before = null 表示动作前该格干净 */
@@ -87,14 +89,14 @@ export function applyEditEntry(
   direction: 'undo' | 'redo',
   source: Parameters<typeof applyMetaTo>[2] & {
     clearCell: (row: number, col: number) => void;
-    setDirty: (row: number, col: number, value: string | null, invalid: string | undefined, valueKind: CellValueKind) => void;
+    setDirty: (row: number, col: number, value: string | null, invalid: string | undefined, valueKind: CellValueKind, pasteIssue?: true) => void;
   },
 ): void {
   // 移动新增行时，目的坐标可能也有脏格。先清再设置行标记，保证空白行的脏格数准确。
   for (const change of entry.changes) source.clearCell(change.row, change.col);
   applyMetaTo(entry, direction, source);
   for (const state of statesFor(entry, direction)) {
-    source.setDirty(state.row, state.col, state.value, state.invalid, state.valueKind);
+    source.setDirty(state.row, state.col, state.value, state.invalid, state.valueKind, state.pasteIssue);
   }
 }
 

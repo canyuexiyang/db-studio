@@ -85,9 +85,16 @@ import { mongoDemo, DEMO_MONGO_VERSION } from './mongo/demoMongo';
 import type { MongoRole } from '@dbstudio/core-driver-mongodb/protocol';
 import {
   DEMO_DATABASES,
+  DEMO_ORDER_USERS,
   DEMO_TABLE_META,
   DEMO_WIDE_TABLE_META,
   DEMO_WIDE_TABLE_NAME,
+  demoIdOffset,
+  demoIdRange,
+  demoOrderCandidates,
+  demoOrderOffset,
+  demoStatusOrder,
+  demoStatusRows,
   buildDemoPayload,
   buildDemoWidePayload,
   buildDemoEmptyPayload,
@@ -499,8 +506,9 @@ function demoTable(database: string, table: string) {
   return demoDatabases.find((db) => db.name === database)?.tables.find((meta) => meta.name === table);
 }
 
+const DEMO_FALLBACK_ROWS = 50_000;
 function demoRowCount(database: string, table: string): number {
-  return demoTable(database, table)?.estimatedRows ?? 50_000;
+  return demoTable(database, table)?.estimatedRows ?? DEMO_FALLBACK_ROWS;
 }
 
 /** 反引号里的标识符（`` 转 `` `` 的转义还原） */
@@ -763,7 +771,7 @@ const demoBackend: Backend = {
   /**
    * V9：demo 外键。
    *
-   * 只给 `order` 表配 `user_id → user.id`（demo 数据里 user_id 真实存在，
+   * 明细按订单号关联订单，订单按 `user_id → user.id`（demo 数据里 user_id 真实存在，
    * 值域 1000~1899）。刻意不给每张表都配：e2e 要能断言
    * 「有外键的表画链接、没有的表不画」两种形态。
    */
@@ -800,19 +808,25 @@ const demoBackend: Backend = {
   },
 
   /**
-   * V9：demo 候选值。与 buildDemoPayload 的 user_id 生成规则同源
-   * （`1000 + (r % 900)`），所以选出来的值在表里真实存在。
+   * V9：demo 候选值。与 buildDemoPayload 的订单号和用户编号生成规则同源。
    */
   schemaGetReferencedValues: async (req) => {
-    const total = 900;
     const limit = Math.max(1, Math.min(500, Math.floor(req.limit ?? 200)));
+    if (!Number.isFinite(limit) || (req.keyword != null && typeof req.keyword !== 'string')) {
+      return { items: [], truncated: false };
+    }
     const kw = (req.keyword ?? '').trim();
-    const items: { value: unknown; label: string }[] = [];
-    for (let i = 0; i < total && items.length <= limit; i++) {
-      const id = 1000 + i;
-      const label = `用户 ${id}`;
-      if (kw && !String(id).includes(kw) && !label.includes(kw)) continue;
-      items.push({ value: String(id), label });
+    let items: { value: string; label: string }[];
+    if (req.database === 'order_db' && req.table === 'order' && req.valueColumn === 'order_no') {
+      items = demoOrderCandidates(demoRowCount(req.database, req.table), kw, limit + 1);
+    } else {
+      items = [];
+      for (let i = 0; i < DEMO_ORDER_USERS.count && items.length <= limit; i++) {
+        const id = DEMO_ORDER_USERS.first + i;
+        const label = `用户 ${id}`;
+        if (kw && !String(id).includes(kw) && !label.includes(kw)) continue;
+        items.push({ value: String(id), label });
+      }
     }
     const truncated = items.length > limit;
     return { items: truncated ? items.slice(0, limit) : items, truncated };
@@ -887,18 +901,57 @@ const demoBackend: Backend = {
     };
   },
   queryOpenTable: async (req) => {
-    // 演示页也按外键值返回真实匹配的子记录，浏览器可断言没误开整张表。
-    const byOrderNo = req.database === 'order_db' && req.table === 'order_item' && req.where === '`order_no` = ?';
-    const orderNumber = byOrderNo ? /^NO(\d{6})$/.exec(String(req.whereParams?.[0] ?? '')) : null;
+    // 只处理生成器能直接定位的单项条件。缺失或无效的参数保留空页列定义。
+    const byOrderNo = req.database === 'order_db' && (req.table === 'order' || req.table === 'order_item')
+      && req.where === '`order_no` = ?';
+    const table = demoTable(req.database, req.table);
+    const rows = table?.estimatedRows ?? DEMO_FALLBACK_ROWS;
+    const hasStatus = table?.columns === DEMO_TABLE_META.columns;
+    const value = Array.isArray(req.whereParams) && req.whereParams.length === 1 ? req.whereParams[0] : null;
+    let sourceOffset: number | null = 0;
+    let status: ReturnType<typeof demoStatusRows> = null;
+    let total = rows;
+    let stride = 1;
+    if (byOrderNo || req.where === '`id` = ?') {
+      sourceOffset = byOrderNo ? demoOrderOffset(value, rows) : demoIdOffset(value, rows);
+      total = Number(sourceOffset !== null);
+    } else if (req.database === 'order_db' && req.table === 'order' && req.where === '`user_id` = ?') {
+      // 每个周期同一用户恰有一张订单，末尾不足一周期时只有靠前的用户有订单。
+      stride = DEMO_ORDER_USERS.count;
+      sourceOffset = demoIdOffset(value, stride, DEMO_ORDER_USERS.first);
+      total = sourceOffset === null ? 0 : Math.max(0, Math.ceil((rows - sourceOffset) / stride));
+    } else if (req.where) {
+      const range = table?.columns[0]?.name === 'id' && demoIdRange(req.where, req.whereParams, rows);
+      if (range) {
+        sourceOffset = range.start;
+        total = range.total;
+      } else if (hasStatus) {
+        // 只有共享订单生成器的五张演示表具有该状态列。
+        status = demoStatusRows(req.where, req.whereParams, rows);
+        if (status) total = status.total;
+      }
+    }
     const pageOffset = Math.max(0, req.offset ?? 0);
-    const sourceOffset = orderNumber ? Number(orderNumber[1]) - 100_000 : 0;
-    const rows = demoRowCount(req.database, req.table);
-    const total = byOrderNo ? Number(!!orderNumber && sourceOffset >= 0 && sourceOffset < rows) : rows;
     const remaining = Math.max(0, total - pageOffset);
     const count = Math.min(remaining, req.limit ?? 3000);
-    const payload = req.table === DEMO_WIDE_TABLE_NAME
-      ? buildDemoWidePayload(count, pageOffset)
-      : buildDemoPayload(count, sourceOffset + pageOffset);
+    // id 是连续且唯一的主键。先从匹配区间的末端定位降序页，再按原行号只生成这一页。
+    const first = req.orderBy?.[0];
+    const descending = first?.column === 'id' && first.direction === 'DESC';
+    const start = (sourceOffset ?? 0) + (descending ? remaining - 1 : pageOffset) * stride;
+    const direction = descending ? -1 : 1;
+    let payload;
+    if (req.table === DEMO_WIDE_TABLE_NAME) {
+      payload = buildDemoWidePayload(count, start, direction);
+    } else if (hasStatus && first?.column === 'status') {
+      const second = req.orderBy?.[1];
+      const ordered = demoStatusOrder(
+        { start: sourceOffset ?? 0, stride, total, offsets: status?.offsets },
+        first.direction === 'DESC', second?.column === 'id' && second.direction === 'DESC',
+      );
+      payload = buildDemoPayload(count, pageOffset, 1, ordered);
+    } else {
+      payload = buildDemoPayload(count, start, direction * stride, status?.sourceIndex);
+    }
     return {
       payload,
       elapsedMs: 8,

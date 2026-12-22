@@ -1,6 +1,26 @@
 import { test } from 'node:test';
 import { strict as assert } from 'node:assert';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import yaml from 'js-yaml';
 import { auditMongoPackages, auditPgPackages, auditRedisPackages, auditResources, packageFiles } from './package-resources.mjs';
+
+test('离开项目路径别名时，网格仍能直接解析导入校验模块', () => {
+  const clipboard = new URL('../packages/core-clipboard/src/index.ts', import.meta.url);
+  const specifier = readFileSync(clipboard, 'utf8').match(/from '(@dbstudio\/core-import\/[^']+)'/)[1];
+  const validator = createRequire(clipboard)(specifier);
+  assert.equal(validator.validateValue('\ud800', { name: 'v', dataType: 'text' }, 'grid').reasonCode, 'unicode');
+});
+
+test('导入 worker 的包资源包含入口、预演与共享单元格校验', () => {
+  const config = yaml.load(readFileSync(new URL('../electron-builder.yml', import.meta.url), 'utf8'));
+  const item = config.extraResources.find(entry => entry.to === 'node_modules/@dbstudio/core-import');
+  assert.equal(item.from, 'packages/core-import');
+  for (const file of ['package.json', 'src/runtime.cjs', 'src/preview-runtime.cjs', 'src/cell-validation.cjs']) {
+    assert.ok(item.filter.includes(file), file);
+    assert.ok(readFileSync(new URL('../' + item.from + '/' + file, import.meta.url)).length > 0);
+  }
+});
 
 test('当前清单覆盖主程序、编辑器、预加载、主题与 worker，缺资源和过期构建必须失败', () => {
   const files = packageFiles();

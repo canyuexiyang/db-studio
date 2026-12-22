@@ -1,4 +1,8 @@
+import { readFileSync } from 'node:fs';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
+import { GridStateBlock } from './GridStateBlock';
 import { needsStateBlock, resolveGridState, rowCountBasis, type GridStateInput } from './gridStates';
 
 const base: GridStateInput = {
@@ -13,7 +17,83 @@ function state(patch: Partial<GridStateInput>) {
   return resolveGridState({ ...base, ...patch });
 }
 
+describe('长错误正文与操作按钮', () => {
+  const css = readFileSync(new URL('../styles.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  const declarations = (selector: string) => css.split('}').flatMap(block => {
+    const [selectors, body] = block.split('{');
+    return selectors.split(',').some(s => s.trim() === selector) ? [body] : [];
+  }).join('\n');
+
+  it('网格错误正文按可用宽度折行，只有正文滚动，标题和重试不缩小', () => {
+    const hint = declarations('.gs-error .gs-hint');
+    expect(hint).toMatch(/max-width:\s*min\(520px,\s*100%\)/);
+    expect(hint).toMatch(/overflow-wrap:\s*anywhere/);
+    expect(hint).toMatch(/min-height:\s*0;/);
+    expect(hint).toMatch(/max-height:\s*\d+lh;/);
+    expect(hint).toMatch(/overflow-y:\s*auto;/);
+    expect(declarations('.gs-error .gs-title')).toMatch(/flex:\s*none;/);
+    expect(declarations('.gs-error .gs-retry')).toMatch(/flex:\s*none;/);
+    expect(declarations('.workspace:has(> .shell-banner) .gs-error')).toMatch(/padding-block:.*var\(--sp-/);
+  });
+
+  it('浮层长正文独立滚动，短提示不强制增高，关闭键不参与滚动', () => {
+    const text = declarations('.banner.shell-banner .toast-text');
+    expect(text).toMatch(/max-height:\s*[34]lh;/);
+    expect(text).not.toMatch(/(?:^|[;\s])height:/);
+    expect(text).toMatch(/overflow-y:\s*auto;/);
+    expect(declarations('.toast-text')).toMatch(/overflow-wrap:\s*anywhere;/);
+    expect(declarations('.toast-close')).toMatch(/flex:\s*0 0 auto;/);
+  });
+
+  it('普通和筛选错误的长原文均完整保留，重试按钮在正文外', () => {
+    const message = '开始' + 'a_long_name_'.repeat(120) + '\n详细信息'.repeat(32) + '末尾';
+    for (const error of [message, { kind: 'filter-change' as const, message }]) {
+      const html = renderToStaticMarkup(createElement(GridStateBlock, { state: state({ error }), onRetry() {} }));
+      expect(html).toContain('data-testid="grid-state-hint">' + message + '</div><button');
+      expect(html).toContain('data-testid="grid-state-retry"');
+    }
+  });
+
+  it('失败草稿的修改与恢复按钮同排，长错误仍在独立正文内，草稿值不显示在错误区', () => {
+    const message = '原始错误\n'.repeat(32);
+    const error = { kind: 'filter-change' as const, message, draft: { groups: [
+      { id: 'g', logic: 'AND' as const, conditions: [{ id: 'a', column: 'name', operator: 'regexp' as const, value: '[private' }] },
+    ] } };
+    const html = renderToStaticMarkup(createElement(GridStateBlock, {
+      state: state({ error }), onRetry() {}, onEditFailedFilter() {},
+    }));
+    expect(html).toContain(message + '</div><div class="gs-error-actions"><button');
+    expect(html).toContain('data-testid="grid-state-retry">重新加载原结果</button>');
+    expect(html).toContain('data-testid="grid-state-edit-filter">修改失败条件</button>');
+    expect(html).not.toContain('[private');
+    expect(declarations('.gs-error-actions')).toMatch(/display:\s*flex;/);
+    expect(declarations('.gs-error-actions')).toMatch(/flex:\s*none;/);
+    const noEditor = renderToStaticMarkup(createElement(GridStateBlock, { state: state({ error }), onRetry() {} }));
+    expect(noEditor).not.toContain('修改失败条件');
+  });
+});
+
 describe('T47 resolveGridState', () => {
+  it.each([false, true])('筛选变更失败时说明原条件未变并保留真实错误，已有筛选 %s', hasFilter => {
+    const error = { kind: 'filter-change' as const, message: '无效日期，无法完成请求' };
+    const failed = state({ error, hasFilter, disconnected: true });
+    expect(failed).toMatchObject({ kind: 'error', title: '筛选变更未应用', tone: 'error', hint: error.message });
+    expect(needsStateBlock(failed)).toBe(true);
+    const html = renderToStaticMarkup(createElement(GridStateBlock, { state: failed, onRetry() {} }));
+    expect(html).toContain('data-testid="grid-state-retry">重新加载原结果</button>');
+    expect(html).toContain(error.message);
+    expect(html).not.toContain('>重试<');
+    expect(state({ error, loading: true }).kind).toBe('loading');
+    expect(state({ error: null, hasFilter }).kind).toBe('ready');
+  });
+
+  it('已生效的筛选随普通刷新失败，仍提供重试而非恢复原结果', () => {
+    const failed = state({ error: '连接错误', hasFilter: true });
+    const html = renderToStaticMarkup(createElement(GridStateBlock, { state: failed, onRetry() {} }));
+    expect(html).toContain('加载失败');
+    expect(html).toContain('data-testid="grid-state-retry">重试</button>');
+    expect(html).not.toContain('筛选变更');
+  });
   it('预算连首行也无法加载时，展示独立截断状态', () => {
     const s = state({ rowCount: 0, truncated: true, hasFilter: true });
     expect(s.kind).toBe('truncated');

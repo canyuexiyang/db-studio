@@ -64,6 +64,7 @@ import { buildCompletions, wordBefore, contextTableOf, splitStatements, statemen
 import { formatSql } from '@dbstudio/core-sql-editor/formatter';
 import { lintSql, type LintContext, type SqlDiagnostic } from '@dbstudio/core-sql-editor/lint';
 import { tokenizeSql, type SqlToken } from '@dbstudio/core-sql-editor/tokens';
+import { resolveExplainTarget } from './explainTarget';
 import {
   aliasMap,
   columnFacts,
@@ -152,6 +153,8 @@ export interface SqlEditorHandle {
   /** 在末尾追加一条独立的历史 SQL，未闭合的正文保留原样。 */
   appendHistory(sql: string): void;
   selection(): { from: number; to: number };
+  /** 同步读取同一份文档和选区，按需解析单条估算计划。 */
+  explainTarget(): ReturnType<typeof resolveExplainTarget>;
   /** 光标所在的整条语句（§6.4.1 无选中时的执行目标） */
   statementAtCursor(): string | null;
   /**
@@ -1376,6 +1379,7 @@ export function createSqlEditor(opts: SqlEditorOptions): SqlEditorHandle {
       return { from: r.from, to: r.to };
     },
     statementAtCursor: () => statementAt(view.state.doc.toString(), view.state.selection.main.from, opts.postgres ? 'postgresql' : 'mysql')?.text ?? null,
+    explainTarget: () => resolveExplainTarget(view.state.doc.toString(), view.state.selection.main),
     format,
     cut,
     copy,

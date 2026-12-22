@@ -23,7 +23,12 @@ import {
   dateTimeFidelityNote,
   describeDefaultAction,
   enumOptionActual,
+  enumNullReason,
   enumOptionValue,
+  hasEnumChoices,
+  inlineEditorSeed,
+  resolveBatchLiteral,
+  shouldCommitEditorText,
   isCalendarDate,
   isClockTime,
   menuStateOf,
@@ -57,6 +62,53 @@ function textCtx(over: Partial<CellEditContext> = {}): CellEditContext {
 function infoOf(dataType: string): ColumnTypeInfo {
   return resolveColumnTypeInfo({ dataType });
 }
+
+describe('V13 批量填入枚举字面值', () => {
+  const status = infoOf("enum('paid','unpaid','refunded')");
+
+  it('按成员原文比较，不能截空白、转大小写、去引号或接受未声明的空串', () => {
+    for (const raw of ['paid', 'unpaid', 'refunded']) {
+      expect(resolveBatchLiteral(status, false, raw)).toEqual({ ok: true, value: raw });
+    }
+    for (const raw of ['BAD', 'PAID', ' paid ', "'paid'", '', 'v:1', 'x:null', 'LOWER(\'PAID\')']) {
+      expect(resolveBatchLiteral(status, true, raw)).toMatchObject({ ok: false, reason: expect.stringContaining('枚举') });
+    }
+  });
+
+  it('未匹配成员的置空快捷字按列的真实可空性处理，并标明 SQL NULL', () => {
+    for (const raw of ['NULL', ' null ', 'NuLL', '\\N', ' \\N ']) {
+      expect(resolveBatchLiteral(status, false, raw)).toMatchObject({ ok: false, reason: expect.stringContaining('NOT NULL') });
+      for (const nullable of [true, undefined]) {
+        expect(resolveBatchLiteral(status, nullable, raw)).toEqual({ ok: true, value: null, hint: 'SQL NULL' });
+      }
+    }
+    expect(resolveBatchLiteral(status, true, '\\n').ok).toBe(false);
+  });
+
+  it('MySQL 与 PG 的真实成员优先于空值快捷字，包括空串、带空格、逗号和引号的值', () => {
+    const labels = ['', 'NULL', 'null', '\\N', ' NULL ', 'x:null', 'v:3', 'a,b', "a'b"];
+    const mysql = infoOf("enum('','NULL','null','\\\\N',' NULL ','x:null','v:3','a,b','a''b')");
+    const pg = resolveColumnTypeInfo({ dataType: 'billing."Pay State"', postgres: { typeKind: 'e', enumValues: labels } });
+    for (const info of [mysql, pg]) {
+      for (const raw of labels) {
+        for (const nullable of [false, true]) {
+          expect(resolveBatchLiteral(info, nullable, raw)).toMatchObject({ ok: true, value: raw });
+        }
+      }
+      expect(resolveBatchLiteral(info, true, 'NULL')).toEqual({ ok: true, value: 'NULL', hint: '枚举文字' });
+      expect(resolveBatchLiteral(info, true, ' NuLL ')).toEqual({ ok: true, value: null, hint: 'SQL NULL' });
+      expect(resolveBatchLiteral(info, true, 'bad').ok).toBe(false);
+    }
+  });
+
+  it('未取得定义的枚举、SET 与普通列仍沿用原有批量填入规则', () => {
+    const pg = resolveColumnTypeInfo({ dataType: 'pay_state', postgres: { typeKind: 'e', enumValues: [] } });
+    for (const info of [pg, infoOf('enum'), infoOf("set('x','y')"), infoOf('decimal'), undefined]) {
+      for (const raw of ['', 'x,y', '  BAD ', '\\n']) expect(resolveBatchLiteral(info, false, raw)).toEqual({ ok: true, value: raw });
+      for (const raw of [' null ', '\\N']) expect(resolveBatchLiteral(info, false, raw)).toEqual({ ok: true, value: null });
+    }
+  });
+});
 
 // ============================================================================
 // T25-1：「设为空串」产出 '' 而不是 NULL；与「设为 NULL」互为对照
@@ -300,6 +352,43 @@ describe('T36 validateEnumValue（不合法枚举不写入）', () => {
 });
 
 describe('T36 buildEnumOptions（空串与 NULL 是两个独立选项）', () => {
+  it('右键和 ⌥0 禁止新增非空 ENUM 的 NULL，已是 NULL 时仍可撤回脏值', () => {
+    expect(enumNullReason('enum', false, false)).toContain('NOT NULL');
+    expect(enumNullReason('enum', false, true)).toBe('');
+    for (const nullable of [null, undefined, true]) expect(enumNullReason('enum', nullable)).toBe('');
+    for (const kind of ['numeric', 'text', 'set', 'unknown']) expect(enumNullReason(kind, false)).toBe('');
+  });
+
+  it('标记、引号、首尾或连续空格及转义外观的成员各有唯一可见文案，按 ID 原文回读', () => {
+    const values = ['paid', '', 'NULL', 'null', 'x:null', 'v:3', "''", "'NULL'", '"NULL"', '"null"',
+      "'paid'", "a'b", ' ', '  ', 'a b', 'a  b', ' NULL', '\tNULL', '\\tNULL', '\0', '\\u0000', '😀'];
+    for (const nullable of [true, false, undefined, null]) {
+      const options = buildEnumOptions(values, nullable);
+      const labels = options.map(o => o.label.trim().replace(/\s+/g, ' '));
+      expect(new Set(labels).size).toBe(values.length + 1);
+      expect(labels.slice(0, 6)).toEqual(['paid', "''", '"NULL"', '"null"', 'x:null', 'v:3']);
+      expect(labels.at(-1)).toBe('NULL');
+      for (const [i, o] of options.entries()) {
+        const actual = i === values.length ? null : values[i];
+        expect(o.actual).toBe(actual);
+        expect(enumOptionActual(o.value, values)).toEqual({ actual });
+        expect(!!o.disabledReason).toBe(actual === null && nullable === false);
+      }
+    }
+  });
+
+  it('确认非空的 ENUM 禁止新写 NULL，空串、未知可空性与非枚举仍沿用原规则', () => {
+    const col = textCtx({ dataType: "ENUM('','NULL')", nullable: false, enumValues: ['', 'NULL'] });
+    expect(menuStateOf('null', col)).toEqual({ enabled: false, reason: expect.stringContaining('NOT NULL') });
+    expect(resolveValueEdit('null', col)).toBeNull();
+    expect(resolveValueEdit('empty-string', col)).toEqual({ kind: 'commit', value: '', valueKind: 'literal' });
+    for (const c of [{ ...col, nullable: true }, { ...col, nullable: undefined }, { ...col, nullable: null },
+      textCtx({ nullable: false, dataType: 'decimal(12,2)' }), textCtx({ nullable: false, dataType: "set('a')" })]) {
+      expect(resolveValueEdit('null', c)).toEqual({ kind: 'commit', value: null, valueKind: 'literal' });
+    }
+    expect(resolveValueEdit('discard', { ...col, cellDirty: true })).toEqual({ kind: 'discard' });
+  });
+
   it('定义值 + NULL 选项；空串的 label 渲染成 \'\' 而不是空白', () => {
     const opts = buildEnumOptions(['', 'paid'], true);
     expect(opts).toHaveLength(3);
@@ -333,7 +422,113 @@ describe('T36 buildEnumOptions（空串与 NULL 是两个独立选项）', () =>
   });
 });
 
+describe('T36 格内下拉和 SQL 表达式互不借用输入', () => {
+  const info = infoOf("enum('paid','unpaid','refunded','','NULL')");
+
+  it('打字只唤起下拉，初始选择不被首个字符或草稿覆盖', () => {
+    for (const current of ['unpaid', '', 'NULL', null]) {
+      for (const typed of ['x', 'p', 'r', undefined]) {
+        expect(inlineEditorSeed(info, 'literal', current, typed, undefined))
+          .toEqual({ text: '', changed: false, enumValue: current });
+        expect(inlineEditorSeed(info, 'literal', current, typed, "LOWER('PAID')"))
+          .toEqual({ text: "LOWER('PAID')", changed: false, enumValue: current });
+      }
+    }
+  });
+
+  it('重开表达式保留原文；退回下拉不能预选与表达式同名的成员或 SQL NULL', () => {
+    for (const expr of ["LOWER('PAID')", 'NULL', 'paid']) {
+      const seed = inlineEditorSeed(info, 'sql-expr', expr, 'x', undefined);
+      expect(seed.text).toBe(expr);
+      expect(seed.enumValue).toBeUndefined();
+      expect(seed.changed).toBe(false);
+    }
+  });
+
+  it('Enter、Tab 和失焦均无权提交下拉的文本；只有手工编辑过的表达式才送校验', () => {
+    for (const kind of ['literal', 'sql-expr'] as const) {
+      expect(shouldCommitEditorText(info, kind, false, false)).toBe(false);
+      expect(shouldCommitEditorText(info, kind, false, true)).toBe(false);
+      expect(shouldCommitEditorText(info, kind, true, false)).toBe(false);
+      expect(shouldCommitEditorText(info, kind, true, true)).toBe(true);
+    }
+  });
+
+  it('没有定义值的 ENUM 仍与普通文本、SET 一样支持初值、草稿、切换与原校验', () => {
+    for (const col of [infoOf('enum'), infoOf('text'), infoOf("set('paid')"), undefined]) {
+      expect(inlineEditorSeed(col, 'literal', 'old', 'x', 'memo')).toMatchObject({ text: 'x', changed: true });
+      expect(inlineEditorSeed(col, 'literal', 'old', undefined, 'memo')).toMatchObject({ text: 'memo', changed: false });
+      expect(inlineEditorSeed(col, 'literal', null, undefined, undefined)).toMatchObject({ text: '', changed: false });
+      expect(shouldCommitEditorText(col, 'literal', false, false)).toBe(false);
+      expect(shouldCommitEditorText(col, 'literal', false, true)).toBe(true);
+      expect(shouldCommitEditorText(col, 'literal', true, false)).toBe(true);
+      expect(shouldCommitEditorText(col, 'sql-expr', false, false)).toBe(true);
+    }
+  });
+});
+
 describe('T36 resolveColumnTypeInfo', () => {
+  const pgLabels = ['unpaid', '', 'NULL', 'null', 'v:3', 'x:null', 'paid', 'a,b', ' 甲 ', 'A"b', 'a\nb', '😀'];
+
+  it('PG 任意格式类型名使用显式标签的真实值及顺序，不猜测类型名', () => {
+    for (const dataType of ['pay_state', 'billing."Pay State"', '"枚举"', '"status""code"', '"set"', '"timestamp"']) {
+      for (const col of [
+        { dataType, enumValues: pgLabels },
+        { dataType, postgres: { typeKind: 'e', enumValues: pgLabels } },
+        { dataType, enumValues: pgLabels, postgres: { typeKind: 'e' } },
+      ]) {
+        const info = resolveColumnTypeInfo(col);
+        expect(info.kind).toBe('enum');
+        expect(info.enumValues).toEqual(pgLabels);
+        expect(hasEnumChoices(info)).toBe(true);
+        expect(buildEnumOptions(info.enumValues, true).map(o => o.actual)).toEqual([...pgLabels, null]);
+        expect(inlineEditorSeed(info, 'literal', 'NULL', 'x')).toEqual({ text: '', changed: false, enumValue: 'NULL' });
+        expect(shouldCommitEditorText(info, 'literal', false, true)).toBe(false);
+      }
+    }
+  });
+
+  it('同名普通列和缺失、空标签不造下拉，PG 目录的非枚举类型不能由名字冒充', () => {
+    for (const enumValues of [undefined, [], null]) {
+      const dataType = 'billing."Pay State"';
+      expect(resolveColumnTypeInfo({ dataType, enumValues }).kind).toBe('unknown');
+      const pg = resolveColumnTypeInfo({ dataType, postgres: { typeKind: 'e', enumValues } });
+      expect(hasEnumChoices(pg)).toBe(false);
+      expect(pg.enumValues).toBeNull();
+    }
+    for (const dataType of ['pay_state', "enum('wrong')", 'text']) {
+      const info = resolveColumnTypeInfo({ dataType, postgres: { typeKind: 'b' }, enumValues: ['wrong'] });
+      expect(info.kind).toBe(dataType === 'text' ? 'text' : 'unknown');
+      expect(info.enumValues).toBeNull();
+    }
+  });
+
+  it('PG 目录中的枚举可与 SET 同名，MySQL SET 即使有显式选项也不变成 ENUM', () => {
+    const pg = resolveColumnTypeInfo({ dataType: 'set', postgres: { typeKind: 'e', enumValues: [''] } });
+    expect(pg.kind).toBe('enum');
+    expect(pg.enumValues).toEqual(['']);
+    const mysql = textCtx({ dataType: "SET('red','blue')", enumValues: ['red', 'blue'], nullable: false });
+    expect(resolveColumnTypeInfo(mysql).kind).toBe('set');
+    expect(hasEnumChoices(resolveColumnTypeInfo(mysql))).toBe(false);
+    expect(menuStateOf('null', mysql).enabled).toBe(true);
+  });
+
+  it('PG 自定义枚举的空值与空串互不影响，也不解禁只读连接或只读列', () => {
+    for (const extra of [{ enumValues: pgLabels }, { postgres: { typeKind: 'e', enumValues: pgLabels } }]) {
+      const ctx = { ...textCtx({ dataType: 'billing."Pay State"', nullable: false }), ...extra };
+      expect(menuStateOf('null', ctx)).toEqual({ enabled: false, reason: expect.stringContaining('NOT NULL') });
+      expect(resolveValueEdit('null', ctx)).toBeNull();
+      expect(resolveValueEdit('empty-string', ctx)).toEqual({ kind: 'commit', value: '', valueKind: 'literal' });
+      expect(resolveValueEdit('null', { ...ctx, nullable: true })).toEqual({ kind: 'commit', value: null, valueKind: 'literal' });
+      for (const lock of [{ editable: false }, { readOnly: true }]) {
+        const locked = { ...ctx, nullable: true, ...lock };
+        expect(resolveValueEdit('null', locked)).toBeNull();
+        expect(resolveValueEdit('empty-string', locked)).toBeNull();
+        expect(resolveValueEdit('edit', locked)).toBeNull();
+      }
+    }
+  });
+
   it('enum / set / datetime / date / time / 数值 / json / binary / text 分类正确', () => {
     expect(infoOf("enum('a')").kind).toBe('enum');
     expect(infoOf("set('a')").kind).toBe('set');

@@ -18,8 +18,9 @@ import {
   type ColumnDescriptor,
   type CellValue,
 } from '@dbstudio/core-ipc-codec';
-import { loadState, shouldWarnLargeTable, LARGE_TABLE_THRESHOLD } from '@dbstudio/core-grid-view';
+import { loadState, shouldWarnLargeTable, LARGE_TABLE_THRESHOLD, type SelectionModel } from '@dbstudio/core-grid-view';
 import type { TableMeta } from '@dbstudio/core-schema-cache';
+import type { CellState } from './editHistory';
 
 /** 表编辑按位置读写，列名和顺序都必须与本次载荷一致。 */
 export function gridColumnsMatchTable(table: Pick<TableMeta, 'columns'>, payload: Pick<ColumnarPayload, 'columns'>): boolean {
@@ -30,6 +31,7 @@ export function gridColumnsMatchTable(table: Pick<TableMeta, 'columns'>, payload
 export interface DirtyCell {
   value: string | null;
   invalid?: string;
+  pasteIssue?: true;
   /**
    * V10：`sql-expr` 表示 value 是一段 SQL 表达式（NOW() / amount * 2），
    * 保存时原样嵌进 SET/VALUES 而不走 ? 参数绑定。缺省 = 字面量。
@@ -83,7 +85,11 @@ export class GridDataSource {
   }
 
   setExtraRows(n: number): void {
-    this.rowOffset = Math.max(0, Math.floor(n));
+    const rows = Math.max(0, Math.floor(n));
+    if (rows === this.rowOffset) return;
+    this.rowOffset = rows;
+    // 全部使用默认值的新增行没有脏格，新增再撤销也必须让等待中的粘贴失效。
+    this.valueRevision++;
   }
 
   get totalRows(): number {
@@ -128,8 +134,9 @@ export class GridDataSource {
     return this.dirtyCellAt(row, col)?.invalid;
   }
 
-  setDirty(row: number, col: number, value: string | null, invalid?: string, valueKind?: 'literal' | 'sql-expr'): void {
+  setDirty(row: number, col: number, value: string | null, invalid?: string, valueKind?: 'literal' | 'sql-expr', pasteIssue?: true): void {
     const cell: DirtyCell = invalid ? { value, invalid } : { value };
+    if (invalid && pasteIssue) cell.pasteIssue = true;
     // V10：只在确实是表达式时写 valueKind，字面量保持字段缺省（既有调用方零改动）
     if (valueKind === 'sql-expr') cell.valueKind = 'sql-expr';
     const key = cellKey(row, col);
@@ -157,10 +164,10 @@ export class GridDataSource {
    * 撤销栈靠它拿到 before —— 这是「撤销后回到干净」与「撤销后留下一个 NULL 草稿」
    * 的唯一区别，两者在预览里是两条不同的 SQL。
    */
-  snapshotCell(row: number, col: number): { value: string | null; valueKind: 'literal' | 'sql-expr' } | null {
+  snapshotCell(row: number, col: number): Omit<CellState, 'row' | 'col'> | null {
     const d = this.dirty.get(cellKey(row, col));
     if (!d) return null;
-    return { value: d.value, valueKind: d.valueKind === 'sql-expr' ? 'sql-expr' : 'literal' };
+    return { ...d, valueKind: d.valueKind ?? 'literal' };
   }
 
   clearAll(): void {
@@ -195,14 +202,11 @@ export class GridDataSource {
   }
 
   /** 脏单元格列表，供保存预演与构造 mutation */
-  dirtyCells(): { row: number; col: number; column: string; value: string | null; invalid?: string; valueKind?: 'literal' | 'sql-expr' }[] {
-    const out: { row: number; col: number; column: string; value: string | null; invalid?: string; valueKind?: 'literal' | 'sql-expr' }[] = [];
+  dirtyCells(): (DirtyCell & { row: number; col: number; column: string })[] {
+    const out = [];
     for (const [k, v] of this.dirty) {
       const [r, c] = k.split(':').map(Number);
-      const cell: { row: number; col: number; column: string; value: string | null; invalid?: string; valueKind?: 'literal' | 'sql-expr' } =
-        { row: r, col: c, column: this.columnName(c), value: v.value, invalid: v.invalid };
-      if (v.valueKind === 'sql-expr') cell.valueKind = 'sql-expr';
-      out.push(cell);
+      out.push({ row: r, col: c, column: this.columnName(c), ...v });
     }
     return out.sort((a, b) => a.row - b.row || a.col - b.col);
   }
@@ -213,6 +217,31 @@ export class GridDataSource {
     if (to <= start) return [];
     return this.reader.decodeRowRange(start, to);
   }
+}
+
+/** 默认焦点和构造时的 1×1 选区不代表用户选中了第一行。 */
+export type GridRowIntent = 'clear' | 'row' | 'cell' | 'focus';
+
+/** 点击打开源表时才读取选区，保留当前视图以便局部筛选映射到原始行。 */
+export function selectedGridRow(
+  source: GridDataSource,
+  expected: ColumnarPayload,
+  selection: SelectionModel,
+  intent: GridRowIntent,
+) {
+  if (intent === 'clear' || source.reader.payload !== expected || selection.hasColumnSelection) return null;
+  const rows = selection.selectedRows;
+  const ranges = selection.ranges;
+  if (rows.length > 1 || ranges.length > 1) return null;
+  const range = ranges[0];
+  if (range && range.r0 !== range.r1) return null;
+  // 翻页和 Home/End 只移动焦点，矩形选区可能还留在上一行。
+  const row = intent === 'row' ? rows[0] : selection.focus.row;
+  if (!Number.isInteger(row) || row < 0 || row >= source.rowCount) return null;
+  if (rows.length && rows[0] !== row) return null;
+  if (intent === 'cell' && !range) return null;
+  if (intent !== 'focus' && range && range.r0 !== row) return null;
+  return { source, row };
 }
 
 /** 创建一次，payload 变化时重建 */

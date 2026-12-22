@@ -95,7 +95,11 @@
   --row-h: 32px;
   --header-h: 32px;
   --sidebar-w: 240px;
+  --sidebar-min-w: 180px;
+  --sidebar-reserve: 540px;
   --detail-w: 320px;
+  --detail-rail-w: 32px;
+  --detail-expand-at: calc(var(--sidebar-w) + var(--detail-w) + 520px);
   --tabs-h: 38px;
   --toolbar-h: 44px;
   --filter-h: 38px;
@@ -270,6 +274,8 @@ body.resizing { cursor: col-resize; user-select: none; -webkit-user-select: none
 .sidebar {
   width: var(--sidebar-w);
   flex: 0 0 var(--sidebar-w);
+  /* 与 clampLayoutJoint 一致，详情收至下限后才缩小侧栏。 */
+  max-width: max(var(--sidebar-min-w), 100vw - var(--sidebar-reserve));
   min-width: 0;
   border-right: var(--border-w) solid var(--border);
   /* 浮动导航层：CSS 毛玻璃降级路径（原生玻璃不可用时靠它顶上） */
@@ -402,13 +408,19 @@ body.resizing { cursor: col-resize; user-select: none; -webkit-user-select: none
 
 .grid {
   flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
   position: relative;
   overflow: hidden;
 }
 
+/* 各栏按实际高度占位，只有视口伸缩。虚拟行和吸顶表头仍共用同一个滚动容器。 */
 .grid-viewport {
-  position: absolute;
-  inset: 0;
+  flex: 1 1 0;
+  min-height: 0;
+  position: relative;
   overflow: auto;
   outline: none;
 }
@@ -545,6 +557,7 @@ body.resizing { cursor: col-resize; user-select: none; -webkit-user-select: none
 
 .grid-cell-editor {
   flex: 1 1 auto;
+  min-width: 0;
   height: 100%;
   border: none;
   outline: none;
@@ -693,6 +706,7 @@ body.resizing { cursor: col-resize; user-select: none; -webkit-user-select: none
 }
 
 .modal footer button:hover:not(:disabled) { background: var(--bg-alt); }
+.save-preview-modal > footer button:disabled { opacity: 0.42; cursor: default; }
 .modal footer button.primary {
   background: var(--accent);
   border-color: var(--accent);
@@ -1786,7 +1800,13 @@ body.resizing { cursor: col-resize; user-select: none; -webkit-user-select: none
   overflow-y: auto;
 }
 
-.detail-panel.collapsed { flex-basis: 32px; overflow: hidden; }
+/* resize 回调到达前，先按视口给主区让位，避免 SQL 工具栏先变窄又跳回。
+   window.innerWidth 取整，门槛减半像素使刚好达标时展开，也不受 body 缩放舍入影响。 */
+.app > .detail-panel:not(.collapsed):not(.detail-floating) {
+  max-width: max(var(--detail-rail-w), sign(100vw - var(--detail-expand-at) + 0.5px) * var(--detail-w));
+}
+
+.detail-panel.collapsed { flex-basis: var(--detail-rail-w); overflow: hidden; }
 
 .detail-head {
   display: flex;
@@ -2668,7 +2688,16 @@ pre.detail-ddl {
   transition: background 0.12s ease, border-color 0.12s ease;
 }
 .fb-btn:hover:not(:disabled) { background: var(--bg-alt); }
-.fb-btn:disabled { opacity: 0.4; cursor: default; }
+/* 快筛和完整筛选器应以相同的视觉状态提示不可用操作。
+   仅作用于筛选控件，避免影响其它弹窗的主按钮。
+   保留指针事件，让用户可以悬停查看禁用原因。 */
+.fb-btn:disabled,
+.filter-modal > footer button:disabled,
+.filter-bar button:disabled,
+.filter-bar .fbbar-input:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
 .fb-btn:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--focus-ring); }
 .fb-btn.sm { padding: 2px 7px; font-size: var(--fs-sm); }
 .fb-btn.danger:hover:not(:disabled) {
@@ -2686,6 +2715,7 @@ pre.detail-ddl {
 .fb-preview-head {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: var(--sp-3);
   padding: 4px 8px;
   border-bottom: 1px solid var(--border);
@@ -2695,6 +2725,14 @@ pre.detail-ddl {
   color: var(--text-dim);
 }
 .fb-preview-count { margin-left: auto; font-weight: 400; }
+.fb-preview-union {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  white-space: nowrap;
+  font-weight: 400;
+  cursor: pointer;
+}
 .filter-preview {
   margin: 0;
   padding: 7px 8px;
@@ -2953,6 +2991,15 @@ pre.detail-ddl {
 .import-notes li.bad { color: var(--error-bar); }
 .export-hint b.ok { color: var(--ok-text); }
 
+/* 固定在滚动正文与底栏之间，避免取消保存的提示遮住分隔符错误。 */
+.export-modal > .export-hint[role="alert"] {
+  flex: none;
+  margin: 0;
+  padding: var(--sp-3) var(--sp-6);
+  background: var(--bg);
+}
+.export-modal .xf-input[aria-invalid="true"] { border-color: var(--error); }
+
 .export-done .ic { color: var(--ok-text); }
 .export-error .ic { color: var(--error-bar); }
 .import-notes .ic { margin-right: 3px; }
@@ -3049,6 +3096,9 @@ pre.detail-ddl {
 .script-more { color: var(--text-dim); font-size: var(--fs-sm); }
 
 /* 导入向导 */
+
+.export-modal > footer button.primary:disabled,
+.import-modal > footer button:disabled { opacity: 0.42; cursor: default; }
 
 .modal.import-modal > header {
   flex-direction: column;
@@ -3158,8 +3208,32 @@ pre.detail-ddl {
 .import-preview-tabs button.active { background: var(--bg-alt); color: var(--text); box-shadow: inset 0 0 0 1px var(--border); }
 .import-preview-tabs button:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--focus-ring); }
 .import-sql-wrap { margin-top: 8px; border: 1px solid var(--border); border-radius: var(--r-sm); overflow: hidden; }
-.import-sql-note { padding: 5px 8px; color: var(--text-dim); font-size: var(--fs-xs); background: var(--bg-alt); border-bottom: var(--hairline) solid var(--border-subtle); }
+.import-sql-note {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: 5px 8px;
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  background: var(--bg-alt);
+  border-bottom: var(--hairline) solid var(--border-subtle);
+}
+.import-sql-note label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-left: auto;
+  white-space: nowrap;
+  color: var(--text);
+  font-size: var(--fs-base);
+}
+.import-sql-note input { margin: 0; }
 pre.import-sql { margin: 0; padding: 8px 10px; max-height: 240px; overflow: auto; background: var(--bg); color: var(--text); font: var(--fs-mono)/1.5 "SF Mono", Menlo, ui-monospace, monospace; white-space: pre; tab-size: 2; }
+.import-sql-note:has(input:checked) + pre.import-sql {
+  white-space: pre-wrap;
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
 
 .import-step1 { padding: 4px 0; }
 
@@ -3170,11 +3244,16 @@ pre.import-sql { margin: 0; padding: 8px 10px; max-height: 240px; overflow: auto
   max-height: 82vh;
 }
 
+.designer-modal > footer button:disabled { opacity: 0.42; cursor: default; }
+
 .designer-body {
   display: flex;
   flex-direction: column;
   gap: var(--sp-4);
 }
+
+/* 小窗由正文滚动，避免字段列表和 DDL 外框被压缩后挡住内部滚动区。 */
+.designer-body > * { flex-shrink: 0; }
 
 .designer-meta {
   display: flex;
@@ -3574,6 +3653,22 @@ pre.import-sql { margin: 0; padding: 8px 10px; max-height: 240px; overflow: auto
   color: var(--error-bar);
 }
 
+/* 名称本身可能包含前导或连续空格，核对时按原文显示。 */
+.danger-modal > header,
+.danger-modal .danger-reason,
+.danger-modal .danger-input-row label {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.danger-modal > header,
+.danger-modal > header .state-dot,
+.danger-modal > header .ic {
+  flex-shrink: 0;
+}
+
+.danger-modal > footer button:disabled { opacity: 0.42; cursor: default; }
+
 /* 生产环境红点(替代旧 emoji) */
 .state-dot {
   display: inline-block;
@@ -3865,18 +3960,12 @@ pre.import-sql { margin: 0; padding: 8px 10px; max-height: 240px; overflow: auto
 
 /* ---------- 工具栏（A5） ---------- */
 
-/* 工具栏占据 grid 顶部 34px，viewport 从其下开始（覆盖 styles.css 的 inset:0 顶边） */
-.grid > .grid-viewport {
-  top: 34px;
-}
-
 .gd-toolbar {
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
+  flex: none;
   height: 34px;
-  z-index: 6;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -4067,10 +4156,10 @@ pre.import-sql { margin: 0; padding: 8px 10px; max-height: 240px; overflow: auto
 /* ---------- A1 查找条 ---------- */
 
 .gd-search {
-  position: absolute;
-  top: 30px;
-  right: 16px;
-  z-index: 7;
+  flex: none;
+  align-self: flex-end;
+  max-width: 100%;
+  overflow-x: auto;
   display: flex;
   align-items: center;
   gap: var(--sp-1);
@@ -4078,12 +4167,12 @@ pre.import-sql { margin: 0; padding: 8px 10px; max-height: 240px; overflow: auto
   background: var(--bg);
   border: 1px solid var(--border-strong);
   border-radius: var(--r);
-  box-shadow: var(--shadow-pop);
   color: var(--text-dim);
 }
 
 .gd-search-input {
   width: 180px;
+  min-width: 6em;
   border: none;
   outline: none;
   background: transparent;
@@ -5288,6 +5377,7 @@ button.es-card:hover {
   position: fixed;
   z-index: 62;
   width: 280px;
+  max-width: calc(100% - 8px);
   display: flex;
   flex-direction: column;
   background: var(--bg-panel);
@@ -5297,6 +5387,7 @@ button.es-card:hover {
   overflow: hidden;
 }
 
+.gd-fk-picker > :not(.gd-fk-list) { flex-shrink: 0; }
 .gd-fk-head {
   display: flex;
   align-items: center;
@@ -5327,8 +5418,10 @@ button.es-card:hover {
 .gd-fk-filter::placeholder { color: var(--text-dim); }
 
 .gd-fk-list {
+  min-height: 0;
   max-height: 240px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 0 4px 4px;
 }
 
@@ -5367,7 +5460,7 @@ button.es-card:hover {
   color: var(--text-dim);
 }
 /* 拿不到候选值必须显式说原因（V1-V7 的教训：静默失效比没有更伤） */
-.gd-fk-error { color: var(--error-bar); }
+.gd-fk-error { color: var(--error-bar); overflow-wrap: anywhere; }
 
 .gd-fk-foot {
   padding: 4px 8px;
@@ -5447,21 +5540,15 @@ button.es-card:hover {
   pointer-events: none;
 }
 
-/* 表达式校验报错：挂 grid 根部（单元格 overflow:hidden 会裁掉内联报错）。
-   top:60px = 让开工具栏(26) 与批量条/查找条(26~56) —— 三者都可能在同一时刻出现，
-   叠在一起会变成一条读不全的红字。 */
+/* 表达式校验占独立一行，避免与查找条、批量编辑条重叠。 */
 .gd-expr-hint {
-  position: absolute;
-  top: 60px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 8;
-  max-width: 70%;
+  flex: none;
+  align-self: center;
+  max-width: 100%;
   padding: 5px 10px;
   background: var(--error-bg);
   border: 1px solid var(--error-bar);
   border-radius: var(--r);
-  box-shadow: var(--shadow-pop);
   color: var(--error-bar);
   font: 500 var(--fs-sm)/1.4 -apple-system, 'SF Pro Text', 'PingFang SC', sans-serif;
   white-space: nowrap;
@@ -5560,8 +5647,9 @@ button.es-card:hover {
 /* ---------- V12 转置视图 ---------- */
 
 .gd-transpose {
-  position: absolute;
-  inset: 0;
+  flex: 1 1 0;
+  min-height: 0;
+  position: relative;
   display: flex;
   flex-direction: column;
   background: var(--bg);
@@ -5703,24 +5791,19 @@ button.es-card:hover {
 /* ---------- V13 批量编辑条 ---------- */
 
 .gd-batch-bar {
-  position: absolute;
-  top: 26px;
-  left: 0;
-  right: 0;
-  z-index: 7;
+  container: gd-batch / inline-size;
+  flex: none;
+  overflow-x: auto;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--sp-2);
-  height: 30px;
-  padding: 0 8px;
+  gap: var(--sp-1) var(--sp-2);
+  min-height: 34px;
+  padding: 0 var(--sp-3);
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border-strong);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
   user-select: none;
 }
-
-/* 批量条打开时给 viewport 让位（否则第一行被盖住） */
-.grid:has(.gd-batch-bar) > .grid-viewport { top: 56px; }
 
 .gd-batch-label {
   font: 500 var(--fs-sm)/1 -apple-system, 'SF Pro Text', 'PingFang SC', sans-serif;
@@ -5728,7 +5811,16 @@ button.es-card:hover {
   white-space: nowrap;
   flex-shrink: 0;
 }
-.gd-batch-label strong { font-weight: 600; color: var(--accent); }
+.gd-batch-label strong {
+  display: inline-block;
+  vertical-align: bottom;
+  max-width: 18ch;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 600;
+  color: var(--accent);
+}
 
 .gd-batch-kind {
   display: inline-flex;
@@ -5752,7 +5844,7 @@ button.es-card:hover {
 }
 
 .gd-batch-input {
-  flex: 1 1 auto;
+  flex: 1 1 80px;
   min-width: 80px;
   height: 20px;
   padding: 0 6px;
@@ -5769,11 +5861,27 @@ button.es-card:hover {
 .gd-batch-error {
   font-size: var(--fs-xs);
   color: var(--error-bar);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
   max-width: 240px;
-  flex-shrink: 1;
+}
+
+/* 先给错误说明独立一行，再为列名与置空提示腾出首行，输入和操作按钮始终相邻。 */
+@container gd-batch (max-width: 840px) {
+  .gd-batch-error {
+    order: 1;
+    flex-basis: 100%;
+    max-width: 100%;
+    padding-bottom: var(--sp-1);
+  }
+}
+@container gd-batch (max-width: 600px) {
+  .gd-batch-label {
+    flex-basis: 100%;
+    padding-top: var(--sp-1);
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 
 .gd-batch-btn {
@@ -5868,6 +5976,7 @@ button.es-card:hover {
 /* ---------- V22「加载更多」/ 大表行数警告 ---------- */
 .gd-load-bar {
   display: flex;
+  flex: none;
   align-items: center;
   gap: var(--sp-3);
   padding: 4px 8px;
@@ -6491,6 +6600,28 @@ button.es-card:hover {
   color: var(--text-dim);
 }
 .gs-error .gs-title { color: var(--error-bar); }
+.gs-error .gs-title,
+.gs-error .gs-retry { flex: none; }
+.gs-error-actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--sp-2);
+  max-width: 100%;
+}
+.gs-error .gs-hint {
+  max-width: min(520px, 100%);
+  min-height: 0;
+  max-height: 10lh;
+  overflow-wrap: anywhere;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+/* 底部提示浮在网格上方，窄窗放大时也要给三行提示和重试按钮分别留出空间。 */
+.workspace:has(> .shell-banner) .gs-error {
+  padding-block: var(--sp-8) calc(2 * var(--sp-9));
+}
 .gs-disconnected .gs-title { color: var(--warn-text); }
 .gs-loading .gs-title { color: var(--text-dim); }
 .gs-retry {
@@ -6627,21 +6758,14 @@ button.es-card:hover {
 /* ---------- P2-18c：非法脏值汇总条（点击定位） ---------- */
 
 .gd-invalid-bar {
-  position: absolute;
-  left: 12px;
-  /* 让开 A8 聚合条（左下角 12px）—— 两条同时出现时不能叠在一起 */
-  bottom: 44px;
-  z-index: 5;
+  flex: none;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: var(--sp-2);
-  max-width: calc(100% - 48px);
-  padding: 4px 8px;
+  gap: var(--sp-1) var(--sp-2);
+  padding: var(--sp-1) var(--sp-3);
   background: var(--bg);
-  border: 1px solid var(--error-bar);
-  border-radius: var(--r);
-  box-shadow: var(--shadow-pop);
+  border-bottom: var(--hairline) solid var(--error-bar);
   font: 500 var(--fs-sm)/1.4 -apple-system, 'SF Pro Text', 'PingFang SC', sans-serif;
   color: var(--text);
 }
@@ -6649,11 +6773,15 @@ button.es-card:hover {
 .gd-invalid-title { color: var(--error-bar); font-weight: 600; }
 
 .gd-invalid-chip {
+  flex: none;
+  max-width: min(100%, 32ch);
+  overflow: hidden;
+  text-overflow: ellipsis;
   font: inherit;
-  font-size: 10.5px;
-  padding: 1px 6px;
+  height: 24px;
+  padding: 0 var(--sp-2);
   border: 1px solid var(--border-strong);
-  border-radius: 999px;
+  border-radius: var(--r-sm);
   background: var(--bg-alt);
   color: var(--text);
   cursor: pointer;
@@ -6662,7 +6790,7 @@ button.es-card:hover {
 .gd-invalid-chip:hover { border-color: var(--accent); color: var(--accent); }
 .gd-invalid-chip:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--focus-ring); }
 
-.gd-invalid-more { color: var(--text-dim); font-size: 10.5px; }
+.gd-invalid-more { color: var(--text-dim); }
 
 /* ---------- P0-2：树搜索的结果计数 + 清空按钮 ---------- */
 
@@ -6736,7 +6864,8 @@ button.es-card:hover {
 /* ---------- P1-15：筛选条件「临时停用」开关 ---------- */
 
 /* 最左 16px 列：小方框，平时淡灰，hover 行时加深（与 .fb-del 同族的降噪策略） */
-.fb-enable {
+.fb-enable,
+.fb-preview-union input {
   width: 13px;
   height: 13px;
   margin: 0;
@@ -6745,7 +6874,8 @@ button.es-card:hover {
   justify-self: center;
 }
 
-.fb-enable:focus-visible {
+.fb-enable:focus-visible,
+.fb-preview-union input:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--focus-ring);
   border-radius: 3px;
@@ -7426,7 +7556,9 @@ button.es-card:hover {
   background: var(--row-hover);
 }
 
-/* ---------- 条件条（此前 fbbar-* 无样式，这里补齐） ---------- */
+/* 只让条件列表滚动，状态与清空始终留在两端。
+   单条最长占满列表宽度，省略文字时保留删除按钮和草稿标记。
+   外层不能裁剪溢出内容，否则列头快筛浮层也会被截断。 */
 
 .filter-bar {
   position: relative;
@@ -7456,14 +7588,31 @@ button.es-card:hover {
   color: var(--error);
 }
 
+.fbbar-chips {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  height: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scroll-padding-inline: var(--sp-1);
+}
+
+.fbbar-chips::-webkit-scrollbar { height: 3px; }
+.fbbar-chips::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 2px; }
+.fbbar-chips:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+
 .fbbar-chip {
   height: 24px;
   flex: 0 0 auto;
+  min-width: 0;
+  max-width: 100%;
   display: inline-flex;
   align-items: center;
   gap: 5px;
   padding: 0 4px 0 8px;
-  border: var(--hairline) solid var(--border);
+  border: 1px solid var(--border);
   border-radius: var(--r-sm);
   background: var(--bg-elevated);
   color: var(--text-2);
@@ -7473,6 +7622,7 @@ button.es-card:hover {
 
 .fbbar-chip-text {
   min-width: 0;
+  font-family: var(--font-mono);
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -7482,6 +7632,7 @@ button.es-card:hover {
 }
 
 .fbbar-tag {
+  flex: none;
   padding: 0 3px;
   border-radius: var(--r-xs);
   background: var(--sel-bg);
@@ -7491,14 +7642,16 @@ button.es-card:hover {
 }
 
 .fbbar-chip-draft {
-  max-width: 180px;
+  flex: none;
+  max-width: min(45%, 180px);
   overflow: hidden;
   text-overflow: ellipsis;
   color: var(--warn-text);
   font-size: var(--fs-2xs);
 }
 
-.fbbar-del {
+.filter-bar .fbbar-del {
+  flex: none;
   width: 16px;
   height: 16px;
   display: inline-grid;
@@ -7518,12 +7671,36 @@ button.es-card:hover {
 
 .filter-bar .preview {
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 1 0 20%;
   overflow: hidden;
   text-overflow: ellipsis;
   color: var(--text-dim);
   font-family: var(--font-mono);
   font-size: var(--fs-sm);
+}
+
+/* 编辑入口沿用条件文字和 SQL 预览的宽度与省略规则。 */
+.filter-bar button.fbbar-chip-text,
+.filter-bar button.preview {
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  text-align: left;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  cursor: pointer;
+}
+
+.filter-bar button.fbbar-chip-text {
+  height: 100%;
+  color: inherit;
+}
+
+.filter-bar button.fbbar-chip-text:focus-visible,
+.filter-bar button.preview:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
 }
 
 .filter-bar > button[data-testid='fb-bar-clear'] {
@@ -7825,7 +8002,8 @@ pre.detail-ddl {
 
 .modal {
   width: min(760px, calc(100vw - 48px));
-  max-height: calc(100vh - 96px);
+  /* body 放大时 vh 也会放大，弹窗还须容纳在固定遮罩的内边距之间。 */
+  max-height: min(100%, calc(100vh - 96px));
   border: var(--hairline) solid var(--border);
   border-radius: var(--r-lg);
   background: var(--bg-elevated);
@@ -8118,6 +8296,12 @@ pre.detail-ddl {
 .banner.toast-warn { border-left-color: var(--warn); }
 .banner.toast-error { border-left-color: var(--error); }
 
+.banner.shell-banner .toast-text {
+  max-height: 3lh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
 .banner.shell-banner .toast-close {
   color: var(--toast-muted);
 }
@@ -8360,7 +8544,7 @@ button.es-card:hover {
 .modal.password-modal { width: 420px; }
 .modal.export-modal { width: 560px; }
 .modal.script-modal { width: 560px; }
-.modal.designer-modal { width: min(880px, calc(100vw - 48px)); max-height: 82vh; }
+.modal.designer-modal { width: min(880px, calc(100vw - 48px)); max-height: min(100%, 82vh); }
 .modal.danger-modal { width: 560px; }
 .modal.tab-dirty-modal { width: min(560px, calc(100vw - 48px)); }
 
@@ -8756,7 +8940,7 @@ button.es-card:hover {
 
 .pending-changes-modal {
   width: min(760px, calc(100vw - 2 * var(--sp-5)));
-  max-height: calc(100vh - 88px);
+  max-height: min(100%, calc(100vh - 88px));
   background: var(--bg-elevated);
   font-size: var(--fs-base);
 }
@@ -8868,7 +9052,7 @@ button.es-card:hover {
 .pending-changes-modal footer button { min-height: 28px; }
 
 @media (max-width: 540px) {
-  .pending-changes-mask > .pending-changes-modal { max-height: calc(100vh - 2 * var(--sp-5)); }
+  .pending-changes-mask > .pending-changes-modal { max-height: min(100%, calc(100vh - 2 * var(--sp-5))); }
   .pending-changes-modal header,
   .pending-changes-modal footer,
   .pending-changes-modal .pending-changes-body { padding-inline: var(--sp-5); }

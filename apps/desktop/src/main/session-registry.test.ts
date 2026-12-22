@@ -516,6 +516,37 @@ describe('🔴 只读拦截（唯一安全层）', () => {
     expect(out.rowCount).toBe(1);
   });
 
+  it.each(["_utf8mb4 X'785c61'", 'CHAR(7887969 USING utf8mb4)'])('只读筛选预览只转发一次原文，不推断源表 %s', async value => {
+    const sql = 'SELECT * FROM users WHERE name != ' + value;
+    const streamed = vi.fn(async (_sql: string, _params: unknown[], stream: QueryRowObserver) => {
+      stream.onFields([{ name: 'name', type: 253 }]);
+      stream.onRow(['sample']);
+    });
+    Object.assign(driver, { queryRows: streamed });
+    await expect(registry.runQuery('c1', sql)).resolves.toMatchObject({
+      rowCount: 1, statementKind: 'select', source: null, cancelled: false,
+    });
+    await expect(registry.runQuery('c1', sql + ' FOR UPDATE')).rejects.toMatchObject({ code: 'READ_ONLY' });
+    expect(streamed.mock.calls).toEqual([[sql, [], expect.any(Object)]]);
+    expect(driver.calls.some(c => c.sql.includes('users'))).toBe(false);
+  });
+
+  it('只读连接的 JSON 计划仅流式转发一次原文，返回结果不绑定源表', async () => {
+    const sql = "EXPLAIN FORMAT=JSON SELECT /* 原文 */ id FROM users WHERE name='a;b'";
+    const streamed = vi.fn(async (_sql: string, _params: unknown[], stream: QueryRowObserver) => {
+      stream.onFields([{ name: 'EXPLAIN', type: 253 }]);
+      stream.onRow(['{"query_block":{"select_id":1}}']);
+    });
+    Object.assign(driver, { queryRows: streamed });
+    await expect(registry.runQuery('c1', sql)).resolves.toMatchObject({
+      rowCount: 1, statementKind: 'select', source: null, cancelled: false,
+    });
+    await expect(registry.runQuery('c1', sql + ' FOR UPDATE')).rejects.toMatchObject({ code: 'READ_ONLY' });
+    expect(streamed).toHaveBeenCalledOnce();
+    expect(streamed).toHaveBeenCalledWith(sql, [], expect.any(Object));
+    expect(driver.calls.some(c => c.sql.includes('EXPLAIN'))).toBe(false);
+  });
+
   it('🔴 DELETE 被拦（即使 UI 没置灰）', async () => {
     await expect(registry.runQuery('c1', 'DELETE FROM t')).rejects.toMatchObject({
       code: 'READ_ONLY',
@@ -1780,6 +1811,41 @@ describe('D1 状态推送（每一次迁移都回调）', () => {
     const disc = events.find((e) => e.state === 'disconnected')!;
     expect(disc.lastError).toContain('Connection lost');
     expect(reg.isLive('c1')).toBe(false);
+  });
+
+  it.each([[100, 0], [0, 100], [100, 500], [500, 100]])(
+    '更新空闲时长：同 ID 手动重连按新配置计时（%i → %i）', async (before, after) => {
+      const reg = new SessionRegistry(cache, () => driver, null, null, 0);
+      const close = vi.spyOn(driver, 'close');
+      await reg.connect(cfg({ idleTimeoutMs: before }), 'pwd');
+      await reg.disconnect('c1');
+      await reg.connect(cfg({ idleTimeoutMs: after }), 'pwd');
+      await vi.advanceTimersByTimeAsync(after ? after - 1 : 1000);
+      expect(reg.stateOf('c1')).toBe('connected');
+      expect(close).toHaveBeenCalledTimes(1);
+      if (after) {
+        await vi.advanceTimersByTimeAsync(1);
+        expect(reg.stateOf('c1')).toBe('closed');
+        expect(close).toHaveBeenCalledTimes(2);
+      }
+    },
+  );
+
+  it('更新空闲时长：重连排队期间保存设置，重连照常执行并应用新值', async () => {
+    const password = vi.fn(async () => 'pwd');
+    const reg = new SessionRegistry(cache, () => driver, null, password, 0);
+    await reg.connect(cfg({ idleTimeoutMs: 0 }), 'pwd');
+    driver.throwOn = () => LOST();
+    await expect(reg.runQuery('c1', 'SELECT 1')).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(900);
+    reg.updateLoginSettings(cfg({ idleTimeoutMs: 50 }));
+    await vi.advanceTimersByTimeAsync(99);
+    expect(reg.stateOf('c1')).toBe('disconnected');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(reg.stateOf('c1')).toBe('connected');
+    expect(password).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(reg.stateOf('c1')).toBe('closed');
   });
 
   it('保存为手输后断网恢复不能携带先前会话的密码自动重连', async () => {

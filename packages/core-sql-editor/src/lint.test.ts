@@ -387,6 +387,41 @@ describe('lintSql · unknown-table / unknown-column 的开关', () => {
 });
 
 describe('lintSql · unknown-column', () => {
+  it.each([
+    "_utf8mb4 X'785c61'",
+    "_Utf8mB4 /* X'23' */ x''",
+    "CHAR(7887969 USING utf8mb4)",
+    "cHaR(0, IF(id > 0, 65, 66) /* ) */ Using -- )\n uTf8Mb4)",
+    "COALESCE(_utf8mb4 X'01', CHAR(CHAR(65 USING utf8mb4) USING utf8mb4))",
+  ])('筛选预览的字符集语法不当作列引用：%s', expr => {
+    expect(lintSql(`SELECT ${expr} FROM users WHERE name IN (${expr}, 'a')`, USERS)).toEqual([]);
+    expect(lintSql(`SELECT COUNT(*) FROM (SELECT * FROM users UNION ALL SELECT * FROM users) t WHERE name = ${expr}`, USERS)).toEqual([]);
+  });
+
+  it.each(['utf8mb4', '_utf8mb4', 'X'])('同名列 %s 仍按真实角色标出，多语句位置保持全文偏移', name => {
+    const prefix = "SELECT '😸; USING utf8mb4' FROM users;\nSELECT _utf8mb4 X'41', CHAR(0 USING utf8mb4), ";
+    const sql = prefix + `${name}, u.${name}, \`${name}\`, u.\`${name}\` FROM users u; SELECT ${name} FROM users`;
+    const found = lintSql(sql, USERS);
+    expect(found.map(d => d.rule)).toEqual(Array(5).fill('unknown-column'));
+    expect(found.map(d => sql.slice(d.from, d.to))).toEqual([name, name, `\`${name}\``, `\`${name}\``, name]);
+    expect(found[0].from).toBe(prefix.length);
+    expect(found[4].from).toBe(sql.lastIndexOf(name));
+  });
+
+  it('十六进制前缀只认紧连单引号的完整 X 字面量，注释或字符串中的片段不参与', () => {
+    for (const suffix of ["X '11'", "X'8'", "X'xx'", "X/* … */'AA'", "'X'", "/* X'41' */"]) {
+      expect(span(`SELECT _utf8mb4 ${suffix} FROM users`, USERS)).toEqual(['_utf8mb4']);
+    }
+    expect(span("SELECT `_utf8mb4` X'AA' FROM users", USERS)).toEqual(['`_utf8mb4`']);
+    expect(rules("SELECT _utf8mb4 X'0 FROM users", USERS)).toEqual(['unclosed-string']);
+  });
+
+  it('USING 只在当前层 CHAR 的末尾引入字符集，保留参数和 USING 列检查', () => {
+    const sql = 'SELECT CHAR(nope USING utf8mb4), CHAR(65 USING `utf8mb4`), CHAR(foo(1 USING utf8mb4) USING utf8mb4), '
+      + 'foo(65 USING utf8mb4), users.CHAR(65 USING utf8mb4) FROM users JOIN orders USING (utf8mb4)';
+    expect(span(sql, USERS)).toEqual(['nope', '`utf8mb4`', 'utf8mb4', 'utf8mb4', 'utf8mb4', 'utf8mb4']);
+  });
+
   it('未知列命中：报在列名上', () => {
     const sql = 'SELECT id, nope FROM users';
     const d = only(sql, USERS);

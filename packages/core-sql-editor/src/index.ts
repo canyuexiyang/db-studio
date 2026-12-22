@@ -17,7 +17,8 @@
  */
 
 import type { DatabaseMeta } from '@dbstudio/core-schema-cache';
-import { scanPgSql } from './postgresql';
+import { startsDashComment } from './mysqlComment';
+import { pgSqlPieces } from './postgresql';
 
 export { scanPgSql } from './postgresql';
 
@@ -38,6 +39,7 @@ export interface SqlStatementSpan {
 }
 
 type CharKind = 'normal' | 'single' | 'double' | 'backtick' | 'line-comment' | 'block-comment';
+type VisitStatement = (span: SqlStatementSpan | null, end: number) => boolean;
 
 /**
  * 按分号拆分语句 —— 字符串字面量与注释里的分号不算分隔。
@@ -47,11 +49,27 @@ type CharKind = 'normal' | 'single' | 'double' | 'backtick' | 'line-comment' | '
  * （默认 sql_mode 下 `\'` 不结束字符串）。
  */
 export function splitStatements(sql: string, dialect: SqlDialect = 'mysql'): SqlStatementSpan[] {
-  if (dialect === 'postgresql') return splitPgStatements(sql ?? '');
   const out: SqlStatementSpan[] = [];
-  const s = sql ?? '';
+  scanStatements(sql ?? '', dialect, span => {
+    if (span) out.push(span);
+    return false;
+  });
+  return out;
+}
+
+/**
+ * 只扫描一次。独立普通注释以 null 占住原位置，光标命中它时不能回退重跑相邻语句。
+ * 回调返回 true 可提前停止，不必为光标定位收集整篇语句。
+ */
+export function scanMysqlStatements(s: string, visit: VisitStatement): void {
   let start = 0;
   let kind: CharKind = 'normal';
+  let hasContent = false;
+  let hasComment = false;
+  function finish(end: number, terminated: boolean): boolean {
+    if (!hasContent && !hasComment) return false;
+    return visit(hasContent ? makeSpan(s, start, end, terminated) : null, end);
+  }
 
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
@@ -80,55 +98,71 @@ export function splitStatements(sql: string, dialect: SqlDialect = 'mysql'): Sql
         }
         break;
       default:
-        if (c === "'") kind = 'single';
-        else if (c === '"') kind = 'double';
-        else if (c === '`') kind = 'backtick';
-        else if (c === '-' && next === '-' && s[i + 2] === ' ') {
+        if (c === '#' || startsDashComment(s, i)) {
+          hasComment = true;
           kind = 'line-comment';
-          i++; // 跳过第二个 '-'，让 i++ 落在空格上
-        } else if (c === '#') kind = 'line-comment';
-        else if (c === '/' && next === '*') {
+          if (c === '-') i++;
+        } else if (c === '/' && next === '*') {
+          hasComment = true;
+          // 保留 MySQL 和 MariaDB 可执行版本注释，/*+ ... */ 仅是优化器提示。
+          if (s[i + 2] === '!' || s.startsWith('M!', i + 2) || s.startsWith('m!', i + 2)) hasContent = true;
           kind = 'block-comment';
           i++;
         } else if (c === ';') {
-          // 连续分号会产生空段，makeSpan 返回 null —— 不能 push 进去，
-          // 否则下游 .map(s => s.text) 直接炸
-          const span = makeSpan(s, start, i, true);
-          if (span) out.push(span);
+          if (finish(i, true)) return;
           start = i + 1;
+          hasContent = hasComment = false;
+        } else {
+          hasContent ||= c.trim() !== '';
+          if (c === "'") kind = 'single';
+          else if (c === '"') kind = 'double';
+          else if (c === '`') kind = 'backtick';
         }
         break;
     }
   }
 
-  // 收尾：最后一段即使没分号也要收（用户正在敲的那条）
-  const tail = makeSpan(s, start, s.length, false);
-  if (tail) out.push(tail);
-  return out;
+  // 未闭合的注释保留原文，不能吞掉语法错误或允许历史 SQL 追加在其中。
+  if (kind === 'block-comment') hasContent = true;
+  finish(s.length, false);
 }
 
-function splitPgStatements(sql: string): SqlStatementSpan[] {
-  const spans: SqlStatementSpan[] = [];
+/** 未给光标时找第一条可执行语句，否则沿用空白处取后一条、篇尾取最后一条的规则。 */
+function singleStatement(s: string, dialect: SqlDialect, pos?: number): SqlStatementSpan | null {
+  let hit: SqlStatementSpan | null = null;
+  scanStatements(s, dialect, (span, end) => {
+    if (pos === undefined && !span) return false;
+    hit = span;
+    return pos === undefined || pos <= (span?.to ?? end);
+  });
+  return hit;
+}
+
+function scanStatements(sql: string, dialect: SqlDialect, visit: VisitStatement): void {
+  if (dialect === 'mysql') return scanMysqlStatements(sql, visit);
+
   let start = 0;
   let from = 0;
   let hasContent = false;
-  for (const piece of scanPgSql(sql)) {
-    hasContent ||= sql.slice(from, piece.from).trim().length > 0;
+  let hasComment = false;
+  function finish(end: number, terminated: boolean): boolean {
+    const content = hasContent || sql.slice(from, end).trim().length > 0;
+    if (!content && !hasComment) return false;
+    return visit(content ? makeSpan(sql, start, end, terminated) : null, end);
+  }
+  for (const piece of pgSqlPieces(sql)) {
     if (piece.kind === 'statement-end') {
-      const span = hasContent ? makeSpan(sql, start, piece.from, true) : null;
-      if (span) spans.push(span);
+      if (finish(piece.from, true)) return;
       start = piece.to;
-      hasContent = false;
+      hasContent = hasComment = false;
     } else {
-      hasContent ||= piece.kind !== 'comment' || !piece.closed;
+      // 只有闭合的普通注释能单独占位。未闭合片段保留原文，交给已有校验拒绝。
+      hasComment ||= piece.kind === 'comment';
+      hasContent ||= piece.kind !== 'comment' || !piece.closed || sql.slice(from, piece.from).trim().length > 0;
     }
     from = piece.to;
   }
-  if (hasContent || sql.slice(from).trim()) {
-    const tail = makeSpan(sql, start, sql.length, false);
-    if (tail) spans.push(tail);
-  }
-  return spans;
+  finish(sql.length, false);
 }
 
 function makeSpan(s: string, from: number, to: number, terminated: boolean): SqlStatementSpan | null {
@@ -142,14 +176,7 @@ function makeSpan(s: string, from: number, to: number, terminated: boolean): Sql
 
 /** 光标/选区落在这条语句里（含边界） */
 export function statementAt(sql: string, pos: number, dialect: SqlDialect = 'mysql'): SqlStatementSpan | null {
-  const spans = splitStatements(sql ?? '', dialect);
-  if (spans.length === 0) return null;
-  for (const s of spans) {
-    if (pos >= s.from && pos <= s.to) return s;
-  }
-  // 落在语句之间的空白里：给后一条（正在写的那条），没有就给最后一条
-  const after = spans.find((s) => s.from > pos);
-  return after ?? spans[spans.length - 1];
+  return singleStatement(sql ?? '', dialect, pos);
 }
 
 export interface ExecutionTarget {
@@ -173,14 +200,10 @@ export function resolveExecution(
   const s = sql ?? '';
   if (selection && selection.to > selection.from) {
     const picked = s.slice(selection.from, selection.to).trim();
-    if (picked) return { sql: picked, fromSelection: true };
+    // 显式选区只按选中原文判断。空白、空语句或普通注释不能回退到光标执行。
+    return singleStatement(picked, dialect) ? { sql: picked, fromSelection: true } : null;
   }
-  const spans = splitStatements(s, dialect);
-  if (spans.length === 0) return null;
-  // 无分号 → 全文只有一条 span，就是它
-  if (spans.length === 1) return { sql: spans[0].text, fromSelection: false };
-  const pos = selection && selection.to === selection.from ? selection.from : (selection?.from ?? 0);
-  const hit = statementAt(s, pos, dialect);
+  const hit = singleStatement(s, dialect, selection?.from);
   return hit ? { sql: hit.text, fromSelection: false } : null;
 }
 
@@ -261,8 +284,9 @@ export function explainCell(column: string, value: unknown): ExplainCell {
 }
 
 /** 给当前语句套 EXPLAIN（已经是 EXPLAIN 开头就不重复套） */
-export function wrapExplain(sql: string, opts: { analyze?: boolean; json?: boolean } = {}): string {
-  const s = (sql ?? '').trim().replace(/;\s*$/, '');
+export function wrapExplain(sql: string | SqlStatementSpan, opts: { analyze?: boolean; json?: boolean } = {}): string {
+  // 已切分的语句不能再次移除末尾分号，那可能是行注释中的文字。
+  const s = typeof sql === 'string' ? sql.trim().replace(/;\s*$/, '') : sql?.text;
   if (!s) return '';
   // 已经是 EXPLAIN 语句：不再嵌套（EXPLAIN EXPLAIN ... 是语法错误）
   if (/^explain\s/i.test(s)) return s;

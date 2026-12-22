@@ -20,10 +20,13 @@
  */
 
 import { createContext, useContext } from 'react';
+import type { FilterOperator } from '@dbstudio/core-filter';
 
 export type ColumnFilterMode = 'single' | 'in';
 
 export interface HeaderFilterCapability {
+  /** 单元格菜单与列头共用。未提供具体操作符时不展示单元格快筛。 */
+  operators?: readonly FilterOperator[];
   /** 能否做单值快筛（等于 / 包含 / 为空……） */
   canSingle: boolean;
   /** 能否做单列多值 IN */

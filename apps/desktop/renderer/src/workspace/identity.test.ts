@@ -6,6 +6,7 @@ import {
   NO_OBJECT,
   isCollapsed,
   resolveIdentity,
+  sameInspectorTable,
   saveButton,
   toolbarDensity,
   TOOLBAR_ALWAYS_VISIBLE,
@@ -13,6 +14,32 @@ import {
 } from './identity';
 
 const prod = { id: 'c1', name: 'prod_order', group: '生产环境', colorTag: 'red' };
+
+describe('行详情严格绑定当前表', () => {
+  const table = { name: 'orders', kind: 'table' as const };
+  const mysql = { connId: 'c1', database: 'demo', tableName: 'orders', table };
+  const postgres = { schema: 'public', oid: 25, key: null, canInsert: false, canUpdate: false, canDelete: false };
+  const pg = { ...mysql, table: { ...table, postgres } };
+
+  it('同名表也要核对 PostgreSQL 模式和对象编号，不能与 MySQL 互换', () => {
+    expect(sameInspectorTable(pg, { ...pg, table: { ...pg.table } })).toBe(true);
+    const audit = { ...pg, table: { ...table, postgres: { ...postgres, schema: 'audit' } } };
+    expect(sameInspectorTable(pg, audit)).toBe(false);
+    expect(sameInspectorTable(audit, pg)).toBe(false);
+    expect(sameInspectorTable(pg, { ...pg, table: { ...table, postgres: { ...postgres, oid: 26 } } })).toBe(false);
+    expect(sameInspectorTable(mysql, pg)).toBe(false);
+    expect(sameInspectorTable(pg, mysql)).toBe(false);
+  });
+
+  it('连接、数据库、类型及名称逐项匹配，缺失连接时也不借用活动标签', () => {
+    expect(sameInspectorTable(mysql, { ...mysql, table: { ...table } })).toBe(true);
+    expect(sameInspectorTable(mysql, { ...mysql, connId: null })).toBe(false);
+    expect(sameInspectorTable(mysql, { ...mysql, connId: 'c2' })).toBe(false);
+    expect(sameInspectorTable(mysql, { ...mysql, database: 'test' })).toBe(false);
+    expect(sameInspectorTable(mysql, { ...mysql, table: { ...table, kind: 'view' } })).toBe(false);
+    expect(sameInspectorTable(mysql, { ...mysql, table: { ...table, name: 'Orders' } })).toBe(false);
+  });
+});
 
 function id(patch: Partial<Parameters<typeof resolveIdentity>[0]> = {}) {
   return resolveIdentity({

@@ -13,41 +13,7 @@ function quoteQualified(parts) {
   return parts.filter((p) => p !== '' && p != null).map(quoteIdentifier).join('.');
 }
 
-// ---------- 类型判定（与 core-clipboard validateCellText 同规则的子集） ----------
-
-function baseType(dataType) {
-  return (dataType || '').replace(/\(.*\)$/, '').trim().toLowerCase();
-}
-
-function isNumericType(dataType) {
-  return /^(tinyint|smallint|mediumint|int|integer|bigint|decimal|numeric|float|double|real|bit)$/.test(baseType(dataType));
-}
-
-function isIntegerType(dataType) {
-  return /^(tinyint|smallint|mediumint|int|integer|bigint)$/.test(baseType(dataType));
-}
-
-function isTemporalType(dataType) {
-  return /^(date|datetime|timestamp|time|year)$/.test(baseType(dataType));
-}
-
-function enumValues(dataType) {
-  const m = /^enum\((.*)\)$/i.exec((dataType || '').trim());
-  if (!m) return [];
-  return m[1]
-    .split(',')
-    .map((s) => s.trim().replace(/^'(.*)'$/, '$1').replace(/^"(.*)"$/, '$1'))
-    .filter((s) => s.length > 0);
-}
-
-function charMaxLength(dataType) {
-  const m = /\(([^)]+)\)/.exec(dataType || '');
-  if (!m) return null;
-  const n = Number(m[1].split(',')[0]);
-  return Number.isFinite(n) && n > 0 ? n : null;
-}
-
-const DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?)?$/;
+const { validateValue } = require('./cell-validation.cjs');
 
 function isNullLiteral(text) {
   return text.toUpperCase() === 'NULL' || text === '\\N';
@@ -58,56 +24,7 @@ function validateCellText(raw, col, opts) {
   if (text === '' && !opts?.emptyAsString) {
     return col.nullable ? null : `列 ${col.name} 不允许为 NULL（NOT NULL），但值为空`;
   }
-  return validateImportValue(isNullLiteral(text.trim()) ? null : text, col)?.reason ?? null;
-}
-
-function validateImportValue(text, col) {
-  if (text === null) return col.nullable ? null : { reasonCode: 'not-null', reason: `列 ${col.name} 不允许为 NULL（NOT NULL）` };
-  const type = baseType(col.dataType);
-  if (text === '') {
-    // 数值、日期和布尔列拒绝空串，避免 MySQL 静默转换为 0。
-    if (isNumericType(col.dataType) || isTemporalType(col.dataType) || type === 'bool' || type === 'boolean') {
-      return { reasonCode: 'empty', reason: `列 ${col.name} 是 ${type}，不能填空串（请选择 NULL 或填合法值）` };
-    }
-    return null;
-  }
-
-  if (isNumericType(col.dataType)) {
-    if (!/^-?\d+(\.\d+)?$/.test(text.trim())) {
-      return { reasonCode: 'number', reason: `列 ${col.name} 是 ${type}，但值 "${text}" 不是合法数值` };
-    }
-    if (isIntegerType(col.dataType) && /\./.test(text.trim())) {
-      return { reasonCode: 'integer', reason: `列 ${col.name} 是整数类型 ${type}，不接受小数 "${text}"` };
-    }
-    return null;
-  }
-
-  if (isTemporalType(col.dataType)) {
-    if (/^(NOW\(\)|CURRENT_TIMESTAMP(?:\(\))?)$/i.test(text.trim())) return null;
-    const m = DATETIME_RE.exec(text.trim());
-    if (!m) return { reasonCode: 'datetime', reason: `列 ${col.name} 是 ${type}，但值 "${text}" 不是合法日期时间` };
-    const [, y, mo, d, h, mi, s] = m;
-    const dt = new Date(Number(y), Number(mo) - 1, Number(d), Number(h || 0), Number(mi || 0), Number(s || 0));
-    if (dt.getFullYear() !== Number(y) || dt.getMonth() !== Number(mo) - 1 || dt.getDate() !== Number(d)) {
-      return { reasonCode: 'datetime', reason: `列 ${col.name} 的日期 "${text}" 不存在（如 2026-02-30）` };
-    }
-  }
-
-  if (type === 'enum') {
-    const vals = enumValues(col.dataType);
-    if (vals.length > 0 && !vals.includes(text)) {
-      return { reasonCode: 'enum', reason: `列 ${col.name} 是 ENUM，可选值：${vals.join(' / ')}` };
-    }
-  }
-
-  if (/^(char|varchar|text|tinytext|mediumtext|longtext)$/.test(type)) {
-    const max = charMaxLength(col.dataType);
-    if (max != null && Array.from(text).length > max) {
-      return { reasonCode: 'length', reason: `列 ${col.name} 超长：${Array.from(text).length} > ${max} 字符` };
-    }
-  }
-
-  return null;
+  return validateValue(isNullLiteral(text.trim()) ? null : text, col, 'import')?.reason ?? null;
 }
 
 // ---------- 值转录 ----------
@@ -217,11 +134,25 @@ function usableColumns(mapping, columns) {
 function sqlLiteral(v) {
   if (v === null || v === undefined) return 'NULL';
   if (typeof v === 'number') return String(v);
-  return "'" + String(v).replace(/\\/g, '\\\\').replace(/'/g, "''") + "'";
+  // 本模块须在浏览器和独立 CJS 中加载，不能依赖构建后的 worker 路径。
+  // 与 core-export.mysqlTextLiteral 逐项对照，避免预览依赖反斜杠模式。
+  const text = String(v);
+  if (!/[\\\p{Cc}\u2028\u2029]/u.test(text)) return "'" + text.replaceAll("'", "''") + "'";
+  const bytes = new TextEncoder().encode(text);
+  const hex = new Uint8Array(bytes.length * 2);
+  const digits = '0123456789abcdef';
+  for (let i = 0; i < bytes.length; i++) {
+    hex[i * 2] = digits.charCodeAt(bytes[i] >> 4);
+    hex[i * 2 + 1] = digits.charCodeAt(bytes[i] & 15);
+  }
+  return "_utf8mb4 X'" + new TextDecoder().decode(hex) + "'";
 }
 
 function createImportBatchBuilder(database, tableName, mapping, columns, opts = {}) {
   const cols = usableColumns(mapping, columns);
+  // MySQL 每条预处理语句最多绑定 65535 个参数。只按实际写入的列计算，不能拆开一行。
+  if (!cols.length || cols.length > 65535) throw new Error('导入列数超出范围');
+  const batchSize = Math.min(Math.max(1, Math.floor(Number(opts.batchSize) || 1000)), Math.floor(65535 / cols.length));
   const colList = cols.map((c) => quoteIdentifier(c.col.name)).join(', ');
   const qualified = quoteQualified([database, tableName]);
   const rowTemplate = '(' + cols.map(() => '?').join(', ') + ')';
@@ -244,12 +175,11 @@ function createImportBatchBuilder(database, tableName, mapping, columns, opts = 
     }
     return statement;
   }
-  return { prepareRow: createRowPreparer(cols, opts), buildStatement };
+  return { prepareRow: createRowPreparer(cols, opts), buildStatement, batchSize };
 }
 
 function buildInsertBatches(database, tableName, rows, mapping, columns, opts = {}) {
-  const batchSize = Math.max(1, opts.batchSize || 1000);
-  const { prepareRow, buildStatement } = createImportBatchBuilder(database, tableName, mapping, columns, opts);
+  const { prepareRow, buildStatement, batchSize } = createImportBatchBuilder(database, tableName, mapping, columns, opts);
   const { validValues, invalidRows, invalidRowCount, totalRows } = prepareRows(rows, prepareRow, opts);
   const statements = [];
   for (let start = 0; start < validValues.length; start += batchSize) {
@@ -284,10 +214,10 @@ function createRowPreparer(cols, opts) {
       const raw = row[c.fileIdx];
       const value = normalizeImportCell(raw, parsers[c.fileIdx], emptyAsNull, opts.json);
       normalized.push(value);
-      const issue = validateImportValue(value, c.col);
+      const issue = validateValue(value, c.col, 'import', raw);
       if (issue) {
         valid = false;
-        onIssue({ fileRow, column: c.col.name, raw: raw ?? '', ...issue });
+        onIssue({ fileRow, column: c.col.name, raw: issue.reasonCode === 'unicode' ? '' : raw ?? '', ...issue });
       }
     }
     return valid ? normalized : null;

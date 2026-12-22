@@ -15,6 +15,7 @@ import { useImperativeHandle, useCallback, useEffect, useMemo, useRef, useState 
 import { DataGrid, type DataGridHandle, type GridColumn, type GridForeignKey } from '../grid/DataGrid';
 import type { GridSnapshotSource } from '../grid/exportSnapshot';
 import { pgWorkspaceTableKey } from './postgresWorkspace';
+import { failedFilterDraft } from './tableReload';
 import type { Backend } from '../backend';
 import type { PgRelation } from '@dbstudio/core-schema-cache';
 import type { PgTableTarget } from '@dbstudio/shared-ipc';
@@ -22,8 +23,8 @@ import { StructureTab } from './StructureTab';
 import { gridColumnsMatchTable, type GridDataSource } from '../grid/useGridData';
 import { FilterBar } from '../grid/FilterBar';
 import { HeaderFilterContext, type HeaderFilterBridge, type ColumnFilterMode } from '../grid/headerFilterBridge';
-import { columnFilterCapability, removeConditionFromModel } from '../grid/filterBarModel';
-import { blankFilter, effectiveConditionCount, type FilterModel } from '@dbstudio/core-filter';
+import { columnFilterCapability, removeConditionFromModel, type CellFilterInput } from '../grid/filterBarModel';
+import { blankFilter, effectiveConditionCount, filterableColumns, type FilterModel } from '@dbstudio/core-filter';
 import { openTableSqlPreview } from '../filter/preview';
 import {
   locateColumns as mutationLocateColumns,
@@ -75,7 +76,7 @@ export interface TablePaneHandlers {
    * loadTable({ filter }) 链路重拉（WHERE 值仍走 ? 占位参数）。
    * value = null 表示本格是 NULL（映射为 isNull 条件）。
    */
-  onQuickFilter: (tabId: string, column: string, value: string | null, op: 'eq' | 'ne' | 'contains') => void;
+  onQuickFilter: (tabId: string, column: string, value: CellFilterInput, op: 'eq' | 'ne' | 'contains') => void;
   /**
    * T24/T26：条件条与列头快筛**共用**的写入通道（删单条件 / 清空 / 快筛应用都走它）。
    *
@@ -91,7 +92,7 @@ export interface TablePaneHandlers {
    * T24：「在完整筛选器中编辑」—— 宿主打开既有筛选构建器并预选该列。
    * 未接 = 该入口在浮层里禁用并写明原因（不许出现点了没反应的按钮）。
    */
-  onOpenFilterBuilder?: (tabId: string, column: string) => void;
+  onOpenFilterBuilder?: (tab: TableTabState, draft: FilterModel, conditionId?: string) => boolean;
   /**
    * V1：⌘V 粘贴多行。anchor = 网格焦点单元格（从这格按列对齐）。App 侧读剪贴板 →
    * planPasteFromText → 脏单元格；不可编辑表在此给明确提示（不允许静默失效）。
@@ -104,10 +105,12 @@ export interface TablePaneHandlers {
   onDeleteRows: (tabId: string, source: GridDataSource, rows: number[]) => void;
   /**
    * F5：选中统计回报，App 状态栏显示「选中 N 行 / M 格」。
-   * 仅激活 tab 回报（见下方 onSelectionSummary={active ? … : undefined}），
+   * 仅激活 tab 的数据视图回报，结构视图仍保留原网格和选区，
    * 多个常挂 pane 同时回报会互相覆盖。
    */
   onSelectionSummary?: (tabId: string, summary: { rows: number; cells: number } | null) => void;
+  /** 用户直接在网格选格或移动，详情改为跟随本表。 */
+  onGridNavigate?: (tabId: string) => void;
   /**
    * 0.10.0 P0-01：焦点单元格回报（行检查器跟随鼠标/键盘）。
    * 只在激活 pane 接线，理由同 onSelectionSummary。
@@ -166,6 +169,7 @@ export interface TablePaneProps {
   active: boolean;
   source: GridDataSource | null;
   pgRelation?: PgRelation | null;
+  pgActiveDatabase?: string | null;
   onOpenPgReference?: (target: PgTableTarget) => void;
   rowHeightMode: RowHeightMode;
   handlers: TablePaneHandlers;
@@ -240,6 +244,7 @@ export function TablePane({
   active,
   source,
   pgRelation,
+  pgActiveDatabase,
   onOpenPgReference,
   rowHeightMode,
   handlers,
@@ -366,7 +371,8 @@ export function TablePane({
         dataType: c.dataType,
         width: c.postgres?.oid === 1700 ? 230 : c.postgres?.oid === 20 ? 200 : c.name === 'id' ? 90 : 150,
         isPrimaryKey: c.isPrimaryKey,
-        enumValues: c.postgres?.enumValues?.slice(),
+        nullable: c.nullable,
+        postgres: c.postgres,
         readOnly: !canWritePgCell(table, index, false),
         insertReadOnly: !canWritePgCell(table, index, true),
         // C4：列注释进表头 tooltip（名称 · 类型 · 注释）
@@ -375,7 +381,9 @@ export function TablePane({
     [table],
   );
 
-  const filterPreview = useMemo(() => openTableSqlPreview(tab.filter, pg ? table.columns : undefined), [tab.filter, pg, table.columns]);
+  const mysqlView = !pg && table.kind === 'view';
+  const filterPreview = useMemo(() => openTableSqlPreview(tab.filter, pg ? table.columns : undefined, mysqlView),
+    [tab.filter, pg, table.columns, mysqlView]);
 
   // ---- T26：条件条 / T24：列头快筛 ----
   /**
@@ -400,6 +408,7 @@ export function TablePane({
         const meta = table.columns.find((c) => c.name === column);
         const cap = columnFilterCapability(meta);
         return {
+          operators: cap.operators,
           canSingle: cap.operators.length > 0,
           canIn: cap.canIn,
           reason: cap.operators.length === 0 ? `列「${column}」不在这张表的元数据里，无法筛选` : cap.inReason,
@@ -435,8 +444,8 @@ export function TablePane({
   );
 
   const handleOpenBuilder = useCallback(
-    (column: string) => handlers.onOpenFilterBuilder?.(tab.id, column),
-    [handlers, tab.id],
+    (draft: FilterModel, conditionId?: string) => handlers.onOpenFilterBuilder?.(tab, draft, conditionId),
+    [handlers, tab],
   );
 
   // A21：列头左键三态 / 右键菜单显式方向（direction 由 DataGrid 透传，null = 清空）
@@ -502,6 +511,7 @@ export function TablePane({
     hasFilter,
   });
   const showStateBlock = needsStateBlock(gridState);
+  const failedDraft = failedFilterDraft(tab, active && !schemaMismatch, pgActiveDatabase);
   const handleReload = useCallback(() => {
     void onReload?.(tab.id);
   }, [onReload, tab.id]);
@@ -580,7 +590,7 @@ export function TablePane({
 
   // A22：右键快速筛选（App 并进 FilterModel 后走既有重拉）
   const handleQuickFilter = useCallback(
-    (column: string, value: string | null, op: 'eq' | 'ne' | 'contains') => {
+    (column: string, value: CellFilterInput, op: 'eq' | 'ne' | 'contains') => {
       handlers.onQuickFilter(tab.id, column, value, op);
     },
     [handlers, tab.id],
@@ -681,12 +691,16 @@ export function TablePane({
           draft={filterDraft}
           loading={tab.loading}
           previewLabel={filterPreview.label}
+          postgres={!!pg}
+          mysqlView={mysqlView}
           columns={table.columns}
           onRemoveCondition={handleRemoveCondition}
           onClearAll={handleClearFilter}
           onApplyModel={handleApplyQuickModel}
           // 未接线的宿主 → 浮层里该按钮禁用并说明
           onOpenBuilder={handlers.onOpenFilterBuilder ? handleOpenBuilder : null}
+          builderColumns={quickFilter ? filterableColumns(table) : undefined}
+          builderBlocked={!active || schemaMismatch || !tab.payload ? '表已切换或列定义已变化，请刷新后再编辑' : undefined}
           quick={quickFilter}
           onCloseQuick={() => setQuickFilter(null)}
         />
@@ -708,6 +722,7 @@ export function TablePane({
         <GridStateBlock
           state={gridState}
           onRetry={onReload ? handleReload : null}
+          onEditFailedFilter={failedDraft && handlers.onOpenFilterBuilder ? () => handleOpenBuilder(failedDraft) : null}
           onAddBlankRow={writable && (!pg || pg.canInsert) && source && handlers.onAddBlankRow ? handleAddBlankRow : null}
         />
       ) : null}
@@ -776,7 +791,8 @@ export function TablePane({
           onVisibleColumnsChange={onVisibleColumnsChange}
           // P0-1：导出快照取数口（选区/已加载行/可见列）
           onExportSnapshot={handlers.onExportSnapshot ? handleExportSnapshot : undefined}
-          onSelectionSummary={active ? handleSelectionSummary : undefined}
+          onSelectionSummary={active && view === 'data' ? handleSelectionSummary : undefined}
+          onGridNavigate={active && view === 'data' ? () => handlers.onGridNavigate?.(tab.id) : undefined}
           onActiveCellChange={active ? handleActiveCellChange : undefined}
           truncated={truncated}
           hasMore={hasMore}

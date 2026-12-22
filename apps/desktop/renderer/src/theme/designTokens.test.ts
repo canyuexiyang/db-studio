@@ -353,6 +353,36 @@ describe('CSS 选择器重复定义（0.11.0 FX-05 棘轮）', () => {
     expect(gridCell!.decls.size).toBeGreaterThan(0);
   });
 
+  // body 缩放时 vh 长度会再乘缩放倍数，fixed 遮罩却始终贴合可见窗口。
+  // 检查最终生效的规则，包括高优先级的设计器和窄窗覆写。
+  it.each([
+    ['.modal', 'calc(100vh - 96px)'],
+    ['.modal.designer-modal', '82vh'],
+    ['.pending-changes-modal', 'calc(100vh - 88px)'],
+    ['.pending-changes-mask > .pending-changes-modal', 'calc(100vh - 2 * var(--sp-5))'],
+  ])('%s 高度取原上限和遮罩可用高度的较小值，正文独立滚动', (selector, limit) => {
+    const source = selector.includes(' > ') ? blockAfter(css, '@media (max-width: 540px)') : css;
+    const caps = topLevelRules(source).filter(rule => rule.selector === selector && rule.decls.has('max-height'));
+    expect(caps.at(-1)?.decls.get('max-height')).toBe(`min(100%, ${limit})`);
+    const body = topLevelRules(css).filter(rule => rule.selector === '.modal .body' && rule.decls.has('overflow'));
+    expect(body.at(-1)?.decls.get('overflow')).toBe('auto');
+  });
+
+  it('表设计器让正文滚动，字段列表与 DDL 保留各自可滚动的预览高度', () => {
+    const rules = topLevelRules(css);
+    const styles = (target: string) => new Map(
+      rules.filter(rule => rule.selector === target).flatMap(rule => [...rule.decls]),
+    );
+    expect(styles('.modal .body').get('overflow')).toBe('auto');
+    expect(styles('.designer-body').get('flex-direction')).toBe('column');
+    // 字段列表和 DDL 容器都有 overflow，默认 flex-shrink 会把正文压到裁切区之外。
+    expect(styles('.designer-body > *').get('flex-shrink')).toBe('0');
+    for (const [selector, limit] of [['.designer-columns', '300px'], ['.designer-ddl pre', '140px']]) {
+      expect(styles(selector).get('max-height')).toBe(limit);
+      expect(styles(selector).get('overflow')).toBe('auto');
+    }
+  });
+
   it('🔴 同选择器 + 同属性 + 不同值 的静默覆盖不增长（棘轮基线 213 处 / 103 个选择器）', () => {
     // 证伪靶子：在 styles.css 任意顶层块复制一条 `.ob-kind { min-width: 99px; }`
     //（与覆盖块的 44px 冲突）→ conflicts +1 → 本断言立即红。

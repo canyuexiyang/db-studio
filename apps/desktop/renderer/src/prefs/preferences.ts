@@ -101,6 +101,13 @@ interface HintSeed {
   label: string;
 }
 
+// 偏好设置和快捷键面板共用的原生菜单与页面按键说明，仅在这里维护一次。
+export const UNDO_HINT = { keys: '⌘Z / ⌘⇧Z', label: '撤销 / 重做编辑' };
+export const CLIPBOARD_HINT = { keys: '⌘C / ⌘V', label: '复制 / 粘贴单元格' };
+export const TAB_SWITCH_HINT = { keys: '⌘⇧[ / ⌘⇧]', label: '上一个 / 下一个标签' };
+export const CHECK_ROW_HINT = { keys: '空格', label: '勾选当前行' };
+export const EDIT_CELL_HINT = { keys: 'Enter', label: '编辑当前单元格' };
+
 const HINT_SEEDS: readonly HintSeed[] = [
   { action: 'open-palette', label: '命令面板' },
   { action: 'filter', label: '筛选当前表' },
@@ -110,16 +117,16 @@ const HINT_SEEDS: readonly HintSeed[] = [
   { action: 'new-query', label: '新建查询标签' },
   { action: 'close-tab', label: '关闭当前标签' },
   // 原生「编辑」菜单的 role（undo/redo/cut/copy/paste/selectAll），不属动作目录
-  { keys: '⌘Z / ⌘⇧Z', label: '撤销 / 重做编辑' },
-  { keys: '⌘C / ⌘V', label: '复制 / 粘贴单元格' },
+  UNDO_HINT,
+  CLIPBOARD_HINT,
   { action: 'grid-delete-rows', label: '删除选中行' },
   { action: 'grid-set-null', label: '设 NULL / 清除本格改动' },
   { action: ['font-zoom-in', 'font-zoom-out', 'font-zoom-reset'], label: '字体放大 / 缩小 / 重置' },
   // 标签循环：页面 keydown 专有（App.tsx 的 ⌘⇧[ / ⌘⇧]），未上原生菜单 ——
   // 与目录里 next-tab/prev-tab 的 ⌃Tab 是两条并行入口，都保留。
-  { keys: '⌘⇧[ / ⌘⇧]', label: '上一个 / 下一个标签' },
-  { keys: '空格', label: '勾选当前行' },
-  { keys: 'Enter', label: '编辑当前单元格' },
+  TAB_SWITCH_HINT,
+  CHECK_ROW_HINT,
+  EDIT_CELL_HINT,
   { keys: 'Esc', label: '取消编辑 / 关闭面板' },
 ];
 

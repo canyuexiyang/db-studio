@@ -1010,12 +1010,22 @@ export interface ChangeSummary {
   changes: ChangeSummaryChange[];
 }
 
+// 表格会折叠连续空格，JSON 本身也允许部分不可见字符直接出现。只转义这些部分，避免文字与转义串重名。
+const hiddenText = / {2,}|[^\S ]|[\p{Cc}\p{Cs}\u00ad\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f]/gu;
+const displayMarker = /^(?:NULL|''|—|<二进制 \d+ 字节>|（(?:新增|新增行|整行|删除整行|未指定列|数据库默认值)）)$/;
+
+/** 给核对界面中的文本加一层可逆的双引号，仅用于展示。 */
+export function quoteChangeText(text: string): string {
+  return JSON.stringify(text).replace(hiddenText, part =>
+    ('\\u' + part.charCodeAt(0).toString(16).padStart(4, '0')).repeat(part.length));
+}
+
 /**
  * 摘要里的值展示串 —— **仅供人核对**，绝不回喂 SQL。
  *
  * 🔴 保真（红线 6）：
  *  - NULL / undefined → `NULL`，**空串 → `''`**，两者肉眼可分（绝不同形）；
- *  - 字符串原样输出（BIGINT 在列式载荷里本就是字符串 → 不经 JS Number 丢精度）；
+ *  - 普通字符串原样输出，易与标记混淆或含隐藏字符时加引号，BIGINT 不经过 JS Number；
  *  - 二进制不展开成垃圾串，只给字节数；
  *  - Date 用 ISO（不做时区补偿，与既有的展示口径一致）。
  *
@@ -1028,7 +1038,13 @@ export function formatChangeValue(v: unknown): string {
   if (typeof v === 'bigint') return v.toString();
   if (v instanceof Uint8Array) return `<二进制 ${v.length} 字节>`;
   if (v instanceof Date) return v.toISOString();
-  if (typeof v === 'string') return v === '' ? "''" : v;
+  if (typeof v === 'string') {
+    if (v === '') return "''";
+    // 已带双引号的文字也需转义，例如文字 "NULL" 不能与加引号后的 NULL 同形。
+    if (displayMarker.test(v) || v.endsWith('（已变化）') || (v.startsWith('"') && v.endsWith('"')) ||
+        v.startsWith(' ') || v.endsWith(' ') || v.search(hiddenText) >= 0) return quoteChangeText(v);
+    return v;
+  }
   return String(v);
 }
 
@@ -1066,7 +1082,7 @@ export function buildChangeSummary(input: ChangeSummaryInput): ChangeSummary {
     const item: ChangeSummaryChange = {
       column: c.column,
       oldText: input.kind === 'insert' ? '（新增）' : formatChangeValue(c.oldValue),
-      newText: formatChangeValue(c.newValue),
+      newText: c.valueKind === 'sql-expr' && typeof c.newValue === 'string' ? c.newValue : formatChangeValue(c.newValue),
     };
     if (c.valueKind === 'sql-expr') item.valueKind = 'sql-expr';
     changes.push(item);

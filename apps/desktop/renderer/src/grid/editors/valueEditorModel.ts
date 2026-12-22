@@ -18,6 +18,8 @@
  *      才会产出嵌入 SQL 的值。
  */
 
+import { formatChangeValue, quoteChangeText } from '@dbstudio/core-mutation';
+
 // ---------- 列类型判定 ----------
 
 /** 参与"能不能写空串"判定的类型族 */
@@ -182,20 +184,20 @@ export interface ColumnTypeLike {
   dataType: string;
   /** T36：宿主若直接给了枚举定义值则优先用它；null/undefined/空数组 = 退回解析 dataType */
   enumValues?: readonly string[] | null;
+  /** PostgreSQL 类型名称可带模式与引号，按目录中的类型类别和原始标签判定。 */
+  postgres?: { typeKind: string; enumValues?: readonly string[] | null };
 }
 
-/**
- * 判定列类型族 + 取出 ENUM/SET 定义值。
- *
- * 取值优先级：`enumValues`（宿主显式透传）> 解析 `dataType` 串。
- * 宿主没给 `enumValues` 时**不是错误** —— datatype 串里通常就有。
- */
+/** PG 目录优先。扁平列可显式传标签，MySQL ENUM/SET 还可从 COLUMN_TYPE 解析。 */
 export function resolveColumnTypeInfo(col: ColumnTypeLike): ColumnTypeInfo {
   const base = columnTypeBase(col.dataType);
-  if (base === 'enum' || base === 'set') {
-    const explicit = col.enumValues && col.enumValues.length > 0 ? col.enumValues : null;
-    const parsed = explicit ?? parseEnumValues(col.dataType);
-    return { kind: base === 'enum' ? 'enum' : 'set', base, enumValues: parsed };
+  const explicit = col.enumValues?.length ? col.enumValues : null;
+  if (col.postgres?.typeKind === 'e') {
+    const labels = col.postgres.enumValues;
+    return { kind: 'enum', base, enumValues: labels?.length ? labels : explicit };
+  }
+  if (!col.postgres && (explicit || base === 'enum' || base === 'set')) {
+    return { kind: base === 'set' ? 'set' : 'enum', base, enumValues: explicit ?? parseEnumValues(col.dataType) };
   }
   if (base === 'datetime' || base === 'timestamp') return { kind: 'datetime', base, enumValues: null };
   if (base === 'date') return { kind: 'date', base, enumValues: null };
@@ -219,6 +221,7 @@ export function resolveColumnTypeInfo(col: ColumnTypeLike): ColumnTypeInfo {
 export function validateEnumValue(
   values: readonly string[] | null,
   v: string | null,
+  detail: 'full' | 'compact' = 'full',
 ): { ok: true } | { ok: false; reason: string } {
   if (!values || values.length === 0) {
     return { ok: false, reason: '拿不到本列的 ENUM 定义值（schema 元数据不足），无法确认取值合法' };
@@ -227,8 +230,10 @@ export function validateEnumValue(
     return { ok: false, reason: '空的枚举取值：NULL 只能由「设为 NULL」显式产生' };
   }
   if (values.includes(v)) return { ok: true };
-  const shown = values.map((x) => (x === '' ? "''" : x)).join('、');
-  return { ok: false, reason: `「${v === '' ? "''" : v}」不是本列定义的枚举值（合法值：${shown}）` };
+  // 批量栏随输入刷新提示，不为每个未完成的值拼接整份成员清单。
+  if (detail === 'compact') return { ok: false, reason: '未定义的枚举值，请按成员原文输入' };
+  const shown = values.map(enumValueLabel).join('、');
+  return { ok: false, reason: `「${enumValueLabel(v)}」不是本列定义的枚举值（合法值：${shown}）` };
 }
 
 // ---------- T25：四个值编辑动作 ----------
@@ -249,7 +254,7 @@ export interface MenuItemState {
  * 🔴 `isInsertRow` 是 T25 的关键：它决定「使用默认值」走 INSERT 省略列
  *    还是 `UPDATE … SET col = DEFAULT`（见 resolveValueEdit）。
  */
-export interface CellEditContext {
+export interface CellEditContext extends ColumnTypeLike {
   /** 表可编辑（有主键/唯一键定位）—— 判定权在 core-mutation.isEditable，不自判 */
   editable: boolean;
   /** 连接级只读 */
@@ -258,12 +263,8 @@ export interface CellEditContext {
   isInsertRow: boolean;
   /** 列名；'' = 右键落在行号列（没有作用对象） */
   column: string;
-  /** MySQL 类型原文（如 `enum('a','b')`） */
-  dataType: string;
   /** 本格是否有待提交改动 */
   cellDirty: boolean;
-  /** ENUM/SET 定义值（已由 resolveColumnTypeInfo 解析好） */
-  enumValues?: readonly string[] | null;
   /**
    * 列是否可空。**undefined = 未知** —— 渲染层拿不到 nullable 元数据时
    * 不因此禁用「设为 NULL」，由数据库在执行时决定（预览里能看到真实 SQL）。
@@ -299,11 +300,10 @@ export function canEditValue(ctx: CellEditContext): MenuItemState {
 export function acceptsEmptyString(ctx: CellEditContext): MenuItemState {
   const gate = canEditValue(ctx);
   if (!gate.enabled) return gate;
-  const kind = ctx.enumValues && ctx.enumValues.length > 0 ? 'enum' : resolveColumnTypeInfo(ctx).kind;
+  const { kind, enumValues: values } = resolveColumnTypeInfo(ctx);
   switch (kind) {
     case 'enum':
     case 'set': {
-      const values = ctx.enumValues ?? null;
       if (!values || values.length === 0) {
         return { enabled: false, reason: '拿不到本列的 ENUM/SET 定义值，无法确认空串是否合法' };
       }
@@ -375,8 +375,12 @@ export function menuStateOf(action: CellValueAction, ctx: CellEditContext): Menu
       return canEditValue(ctx);
     case 'empty-string':
       return acceptsEmptyString(ctx);
-    case 'null':
-      return canEditValue(ctx); // 是否已是原始 NULL 由宿主的 canSetNull 判定
+    case 'null': {
+      const gate = canEditValue(ctx);
+      if (!gate.enabled) return gate;
+      const reason = enumNullReason(resolveColumnTypeInfo(ctx).kind, ctx.nullable);
+      return reason ? { enabled: false, reason } : OK;
+    }
     case 'default':
       return canUseDefault(ctx);
     case 'discard':
@@ -460,6 +464,35 @@ export function describeDefaultAction(ctx: CellEditContext): string {
 
 // ---------- T36：ENUM 下拉选项 ----------
 
+/** 取不到完整定义的 ENUM 仍走原有文本编辑器。 */
+export function hasEnumChoices(info: ColumnTypeInfo | undefined): boolean {
+  return info?.kind === 'enum' && !!info.enumValues?.length;
+}
+
+/** 下拉选中值与表达式文本分离。用户键入的首字符可唤起下拉，但不能替代数据库定义的成员。 */
+export function inlineEditorSeed(
+  info: ColumnTypeInfo | undefined, kind: GridValueKind, current: unknown,
+  initial?: string, draft?: string,
+): { text: string; changed: boolean; enumValue?: string | null } {
+  const original = current == null ? '' : String(current);
+  if (!hasEnumChoices(info)) {
+    return { text: initial ?? draft ?? original, changed: initial !== undefined };
+  }
+  return {
+    text: draft ?? (kind === 'sql-expr' ? original : ''),
+    changed: false,
+    enumValue: kind === 'sql-expr' ? undefined : current == null ? null : original,
+  };
+}
+
+/** 下拉仅由选项 change 提交。切换 fx 本身不能把枚举原值变为表达式。 */
+export function shouldCommitEditorText(
+  info: ColumnTypeInfo | undefined, kind: GridValueKind, exprMode: boolean, changed: boolean,
+): boolean {
+  if (hasEnumChoices(info)) return exprMode && changed;
+  return changed || (exprMode ? 'sql-expr' : 'literal') !== kind;
+}
+
 /** ENUM 下拉的一个选项 */
 export interface EnumOption {
   /** 下标编码的 option value（见 enumOptionValue —— 空串与 NULL 必须可区分） */
@@ -473,6 +506,26 @@ export interface EnumOption {
 
 /** NULL 选项的下标编码前缀 —— 与真实枚举值按下标区分，绝不靠字符串猜 */
 export const NULL_OPTION = 'x:null';
+
+/** 只有已确认非空的 ENUM 拒绝新设 NULL。右键与 ⌥0 对已有 NULL 的操作是撤销。 */
+export function enumNullReason(kind: string | undefined, nullable: boolean | null | undefined, undoNull = false): string {
+  return kind === 'enum' && nullable === false && !undoNull ? '该列为 NOT NULL，写入 NULL 会被数据库拒绝' : '';
+}
+
+/** 批量栏先按原文匹配成员，只有未命中时才解释旧的 NULL / \N 快捷字。 */
+export function resolveBatchLiteral(
+  info: ColumnTypeInfo | undefined, nullable: boolean | null | undefined, raw: string,
+): { ok: true; value: string | null; hint?: string } | { ok: false; reason: string } {
+  const token = raw.trim();
+  const nullShortcut = token.toUpperCase() === 'NULL' || token === '\\N';
+  if (!info || !hasEnumChoices(info)) return { ok: true, value: nullShortcut ? null : raw };
+
+  const member = validateEnumValue(info.enumValues, raw, 'compact');
+  if (!nullShortcut) return member.ok ? { ok: true, value: raw } : member;
+  if (member.ok) return { ok: true, value: raw, hint: '枚举文字' };
+  const reason = enumNullReason(info.kind, nullable);
+  return reason ? { ok: false, reason } : { ok: true, value: null, hint: 'SQL NULL' };
+}
 
 /** 第 i 个定义值的 option value 编码 */
 export function enumOptionValue(index: number): string {
@@ -494,7 +547,7 @@ export function enumOptionActual(
 /**
  * 构造 ENUM 下拉选项：**只有数据库定义值**。
  *
- * 顺序：定义值（DDL 顺序）→ 末尾追加 NULL（若列可空或可空性未知）。
+ * 顺序：定义值（DDL 顺序）→ 末尾追加 NULL（非空列禁用）。
  *
  * 🔴 NULL 与空串在这里是**两个独立的选项**：空串是定义值之一（`v:i`），
  *    NULL 是「根本不取值」（`x:null`）—— 编码不同、写入结果不同。
@@ -512,19 +565,18 @@ export function buildEnumOptions(
     disabledReason: '',
   }));
   // 可空性未知（undefined/null）时不拦：数据库会在执行时判定，预览里看得到真实 SQL
-  const nullAllowed = nullable !== false;
   out.push({
     value: NULL_OPTION,
     actual: null,
     label: 'NULL',
-    disabledReason: nullAllowed ? '' : '该列为 NOT NULL，写入 NULL 会被数据库拒绝',
+    disabledReason: enumNullReason('enum', nullable),
   });
   return out;
 }
 
-/** 枚举值的展示文案：空串渲染成 `''` 而不是一片空白（与 formatChangeValue 同口径） */
+/** 标签沿用变更预览的空串和不可见字符规则。带引号的成员本身也要转义，避免与文字 NULL 同形。 */
 export function enumValueLabel(v: string): string {
-  return v === '' ? "''" : v;
+  return /^null$/i.test(v) || /['"]/.test(v) ? quoteChangeText(v) : formatChangeValue(v);
 }
 
 // ---------- T37：日期时间文本 ↔ 控件 ----------

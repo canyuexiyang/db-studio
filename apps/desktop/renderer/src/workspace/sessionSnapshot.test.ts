@@ -51,6 +51,20 @@ function queryTab(over: Partial<QueryTabState> = {}): QueryTabState {
 }
 
 describe('serializeSession：只存轻量元数据', () => {
+  it('可修改的失败条件也不得进入会话记录', () => {
+    const tab = tableTab({ loadError: { kind: 'filter-change', message: '失败', draft: { groups: [
+      { id: 'g', logic: 'AND', conditions: [{ id: 'c', column: 'name', operator: 'regexp', value: '[private' }] },
+    ] } } });
+    const snapshot = serializeSession([tab], tab.id);
+    expect(snapshot.tabs).toStrictEqual([{ kind: 'table', connId: 'conn-1', database: 'shop', tableName: 'users' }]);
+    expect(JSON.stringify(snapshot)).not.toContain('private');
+  });
+  it('筛选失败只留在当前表标签，不写入会话快照', () => {
+    const tab = tableTab({ loadError: { kind: 'filter-change', message: '不应持久化' } });
+    expect(serializeSession([tab], tab.id).tabs).toEqual([
+      { kind: 'table', connId: 'conn-1', database: 'shop', tableName: 'users' },
+    ]);
+  });
   it('table tab 只留 connId/database/tableName，不带 payload/table', () => {
     const payload = { rowCount: 3, columns: [], buffers: [], bufferCounts: [] };
     const snap = serializeSession(

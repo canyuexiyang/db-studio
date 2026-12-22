@@ -69,30 +69,33 @@ import {
   type CellPos,
   type GridViewState,
 } from '@dbstudio/core-grid-view';
+import type { ColumnarPayload } from '@dbstudio/core-ipc-codec';
 import { validateSqlExpression } from '@dbstudio/core-mutation';
 import {
   rowsFromSelection,
   serializeCopy,
   cellToDisplay,
-  buildInList,
+  copyCellText,
   IN_LIST_LIMIT,
   COPY_CELL_LIMIT,
   COPY_COLUMN_CELL_LIMIT,
   type CopyFormat,
+  type SelectionRowsResult,
 } from '@dbstudio/core-clipboard';
 import { IconSearch, IconColumns, IconWrap, IconJumpDown, IconX, IconCopy, IconFreeze, IconTranspose, IconFn, IconLink, IconBatchEdit, IconPlus, IconClock, IconUndo, IconRedo, IconRowHeight } from '../ui/icons';
 // T11/T50：键位展示串的唯一来源（本文件的 ⇧⌘E / ⌘0 副本已按裁定改掉）
 import { displayOf } from '../../../src/shared/action-catalog.js';
 import { quotePgQualified } from '@dbstudio/core-sql-ident';
 import { CellContextMenu, type CellContextMenuState } from './CellContextMenu';
+import type { CellFilterInput } from './filterBarModel';
 import { ColumnQuickFinder } from './ColumnQuickFinder';
 import { aggregateGridRanges, createGridSearch } from './gridAnalysis';
 import { ColumnVisibilityPicker } from './ColumnVisibilityPicker';
 import { HeaderContextMenu, type HeaderContextMenuState } from './HeaderContextMenu';
-import { buildRowKeyCopy, buildVisibleRowCondition } from './rowKeyCopy';
+import { buildQueryInsertCopy, buildRowKeyCopy, buildUpdateCopy, buildVisibleRowCondition, planGridInList, type UpdateSelection } from './rowKeyCopy';
 import { loadGridViewProfiles, saveGridViewProfiles, type GridViewProfile } from './gridViewProfiles';
 import { TransposedView } from './TransposedView';
-import { ForeignKeyPicker } from './ForeignKeyPicker';
+import { ForeignKeyPicker, type ForeignKeyPickerProps } from './ForeignKeyPicker';
 import { buildGroupStripes, stripeClassAt, type GroupStripeClass } from './groupStripe';
 // P0-1：导出快照（选区/已加载/可见列）的口径是纯函数，见 exportSnapshot.ts
 import { buildGridSnapshotSource, type GridSnapshotSource } from './exportSnapshot';
@@ -105,6 +108,8 @@ import {
   matchColumnDescriptor,
   saveShowColumnTypes,
   sourceTableOf,
+  selectedGridRow,
+  type GridRowIntent,
   type GridDataSource,
 } from './useGridData';
 import { ValueEditorPopover } from './editors/ValueEditorPopover';
@@ -115,11 +120,17 @@ import {
   canEditValue,
   canUseDefault,
   describeDefaultAction,
+  enumNullReason,
+  hasEnumChoices,
+  inlineEditorSeed,
+  resolveBatchLiteral,
   resolveColumnTypeInfo,
   resolveValueEdit,
+  shouldCommitEditorText,
   type CellEditContext,
   type CellValueAction,
   type ColumnTypeInfo,
+  type ColumnTypeLike,
   type MenuItemState,
 } from './editors/valueEditorModel';
 
@@ -161,6 +172,8 @@ export interface GridColumn {
    *（`enum('a','b')`）；两处都拿不到 → ENUM 入口禁用并给原因（红线 6：不造假下拉）。
    */
   enumValues?: string[] | null;
+  /** PG 类型类别和标签同时传入，不能靠格式化后的类型名猜测。 */
+  postgres?: ColumnTypeLike['postgres'];
   /**
    * T25/T36：列是否可空。**可选** —— 未知时「设为 NULL」保持可用，由数据库执行时判定。
    */
@@ -198,6 +211,8 @@ export interface DataGridHandle {
   captureViewport(): GridViewportSnapshot | null;
   restoreViewport(snapshot: GridViewportSnapshot): boolean;
   visibleColumnIndexes(): readonly number[];
+  /** 查询网格按需读取与当前结果绑定的单行选区，表格宿主无需转发。 */
+  selectedRow?(expected: ColumnarPayload): { source: GridDataSource; row: number } | null;
 }
 
 export interface DataGridProps {
@@ -282,6 +297,8 @@ export interface DataGridProps {
   /** A17：INSERT/UPDATE 复制格式的限定名上下文（TablePane 透传 tab.database/tableName） */
   database?: string;
   tableName?: string;
+  /** MySQL 查询结果复制 INSERT 时核对物理来源，即使宿主没有通知回调也必须检查。 */
+  queryInsert?: { onError?: (message: string) => void };
   /**
    * A20：UPDATE 复制的定位列（主键/唯一键，宿主用 core-mutation 的 locateColumns
    * 算出 —— 判定只有一处，网格不自判）。缺省 = UPDATE 格式禁用。
@@ -291,7 +308,7 @@ export interface DataGridProps {
    * A22：单元格右键快速筛选（TablePane → App → 既有 FilterModel/重拉链路）。
    * value = null 表示本格是 NULL（App 映射为 isNull 条件）。未接线时菜单不出现该组。
    */
-  onQuickFilter?: (column: string, value: string | null, op: 'eq' | 'ne' | 'contains') => void;
+  onQuickFilter?: (column: string, value: CellFilterInput, op: 'eq' | 'ne' | 'contains') => void;
   /**
    * V13：批量编辑条的 Apply。宿主用它把「一列 × 多行」一次性标脏 ——
    * 🔴 不引入新写路径：标脏后仍走既有 core-mutation + SavePreviewModal 逐条预演。
@@ -323,6 +340,8 @@ export interface DataGridProps {
   postgres?: boolean;
   /** F5：选中统计回报（null = 无选择）；App 状态栏显示「选中 N 行 / M 格」 */
   onSelectionSummary?: (summary: { rows: number; cells: number } | null) => void;
+  /** 仅用户明确选格、选行或移动焦点时触发。 */
+  onGridNavigate?: () => void;
   /**
    * 0.10.0 P0-01：焦点单元格变化（鼠标点击、方向键、Tab、翻页都算）。
    *
@@ -431,6 +450,17 @@ export function rowStripeSuffix(stripes: Uint8Array, rowIndex: number): string {
   return STRIPE_SUFFIX[stripeClassAt(stripes, rowIndex)];
 }
 
+/** 仅在视口缩短时保留原先完整可见的焦点行。用户已滚离选区时不抢回位置。 */
+export function scrollTopAfterResize(
+  row: number, rowHeight: number, scrollTop: number, previousBodyHeight: number, bodyHeight: number,
+): number {
+  if (bodyHeight < rowHeight || bodyHeight >= previousBodyHeight) return scrollTop;
+  const top = row * rowHeight;
+  const bottom = top + rowHeight;
+  if (top < scrollTop || bottom > scrollTop + previousBodyHeight) return scrollTop;
+  return Math.max(scrollTop, bottom - bodyHeight);
+}
+
 /** A8 统计值显示：整数带千分位，小数最多 6 位（avg 常见小数） */
 function formatAggValue(n: number): string {
   return n.toLocaleString('en-US', { maximumFractionDigits: 6 });
@@ -463,6 +493,7 @@ export function DataGrid(props: DataGridProps) {
     canRedo = false,
     database,
     tableName,
+    queryInsert,
     locateColumns,
     onQuickFilter,
     onBatchEdit,
@@ -479,6 +510,7 @@ export function DataGrid(props: DataGridProps) {
     postgres = false,
     showCopyFormats,
     onSelectionSummary,
+    onGridNavigate,
     onActiveCellChange,
     onCopy,
     // 网格 D
@@ -517,7 +549,16 @@ export function DataGrid(props: DataGridProps) {
   /** Shift/拖选的行号锚点，与矩形选区分开。 */
   const rowAnchorRef = useRef<number | null>(null);
   const [selVersion, setSelVersion] = useState(0);
-  const bumpSelection = useCallback(() => setSelVersion((v) => v + 1), []);
+  const rowIntent = useRef<GridRowIntent>('clear');
+  const bumpSelection = useCallback((intent?: GridRowIntent) => {
+    if (intent) rowIntent.current = intent;
+    setSelVersion((v) => v + 1);
+  }, []);
+  // 仅在交互入口调用。焦点恢复、后台调整行列数和编辑结束仍只用 bumpSelection。
+  const navigateSelection = useCallback((intent?: GridRowIntent) => {
+    bumpSelection(intent);
+    onGridNavigate?.();
+  }, [bumpSelection, onGridNavigate]);
 
   useEffect(() => {
     selection.resize(rowCount, colCount);
@@ -539,7 +580,7 @@ export function DataGrid(props: DataGridProps) {
     [range.start, range.end],
   );
 
-  const [editing, setEditing] = useState<CellPos | null>(null);
+  const [editing, setEditing] = useState<(CellPos & { enumValue?: string | null }) | null>(null);
   /**
    * 🔴 `editing` 的同步镜像 —— 用来拦住**同一次编辑被提交两次**。
    *
@@ -581,7 +622,7 @@ export function DataGrid(props: DataGridProps) {
    * 只在**编辑态**出现 —— 浏览时画链接图标，编辑时才给候选值，
    * 否则每次滚动都要为「可能有外键」的列准备浮层，是纯浪费。
    */
-  const [fkPicker, setFkPicker] = useState<{ x: number; y: number; width: number } | null>(null);
+  const [fkPicker, setFkPicker] = useState<ForeignKeyPickerProps['anchor'] | null>(null);
   /** V9：编辑框引用 —— 选完候选值后把焦点还回输入框（否则后续按键落空） */
   const editorInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -618,15 +659,24 @@ export function DataGrid(props: DataGridProps) {
     if (transposed) return; // 转置态没有 viewport 可观察
     const el = viewportRef.current;
     if (!el) return;
+    let previousBodyHeight = 0;
     const measure = () => {
-      setViewportHeight(el.clientHeight);
+      const height = el.clientHeight;
+      const bodyHeight = height - (gridHeaderRef.current?.offsetHeight ?? 0);
+      const top = scrollTopAfterResize(selection.focus.row, rowHeight, el.scrollTop, previousBodyHeight, bodyHeight);
+      previousBodyHeight = bodyHeight;
+      if (top !== el.scrollTop) {
+        el.scrollTop = top;
+        setScrollTop(el.scrollTop);
+      }
+      setViewportHeight(height);
       setViewportWidth(el.clientWidth);
     };
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     measure();
     return () => ro.disconnect();
-  }, [transposed]);
+  }, [transposed, rowHeight, selection]);
 
   const applyGridView = useCallback((view: GridViewState) => {
     setWidths(view.widths);
@@ -945,7 +995,10 @@ export function DataGrid(props: DataGridProps) {
     visibleColumnIndexes() {
       return visibleColumnIndexes;
     },
-  }), [columns, openColumnFinder, requestLocation, rowCount, selection, transposed, visibleColumnIndexes]);
+    selectedRow(expected) {
+      return transposed ? null : selectedGridRow(source, expected, selection, rowIntent.current);
+    },
+  }), [columns, openColumnFinder, requestLocation, rowCount, selection, source, transposed, visibleColumnIndexes]);
 
   // ---- V19：分组行条纹（预计算一次，行渲染 O(1) 查表）----
   const stripeColIndex = useMemo(() => {
@@ -1155,7 +1208,7 @@ export function DataGrid(props: DataGridProps) {
       onCellActivated?.(row, col);
     }
     updateColumnWindow(viewport);
-    bumpSelection();
+    bumpSelection(row === null ? 'clear' : 'cell');
     viewport.focus({ preventScroll: true });
   }, [location, rowCount, colCount, transposed, selection, revealCell, revealColumn,
     onCellActivated, updateColumnWindow, bumpSelection]);
@@ -1191,7 +1244,7 @@ export function DataGrid(props: DataGridProps) {
     const viewport = viewportRef.current;
     if (viewport) viewport.scrollTop = 0;
     setScrollTop(0);
-    bumpSelection();
+    bumpSelection('clear');
   }, [selectionResetKey, selection, rowCount, colCount, visibleColumns, bumpSelection]);
 
   useLayoutEffect(() => {
@@ -1227,11 +1280,17 @@ export function DataGrid(props: DataGridProps) {
     [source, revision, selection, selVersion, visibleColumnIndexes],
   );
 
-  // ---- F5：选中统计回报（ref 包回调，只随 summary 值变化触发） ----
+  // ---- F5：可见时立即回报原选区。父组件重建回调不应触发重复通知。 ----
+  const reportingSelection = !!onSelectionSummary && !transposed && rowCount > 0 && colCount > 0;
   const summaryCbRef = useRef(onSelectionSummary);
-  useEffect(() => {
+  useLayoutEffect(() => {
     summaryCbRef.current = onSelectionSummary;
   }, [onSelectionSummary]);
+  useLayoutEffect(() => {
+    if (!reportingSelection) return;
+    // 隐藏或卸载时先清理，再由下一轮 layout effect 接入新回调。
+    return () => summaryCbRef.current?.(null);
+  }, [reportingSelection]);
   const selectionSummary = useMemo<{ rows: number; cells: number } | null>(() => {
     // A19：统计口径覆盖行号勾选 —— 并集行数，格数 = 选区格数 + 未覆盖勾选行 × 列数
     const rs = selection.ranges;
@@ -1239,21 +1298,23 @@ export function DataGrid(props: DataGridProps) {
     if (rs.length === 0 && rowSel.length === 0) return null;
     return selectionStats(rs, rowSel, columns.length);
   }, [selection, selVersion, columns.length]);
-  useEffect(() => {
-    summaryCbRef.current?.(selectionSummary);
-  }, [selectionSummary]);
+  useLayoutEffect(() => {
+    if (reportingSelection) summaryCbRef.current?.(selectionSummary);
+  }, [reportingSelection, selectionSummary]);
 
   // 0.10.0 P0-01：焦点格回报给行检查器。selection 是可变对象，靠 selVersion 触发；
   // 数据量/列数变化时也重报一次（resize 可能把焦点夹回合法范围）。
   const activeCellCbRef = useRef(onActiveCellChange);
-  useEffect(() => {
+  const reportingCell = !!onActiveCellChange;
+  useLayoutEffect(() => {
     activeCellCbRef.current = onActiveCellChange;
   }, [onActiveCellChange]);
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (!reportingCell) return;
     const f = selection.focus;
     const valid = f.row >= 0 && f.row < rowCount && f.col >= 0 && f.col < colCount;
     activeCellCbRef.current?.(valid ? { row: f.row, col: f.col } : null);
-  }, [selection, selVersion, rowCount, colCount]);
+  }, [selection, selVersion, rowCount, colCount, reportingCell]);
 
   // ---- V9：外键映射（列名 → 外键信息）----
   // 宿主没传 foreignKeys（或该表没外键）时 map 为空 → 不画链接、不给下拉。
@@ -1263,6 +1324,12 @@ export function DataGrid(props: DataGridProps) {
     for (const fk of foreignKeys ?? []) m.set(fk.column, fk);
     return m;
   }, [foreignKeys]);
+
+  /** 每列的类型信息（ENUM/日期判定只算一次，列数组变化才重算） */
+  const columnInfos = useMemo<ColumnTypeInfo[]>(
+    () => columns.map((c) => resolveColumnTypeInfo(c)),
+    [columns],
+  );
 
   // ---- V13：批量编辑条（选中多行同一列 → Apply/Discard）----
   const [batchOpen, setBatchOpen] = useState(false);
@@ -1285,6 +1352,11 @@ export function DataGrid(props: DataGridProps) {
   );
 
   const batchColumn = batchTarget ? columns[batchTarget.column] : null;
+  const batchInfo = batchTarget ? columnInfos[batchTarget.column] : undefined;
+  const batchLiteral = useMemo(
+    () => batchOpen && !batchExprMode ? resolveBatchLiteral(batchInfo, batchColumn?.nullable, batchValue) : null,
+    [batchOpen, batchExprMode, batchInfo, batchColumn, batchValue],
+  );
 
   const openBatch = useCallback(() => {
     if (!batchTarget) return;
@@ -1309,28 +1381,31 @@ export function DataGrid(props: DataGridProps) {
    */
   const applyBatch = useCallback(() => {
     if (!batchTarget || !onBatchEdit) return;
-    const value = batchValue;
+    let value: string | null;
     if (batchExprMode) {
-      const reason = validateSqlExpression(value).reason ?? (value.trim() === '' ? 'SQL 表达式不能为空' : null);
+      value = batchValue.trim();
+      const reason = validateSqlExpression(batchValue).reason ?? (value === '' ? 'SQL 表达式不能为空' : null);
       if (reason) {
         setBatchError(reason);
         return;
       }
+    } else {
+      if (!batchLiteral) return;
+      if (!batchLiteral.ok) {
+        setBatchError(batchLiteral.reason);
+        return;
+      }
+      value = batchLiteral.value;
     }
     const cells = planBatchEdit({
       column: batchTarget.column,
       rows: batchTarget.rows,
-      // 与单元格编辑同一套 NULL 约定：输入 NULL / \N = 置空，空串就是空串
-      value: batchExprMode
-        ? value.trim()
-        : value.trim().toUpperCase() === 'NULL' || value.trim() === '\\N'
-          ? null
-          : value,
+      value,
       valueKind: batchExprMode ? 'sql-expr' : 'literal',
     });
     onBatchEdit(cells);
     closeBatch();
-  }, [batchTarget, batchValue, batchExprMode, onBatchEdit, closeBatch]);
+  }, [batchTarget, batchValue, batchExprMode, batchLiteral, onBatchEdit, closeBatch]);
 
   /** V13 Discard：清掉这批格子的脏标记 */
   const discardBatch = useCallback(() => {
@@ -1371,9 +1446,9 @@ export function DataGrid(props: DataGridProps) {
     // 焦点单元格设到该行首列（首列 = 第一个可见列的原始索引）
     const firstCol = visibleColumns[0]?.originalIndex ?? 0;
     selection.selectCell({ row, col: firstCol });
-    bumpSelection();
+    navigateSelection('cell');
     viewportRef.current?.focus();
-  }, [jumpValue, rowCount, rowHeight, selection, bumpSelection, visibleColumns, onNotice]);
+  }, [jumpValue, rowCount, rowHeight, selection, navigateSelection, visibleColumns, onNotice]);
 
   // ---- A2/A17/A4：设 NULL · 选中区复制 · 复制行（网格 B） ----
 
@@ -1389,6 +1464,9 @@ export function DataGrid(props: DataGridProps) {
     editable && !(row < source.rowCount ? columns[col]?.readOnly : columns[col]?.insertReadOnly),
   [editable, source, columns]);
 
+  const editingInfo = editing ? columnInfos[editing.col] : undefined;
+  const editingIsEnum = hasEnumChoices(editingInfo);
+
   const setCellNull = useCallback(
     (row: number, col: number) => {
       if (!cellWritable(row, col)) return;
@@ -1396,11 +1474,12 @@ export function DataGrid(props: DataGridProps) {
       if (cur === null || cur === undefined) {
         if (source.isDirty(row, col)) onCellCleared?.(row, col);
       } else {
+        if (enumNullReason(columnInfos[col]?.kind, columns[col]?.nullable)) return;
         onCellEdited(row, col, null);
       }
       bumpSelection();
     },
-    [cellWritable, source, onCellEdited, onCellCleared, bumpSelection],
+    [cellWritable, source, columns, columnInfos, onCellEdited, onCellCleared, bumpSelection],
   );
 
   /**
@@ -1435,6 +1514,35 @@ export function DataGrid(props: DataGridProps) {
     onDeleteRows(rows);
   }, [selection, rowCount, onDeleteRows]);
 
+  // 选区和右键整行共享同一个 UPDATE 校验入口。整批通过后才写剪贴板。
+  const copyUpdate = useCallback((input: Omit<UpdateSelection, 'columnIndexes'>) => {
+    const { text, reason } = buildUpdateCopy(source, columns, locateColumns ?? [],
+      { ...input, columnIndexes: visibleColumnIndexes }, database, tableName,
+      input.selectedColumns?.length ? COPY_COLUMN_CELL_LIMIT : COPY_CELL_LIMIT);
+    if (!text) {
+      onNotice?.(reason);
+      return false;
+    }
+    const writer = navigator.clipboard?.writeText(text);
+    if (!writer) {
+      onNotice?.('复制失败，无法访问剪贴板');
+      return false;
+    }
+    void writer.catch(() => onNotice?.('复制失败，无法访问剪贴板'));
+    return true;
+  }, [source, columns, locateColumns, visibleColumnIndexes, database, tableName, onNotice]);
+
+  // 右键整行和选区复制共用列映射。普通复制继续使用网格显示名。
+  const serializeSelection = useCallback((format: CopyFormat, res: SelectionRowsResult, includeHeader = false) => {
+    if (format === 'insert' && queryInsert) {
+      const { text, reason } = buildQueryInsertCopy(source, columns, res, database, tableName);
+      if (!text) queryInsert.onError?.(reason);
+      return text;
+    }
+    const names = res.columnIndexes.map((i) => columns[i]?.name ?? `列${i + 1}`);
+    return serializeCopy({ format, columns: names, rows: res.rows, database, table: tableName, includeHeader, preserveNullLiterals: true });
+  }, [source, columns, database, tableName, queryInsert]);
+
   /**
    * A17/A19：复制选中区（用户触发，允许逐格解码）。优先级：
    * **行号列勾选的行 > 矩形选区（取最近一块）> 聚焦行** —— 用户点了行号
@@ -1450,12 +1558,16 @@ export function DataGrid(props: DataGridProps) {
       // 0.11.0 CS-03/CS-05：有列选区时走「整列」语义 —— 上限换成 COPY_COLUMN_CELL_LIMIT。
       // 🔴 不能沿用 2 万格：SQL 结果集可达 20 万行，2 万格只给 10%，等于静默丢 90%。
       const hasCols = selection.hasColumnSelection;
+      const input = {
+        ranges: selection.ranges,
+        focusRow: selection.focus.row,
+        selectedRows: selection.selectedRows,
+        selectedColumns: selection.selectedColumns,
+      };
+      if (format === 'update') return copyUpdate(input);
       const res = rowsFromSelection(
         {
-          ranges: selection.ranges,
-          focusRow: selection.focus.row,
-          selectedRows: selection.selectedRows,
-          selectedColumns: selection.selectedColumns,
+          ...input,
           rowCount,
           colCount: columns.length,
           columnIndexes: visibleColumns.map((v) => v.originalIndex),
@@ -1463,28 +1575,18 @@ export function DataGrid(props: DataGridProps) {
         },
         hasCols ? COPY_COLUMN_CELL_LIMIT : COPY_CELL_LIMIT,
       );
-      if (res.rows.length === 0) {
+      if (res.rows.length === 0 && !(format === 'insert' && queryInsert)) {
         // P2-18b：复制"没反应"是最难自查的一类问题 —— 说清是哪一步为空
         onNotice?.('没有可复制的内容（先选中单元格或勾选行）');
         return false;
       }
-      const names = res.columnIndexes.map((i) => columns[i]?.name ?? `列${i + 1}`);
-      const text = serializeCopy({
-        format,
-        columns: names,
-        rows: res.rows,
-        database,
-        table: tableName,
-        locateColumns,
-        includeHeader,
-      });
+      const text = serializeSelection(format, res, includeHeader);
       if (!text) {
+        if (format === 'insert' && queryInsert) return false;
         onNotice?.(
-          format === 'update'
-            ? '复制为 UPDATE 需要主键/唯一键（当前表没有定位列）'
-            : format === 'json'
-              ? 'JSON 列名重复，请为同名列指定别名，或复制为 CSV'
-              : '当前选择无法生成该格式的文本',
+          format === 'json'
+            ? 'JSON 列名重复，请为同名列指定别名，或复制为 CSV'
+            : '当前选择无法生成该格式的文本',
         );
         return false;
       }
@@ -1516,7 +1618,7 @@ export function DataGrid(props: DataGridProps) {
       }
       return true;
     },
-    [selection, source, columns, visibleColumns, rowCount, database, tableName, locateColumns, onNotice],
+    [selection, source, columns, visibleColumns, rowCount, queryInsert, serializeSelection, copyUpdate, onNotice],
   );
 
   // ---- A5：列选择器下拉（点面板外关闭） ----
@@ -1546,25 +1648,24 @@ export function DataGrid(props: DataGridProps) {
    *
    * 数据源会把「粘贴/复制行留下的必填格」标成 invalid；此前只有 hover title
    * 能看到原因，滚走就再也找不到。这里汇总成一条可点击的清单。
-   * 依赖 selVersion：编辑/标脏都会 bump 它，清单随之刷新（用户主动操作，允许分配）。
+   * 撤销和重做可能只改变校验原因，选区和脏格总数都未变，按数据源版本刷新。
    */
   const invalidCells = useMemo(
     () => source.dirtyCells().filter((c): c is typeof c & { invalid: string } => !!c.invalid),
-    [source, selVersion],
+    [source, revision],
   );
 
   /** 点非法值条目 → 滚到那一格并选中（同时把原因说出来） */
   const gotoInvalidCell = useCallback(
     (row: number, col: number) => {
-      const el = viewportRef.current;
-      if (el) el.scrollTop = Math.max(0, row * rowHeight - rowHeight * 2);
       selection.selectCell({ row, col });
-      bumpSelection();
-      el?.focus();
+      revealCell(row, col);
+      navigateSelection();
+      viewportRef.current?.focus({ preventScroll: true });
       const reason = source.invalidReason(row, col);
       if (reason) onNotice?.(`第 ${row + 1} 行「${columns[col]?.name ?? ''}」：${reason}`);
     },
-    [rowHeight, selection, bumpSelection, source, columns, onNotice],
+    [selection, revealCell, navigateSelection, source, columns, onNotice],
   );
 
   /**
@@ -1589,12 +1690,10 @@ export function DataGrid(props: DataGridProps) {
    */
   const toggleExprMode = useCallback(() => {
     if (!editing) return;
-    setEditExprMode((prev) => {
-      const next = !prev;
-      setEditExprError(next ? validateExpr(editValue) : null);
-      return next;
-    });
-  }, [editing, editValue, validateExpr]);
+    const next = !editExprMode;
+    setEditExprMode(next);
+    setEditExprError(next && (!editingIsEnum || editInputChanged.current) ? validateExpr(editValue) : null);
+  }, [editing, editExprMode, editingIsEnum, editValue, validateExpr]);
 
   /**
    * 提交本次编辑。返回 true = 已提交（编辑态关闭），false = 被拦下（留在编辑态）。
@@ -1632,8 +1731,7 @@ export function DataGrid(props: DataGridProps) {
   const commitEdit = useCallback((): boolean => {
     const pos = editingRef.current;
     if (!pos) return false;
-    const valueKind = editExprMode ? 'sql-expr' : 'literal';
-    if (!editInputChanged.current && valueKind === source.valueKindOf(pos.row, pos.col)) {
+    if (!shouldCommitEditorText(columnInfos[pos.col], source.valueKindOf(pos.row, pos.col), editExprMode, editInputChanged.current)) {
       return finishEdit();
     }
     const raw = editValue;
@@ -1651,7 +1749,7 @@ export function DataGrid(props: DataGridProps) {
 
     const isNullLiteral = raw.trim().toUpperCase() === 'NULL' || raw.trim() === '\\N';
     return finishEdit(isNullLiteral ? null : raw);
-  }, [editValue, editExprMode, source, validateExpr, finishEdit]);
+  }, [editValue, editExprMode, source, columnInfos, validateExpr, finishEdit]);
 
   /** 退出编辑态的统一收尾（Esc / 切换单元格都要清表达式模式，避免状态泄漏到下一格） */
   const cancelEdit = useCallback(() => {
@@ -1676,10 +1774,12 @@ export function DataGrid(props: DataGridProps) {
       const colName = columns[editing.col]?.name;
       const fk = colName ? fkByColumn.get(colName) : undefined;
       if (!fk || !onLookupForeignKeyValues) return;
-      const r = anchorEl?.getBoundingClientRect();
+      const element = anchorEl?.closest('.grid-cell') ?? anchorEl;
+      const r = element?.getBoundingClientRect();
       setFkPicker({
+        element,
         x: r ? r.left : 40,
-        y: r ? r.bottom + 2 : 80,
+        y: r ? r.bottom : 80,
         width: r ? r.width : 180,
       });
     },
@@ -1711,17 +1811,18 @@ export function DataGrid(props: DataGridProps) {
       // 已是脏的表达式格：回填表达式原文并直接进表达式模式（改表达式不用重切）
       const kind = source.valueKindOf(pos.row, pos.col);
       const useExpr = !postgres && (exprMode || kind === 'sql-expr');
-      // P1-9：优先级 = 用户刚敲的字符 > 暂存草稿 > 库中原值
+      // P1-9：文本初值优先使用刚敲的字符。ENUM 取值与可选的 fx 草稿各自独立。
       const draft = draftRef.current.get(draftKeyOf(pos));
-      editInputChanged.current = initial !== undefined;
-      setEditValue(initial ?? draft ?? (cur === null || cur === undefined ? '' : String(cur)));
+      const seed = inlineEditorSeed(columnInfos[pos.col], kind, cur, initial, draft);
+      editInputChanged.current = seed.changed;
+      setEditValue(seed.text);
       setEditExprMode(useExpr);
       setEditExprError(null);
       // ref 先同步，state 只负责渲染（提交判据一律看 ref）
       editingRef.current = pos;
-      setEditing(pos);
+      setEditing({ ...pos, enumValue: seed.enumValue });
     },
-    [cellWritable, source, onNotice, postgres],
+    [cellWritable, source, columnInfos, onNotice, postgres],
   );
 
   // ---- 键盘（§9.2：全 Cmd，不用 Ctrl） ----
@@ -1748,7 +1849,7 @@ export function DataGrid(props: DataGridProps) {
           const key = draftKeyOf(editing);
           const cur = source.value(editing.row, editing.col);
           const original = cur === null || cur === undefined ? '' : String(cur);
-          if (editValue !== original && editValue !== '') {
+          if ((!editingIsEnum || editExprMode) && editValue !== original && editValue !== '') {
             draftRef.current.set(key, editValue);
             setDraftVersion((v) => v + 1);
             onNotice?.('已暂存本格草稿（再次进入编辑可继续；该格再按一次 Esc 清空）');
@@ -1772,14 +1873,14 @@ export function DataGrid(props: DataGridProps) {
           if (commitEdit()) {
             const next = selection.navigate('down', {}, visibleColumnIndexes);
             revealCell(next.row, next.col);
-            bumpSelection();
+            navigateSelection();
           }
           e.preventDefault();
         } else if (e.key === 'Tab') {
           if (commitEdit()) {
             const next = selection.navigate(e.shiftKey ? 'left' : 'right', {}, visibleColumnIndexes);
             revealCell(next.row, next.col);
-            bumpSelection();
+            navigateSelection();
           }
           e.preventDefault();
         }
@@ -1795,7 +1896,7 @@ export function DataGrid(props: DataGridProps) {
        */
       if (e.altKey && !meta && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
         selection.expandSelection(e.key === 'ArrowUp');
-        bumpSelection();
+        bumpSelection('clear');
         e.preventDefault();
         return;
       }
@@ -1809,7 +1910,7 @@ export function DataGrid(props: DataGridProps) {
        */
       if (e.altKey && meta && !e.shiftKey && e.key === 'ArrowUp') {
         const on = selection.toggleColumn(selection.focus.col);
-        bumpSelection();
+        bumpSelection('clear');
         onNotice?.(on ? `已选中列（共 ${selection.selectedColumns.length} 列）` : '已取消该列');
         e.preventDefault();
         return;
@@ -1823,7 +1924,7 @@ export function DataGrid(props: DataGridProps) {
       if (moveDirection) {
         const next = selection.navigate(moveDirection, { cmd: meta && !e.shiftKey, shift: !!dir && e.shiftKey }, visibleColumnIndexes);
         revealCell(next.row, next.col);
-        bumpSelection();
+        navigateSelection('cell');
         e.preventDefault();
         return;
       }
@@ -1843,7 +1944,7 @@ export function DataGrid(props: DataGridProps) {
         const col = e.key === 'Home' ? first : last;
         selection.setFocus({ row, col });
         revealCell(row, col);
-        bumpSelection();
+        navigateSelection('focus');
         e.preventDefault();
         return;
       }
@@ -1851,7 +1952,7 @@ export function DataGrid(props: DataGridProps) {
         const row = e.key === 'Home' ? 0 : Math.max(0, rowCount - 1);
         selection.setFocus({ row, col: selection.focus.col });
         revealRow(row);
-        bumpSelection();
+        navigateSelection('focus');
         e.preventDefault();
         return;
       }
@@ -1863,7 +1964,7 @@ export function DataGrid(props: DataGridProps) {
         );
         selection.setFocus({ row, col: selection.focus.col });
         revealRow(row);
-        bumpSelection();
+        navigateSelection('focus');
         e.preventDefault();
         return;
       }
@@ -1878,6 +1979,7 @@ export function DataGrid(props: DataGridProps) {
        * （编辑态的 Esc 已在上面处理；这里处理"已退出编辑、草稿还留着"的第二下）
        */
       if (e.key === 'Escape') {
+        rowIntent.current = 'clear';
         if (draftRef.current.delete(draftKeyOf(selection.focus))) {
           setDraftVersion((v) => v + 1);
           bumpSelection();
@@ -1938,7 +2040,7 @@ export function DataGrid(props: DataGridProps) {
       }
       if (meta && e.key.toLowerCase() === 'a') {
         selection.selectAll();
-        bumpSelection();
+        bumpSelection('clear');
         e.preventDefault();
         return;
       }
@@ -2022,18 +2124,21 @@ export function DataGrid(props: DataGridProps) {
         selection.toggleRow(selection.focus.row);
         selection.navigate('down', {});
         revealRow(selection.focus.row);
-        bumpSelection();
+        navigateSelection('row');
         e.preventDefault();
       }
     },
     [
       editing,
+      editingIsEnum,
+      editExprMode,
       commitEdit,
       cancelEdit,
       toggleExprMode,
       postgres,
       selection,
       bumpSelection,
+      navigateSelection,
       onCopy,
       onPaste,
       onSave,
@@ -2075,7 +2180,7 @@ export function DataGrid(props: DataGridProps) {
       // 沿用旧的行选择把整行复制出去；Cmd+点击追加块时不掀桌子。
       if (!e.metaKey && !e.ctrlKey) selection.clearRows();
       selection.selectCell({ row, col }, { additive: e.metaKey });
-      bumpSelection();
+      navigateSelection('cell');
       onCellActivated?.(row, col);
       viewportRef.current?.focus();
 
@@ -2181,7 +2286,7 @@ export function DataGrid(props: DataGridProps) {
       window.addEventListener('pointerup', onUp);
     },
     // V8：effectiveFrozen / frozenWidth 参与横向命中，必须进依赖
-    [selection, bumpSelection, onCellActivated, rowHeight, rowCount, columns.length, visibleColumns, widthOf, revealRow, effectiveFrozen, frozenWidth],
+    [selection, bumpSelection, navigateSelection, onCellActivated, rowHeight, rowCount, columns.length, visibleColumns, widthOf, revealRow, effectiveFrozen, frozenWidth],
   );
 
   const onCellDoubleClick = useCallback(
@@ -2200,7 +2305,7 @@ export function DataGrid(props: DataGridProps) {
     [selection, visibleColumns],
   );
 
-  /** 右键菜单「快速筛选」的值口径：NULL → null（App 映射 isNull），其余展示文本 */
+  /** 右键菜单的展示值。PostgreSQL 二进制快筛在点击时单独读取原值。 */
   const displayValueOf = useCallback(
     (row: number, col: number): string | null => {
       const v = source.value(row, col);
@@ -2228,7 +2333,7 @@ export function DataGrid(props: DataGridProps) {
         rowAnchorRef.current = row;
       }
       focusRowStart(row);
-      bumpSelection();
+      navigateSelection('row');
       viewportRef.current?.focus();
 
       // 拖选：按住行号纵向滑动 = 范围选（与列宽拖拽同款 window 监听模式）
@@ -2256,7 +2361,7 @@ export function DataGrid(props: DataGridProps) {
         window.addEventListener('pointerup', onUp);
       }
     },
-    [selection, bumpSelection, focusRowStart, rowHeight, rowCount],
+    [selection, bumpSelection, navigateSelection, focusRowStart, rowHeight, rowCount],
   );
 
   const onGutterContextMenu = useCallback(
@@ -2269,7 +2374,7 @@ export function DataGrid(props: DataGridProps) {
         rowAnchorRef.current = row;
         focusRowStart(row);
       }
-      bumpSelection();
+      navigateSelection('row');
       setCtxMenu({
         x: e.clientX,
         y: e.clientY,
@@ -2281,11 +2386,11 @@ export function DataGrid(props: DataGridProps) {
       });
       viewportRef.current?.focus();
     },
-    [selection, bumpSelection, focusRowStart, displayValueOf],
+    [selection, navigateSelection, focusRowStart, displayValueOf],
   );
 
   // ---- A3：单元格右键菜单 ----
-  const [ctxMenu, setCtxMenu] = useState<CellContextMenuState | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<(CellContextMenuState & { inListSource?: GridDataSource }) | null>(null);
 
   // ---- T25/T36/T37：单元格值编辑浮层 ----
   /**
@@ -2302,24 +2407,6 @@ export function DataGrid(props: DataGridProps) {
     y: number;
   } | null>(null);
 
-  /** 每列的类型信息（ENUM/日期判定只算一次，列数组变化才重算） */
-  const columnInfos = useMemo<ColumnTypeInfo[]>(
-    () => columns.map((c) => resolveColumnTypeInfo(c)),
-    [columns],
-  );
-
-  /**
-   * T36/T37：正在编辑的那一格的类型 —— 决定格内是 ENUM 下拉、日期控件入口，
-   * 还是普通文本输入框。
-   */
-  const editingInfo: ColumnTypeInfo | null = editing
-    ? columnInfos[editing.col] ?? UNKNOWN_COLUMN_INFO
-    : null;
-  /** T36：ENUM 列且**拿得到定义值**才给下拉（拿不到就退回文本，绝不假造选项） */
-  const editingIsEnum =
-    editingInfo?.kind === 'enum' && (editingInfo.enumValues?.length ?? 0) > 0;
-  /** T36：ENUM 下拉要区分「当前值是 NULL」与「当前值是空串成员」 */
-  const editingCurrentIsNull = !!editing && source.value(editing.row, editing.col) == null;
   /** T37：日期/日期时间/时间列 → 格内多一个"辅助控件"入口 */
   const editingIsDateTime =
     !!editingInfo &&
@@ -2340,6 +2427,7 @@ export function DataGrid(props: DataGridProps) {
         dataType: c?.dataType ?? '',
         cellDirty: source.isDirty(row, col),
         enumValues: info.enumValues,
+        postgres: c?.postgres,
         nullable: c?.nullable ?? null,
         defaultValue: c?.defaultValue,
       };
@@ -2383,6 +2471,9 @@ export function DataGrid(props: DataGridProps) {
     () => (ctxMenu ? contextOf(ctxMenu.row, ctxMenu.col, ctxMenu.column) : null),
     [ctxMenu, contextOf],
   );
+  const ctxEnumNullReason = ctxMenu
+    ? enumNullReason(columnInfos[ctxMenu.col]?.kind, ctxEditContext?.nullable, ctxMenu.cellValue === null)
+    : '';
 
   /**
    * T20：菜单打开时，「选中行」上**真实存在**的脏格。
@@ -2401,7 +2492,7 @@ export function DataGrid(props: DataGridProps) {
   }, [ctxMenu, source, selVersion]);
 
   /**
-   * T23：单列 IN 清单 —— 在**菜单打开时**就把它算出来，不是等用户点了再算。
+   * T23：单列 IN 清单在菜单打开时统计数量，实际复制时才展开字面量。
    *
    * 两个理由：
    *  1. 菜单项文案要如实报「几个值 / 有没有截断」—— 用户得在**动手前**知道
@@ -2409,28 +2500,13 @@ export function DataGrid(props: DataGridProps) {
    *  2. 单列语义必须在菜单层锁死：行号右键（`column === ''`）没有「哪一列」可言，
    *     一律不给这一项 —— 这是报告 §5 D20「明确选区与整行」的直接落实。
    */
-  const inListForMenu = useMemo(() => {
-    if (!ctxMenu || !ctxMenu.column) return null;
-    const i = columns.findIndex((c) => c.name === ctxMenu.column);
-    if (i < 0) return null;
-    const rows = ctxMenu.rows.length > 0 ? ctxMenu.rows : [ctxMenu.row];
-    const res = rowsFromSelection({
-      ranges: [],
-      focusRow: rows[0],
-      selectedRows: rows,
-      rowCount,
-      colCount: columns.length,
-      columnIndexes: [i],
-      valueAt: (r, c) => source.value(r, c),
-    });
-    const values = res.rows.map((r) => r[0]);
-    const built = buildInList({ column: ctxMenu.column, values });
-    return built.ok ? { col: ctxMenu.column, built } : null;
-  }, [ctxMenu, columns, rowCount, source]);
+  const inListForMenu = useMemo(() => ctxMenu?.inListSource === source
+    ? planGridInList(source, columns, visibleColumnIndexes, ctxMenu, postgres)
+    : null, [ctxMenu, source, columns, visibleColumnIndexes, rowCount, revision, postgres]);
 
   const rowKeyForMenu = useMemo(() => ctxMenu && locateColumns?.length
-    ? buildRowKeyCopy(source, columns, locateColumns, ctxMenu.row)
-    : null, [ctxMenu, columns, locateColumns, source]);
+    ? buildRowKeyCopy(source, columns, locateColumns, ctxMenu.row, postgres)
+    : null, [ctxMenu, columns, locateColumns, source, postgres]);
   const primaryKeyForMenu = rowKeyForMenu?.primaryKey;
 
   /** 菜单动作统一收尾：关菜单 + 焦点回视口（规格：动作执行后焦点回视口） */
@@ -2478,7 +2554,7 @@ export function DataGrid(props: DataGridProps) {
       // 注意这里不清行号勾选：右键落在行选区内复制整行 INSERT 是高频路径。
       e.preventDefault();
       selection.selectCell({ row, col });
-      bumpSelection();
+      navigateSelection('cell');
       setCtxMenu({
         x: e.clientX,
         y: e.clientY,
@@ -2486,11 +2562,12 @@ export function DataGrid(props: DataGridProps) {
         col,
         column: columns[col]?.name ?? '',
         cellValue: displayValueOf(row, col),
+        inListSource: source,
         rows: selection.selectedRows,
       });
       viewportRef.current?.focus();
     },
-    [selection, bumpSelection, columns, displayValueOf],
+    [selection, navigateSelection, columns, displayValueOf, source],
   );
 
   // 从事件目标取原始行列，滚动挂载单元格时无需为每格创建三份回调。
@@ -2535,6 +2612,7 @@ export function DataGrid(props: DataGridProps) {
   const copyRowsAs = useCallback(
     (row: number, format: 'insert' | 'update'): boolean => {
       const rows = selection.selectedRows.length > 0 ? selection.selectedRows : [row];
+      if (format === 'update') return copyUpdate({ ranges: [], focusRow: row, selectedRows: rows });
       const res = rowsFromSelection({
         ranges: [],
         focusRow: rows[0],
@@ -2544,21 +2622,13 @@ export function DataGrid(props: DataGridProps) {
         columnIndexes: visibleColumns.map((v) => v.originalIndex),
         valueAt: (r, c) => source.value(r, c),
       });
-      if (res.rows.length === 0) return false;
-      const names = res.columnIndexes.map((i) => columns[i]?.name ?? `列${i + 1}`);
-      const text = serializeCopy({
-        format,
-        columns: names,
-        rows: res.rows,
-        database,
-        table: tableName,
-        locateColumns,
-      });
+      if (res.rows.length === 0 && !queryInsert) return false;
+      const text = serializeSelection(format, res);
       if (!text) return false;
       void navigator.clipboard?.writeText(text).catch(() => undefined);
       return true;
     },
-    [selection, source, columns, visibleColumns, rowCount, database, tableName, locateColumns],
+    [selection, source, columns, visibleColumns, rowCount, queryInsert, serializeSelection, copyUpdate],
   );
 
   const sortMark = useCallback(
@@ -2621,7 +2691,7 @@ export function DataGrid(props: DataGridProps) {
     <div className="grid">
       {editWarning ? <div className="banner">{editWarning}</div> : null}
 
-      {/* A5：网格顶部细工具栏（不属于滚动区；viewport 顶部让位见 data-grid.css） */}
+      {/* A5：网格顶部工具栏独立于滚动区 */}
       <div className="gd-toolbar">
         <button
           ref={colMenuButtonRef}
@@ -2779,7 +2849,7 @@ export function DataGrid(props: DataGridProps) {
           data-testid="btn-transpose"
           title={transposeGate.ok ? '转置视图：一行 = 一个字段（只读查看）' : transposeGate.reason ?? '转置不可用'}
           disabled={!transposeGate.ok}
-          onClick={() => setTransposed(true)}
+          onClick={() => { rowIntent.current = 'clear'; setTransposed(true); }}
         >
           <IconTranspose size={13} />
         </button>
@@ -2856,7 +2926,8 @@ export function DataGrid(props: DataGridProps) {
       {batchOpen && batchTarget ? (
         <div className="gd-batch-bar" data-testid="batch-bar">
           <span className="gd-batch-label">
-            批量编辑 <strong>{batchColumn?.name ?? ''}</strong> · {batchTarget.rows.length} 行
+            批量编辑 <strong title={batchColumn?.name}>{batchColumn?.name ?? ''}</strong> · {batchTarget.rows.length} 行
+            {batchLiteral?.ok && batchLiteral.hint ? ` · ${batchLiteral.hint}` : null}
           </span>
           <button
             type="button"
@@ -2877,7 +2948,9 @@ export function DataGrid(props: DataGridProps) {
             type="text"
             autoFocus
             data-testid="batch-input"
-            placeholder={batchExprMode ? 'SQL 表达式，如 NOW() / amount * 2' : `填入 ${batchColumn?.name ?? ''} 的新值（NULL = 置空）`}
+            placeholder={batchExprMode ? 'SQL 表达式，如 NOW() / amount * 2'
+              : hasEnumChoices(batchInfo) ? '按原文填入枚举成员'
+              : `填入 ${batchColumn?.name ?? ''} 的新值（NULL = 置空）`}
             value={batchValue}
             onChange={(e) => {
               setBatchValue(e.target.value);
@@ -2895,7 +2968,7 @@ export function DataGrid(props: DataGridProps) {
             }}
           />
           {batchError ? (
-            <span className="gd-batch-error" data-testid="batch-error">{batchError}</span>
+            <span className="gd-batch-error" data-testid="batch-error" title={batchError}>{batchError}</span>
           ) : null}
           <button type="button" className="gd-batch-btn primary" data-testid="batch-apply" onClick={applyBatch}>
             应用
@@ -2909,7 +2982,7 @@ export function DataGrid(props: DataGridProps) {
         </div>
       ) : null}
 
-      {/* A1：查找条（grid 顶部浮层；在 viewport 外，输入框按键不会冒泡进网格键盘处理） */}
+      {/* A1：查找条在 viewport 外，输入框按键不会冒泡进网格键盘处理 */}
       {searchOpen ? (
         <div className="gd-search">
           <IconSearch size={12} />
@@ -2959,7 +3032,7 @@ export function DataGrid(props: DataGridProps) {
           🔴 必须挂在 grid 根部而不是单元格内 —— .grid-cell 是 overflow:hidden，
           内联报错会被裁掉只剩半行字（用户看到「有红字但读不全」比没提示更糟）。 */}
       {editExprError ? (
-        <div className="gd-expr-hint" role="alert" data-testid="expr-error">
+        <div className="gd-expr-hint" role="alert" data-testid="expr-error" title={editExprError}>
           {editExprError}
         </div>
       ) : null}
@@ -2980,7 +3053,7 @@ export function DataGrid(props: DataGridProps) {
               type="button"
               className="gd-invalid-chip"
               data-testid="invalid-chip"
-              title={c.invalid ?? ''}
+              title={c.invalid.includes(c.column) ? c.invalid : `${c.column}：${c.invalid}`}
               onClick={() => gotoInvalidCell(c.row, c.col)}
             >
               第 {c.row + 1} 行 · {c.column}
@@ -3081,7 +3154,7 @@ export function DataGrid(props: DataGridProps) {
                         additive: e.metaKey || e.ctrlKey,
                         range: e.shiftKey,
                       });
-                      bumpSelection();
+                      bumpSelection('clear');
                     }}
                   />
                   {/* A7：右边缘 4px 热区 —— 拖拽调宽，双击自适应 */}
@@ -3197,7 +3270,12 @@ export function DataGrid(props: DataGridProps) {
                         data-col={originalIndex}
                       >
                         {isEditing ? (
-                          <div className="gd-editor-wrap">
+                          <div
+                            className="gd-editor-wrap"
+                            // 原生下拉和表达式框自行处理点击，避免网格抢回焦点、触发失焦提交。
+                            onMouseDown={editingIsEnum ? (e) => e.stopPropagation() : undefined}
+                            onDoubleClick={editingIsEnum ? (e) => e.stopPropagation() : undefined}
+                          >
                             {/* V10：编辑态左侧的 fx 徽标（表达式模式的视觉锚点） */}
                             <button
                               type="button"
@@ -3233,16 +3311,14 @@ export function DataGrid(props: DataGridProps) {
                               取值集合来自数据库 DDL，用户选不出非法枚举。
                               拿不到定义值（editingIsEnum=false）时退回下面的普通输入框。
                             */}
-                            {editingIsEnum ? (
+                            {editingIsEnum && !editExprMode ? (
                               <EnumCellEditor
-                                values={editingInfo!.enumValues ?? []}
-                                /**
-                                 * 🔴 当前值是 NULL 就传 null（不是 ''）——
-                                 *    空串是 ENUM 的**定义成员**，与 NULL 不是一个意思。
-                                 */
-                                value={editingCurrentIsNull ? null : editValue}
+                                autoFocus
+                                values={editingInfo?.enumValues ?? []}
+                                value={editing?.enumValue}
                                 nullable={columns[editing!.col]?.nullable ?? null}
                                 onChange={(v) => void finishEdit(v)}
+                                onBlur={() => { if (!fkPicker) cancelEdit(); }}
                               />
                             ) : (
                               <input
@@ -3358,7 +3434,7 @@ export function DataGrid(props: DataGridProps) {
       */}
       {loadMore.visible ? (
         <div className="gd-load-bar" role="status" data-testid="load-more-bar">
-          <span className="gd-load-text">{loadMore.loadedText}</span>
+          <span className="gd-load-text" title={loadMore.loadedText}>{loadMore.loadedText}</span>
           {loadMore.estimateText ? <span className="gd-load-dim">{loadMore.estimateText}</span> : null}
           {loadMore.warnText ? (
             <span className="gd-load-warn" data-testid="large-table-warn">
@@ -3407,7 +3483,7 @@ export function DataGrid(props: DataGridProps) {
           menu={ctxMenu}
           hasSelection={selection.ranges.length > 0 || selection.selectedRows.length > 0}
           canSetNull={
-            cellWritable(ctxMenu.row, ctxMenu.col) &&
+            cellWritable(ctxMenu.row, ctxMenu.col) && !ctxEnumNullReason &&
             // 「已是原始 NULL」时禁用：设 NULL 是空操作（有脏改动时仍可用 —— ⌥0 的幂等清除）
             !(source.raw(ctxMenu.row, ctxMenu.col) === null && !source.isDirty(ctxMenu.row, ctxMenu.col))
           }
@@ -3455,7 +3531,7 @@ export function DataGrid(props: DataGridProps) {
                 ? '该 PostgreSQL 字段当前不可写'
                 : !editable
                 ? '该表无主键/唯一键，无法安全定位行，网格为只读'
-                : undefined
+                : ctxEnumNullReason
           }
           columnDataType={ctxMenu ? (columns[ctxMenu.col]?.dataType ?? '') : ''}
           onClose={() => setCtxMenu(null)}
@@ -3477,7 +3553,7 @@ export function DataGrid(props: DataGridProps) {
           }}
           onCopyCell={() => {
             const v = source.value(ctxMenu.row, ctxMenu.col);
-            void navigator.clipboard?.writeText(cellToDisplay(v)).catch(() => undefined);
+            void navigator.clipboard?.writeText(copyCellText(v)).catch(() => undefined);
             closeCtxAndFocus();
           }}
           onCopySelection={(format, includeHeader) => {
@@ -3493,10 +3569,10 @@ export function DataGrid(props: DataGridProps) {
             : undefined}
           onCopyWhere={rowKeyForMenu ? () => copyRowKey(rowKeyForMenu.where, ' WHERE 定位条件') : undefined}
           onCopyCondition={ctxMenu.row < source.rowCount ? () => {
-            const condition = buildVisibleRowCondition(source, visibleColumns, ctxMenu.row);
+            const condition = buildVisibleRowCondition(source, visibleColumns, ctxMenu.row, postgres);
             if (condition) copyRowKey(condition, '当前行条件');
             else {
-              onNotice?.('无法用当前可见列生成条件');
+              onNotice?.(postgres ? '可见列中有重名、无法比较或无法无损表示的数据，未复制条件' : '无法用当前可见列生成条件');
               closeCtxAndFocus();
             }
           } : undefined}
@@ -3507,18 +3583,24 @@ export function DataGrid(props: DataGridProps) {
            */
           singleColumnInLabel={
             inListForMenu
-              ? `${inListForMenu.col} → IN 清单（${inListForMenu.built.used} 个值` +
-                `${inListForMenu.built.nullCount > 0 ? ' + NULL' : ''}` +
-                `${inListForMenu.built.truncated ? `，已截断到 ${IN_LIST_LIMIT}` : ''}）`
+              ? `${inListForMenu.col} → IN 清单（${inListForMenu.plan.used} 个值` +
+                `${inListForMenu.plan.nullCount > 0 ? ' + NULL' : ''}` +
+                `${inListForMenu.plan.truncated ? `，已截断到 ${IN_LIST_LIMIT}` : ''}）`
               : null
           }
           onCopyInList={() => {
-            const plan = inListForMenu;
-            if (plan) void navigator.clipboard?.writeText(plan.built.condition).catch(() => undefined);
-            closeCtxAndFocus();
+            const built = inListForMenu?.plan.build();
+            if (built?.ok) copyRowKey(built.condition, ' IN 清单');
+            else {
+              onNotice?.(built?.reason ?? '无法复制 IN 清单');
+              closeCtxAndFocus();
+            }
           }}
           onQuickFilter={(op) => {
-            onQuickFilter?.(ctxMenu.column, ctxMenu.cellValue, op);
+            // 已编辑单元格保留菜单里的草稿值（包括 NULL），由既有重载守卫处理。
+            const raw = postgres && !source.isDirty(ctxMenu.row, ctxMenu.col)
+              ? source.raw(ctxMenu.row, ctxMenu.col) : null;
+            onQuickFilter?.(ctxMenu.column, raw instanceof Uint8Array ? raw : ctxMenu.cellValue, op);
             closeCtxAndFocus();
           }}
           onFollowForeignKey={() => {
@@ -3611,6 +3693,7 @@ export function DataGrid(props: DataGridProps) {
               isInsertRow={t.row >= source.rowCount}
               emptyState={acceptsEmptyString(ctx)}
               canSetNull={ctx.editable && !readOnly}
+              nullable={ctx.nullable}
               useDefaultState={canUseDefault(ctx)}
               useDefaultHint={describeDefaultAction(ctx)}
               originalValue={source.raw(t.row, t.col)}

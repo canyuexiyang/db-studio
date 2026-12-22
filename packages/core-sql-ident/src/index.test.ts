@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { quoteIdentifier, quoteQualified, joinIdentifiers, insertTemplate, IdentifierError } from './index.js';
+import { identifierIssue, quoteIdentifier, quoteQualified, joinIdentifiers, insertTemplate, IdentifierError } from './index.js';
 
 describe('标识符转义', () => {
   it('普通名字加反引号', () => {
@@ -22,6 +22,16 @@ describe('标识符转义', () => {
 
   it('64 字符是边界，刚好可用', () => {
     expect(quoteIdentifier('a'.repeat(64)).length).toBe(66);
+  });
+
+  it('无异常预检和转义使用相同的原因与顺序，保留原标识符错误信息', () => {
+    for (const [name, reason] of [
+      ['', '不能为空'], ['a\0b', '包含 NUL 字符'], ['字'.repeat(64) + '\0', '超过 MySQL 标识符上限 64 字符'],
+    ]) {
+      expect(identifierIssue(name)).toBe(reason);
+      expect(() => quoteIdentifier(name)).toThrowError(new IdentifierError(name, reason));
+    }
+    expect(identifierIssue(' `' + '字'.repeat(62))).toBeUndefined();
   });
 });
 

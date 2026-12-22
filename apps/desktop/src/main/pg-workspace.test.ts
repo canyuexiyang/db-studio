@@ -194,3 +194,21 @@ describe('PostgreSQL 主进程构造', () => {
     expect(() => grants.assertExport(window, cfg, { ...requested, snapshotColumnIndices: [1, 1] })).toThrow('行列范围');
   });
 });
+
+it.each(['\\x00ff', '\\x', '00ff'])('PostgreSQL bytea 文本 %s 在打开表时按原文绑定', (value) => {
+  const withBytes: PgRelation = {
+    ...relation,
+    columns: [...relation.columns, {
+      ...relation.columns[1], name: 'bytes', dataType: 'bytea',
+      postgres: { ...relation.columns[1].postgres, oid: 17, attributeNumber: 3 },
+    }],
+  };
+  const page = buildPgOpenTable({
+    connId: 'one', target, limit: 20,
+    filter: { groups: [{ id: 'g', logic: 'AND', conditions: [
+      { id: 'c', column: 'bytes', operator: 'eq', value, exactValue: 'literal' },
+    ] }] },
+  }, withBytes, 63);
+  expect(page.sql).toContain('WHERE "bytes" = $1 ORDER BY "id" ASC LIMIT $2 OFFSET $3');
+  expect(page.params).toEqual([value, 21, 0]);
+});

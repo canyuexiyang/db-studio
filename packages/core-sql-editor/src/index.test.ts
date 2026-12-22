@@ -153,6 +153,77 @@ describe('statementAt', () => {
   });
 });
 
+describe('MySQL 编辑器忽略独立普通注释', () => {
+  it.each(['-- 说明', '--', '--\t文字; SELECT 99;', '# 后记', '/* 说明; */', '/*+ NO_ICP(t) */', '-- a\n# b\n/**/'])(
+    '单独执行、选中、光标或尾注都不重跑相邻语句 %s', comment => {
+      const before = 'UPDATE t SET a = 1;';
+      const sql = before + '\n' + comment;
+      const from = before.length + 1;
+      expect(splitStatements(comment)).toEqual([]);
+      expect(toExecutableStatements(sql)).toEqual([before.slice(0, -1)]);
+      expect(resolveExecution(sql, { from, to: sql.length })).toBeNull();
+      for (const pos of [from, from + 1, sql.length]) {
+        expect(statementAt(sql, pos)).toBeNull();
+        expect(resolveExecution(sql, { from: pos, to: pos })).toBeNull();
+      }
+    },
+  );
+
+  it('分号围出的独立注释没有执行目标，运行全部仍从第一条有效语句开始', () => {
+    const sql = '/* 开头 */; SELECT 1; /* 中间 */ ; SELECT 2; /* 结尾 */;  ';
+    expect(toExecutableStatements(sql)).toEqual(['SELECT 1', 'SELECT 2']);
+    expect(resolveExecution(sql, null)?.sql).toBe('SELECT 1');
+    for (const word of ['开头', '中间', '结尾', '  ']) {
+      const pos = sql.indexOf(word);
+      expect(resolveExecution(sql, { from: pos, to: pos })).toBeNull();
+    }
+    expect(statementAt(sql, sql.length)).toBeNull();
+    expect(statementAt(sql, sql.indexOf('SELECT 2'))?.text).toBe('SELECT 2');
+  });
+
+  it('双减号后所有 ASCII 空白和控制字符开启注释，保留前缀与原文偏移', () => {
+    for (const code of [...Array.from({ length: 33 }, (_, n) => n), 127]) {
+      const gap = String.fromCharCode(code);
+      const prefix = code === 10 ? '--\n' : '--' + gap + ' 说明; SELECT 99;\r\n';
+      const second = prefix + 'SELECT 22';
+      const sql = '  SELECT 11;\n  ' + second + '; # 尾注';
+      const spans = splitStatements(sql);
+      expect(spans.map(s => s.text), '字符 ' + code).toEqual(['SELECT 11', second]);
+      for (const span of spans) expect(sql.slice(span.from, span.to)).toBe(span.text);
+      expect(statementAt(sql, sql.indexOf('22'))).toEqual(spans[1]);
+      expect(spans[1].terminated).toBe(true);
+    }
+  });
+
+  it('显式选区只依据所选内容判定，空白或空语句不回退光标语句', () => {
+    const sql = 'SELECT 1;  -- SELECT 3;\nSELECT 2;';
+    expect(resolveExecution(sql, { from: 9, to: 11 })).toBeNull();
+    expect(resolveExecution(sql, { from: 8, to: 11 })).toBeNull();
+    expect(resolveExecution(sql, { from: 11, to: sql.indexOf('\n') })).toBeNull();
+    expect(resolveExecution(sql, { from: 14, to: sql.indexOf('\n') })).toEqual({ sql: 'SELECT 3;', fromSelection: true });
+    expect(resolveExecution(sql, { from: 11, to: sql.length })).toEqual({
+      sql: '-- SELECT 3;\nSELECT 2;', fromSelection: true,
+    });
+  });
+
+  it('保留版本注释、引号、算式和未闭合的文本', () => {
+    const expected = [
+      '/*!80000 SELECT 1 */', '/*+ hint */ SELECT 2--1', 'SELECT "--; #", `#;`, \'/*;*/\'',
+      '/* 未闭合; SELECT 4',
+    ];
+    expect(toExecutableStatements(expected.join('; '))).toEqual(expected);
+    expect(toExecutableStatements("SELECT '未闭合; -- 说明")).toEqual(["SELECT '未闭合; -- 说明"]);
+    expect(splitStatements('/* 未闭合\n;')[0].terminated).toBe(false);
+  });
+
+  it.each(['/*!80000 SELECT 12 */', '/*M!100300 SELECT 12 */'])('可执行版本注释可独立执行 %s', text => {
+    const sql = 'SELECT 1; ' + text;
+    expect(toExecutableStatements(sql)).toEqual(['SELECT 1', text]);
+    expect(statementAt(sql, sql.length)?.text).toBe(text);
+    expect(resolveExecution(sql, { from: sql.indexOf(text), to: sql.length })).toEqual({ sql: text, fromSelection: true });
+  });
+});
+
 describe('resolveExecution（§6.4.1 选中执行三规则）', () => {
   it('有选中 → 执行选中', () => {
     const r = resolveExecution('SELECT 1; SELECT 2', { from: 10, to: 18 });

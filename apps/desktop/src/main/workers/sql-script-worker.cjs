@@ -20,7 +20,16 @@ function preview(sql) {
 }
 
 async function forEachStatement(snapshot, encoding, handle) {
-  const decoder = new TextDecoder(encoding === 'gbk' ? 'gbk' : 'utf-8');
+  const charset = encoding === 'gbk' ? 'GBK' : 'UTF-8';
+  const decoder = new TextDecoder(charset, { fatal: true });
+  // 跨块保留未完成的字符，读到文件末尾时再检查尾部是否截断。
+  function decode(chunk) {
+    try {
+      return chunk ? decoder.decode(chunk, { stream: true }) : decoder.decode();
+    } catch {
+      throw new Error(`脚本含无效的 ${charset} 字节，请检查文件完整性或更换编码`);
+    }
+  }
   const buffer = Buffer.alloc(256 * 1024);
   let pending = [];
   let no = 0;
@@ -36,12 +45,13 @@ async function forEachStatement(snapshot, encoding, handle) {
     const bytes = readSync(snapshot.fd, buffer, 0, buffer.length, position);
     if (!bytes) break;
     position += bytes;
-    splitter.push(decoder.decode(buffer.subarray(0, bytes), { stream: true }));
-    if (!await drain()) return;
+    splitter.push(decode(buffer.subarray(0, bytes)));
+    if (!await drain()) return splitter.hasDelimiter;
   }
-  splitter.push(decoder.decode());
+  splitter.push(decode());
   splitter.flush();
   await drain();
+  return splitter.hasDelimiter;
 }
 
 function transactionKind(head, sql) {
@@ -154,7 +164,9 @@ async function runScript(job, snapshot, scan, conn, send) {
       const noReply = error.fatal || !Number.isInteger(error.errno);
       if (noReply && isWrite(kind)) unknown += count;
       else failed += count;
-      if (++errorCount <= MAX_ERRORS) errors.push({ no: statement.no, message, sql: preview(sql), errno: error.errno });
+      if (++errorCount <= MAX_ERRORS) {
+        errors.push({ no: statement.no, line: statement.line, message, sql: preview(sql), errno: error.errno });
+      }
       if (noReply || (txOpen && (implicitCommit(kind) || kind === 'opaque'))) {
         settle('unknown');
         txOpen = false;
@@ -240,7 +252,7 @@ port.once('message', async ({ data: job }) => {
     const stats = { statements: 0, ddl: 0, dml: 0, session: 0, other: 0, hasDropDatabase: false,
       hasDelimiter: false, fileBytes: source.size };
     let preserveOrder = false;
-    await forEachStatement(snapshot, job.encoding, ({ sql }) => {
+    stats.hasDelimiter = await forEachStatement(snapshot, job.encoding, ({ sql }) => {
       const heads = scriptStatementHeads(sql);
       const kind = classifyScriptStatement(sql, heads);
       if (kind === 'drop-db') stats.hasDropDatabase = true;

@@ -25,7 +25,7 @@ import { ReferencingRowsModal } from './workspace/ReferencingRowsModal';
 import { referencingRowOptions, type ReferencingRowOption } from './workspace/referencingRowsModel';
 import { ResultMemory } from './workspace/resultMemory';
 import { ResultMemoryUsage } from './workspace/ResultMemoryUsage';
-import { DataNavigation } from './workspace/dataNavigation';
+import { DataNavigation, visitTargetLabel } from './workspace/dataNavigation';
 import { usePgCatalogs } from './workspace/usePgCatalogs';
 import { matchesWorkspaceTarget, pgWorkspaceRelation, pgWorkspaceTableKey, pgWorkspaceTarget, type PgWorkspaceTarget } from './workspace/postgresWorkspace';
 import type { RestoredTab } from './workspace/sessionSnapshot';
@@ -43,6 +43,7 @@ import { CommandPalette } from './palette/CommandPalette';
 import { DetailPanel } from './detail/DetailPanel';
 import { CellValueModal, type CellSelection } from './detail/CellValueModal';
 import { FilterBuilder } from './filter/FilterBuilder';
+import { openTableSqlPreview } from './filter/preview';
 import { pickBackend, hasIpc, type Backend } from './backend';
 // P1-8：创建副本的命名（重名递增）—— 纯函数，单测钉住
 import { duplicateConnectionName } from './connection/duplicate';
@@ -57,6 +58,10 @@ import { isDocumentTab, useWorkspaceTabs, type TableTabState, type WorkspaceTab 
 import { dirtyEntriesOf } from './workspace/tabContextMenuModel';
 // 0.8.0（#46）：表数据拉取的并发闸门（同一 tab 只有最新请求的结果能写入）
 import { RequestGate } from './workspace/requestGate';
+import {
+  notifyAppliedFilter, reloadViewOptions, tableLoadErrorToast, tableLoadFailure, tableReloadStarted,
+  toastAfterSuccessfulLoad, type FilterNotice, type ReloadOptions, type WorkspaceToast,
+} from './workspace/tableReload';
 // 0.8.0（#68）：SQL 执行前置流程期间的可中止闸门
 import { QueryCancelGate } from './editor/queryCancelGate';
 // 0.8.0（#79）：单槽位模态（脏改动守卫）的并发收口
@@ -69,7 +74,7 @@ import { useWorkspaceClose } from './workspace/useWorkspaceClose';
 import { cycleWorkspaceFocus, workspaceActionForKey, workspaceCommands, type WorkspaceAction, focusWorkspaceTarget, workspaceFocusCommands, workspaceFocusHotkey, redisActionForKey, mongoActionForKey, WORKSPACE_TARGETS, type WorkspaceTarget } from './workspace/workspaceFocus';
 import { WorkspaceTabsBar } from './workspace/WorkspaceTabsBar';
 import { TablePane, type TablePaneHandlers } from './workspace/TablePane';
-import { resultMetaLabel } from './workspace/resultMeta';
+import { nextSelectionSummary, resultMetaLabel, type TableSelectionSummary } from './workspace/resultMeta';
 import type { DataGridHandle, GridForeignKey } from './grid/DataGrid';
 // P0-1：导出快照的类型（快照本体由网格产出，App 只做搬运）
 import type { GridSnapshotSource } from './grid/exportSnapshot';
@@ -77,7 +82,8 @@ import type { SqlFileActionsHandle } from './editor/SqlEditorPanel';
 import { resolveResultLocation } from './editor/resultCell';
 import { PendingChangesModal } from './workspace/PendingChangesModal';
 import {
-  applyDraftBatch, adjacentPendingChange, collectPendingChanges, revertPendingChange, type PendingChangeTarget,
+  applyBlankRowDraft, applyDraftBatch, adjacentPendingChange, collectPendingChanges, revertPendingChange, type PendingChangeTarget,
+  applyCellDraft, applyPasteDraft, pasteSaveError, blankRowFocusColumn, type BlankRowFocus,
 } from './workspace/pendingChangesModel';
 // V7 目标库选择：组件很小，静态引入（避免弹窗加载间隙布局塌陷，不进 lazy）
 import { useTransferTasks, TransferTaskButton, TransferTaskCenter } from './transfer/TransferTaskCenter';
@@ -87,28 +93,29 @@ import { useEscapeClose } from './ui/useEscapeClose';
 // 0.8.0（P1-6）：三栏布局宽度约束（纯函数，单测钉住）
 import {
   SIDEBAR_W,
+  SIDEBAR_RESERVE_W,
   DETAIL_W,
   clampW,
   clampLayoutJoint,
+  detailExpandWidth,
   type LayoutState,
 } from './workspace/layoutClamp';
 // T27：expandAncestors 用于「标签右键 → 在树中定位」（组节点 key 含成员 id 集合，拼不出来，必须走真实树）
 import { buildTree, buildColumnIndex, expandAncestors, emptyMemory, saveExpansion, restoreExpansion, parsePgTreeKey, pgTreeKey, redisTreeKey, mongoTreeKey, PG_OBJECT_LABELS, type TreeNode } from '@dbstudio/core-tree-view';
 import {
   emptyFilter,
-  blankFilter,
   stripPlaceholderConditions,
   filterableColumns,
+  filterValueError,
   toOpenTableFilter,
   effectiveConditionCount,
   filterByCellValue,
-  nextId,
   type FilterCondition,
   type FilterModel,
 } from '@dbstudio/core-filter';
+import { cellFilterNotice, planCellFilterValue, planQuickFilterAppend, type CellFilterInput } from './grid/filterBarModel';
 import {
   buildMutationPlan,
-  buildBlankRowPlan,
   buildDuplicateRowPlan,
   isEditable,
   locateColumns,
@@ -135,9 +142,9 @@ import {
   IconPlug, IconPower, IconGear, IconX as IconXSmall, IconDatabase, IconTable, IconFileCode,
 } from './ui/icons';
 import { TreeContextMenu, type TreeContextMenuState, type ContextMenuItem } from './tree/TreeContextMenu';
-import { canWritePgCell, resolveEditability } from './workspace/editability';
+import { canWritePgCell, PasteReadGate, planBlankRowDraft, resolveEditability } from './workspace/editability';
 // T46：身份条与工具栏密度 / T47：行数口径（两者都是纯函数，单测钉住）
-import { isCollapsed, resolveIdentity, saveButton, toolbarDensity } from './workspace/identity';
+import { isCollapsed, resolveIdentity, sameInspectorTable, saveButton, toolbarDensity } from './workspace/identity';
 import { rowCountBasis } from './grid/gridStates';
 // P0-5：生产库删行/无 WHERE UPDATE 的第三层（输表名）判定 —— 纯函数，单测钉住
 import { previewRequiresText } from './grid/previewGuard';
@@ -270,7 +277,7 @@ const TableDesigner = lazy(() =>
 );
 
 // 危险确认与未保存守卫必须在触发的同一帧接管焦点，避免加载间隙的重复按键。
-import { DangerConfirmModal, type DangerConfirmRequest } from './danger/DangerConfirmModal';
+import { DangerConfirmModal, resolveDangerRequest, type DangerConfirmRequest } from './danger/DangerConfirmModal';
 import { DirtyReloadModal, type DirtyGuardDecision } from './grid/DirtyReloadModal';
 
 /**
@@ -280,20 +287,10 @@ const SaveConflictModal = lazy(() =>
   import('./grid/SaveConflictModal').then((m) => ({ default: m.SaveConflictModal })),
 );
 
-/**
- * V5 偏好设置面板同样 lazy：macOS ⌘, 是低频动作，绝大多数会话用不到。
- * 外壳样式（.prefs-*）已在 styles.css 首屏就位（红线 9）。
- */
-const PreferencesPanel = lazy(() =>
-  import('./prefs/PreferencesPanel').then((m) => ({ default: m.PreferencesPanel })),
-);
-/**
- * 0.11.0 UX-01：快捷键一览（⇧⌘/）。走 lazy() —— 它是「查一下就关」的面板，
- * 不该占首屏字节（E2 红线：首屏 ≤ 1.5MB 未压缩）。
- */
-const ShortcutPanel = lazy(() =>
-  import('./ui/ShortcutPanel').then((m) => ({ default: m.ShortcutPanel })),
-);
+// 偏好设置与快捷键一览共用说明和面板外壳，首次打开任一面板时一次加载。
+const loadSettingsPanels = () => import('./prefs/settingsPanels');
+const PreferencesPanel = lazy(() => loadSettingsPanels().then((m) => ({ default: m.PreferencesPanel })));
+const ShortcutPanel = lazy(() => loadSettingsPanels().then((m) => ({ default: m.ShortcutPanel })));
 import {
   loadPreferences,
   patchPreferences,
@@ -553,6 +550,12 @@ export function App() {
    */
   const [emptyGroups, setEmptyGroups] = useState<string[]>(() => loadEmptyGroups());
   const [activeKey, setActiveKey] = useState<string | null>(null);
+  // 树高亮和详情来源彼此独立。同一树节点、同一格再次点击也算明确选择。
+  const [preferGridDetail, setPreferGridDetail] = useState(false);
+  const previewTreeObject = useCallback((key: string) => {
+    setActiveKey(key);
+    setPreferGridDetail(false);
+  }, []);
   /**
    * 0.7.1（真机反馈 3）：中间对象清单的**作用域锚点**。
    *
@@ -561,7 +564,7 @@ export function App() {
    * "本库的表"瞬间跳成"全部连接的对象"。用户点一下行，列表内容全变，很难受。
    *
    * 所以拆成两份状态：
-   *   `activeKey`    = 当前选中项（树与清单共用，右侧详情/树高亮都看它）
+   *   `activeKey`    = 当前选中项（树与清单共用，树预览和高亮都看它）
    *   `obScopeKey`   = 清单作用域（**只有树上选库/类别/连接时才更新**，obj 选择不动）
    * 初始都是 null（= 全部连接概览），行为与拆分前一致。
    */
@@ -591,6 +594,8 @@ export function App() {
   const [focusedWorkspace, setFocusedWorkspace] = useState<WorkspaceTarget | null>(null);
   /** 当前激活的 table tab（激活的是 query tab 时为 null） */
   const openTab: TableTabState | null = ws.active?.kind === 'table' ? ws.active : null;
+  const activeTableIdRef = useRef(openTab?.id);
+  activeTableIdRef.current = openTab?.id;
   const activeTab = ws.active;
   const redisTab = activeTab?.kind === 'redis' ? activeTab : null;
   const mongoTab = activeTab?.kind === 'mongo' ? activeTab : null;
@@ -665,7 +670,6 @@ export function App() {
   }, [memory, ws.tabs, ws.activeId, sources, ws.getTable, ws.patchTable]);
 
   const [rowHeightMode, setRowHeightMode] = useState<RowHeightMode>(() => loadPreferences().rowHeight);
-  type ReloadOptions = { keepSort?: boolean; sorts?: SortSpec[]; filter?: FilterModel | null; limit?: number };
   type SaveContinuation = { options: ReloadOptions; resolve: (rows: number | null) => void };
   const [preview, setPreview] = useState<{
     afterSave?: ReloadOptions;
@@ -742,7 +746,7 @@ export function App() {
    * tone 由文案推断（`inferToastTone`），调用点保持 `setToast(text)` 写法不变；
    * 需要精确语义时传第二个参数覆盖。
    */
-  const [toast, setToastState] = useState<{ text: string; tone: ToastTone } | null>(null);
+  const [toast, setToastState] = useState<WorkspaceToast | null>(null);
   const setToast = useCallback((text: string, tone?: ToastTone) => {
     setToastState({ text, tone: tone ?? inferToastTone(text) });
   }, []);
@@ -759,7 +763,7 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [toast]);
   /** F5：激活 tab 网格的选中统计（状态栏显示「选中 N 行 / M 格」） */
-  const [selectionSummary, setSelectionSummary] = useState<{ rows: number; cells: number } | null>(null);
+  const [selectionSummary, setSelectionSummary] = useState<TableSelectionSummary | null>(null);
   /**
    * 0.10.0 P0-01：每个 tab 的焦点格（行检查器跟随）。
    * 按 tab 存而不是全局一个：多标签常挂 DOM，切回来时要回到该 tab 原来的行，
@@ -911,7 +915,8 @@ export function App() {
   const [maximized, setMaximized] = useState(false);
   const effectiveLayout = clampLayoutJoint(layout, winW);
   const [narrowDetailOpen, setNarrowDetailOpen] = useState(false);
-  const narrow = winW - effectiveLayout.sidebarW - effectiveLayout.detailW < 520;
+  const detailExpandAt = detailExpandWidth(effectiveLayout);
+  const narrow = winW < detailExpandAt;
   useEffect(() => { if (!narrow) setNarrowDetailOpen(false); }, [narrow]);
 
   // ---- 导出/导入弹窗（§6.6 / D3） ----
@@ -1051,7 +1056,21 @@ export function App() {
    *       草稿只在弹窗生命周期内存在，取消即丢弃。
    */
   const [filterDraft, setFilterDraft] = useState<FilterModel | null>(null);
-  const [filterOpen, setFilterOpen] = useState(false);
+  const [filterOrigin, setFilterOrigin] = useState<{ tabId: string; conditionId?: string } | null>(null);
+  const filterTabId = filterOrigin?.tabId ?? null;
+  const beginFilterDraft = useCallback((tabId: string, draft: FilterModel, conditionId?: string) => {
+    setFilterOrigin({ tabId, conditionId });
+    setFilterDraft(draft);
+  }, []);
+
+  /** 取消、遮罩、Esc 或切换表标签都丢弃当前草稿。 */
+  const closeFilter = useCallback(() => {
+    setFilterOrigin(null);
+    setFilterDraft(null);
+  }, []);
+  useEffect(() => {
+    if (filterTabId && filterTabId !== openTab?.id) closeFilter();
+  }, [filterTabId, openTab?.id, closeFilter]);
 
   /** 编辑器用的连接上下文：当前打开的 tab 所属连接，否则第一个连接 */
   const sqlConnId = (documentTab ? null : activeTab?.connId) ?? connections.find(supportsSql)?.id ?? null;
@@ -1105,15 +1124,11 @@ export function App() {
    *
    * 两条升第三层（手动输入表名/库名）的路径：
    *  1. req.requireText 已有值（DROP DATABASE / 设计器删列 / 无 WHERE 的 DELETE）
-   *  2. **本次目标连接**是生产环境（红色标签，colorTag === 'red'）
+   *  2. 明确提供了目标表名且**本次目标连接**是生产环境（红色标签，colorTag === 'red'）
    */
   const confirmDanger = useCallback(
     (targetConnId: string | null, req: DangerConfirmRequest): Promise<boolean> => {
-      const isProduction =
-        !!targetConnId && connections.find((c) => c.id === targetConnId)?.colorTag === 'red';
-      const finalReq: DangerConfirmRequest = isProduction
-        ? { ...req, requireText: req.requireText ?? req.title.match(/表\s+(\S+)/)?.[1] ?? null }
-        : req;
+      const finalReq = resolveDangerRequest(targetConnId, connections, req);
       return new Promise((resolve) => {
         dangerResolveRef.current = resolve;
         setDangerRequest(finalReq);
@@ -1215,7 +1230,7 @@ export function App() {
   const columnIndex = useMemo(() => buildColumnIndex(schemas), [schemas]);
 
   /**
-   * 缺陷 3：详情面板的数据来源 —— **优先左树当前选中的表节点**，无选中时回退激活标签。
+   * 树预览按节点定位，用户回到网格操作时不改树的高亮和展开状态。
    *
    * 此前 DetailPanel 只吃 `openTab?.table`（激活的表标签），意味着「在树里单击一张表」
    * 不会更新右侧详情，必须双击把表打开成标签才行。用户反馈的正是这一点。
@@ -1241,11 +1256,6 @@ export function App() {
     walk(treeRoots);
     return found;
   }, [activeKey, treeRoots]);
-
-  /** 详情面板最终展示的表：树选中优先，其次激活的表标签 */
-  const detailTable = detailContext?.table ?? openTab?.table ?? null;
-  const detailDatabase = detailContext?.database ?? openTab?.database ?? null;
-  const detailConnId = detailContext?.connId ?? openTab?.connId ?? null;
 
   // D1：首帧不再用 defaultExpanded，改为【恢复持久化的展开记忆】
   //（记忆缺失/版本不符时 restoreExpansion 自己会退回 defaultExpanded）。
@@ -1431,16 +1441,17 @@ export function App() {
       const gate = loadGateRef.current;
       const seq = gate.begin(tabId);
       const isCurrent = () => gate.isCurrent(tabId, seq) && ws.getTable(tabId) !== null;
+      let queriedTable: TableMeta | undefined;
       try {
         const pg = ctx.table.postgres?.schema ?? ws.getTable(tabId)?.pg?.schema ?? null;
         const ensure = pg ? await ensurePgDatabaseRef.current(ctx.connId, ctx.database) ? 'ready' : 'failed'
           : await ensureConnectionRef.current?.(ctx.connId);
         if (!isCurrent()) return null;
         if (ensure === 'failed') {
-          ws.patchTable(tabId, { loading: false, loadError: '连接不可用，无法加载数据（原因见连接提示）' });
+          ws.patchTable(tabId, tableLoadFailure(opts, '连接不可用，无法加载数据（原因见连接提示）'));
           return null;
         }
-        ws.patchTable(tabId, { loading: true });
+        ws.patchTable(tabId, tableReloadStarted(ws.getTable(tabId)?.loadError ?? null));
         /**
          * 🔴 参数顺序是 `[...whereParams, ...limitParams]` —— 反了报的错
          *    完全指向别处（`syntax error near ''30''`，把值喂给了 LIMIT）。
@@ -1457,6 +1468,7 @@ export function App() {
         const built = !pg && f ? toOpenTableFilter(f) : null;
         const limit = opts.limit ?? rowLimitsRef.current[tabId] ?? TABLE_PAGE_LIMIT;
         const orderBy = sortsForQuery;
+        queriedTable = table;
         const pgOut = pg ? await backend.pgOpenTable({
           connId: ctx.connId, target: { database: ctx.database, schema: pg, table: ctx.tableName },
           limit, orderBy, filter: f,
@@ -1474,6 +1486,7 @@ export function App() {
           where: built?.where ?? null,
           whereParams: built?.params ?? [],
         });
+        queriedTable = undefined;
         // 🔴 #46：过期响应直接丢弃 —— 不 patchTable（否则旧条件结果会覆盖新条件、
         //    还会替最新那次把 loading 关掉），不写视图记忆，静默返回。
         //    收尾（loading:false / loadError）由最新序号的那次拉取负责。
@@ -1491,7 +1504,7 @@ export function App() {
           return null;
         }
         if (!gridColumnsMatchTable(table, out.payload)) {
-          ws.patchTable(tabId, { loading: false, staleSchema: true, loadError: '字段已变化，请刷新表结构后重试' });
+          ws.patchTable(tabId, { ...tableLoadFailure(opts, '字段已变化，请刷新表结构后重试'), staleSchema: true });
           return null;
         }
         if (opts.limit) setRowLimits(prev => ({ ...prev, [tabId]: opts.limit! }));
@@ -1522,13 +1535,18 @@ export function App() {
           sorts: sortsForQuery,
           filter: stripPlaceholderConditions(f),
         }, pg ?? undefined);
+        setToastState(current => toastAfterSuccessfulLoad(current, tabId, seq));
         // 外键跳转使用这次响应自己的行数，无需等新网格挂载。
         return out.rowCount;
       } catch (e) {
         if (!isCurrent()) return null;
         const msg = e instanceof Error ? e.message : String(e);
-        setToast(`打开表失败：${msg}`);
-        ws.patchTable(tabId, { loading: false, loadError: msg });
+        if (!opts.filterChange || activeTableIdRef.current === tabId) {
+          setToastState(tableLoadErrorToast(tabId, seq, msg, opts.filterChange));
+        }
+        const current = ws.getTable(tabId);
+        ws.patchTable(tabId, tableLoadFailure(opts, msg,
+          current && !current.staleSchema && current.table === queriedTable ? queriedTable : undefined));
         return null;
       } finally {
         if (!ws.getTable(tabId)) gate.clear(tabId);
@@ -1594,7 +1612,7 @@ export function App() {
       await loadTable(
         tabId,
         { connId: t.connId, database: t.database, tableName: t.tableName, table: t.table },
-        { keepSort: true, sorts: t.sorts, filter: t.filter },
+        reloadViewOptions(t),
       );
     },
     [ws, loadTable],
@@ -2055,7 +2073,7 @@ export function App() {
 
   const onOpenObject = useCallback(
     (node: TreeNode, temporary = false) => {
-      setActiveKey(node.key);
+      previewTreeObject(node.key);
       if (node.redis || node.connection?.type === 'redis') {
         openRedis(node.redis?.connId ?? node.connection!.id, node.redis?.db);
         return;
@@ -2091,7 +2109,7 @@ export function App() {
       setBrowseMode(false);
       openTableTab(connId, node.database, node.table.name, undefined, temporary, node.postgres?.schema);
     },
-    [openTableTab, showPgObject, openRedis, ws.openMongo, mongoCatalogs, refreshMongoCatalog, onConnectNode, expanded],
+    [previewTreeObject, openTableTab, showPgObject, openRedis, ws.openMongo, mongoCatalogs, refreshMongoCatalog, onConnectNode, expanded],
   );
 
   const onOpenTableRef = useCallback((connId: string, database: string, tableName: string, schema?: string) => {
@@ -2263,37 +2281,47 @@ export function App() {
     [ws, loadTable],
   );
 
+  const visibleTableIdRef = useRef<string | undefined>(undefined);
+  visibleTableIdRef.current = browseMode ? undefined : openTab?.id;
+  const reloadWithFilterNotice = useCallback((tab: TableTabState, next: FilterModel, notice?: FilterNotice) => {
+    const { id, connId, database, tableName, table } = tab;
+    const request = loadTable(id, { connId, database, tableName, table }, reloadViewOptions(tab, next));
+    void notifyAppliedFilter(request, next, notice,
+      () => visibleTableIdRef.current === id ? ws.getTable(id) : null, setToast);
+  }, [ws.getTable, loadTable, setToast]);
+
   // ---- A22：单元格右键快速筛选 —— 并进该 tab 的 FilterModel 后走既有重拉 ----
   const onQuickFilter = useCallback(
-    (tabId: string, column: string, value: string | null, op: 'eq' | 'ne' | 'contains') => {
+    (tabId: string, column: string, input: CellFilterInput, op: 'eq' | 'ne' | 'contains') => {
       const tab = ws.getTable(tabId);
       if (!tab) return;
-      // 基于当前已生效的筛选追加（不是基于 FilterBuilder 里未应用的编辑态）。
-      // 🔴 base 必须是 blankFilter() 而不是 emptyFilter()：后者带一条占位条件
-      //    （column 为空），追加后会让条件条上永久挂一条「未填完」——
-      //    它不进 WHERE，用户会以为筛选没生效。
-      const base: FilterModel = tab.filter ?? blankFilter();
-      const groups = base.groups.length > 0 ? base.groups : [{ id: 'g1', logic: 'AND' as const, conditions: [] as FilterCondition[] }];
-      const ids = groups.flatMap((g) => g.conditions.map((c) => c.id));
-      const cond: FilterCondition =
-        value === null
-          ? { id: nextId('c', ids), column, operator: op === 'ne' ? 'isNotNull' : 'isNull' }
-          : { id: nextId('c', ids), column, operator: op, value, exactValue: op === 'contains' ? undefined : 'literal' };
-      const next: FilterModel = {
-        groups: groups.map((g, i) => (i === 0 ? { ...g, conditions: [...g.conditions, cond] } : g)),
-      };
+      const quick = planQuickFilterAppend(tab.filter);
+      if (!quick.ok) {
+        setToast(quick.reason);
+        return;
+      }
+      const valueError = typeof input === 'string' && filterValueError(input, !!tab.table.postgres);
+      if (valueError) {
+        setToast(valueError);
+        return;
+      }
+      const bytea = !!tab.table.postgres && tab.table.columns.some(c => c.name === column && c.postgres?.oid === 17);
+      const plan = planCellFilterValue(input, bytea);
+      if (!plan.ok) {
+        setToast(plan.reason);
+        return;
+      }
+      const { value, label } = plan;
+      const condition: Omit<FilterCondition, 'id'> = value === null
+        ? { column, operator: op === 'ne' ? 'isNotNull' : 'isNull' }
+        : { column, operator: op, value, exactValue: op === 'contains' && tab.table.postgres ? undefined : 'literal' };
+      const next = quick.append([{ conditions: [condition] }]);
       // 🔴 这里**不需要**再同步任何全局编辑态：`loadTable` 会把 filter 写回
       //    `tab.filter`，而筛选弹窗打开时是从 `openTab.filter` 取种子的 ——
       //    真值只有一处，弹开面板自然看到刚加的这条。
-      void loadTable(
-        tabId,
-        { connId: tab.connId, database: tab.database, tableName: tab.tableName, table: tab.table },
-        { keepSort: true, sorts: tab.sorts, filter: next },
-      );
-      setToast(value === null ? `筛选：${column} 为 NULL` : `筛选：${column} ${op === 'eq' ? '=' : op === 'ne' ? '≠' : '包含'} ${value}`);
+      reloadWithFilterNotice(tab, next, cellFilterNotice(column, op, label));
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [ws, loadTable],
+    [ws, reloadWithFilterNotice, setToast],
   );
 
   // ---- 保存：先预演（硬要求，没有"直接保存"路径） ----
@@ -2371,6 +2399,11 @@ export function App() {
     const dirty = source.dirtyCells();
     if (source.dirtyCount === 0) {
       setToast('没有待保存的改动');
+      return false;
+    }
+    const pasteError = pasteSaveError(dirty);
+    if (pasteError) {
+      setToast(pasteError);
       return false;
     }
 
@@ -2714,6 +2747,18 @@ export function App() {
   );
 
   // ---- T19：新增空白行 —— buildBlankRowPlan 构造一列值都没有的追加行 ----
+  const pendingBlankFocus = useRef<BlankRowFocus | null>(null);
+  // 等子网格提交新行数（空表还需首次挂载），同一次渲染只消费最后一次新增。
+  useLayoutEffect(() => {
+    const target = pendingBlankFocus.current;
+    if (!target) return;
+    pendingBlankFocus.current = null;
+    const grid = gridRef.current;
+    if (!grid || !openTab || openTab.staleSchema || openTab.loading || browseMode) return;
+    const col = blankRowFocusColumn(target, openTab.id, sources.get(openTab.id), grid.visibleColumnIndexes());
+    if (col !== undefined) grid.focusCellByIndex(target.row, col);
+  });
+
   /**
    * 与「复制行」的关键差别：空白行**没有任何源值可抄**，每一列都得按
    * 「自增 / 有默认值 / 可空 / 必须填」决定怎么处理，并把 DEFAULT 与 NULL 分开
@@ -2723,49 +2768,35 @@ export function App() {
   const onAddBlankRow = useCallback(
     (tabId: string, source: GridDataSource) => {
       const tab = ws.getTable(tabId);
-      if (!tab) return;
-      if (tab.table.postgres ? !tab.table.postgres.canInsert || readOnlyConns[tab.connId] : !isEditable(tab.table)) {
-        setToast('该表无主键/唯一键，网格只读，不支持新增行');
+      if (!tab) {
+        setToast('表标签已关闭，请重新打开后再新增行');
         return;
       }
-      const plan = buildBlankRowPlan(tab.table);
-      if (plan.rejected) {
-        setToast(plan.rejected);
-        return;
-      }
-      const newRow = source.totalRows; // 追加到**当前总行数**末尾
-      source.setExtraRows(source.extraRows + 1);
-      // 「这一行要被插入」独立记账 —— 全部列都交给服务端/默认值时脏集合是空的
-      source.markBlankRow(newRow);
-      // T38：撤销新增行 = 行数退出 + 空白行标记撤掉 + 该行脏格清干净
-      const blankChanges: CellChange[] = [];
-      for (const e of plan.edits) {
-        // auto-skip / use-default 故意**不写**：不写进 INSERT 才能让服务端生成 / 让 DEFAULT 生效
-        if (e.kind === 'auto-skip' || e.kind === 'use-default') continue;
-        // set-null 写显式 NULL；needs-input 留空并带原因（格子标红）
-        source.setDirty(newRow, e.col, null, e.reason);
-        blankChanges.push({
-          row: newRow,
-          col: e.col,
-          before: null,
-          after: { row: newRow, col: e.col, value: null, valueKind: 'literal' },
-        });
-      }
-      historyFor(tabId).push({
-        label: '新增空白行',
-        changes: blankChanges,
-        rowDelta: { before: source.extraRows - 1, after: source.extraRows },
-        blankMarks: [{ row: newRow, before: false, after: true }],
+      const result = planBlankRowDraft(tab, source, {
+        activeTableId: activeTableIdRef.current,
+        currentSource: sourcesRef.current.get(tabId)?.source,
+        connection: connectionsRef.current.find(c => c.id === tab.connId),
+        activePgDatabase: pgCatalogRef.current[tab.connId]?.activeDatabase,
       });
+      if (!result.ok) {
+        setToast(result.reason);
+        return;
+      }
+      const { plan } = result;
+      historyFor(tabId).push(applyBlankRowDraft(source, plan.edits));
+      pendingBlankFocus.current = { tabId, source, row: source.totalRows - 1, edits: plan.edits };
       ws.patchTable(tabId, { dirtyCount: source.dirtyCount });
       rerender();
-      setToast(plan.summary);
+      setToast(plan.summary, result.successTone);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [ws],
+    [ws, pgCatalogRef, rerender, setToast],
   );
 
   // ---- D2/V1：从剪贴板粘贴多行 ----
+  const [pasteGate] = useState(() => new PasteReadGate());
+  useLayoutEffect(() => () => pasteGate.cancel(), [pasteGate, ws.activeId, browseMode]);
+
   /**
    * V1：⌘V 与工具栏「粘贴」共用这一条实现。
    *
@@ -2787,16 +2818,22 @@ export function App() {
       const tab = ws.getTable(tabId);
       if (!tab) return;
       const s = targetSource ?? sources.get(tabId);
-      const table = tab.table;
       if (!s) return;
-      if (!isEditable(table)) {
-        setToast('该表无主键/唯一键，网格只读，不支持粘贴');
-        return;
-      }
-      if (readOnlyConns[tab.connId]) {
-        setToast('该连接为只读模式，不允许粘贴写入（写语句会被主进程 AST 守卫拦截）');
-        return;
-      }
+      const check = pasteGate.begin(tab, s);
+      const target = () => {
+        const result = check({
+          tab: ws.getTable(tabId),
+          activeTableId: browseMode ? undefined : activeTableIdRef.current,
+          currentSource: sourcesRef.current.get(tabId)?.source,
+          connection: connectionsRef.current.find(c => c.id === tab.connId),
+          activePgDatabase: pgCatalogRef.current[tab.connId]?.activeDatabase,
+          saving: savingRef.current || pgPreviewPending.current || previewGateRef.current.busy,
+        });
+        if (result.ok) return result.table;
+        if (result.reason) setToast(result.reason);
+        return null;
+      };
+      if (!target()) return;
       // 在读取剪贴板前固定可见列，避免隐藏列被连续下标误写。
       const columnIndexes = s.totalRows ? gridRef.current?.visibleColumnIndexes() : undefined;
       if (s.totalRows && !columnIndexes?.length) {
@@ -2807,39 +2844,38 @@ export function App() {
       try {
         text = await navigator.clipboard.readText();
       } catch {
-        setToast('读不到剪贴板（Electron 下需经 preload 授权）');
+        if (target()) setToast('读不到剪贴板（Electron 下需经 preload 授权）');
         return;
       }
+      const table = target();
+      if (!table) return;
       // 脏单元格按原始列索引寻址，anchor.col 已是原始索引（DataGrid 契约）
-      if (sourcesRef.current.get(tabId)?.source !== s) {
-        setToast('表格数据已变化，请重新选择粘贴位置');
-        return;
-      }
       const anchorCol = anchor?.col ?? columnIndexes?.[0] ?? 0;
       const plan = planPasteFromText(text, {
         startRow: anchor?.row ?? 0,
         startCol: anchorCol,
         columnIndexes,
         loadedRows: s.rowCount,
+        draftRows: s.extraRows,
         columns: table.columns,
         editable: true,
       });
-      if (plan.rejected) {
-        setToast(plan.rejected);
+      const result = applyPasteDraft(s, table, plan);
+      if (!result.ok) {
+        setToast(result.reason);
         return;
       }
-      if (table.postgres && plan.cells.some(({ row, col }) => !canWritePgCell(table, col, row >= s.rowCount))) {
-        setToast('粘贴范围包含 PostgreSQL 只读字段');
-        return;
-      }
-      historyFor(tabId).push(applyDraftBatch(s, plan.cells, plan.appendedRows));
+      historyFor(tabId).push(result.entry);
       ws.patchTable(tabId, { dirtyCount: s.dirtyCount });
       rerender();
       // 落点粘贴时顺带提示被丢弃的列，避免用户以为粘全了
-      setToast(plan.dropNotice ? `${plan.summary}；${plan.dropNotice}` : plan.summary);
+      const summary = plan.issues.length
+        ? `已粘贴 ${plan.rows} 行 × ${plan.cols} 列，${plan.issues.length} 处类型不匹配，请修正标红的单元格`
+        : plan.summary;
+      setToast(plan.dropNotice ? `${summary}；${plan.dropNotice}` : summary, plan.issues.length ? 'error' : undefined);
       // eslint-disable-next-line react-hooks/exhaustive-deps
     },
-    [openTab, sources, ws, readOnlyConns],
+    [openTab, sources, ws, pasteGate, pgCatalogRef, browseMode, setToast, rerender],
   );
 
   /**
@@ -2957,15 +2993,7 @@ export function App() {
         // 追加行（row >= rowCount）不参与批量编辑：它们还没落库，
         // 批量语义是「改已有多行的同一列」，混进来会产生无定位键的 UPDATE
         if (c.row < 0 || c.row >= source.rowCount) continue;
-        // T38：before 必须在 setDirty 之前取，否则撤销会退回「刚写的新值」
-        const before = source.snapshotCell(c.row, c.col);
-        source.setDirty(c.row, c.col, c.value, undefined, c.valueKind);
-        batchChanges.push({
-          row: c.row,
-          col: c.col,
-          before: before ? { row: c.row, col: c.col, ...before } : null,
-          after: { row: c.row, col: c.col, value: c.value, valueKind: c.valueKind },
-        });
+        batchChanges.push(applyCellDraft(source, tab.table.columns[c.col], c.row, c.col, c.value, c.valueKind));
       }
       historyFor(tabId).push({
         label: `批量编辑「${tab.table.columns[cells[0].col]?.name ?? '列'}」${batchChanges.length} 行`,
@@ -3266,26 +3294,16 @@ export function App() {
             return;
           }
         }
-        // T38：先快照 before（撤销时「回到干净」与「留下 NULL 草稿」是两条不同 SQL）
-        const before = source.snapshotCell(row, col);
-        // V10：valueKind 必须原样传进脏单元格 —— 它是「保存时该不该转义」的唯一依据
-        source.setDirty(row, col, value, undefined, valueKind);
         historyFor(tabId).push({
           label: '编辑单元格',
-          changes: [
-            {
-              row,
-              col,
-              before: before ? { row, col, ...before } : null,
-              after: { row, col, value, valueKind: valueKind ?? 'literal' },
-            },
-          ],
+          changes: [applyCellDraft(source, current?.table.columns[col], row, col, value, valueKind)],
         });
         ws.patchTable(tabId, { dirtyCount: source.dirtyCount });
         rerender();
       },
       onSave: onRequestSave,
-      onCellActivated: (_tabId, row, col) => {
+      onCellActivated: (tabId, row, col) => {
+        if (tabId !== visibleTableIdRef.current || tabId !== openTab?.id) return;
         const s = openTab ? sources.get(openTab.id) : null;
         if (!s || !openTab) return;
         setCell({
@@ -3334,8 +3352,14 @@ export function App() {
         });
       },
       // F5：选中统计 → 状态栏（仅激活 pane 回报，见 TablePane 侧实现）
-      onSelectionSummary: (_tabId, summary) => setSelectionSummary(summary),
-      // 0.10.0 P0-01：焦点格 → 行检查器（同样只由激活 pane 回报）
+      onSelectionSummary: (tabId, summary) => {
+        const visibleId = visibleTableIdRef.current;
+        setSelectionSummary(previous => nextSelectionSummary(previous, visibleId, tabId, summary));
+      },
+      onGridNavigate: tabId => {
+        if (tabId === visibleTableIdRef.current) setPreferGridDetail(true);
+      },
+      // 焦点格也会因加载或尺寸变化自动回报，只更新位置，不能替代用户选择详情来源。
       onActiveCellChange: (tabId, cell) => {
         setActiveCellByTab((prev) => {
           if (cell === null) {
@@ -3372,12 +3396,20 @@ export function App() {
       onFilterChange: (tabId, next, note) => {
         const t = ws.getTable(tabId);
         if (!t) return;
-        if (note) setToast(note);
-        void loadTable(
-          tabId,
-          { connId: t.connId, database: t.database, tableName: t.tableName, table: t.table },
-          { keepSort: true, sorts: t.sorts, filter: next },
-        );
+        reloadWithFilterNotice(t, next, note);
+      },
+      onOpenFilterBuilder: (tab, draft, conditionId) => {
+        if (filterTabId) return false;
+        const current = ws.getTable(tab.id);
+        if (!current || visibleTableIdRef.current !== tab.id || current.loading || current.staleSchema ||
+            current.loadError !== tab.loadError ||
+            current.filter !== tab.filter || current.table !== tab.table || current.payload !== tab.payload ||
+            (current.pg && pgCatalogRef.current[current.connId]?.activeDatabase !== current.database)) {
+          setToast('当前表或筛选条件已变化，请重新打开筛选器');
+          return false;
+        }
+        beginFilterDraft(tab.id, draft, conditionId);
+        return true;
       },
       // V1：⌘V 粘贴（从网格焦点格落点对齐）
       onPaste: (tabId, s, anchor) => void onPasteRows(tabId, anchor, s),
@@ -3402,7 +3434,7 @@ export function App() {
       },
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [onSortChange, onRequestSave, openTab, sources, ws, onDuplicateRow, onAddBlankRow, onQuickFilter, onPasteRows, onDeleteRows, onBatchEdit, onBatchDiscard, onFindReferencingRows, onFollowForeignKey, onLookupForeignKeyValues, readOnlyConns, registerExportSnapshot],
+    [beginFilterDraft, filterTabId, pgCatalogRef, setToast, onSortChange, onRequestSave, openTab, sources, ws, onDuplicateRow, onAddBlankRow, onQuickFilter, reloadWithFilterNotice, onPasteRows, onDeleteRows, onBatchEdit, onBatchDiscard, onFindReferencingRows, onFollowForeignKey, onLookupForeignKeyValues, readOnlyConns, registerExportSnapshot],
   );
 
   const onCellModalCommitDraft = useCallback((text: string | null) => {
@@ -5131,7 +5163,7 @@ if (table.kind === 'table') {
     return backend.queryCancel(queryId);
   }, []);
 
-  // ---- 应用筛选（预览文本由 TablePane 自己显示，这里只管过滤动作的触发） ----
+  // ---- 应用筛选 ----
   /**
    * 已应用的条件数：从 `openTab.filter` 派生（**唯一真值**），不读草稿。
    * 这样徽标只会在「真的筛了数据」之后才亮，且切表自动跟随。
@@ -5143,26 +5175,25 @@ if (table.kind === 'table') {
 
   /** 打开弹窗：把草稿种子设为当前已应用的筛选（没有就空） */
   const openFilter = useCallback(() => {
-    setFilterDraft(openTab?.filter ?? emptyFilter());
-    setFilterOpen(true);
-  }, [openTab]);
+    if (openTab) beginFilterDraft(openTab.id, openTab.filter ?? emptyFilter());
+  }, [openTab, beginFilterDraft]);
 
-  /** 关闭弹窗（取消 / 点遮罩 / Esc）：草稿直接丢弃 */
-  const closeFilter = useCallback(() => {
-    setFilterOpen(false);
-    setFilterDraft(null);
-  }, []);
-
+  // 草稿预览、按钮和执行入口复用同一次编译，空筛选与编译失败不能混淆。
+  const draftTable = openTab?.id === filterTabId ? openTab.table : null;
+  const draftColumns = useMemo(() => draftTable ? filterableColumns(draftTable) : [], [draftTable]);
+  const draftPreview = useMemo(() => openTableSqlPreview(
+    filterDraft, draftTable?.postgres ? draftColumns : undefined, draftTable?.kind === 'view'),
+    [filterDraft, draftTable, draftColumns]);
   const applyFilter = useCallback(() => {
-    if (!openTab || !filterDraft) return;
+    if (!openTab || !draftTable || !filterDraft || draftPreview.error) return;
     const next = filterDraft;
     closeFilter();
     void loadTable(
       openTab.id,
       { connId: openTab.connId, database: openTab.database, tableName: openTab.tableName, table: openTab.table },
-      { keepSort: true, sorts: openTab.sorts, filter: next },
+      reloadViewOptions(openTab, next),
     );
-  }, [openTab, filterDraft, closeFilter, loadTable]);
+  }, [openTab, draftTable, filterDraft, draftPreview.error, closeFilter, loadTable]);
 
   const clearFilter = useCallback(() => {
     const next = emptyFilter();
@@ -5172,7 +5203,7 @@ if (table.kind === 'table') {
       void loadTable(
         openTab.id,
         { connId: openTab.connId, database: openTab.database, tableName: openTab.tableName, table: openTab.table },
-        { keepSort: true, sorts: openTab.sorts, filter: next },
+        reloadViewOptions(openTab, next),
       );
   }, [openTab, closeFilter, loadTable]);
 
@@ -5951,6 +5982,9 @@ if (table.kind === 'table') {
     : openTab?.staleSchema ? '结构已更改，请刷新数据' : openTab ? statusEdit.message : '';
   const statusStrategy = openTab ? locateStrategy(openTab.table) : 'none';
 
+  const detail = preferGridDetail && openTab && !browseMode ? openTab : detailContext ?? openTab;
+  const detailConnId = detail?.connId ?? null;
+
   /**
    * 0.10.0 P0-01：行检查器只服务「激活表标签 + 详情面板正看着同一张表」。
    * 用户单击左树另一张表时，详情面板仍应显示那张表的静态信息，不能把
@@ -5962,11 +5996,7 @@ if (table.kind === 'table') {
     if (!cell) return null;
     const source = sources.get(openTab.id);
     if (!source) return null;
-    const sameTable =
-      detailTable?.name === openTab.tableName &&
-      detailDatabase === openTab.database &&
-      detailConnId === openTab.connId;
-    if (!sameTable) return null;
+    if (!detail || !sameInspectorTable(openTab, detail)) return null;
     return {
       source,
       table: openTab.table,
@@ -6016,11 +6046,6 @@ if (table.kind === 'table') {
     writable: statusWritable && !!openTab,
     readOnlyReason: statusReadOnlyReason || (openTab ? '' : '当前没有打开表标签'),
   });
-
-  // F5：切标签时清掉上一个 tab 的选中统计（只有激活 pane 会回报，不清会挂旧值）
-  useEffect(() => {
-    setSelectionSummary(null);
-  }, [ws.activeId]);
 
   // ---------- 渲染 ----------
   const envTag = hasIpc() ? 'IPC' : 'DEMO';
@@ -6114,7 +6139,13 @@ if (table.kind === 'table') {
         const target = (event.target as HTMLElement).closest<HTMLElement>('[data-workspace-focus]')?.dataset.workspaceFocus;
         if (WORKSPACE_TARGETS.includes(target as WorkspaceTarget)) setFocusedWorkspace(target as WorkspaceTarget);
       }}
-      style={{ '--sidebar-w': `${effectiveLayout.sidebarW}px`, '--detail-w': `${effectiveLayout.detailW}px` } as React.CSSProperties}
+      style={{
+        '--sidebar-w': `${effectiveLayout.sidebarW}px`,
+        '--sidebar-min-w': `${SIDEBAR_W.min}px`,
+        '--sidebar-reserve': `${SIDEBAR_RESERVE_W}px`,
+        '--detail-w': `${effectiveLayout.detailW}px`,
+        '--detail-expand-at': `${detailExpandAt}px`,
+      } as React.CSSProperties}
     >
       <aside className="sidebar" data-workspace-focus="tree" tabIndex={-1}>
         <div className="sidebar-head">
@@ -6180,7 +6211,7 @@ if (table.kind === 'table') {
             activeKey={activeKey}
             onOpenObject={onOpenObject}
             onSelectNode={(n) => {
-              setActiveKey(n.key);
+              previewTreeObject(n.key);
               // 0.7.1：只有"库/类别/连接"这类选择才改清单作用域；
               // 选中具体表（obj:...）时清单内容保持不动，只是那一行被高亮
               if (n.kind !== 'object') setObScopeKey(n.key);
@@ -6230,7 +6261,7 @@ if (table.kind === 'table') {
           onCloseBatch={requestCloseTabs}
           // 2) 在树中定位：选中该节点并展开它的祖先链（组/连接/库/类别）
           onRevealInTree={(key) => {
-            setActiveKey(key);
+            previewTreeObject(key);
             // 0.7.1：与树单击同一口径 —— 定位到库/类别时才同步清单作用域；
             // 定位到具体表时清单不动（否则"在树中定位一张表"会把中间清单也换掉）
             const hit = findTreeNode(treeRoots, key);
@@ -6491,6 +6522,7 @@ if (table.kind === 'table') {
             key={t.id}
             backend={backend}
             tab={t}
+            pgActiveDatabase={pgCatalogs[t.connId]?.activeDatabase}
             pgRelation={t.pg?.schema ? pgWorkspaceRelation(pgCatalogs[t.connId]?.database, t.pg.schema, t.tableName) : null}
             onOpenPgReference={(target) => onOpenTableRef(t.connId, target.database, target.table, target.schema)}
             active={!browseMode && ws.activeId === t.id}
@@ -6650,7 +6682,7 @@ if (table.kind === 'table') {
               /* 作用域用 obScopeKey（只由树驱动），高亮用 activeKey（树与清单共用） */
               activeKey={obScopeKey}
               selectedKey={activeKey}
-              onSelectObject={(node) => setActiveKey(node.key)}
+              onSelectObject={(node) => previewTreeObject(node.key)}
               onOpenObject={onOpenObject}
               findByKey={findTreeNode}
               /* 0.7.3 P1-23：右键转手宿主分级菜单 —— 权限/只读/生产危险项一份实现 */
@@ -6757,7 +6789,8 @@ if (table.kind === 'table') {
                 : statusConnReadOnly ? '只读连接' : '无定位键'}）`}
           </span>
           <span>排序：{openTab?.sorts.map((s) => `${s.column} ${s.direction}`).join(', ') || '无'}</span>
-          {selectionSummary ? <span>选中 {selectionSummary.rows} 行 / {selectionSummary.cells} 格</span> : null}
+          {!browseMode && selectionSummary && selectionSummary.tabId === openTab?.id
+            ? <span>选中 {selectionSummary.rows} 行 / {selectionSummary.cells} 格</span> : null}
           {statusResultMeta ? (
             <span
               data-testid="status-row-count"
@@ -6796,8 +6829,8 @@ if (table.kind === 'table') {
       ) : null}
 
       {!documentTab && <DetailPanel
-        table={detailTable}
-        database={detailDatabase}
+        table={detail?.table ?? null}
+        database={detail?.database ?? null}
         connId={detailConnId}
         collapsed={hideDetail}
         floating={floatDetail && !hideDetail}
@@ -6933,11 +6966,13 @@ if (table.kind === 'table') {
                 const table = ws.getTable(visit.id);
                 if (!table) return null;
                 const name = connections.find(c => c.id === table.connId)?.name ?? table.connId;
+                const schema = table.table.postgres?.schema ?? table.pg?.schema;
+                const title = (current ? '当前 · ' : '') + visitTargetLabel(name, table.database, table.tableName, schema);
                 return <button key={i} type="button" disabled={current} onClick={() => {
                   setVisitMenu(false);
                   void navigation.go(visit);
                 }}>
-                  <strong>{current && '当前 · '}{name} / {table.database}.{table.tableName}</strong>
+                  <strong title={title}>{title}</strong>
                   <span title={summary}>{summary}</span>
                 </button>;
               })}
@@ -6947,7 +6982,7 @@ if (table.kind === 'table') {
         </div>
       )}
 
-      {filterOpen && openTab && filterDraft ? (
+      {openTab && filterTabId === openTab.id && filterDraft ? (
         <div className="modal-mask" onClick={closeFilter}>
           <div className="modal filter-modal" role="dialog" aria-modal="true" aria-label="筛选"
             onClick={e => e.stopPropagation()} onKeyDown={e => {
@@ -6974,8 +7009,11 @@ if (table.kind === 'table') {
               )}
               <FilterBuilder
                 model={filterDraft}
+                initialConditionId={filterOrigin?.conditionId}
                 onChange={setFilterDraft}
-                columns={filterableColumns(openTab.table)}
+                columns={draftColumns}
+                preview={draftPreview}
+                mysqlView={draftTable?.kind === 'view'}
                 // V18：方案按表持久化（三元组 → tableKey），保存失败的原因经 toast 出来
                 connId={openTab.connId}
                 database={openTab.database}
@@ -6991,7 +7029,8 @@ if (table.kind === 'table') {
               <button onClick={closeFilter} data-testid="btn-filter-cancel">
                 取消
               </button>
-              <button className="primary" onClick={applyFilter} data-testid="btn-filter-apply">
+              <button className="primary" onClick={applyFilter} data-testid="btn-filter-apply"
+                disabled={!!draftPreview.error} title={draftPreview.error}>
                 应用
               </button>
             </footer>
@@ -7175,21 +7214,22 @@ if (table.kind === 'table') {
           <TableDesigner
             backend={backend}
             connId={designerConnId}
+            readOnly={readOnlyConns[designerConnId] !== false}
             database={designer.database}
             existingTable={designer.table}
             databases={schemas[designerConnId] ?? []}
             onClose={() => setDesigner(null)}
             onToast={setToast}
             confirmDanger={async opts => {
-              if (!canDesign(designer) || await ensureConnection(designerConnId) !== 'ready') return false;
-              return confirmDanger(designerConnId, {
-                title: opts.title,
-                statements: opts.statements,
+              // 连接检查和危险确认都可能跨越一次只读切换。只核对设计器的目标连接。
+              const writable = () => connectionsRef.current.some(c => c.id === designerConnId && !c.readOnly);
+              if (!writable() || !canDesign(designer) || await ensureConnection(designerConnId) !== 'ready') return false;
+              if (!writable()) return false;
+              const confirmed = await confirmDanger(designerConnId, {
+                ...opts,
                 reason: '表结构变更将立即生效，删除的列/主键数据无法自动恢复',
-                requireText: opts.statements.some((s) => /DROP (COLUMN|PRIMARY KEY)/i.test(s))
-                  ? (designer.table?.name ?? designer.database)
-                  : null,
               });
+              return confirmed && writable();
             }}
             onSaved={() => {
               if (designerConnId) {

@@ -19,7 +19,10 @@
  */
 
 import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
-import { quoteIdentifier, quoteQualified } from '@dbstudio/core-sql-ident';
+import { mysqlTextLiteral, pgTextLiteral } from '@dbstudio/core-export';
+import { IdentifierError, quoteIdentifier, quotePgIdentifier, quoteQualified } from '@dbstudio/core-sql-ident';
+import cellValidation from '@dbstudio/core-import/src/cell-validation.cjs';
+import { mayStartHtmlTable, readHtmlTable } from './htmlTable.js';
 
 // ---------- 值 → 文本（复制侧） ----------
 
@@ -42,7 +45,7 @@ export function cellToDisplay(v: CellValue): string {
  *  - NULL → `NULL`（与空串严格区分）
  *  - number → 原样（NaN/±Infinity 不是合法字面量，导出 NULL 并如实退化）
  *  - boolean → 1/0（MySQL 无独立布尔字面量）
- *  - string → 单引号包裹；转义 `'` `\` 换行 CR NUL Ctrl-Z。**不判断内容是否像数字**：
+ *  - string → 普通文本双写单引号，反斜杠或控制字符按 UTF-8 编码。**不判断内容是否像数字**：
  *    BIGINT 原文以字符串形态到达（保精度），带引号导出后在 MySQL 端隐式转回精确值；
  *    反过来把「看起来像数字」的字符串不加引号才危险（注入面 + 非数字直接语法错）。
  *  - Date → 'YYYY-MM-DD HH:MM:SS.mmm'（与 cellToDisplay 同为 toISOString 口径）
@@ -62,15 +65,46 @@ export function sqlLiteral(v: CellValue): string {
     for (const b of v) hex += b.toString(16).padStart(2, '0');
     return `X'${hex}'`;
   }
-  const s = String(v);
-  const escaped = s
-    .replace(/\\/g, '\\\\')
-    .replace(/'/g, "\\'")
-    .replace(/\n/g, '\\n')
-    .replace(/\r/g, '\\r')
-    .replace(/\0/g, '\\0')
-    .replace(/\x1a/g, '\\Z');
-  return `'${escaped}'`;
+  return mysqlTextLiteral(String(v));
+}
+
+export function conditionLiteral(dataType: string, value: CellValue): string {
+  // 用经过校验的数值字面量保留 BIGINT / DECIMAL 精度，文本列沿用原类型和转义。
+  const exactNumeric = /^(?:tinyint|smallint|mediumint|int|integer|bigint|decimal|numeric)\b/i.test(dataType);
+  return exactNumeric && typeof value === 'string' && /^[+-]?\d+(?:\.\d+)?$/.test(value) ? value : sqlLiteral(value);
+}
+
+export interface PgConditionColumn {
+  oid?: number;
+  dataType?: string;
+}
+
+/** 仅用于复制条件文本。JS null 表示无法无损比较，SQL 空值为字符串 NULL。 */
+export function pgConditionLiteral(value: CellValue, column: PgConditionColumn = {}): string | null {
+  if (value === null) return 'NULL';
+  const { oid, dataType = '' } = column;
+  // json、xml 及其数组缺少等值运算符。jsonb 可比较，不能把它和 json 一起拦截。
+  if (oid === undefined ? /^(?:json|xml)(?:\[\])*$/i.test(dataType) : [114, 142, 143, 199].includes(oid)) return null;
+  if (typeof value === 'boolean') return value ? 'TRUE' : 'FALSE';
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value)) ? String(value) : null;
+  }
+  if (value instanceof Uint8Array) {
+    let hex = '';
+    for (const byte of value) hex += byte.toString(16).padStart(2, '0');
+    return "pg_catalog.decode('" + hex + "', 'hex')";
+  }
+  if (value instanceof Date) {
+    if (!Number.isFinite(value.getTime()) || value.getUTCFullYear() < 1 || value.getUTCFullYear() > 9999) return null;
+    return "'" + value.toISOString() + "'";
+  }
+  if (typeof value !== 'string' || /[\0\uD800-\uDFFF]/u.test(value)) return null;
+  // 驱动以原文返回 bigint、numeric 与时间。只对确认类型且格式合法的数字省去引号。
+  const numeric = oid === undefined
+    ? /^(?:smallint|integer|bigint|int[248]|numeric|decimal)(?:\([\d, ]+\))?$/i.test(dataType)
+    : [20, 21, 23, 1700].includes(oid);
+  if (numeric && /^[+-]?\d+(?:\.\d+)?$/.test(value)) return value;
+  return pgTextLiteral(value);
 }
 
 export type CopyFormat = 'tsv' | 'csv' | 'json' | 'markdown' | 'insert' | 'update';
@@ -87,11 +121,13 @@ export const IN_LIST_LIMIT = 1_000;
 export interface InListInput {
   /** 列名（已转义前的原始名；空串 = 无法确定单列 → 直接判不可用） */
   column: string;
-  /** 该列的原始值，按行序 */
-  values: readonly CellValue[];
+  /** 该列的原始值，按行序。网格提供迭代器，只解码当前列。 */
+  values: Iterable<CellValue>;
   /** 上限，默认 IN_LIST_LIMIT */
   limit?: number;
-  /** 是否把列名用反引号包起来（默认 true；列名含特殊字符时必需） */
+  /** PostgreSQL 提供协议 OID 或表结构类型，缺省沿用 MySQL。 */
+  postgres?: PgConditionColumn;
+  /** MySQL 是否引用列名，默认 true。PostgreSQL 始终引用原名。 */
   quoteColumn?: boolean;
 }
 
@@ -123,61 +159,68 @@ export interface InListResult {
  *  - **去重**：IN 里重复值只影响可读性，但用户复制 100 行 ID 时重复很常见；
  *    去重按 SameValueZero（BIGINT 以字符串形态到达，按字符串比较，不会退化成数字）。
  *  - **上限**：到顶截断，`truncated=true` + 文案提示，绝不静默少给。
- *  - **转义**：一律走既有的 `sqlLiteral`（NULL/空串/引号/反斜杠/BIGINT/二进制同一个口径），
- *    这里不另写一套 —— 两套字面量规则迟早分叉，而分叉的那一侧就是注入面。
+ *  - **延迟转义**：菜单只统计，点击复制时再生成文本，避免普通右键展开大段二进制。
  */
-export function buildInList(input: InListInput): InListResult {
-  const limit = input.limit ?? IN_LIST_LIMIT;
-  const col = input.column.trim();
-  const quoteColumn = input.quoteColumn !== false;
-  const fail = (reason: string): InListResult => ({
-    ok: false,
-    condition: '',
-    used: 0,
-    deduped: 0,
-    nullCount: 0,
-    truncated: false,
-    reason,
+export function planInList(input: InListInput) {
+  const { column, postgres, limit = IN_LIST_LIMIT } = input;
+  const fail = (reason: string) => ({
+    ok: false as const, condition: '', used: 0, deduped: 0, nullCount: 0, truncated: false, reason,
   });
 
-  if (!col) return fail('只支持单列：请在某一个数据列上右键（行号列上没有「哪一列」可言）');
-  if (limit <= 0) return fail('上限设置无效');
-  if (input.values.length === 0) return fail('没有可用来生成 IN 清单的值');
+  if (!column || (!postgres && !column.trim())) return fail('只支持单列：请在某一个数据列上右键（行号列上没有「哪一列」可言）');
+  if (!Number.isSafeInteger(limit) || limit <= 0) return fail('上限设置无效');
 
-  const colRef = quoteColumn ? `\`${col.replace(/`/g, '``')}\`` : col;
-  const seen = new Set<unknown>();
-  const literals: string[] = [];
+  let colRef: string;
+  try {
+    colRef = postgres ? quotePgIdentifier(column) : input.quoteColumn === false ? column : quoteIdentifier(column);
+  } catch (error) {
+    if (error instanceof IdentifierError) return fail('列名无法无损引用');
+    throw error;
+  }
+  const seen = new Set<CellValue>();
   let nullCount = 0;
   let deduped = 0;
   let truncated = false;
-
-  for (const v of input.values) {
-    if (v === null || v === undefined) {
-      // 同一个 NULL 只计一次 —— 「有几个 NULL」对调用方没有意义，有没有才是关键
-      if (nullCount === 0) nullCount = 1;
-      continue;
-    }
-    if (seen.has(v)) {
+  for (const value of input.values) {
+    if (value === undefined && postgres) return fail('缺少可复制的值');
+    if (value == null) {
+      nullCount = 1;
+    } else if (seen.has(value)) {
       deduped++;
-      continue;
-    }
-    if (literals.length >= limit) {
+    } else if (seen.size === limit) {
+      // 上限只限制非 NULL 列表，仍须检查剩余行是否有 NULL。
       truncated = true;
-      break;
+    } else {
+      seen.add(value);
     }
-    seen.add(v);
-    literals.push(sqlLiteral(v));
+    // 已确定截断且已包含 NULL，余下行不再影响清单。数组调用仍保留完整的去重统计。
+    if (truncated && nullCount && !Array.isArray(input.values)) break;
   }
+  if (!seen.size && !nullCount) return fail('没有可用来生成 IN 清单的值');
 
-  if (literals.length === 0 && nullCount === 0) return fail('选中的值都是重复项，没有可用内容');
-  if (literals.length === 0) {
-    return { ok: true, condition: `${colRef} IS NULL`, used: 0, deduped, nullCount, truncated: false };
-  }
-
-  const inPart = `${colRef} IN (${literals.join(', ')})`;
-  const condition = nullCount > 0 ? `(${inPart} OR ${colRef} IS NULL)` : inPart;
-  return { ok: true, condition, used: literals.length, deduped, nullCount, truncated };
+  const stats = { ok: true as const, used: seen.size, deduped, nullCount, truncated };
+  return {
+    ...stats,
+    build(): InListResult {
+      if (!seen.size) return { ...stats, condition: colRef + ' IS NULL' };
+      const literals: string[] = [];
+      for (const value of seen) {
+        const literal = postgres ? pgConditionLiteral(value, postgres) : sqlLiteral(value);
+        if (literal === null) return fail('选中值无法完整比较，未复制 IN 清单');
+        literals.push(literal);
+      }
+      const inPart = colRef + ' IN (' + literals.join(', ') + ')';
+      const condition = nullCount ? '(' + inPart + ' OR ' + colRef + ' IS NULL)' : inPart;
+      return { ...stats, condition };
+    },
+  };
 }
+
+export function buildInList(input: InListInput): InListResult {
+  const plan = planInList(input);
+  return plan.ok ? plan.build() : plan;
+}
+
 export const COPY_FORMATS: readonly CopyFormat[] = ['tsv', 'csv', 'json', 'markdown', 'insert', 'update'];
 
 export const COPY_FORMAT_LABELS: Record<CopyFormat, string> = {
@@ -189,9 +232,28 @@ export const COPY_FORMAT_LABELS: Record<CopyFormat, string> = {
   update: 'UPDATE 语句',
 };
 
-/** CSV/TSV 字段转义：含分隔符、引号、换行时加引号，内部引号翻倍 */
-function escapeDelimited(s: string, delimiter: string): string {
-  if (s.includes(delimiter) || s.includes('"') || s.includes('\n') || s.includes('\r')) {
+/** NULL 不区分大小写，\N 只认大写 N，避免将文字 \n 识别为空值。 */
+function isNullMarker(text: string): boolean {
+  const key = text.trim();
+  return key === '\\N' || (key.length === 4 && key.toUpperCase() === 'NULL');
+}
+
+function needsLiteralQuotes(value: CellValue): boolean {
+  return typeof value === 'string' && (value === '' || isNullMarker(value));
+}
+
+/** 右键「复制该值」保留原文，仅保护与空值混淆的字符串。 */
+export function copyCellText(value: CellValue): string {
+  return needsLiteralQuotes(value) ? `"${value}"` : cellToDisplay(value);
+}
+
+/** 单列 TSV 没有制表符可供识别，需保护逗号。单列空串也要与空剪贴板和行尾换行区分。 */
+function escapeDelimited(value: CellValue, delimiter: string, singleColumn: boolean, preserveNullLiterals: boolean): string {
+  const s = cellToDisplay(value);
+  // 字面表格也要显式引用，避免粘贴时把单元格内部的行当成网格记录。
+  const quoteComma = (singleColumn || delimiter === ',') && s.includes(',');
+  if (/[\t"\r\n]/.test(s) || quoteComma || (singleColumn && !s) || mayStartHtmlTable(s)
+      || (preserveNullLiterals && needsLiteralQuotes(value))) {
     return `"${s.replace(/"/g, '""')}"`;
   }
   return s;
@@ -206,8 +268,10 @@ export interface CopyOptions {
   /** INSERT/UPDATE 需要 */
   database?: string;
   table?: string;
-  /** UPDATE 的定位列（主键/唯一键） */
+  /** UPDATE 的定位列（主键/唯一键）。对应的 rows 单元格必须为原始值。 */
   locateColumns?: string[];
+  /** 与 columns 同序，供 UPDATE 定位条件精确输出数值型列。 */
+  columnTypes?: readonly string[];
   /**
    * TSV/CSV 是否在首行输出列名表头。**默认 false**（2026-09-29 用户反馈）。
    *
@@ -225,6 +289,8 @@ export interface CopyOptions {
    * 第一行数据粘进去，是一处真实的往返不一致）。
    */
   includeHeader?: boolean;
+  /** 网格回贴时用双引号区分空串、文字 NULL、文字 \N 和 SQL NULL。仅对 TSV/CSV 生效。 */
+  preserveNullLiterals?: boolean;
 }
 
 /**
@@ -256,15 +322,14 @@ export function serializeCopy(o: CopyOptions): string {
     case 'tsv':
     case 'csv': {
       const d = o.format === 'tsv' ? '\t' : ',';
+      const encode = (v: CellValue) => escapeDelimited(v, d, cols.length === 1, o.preserveNullLiterals === true);
       /**
        * 默认不带表头（见 CopyOptions.includeHeader 的取舍说明）。
        * 首行直接是数据 —— 复制出去粘进 Excel/聊天窗就是纯值。
        */
       const lines: string[] = [];
-      if (o.includeHeader === true) {
-        lines.push(cols.map((c) => escapeDelimited(c, d)).join(d));
-      }
-      for (const r of norm) lines.push(r.map((v) => escapeDelimited(cellToDisplay(v), d)).join(d));
+      if (o.includeHeader === true) lines.push(cols.map(encode).join(d));
+      for (const r of norm) lines.push(r.map(encode).join(d));
       return lines.join('\n');
     }
     case 'json': {
@@ -310,17 +375,25 @@ export function serializeCopy(o: CopyOptions): string {
       const locate = o.locateColumns ?? [];
       const locateSet = new Set(locate);
       const setCols = cols.filter((c) => !locateSet.has(c));
-      if (locate.length === 0 || setCols.length === 0) return '';
+      if (locate.length === 0 || setCols.length === 0 || locateSet.size !== locate.length ||
+          new Set(cols).size !== cols.length || rows.some(row => row.length !== cols.length)) return '';
       // 定位列必须出现在本次复制范围内，否则该行构造不出 WHERE —— 整批拒绝
       //（宁可不产出，也不产出「WHERE 少一半」的半截 UPDATE 误导用户）
       const locateIdx = locate.map((c) => cols.indexOf(c));
       if (locateIdx.some((i) => i < 0)) return '';
+      // 可空唯一键的 NULL 可能命中多行。空串、空二进制和 0 仍是可比较的原值。
+      if (rows.some(row => locateIdx.some(i => {
+        const value = row[i];
+        return value == null ||
+          (typeof value === 'number' && (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)))) ||
+          (value instanceof Date && !Number.isFinite(value.getTime()));
+      }))) return '';
       const stmts = norm.map((r) => {
         const set = setCols
           .map((c) => `${quoteIdentifier(c)} = ${sqlLiteral(r[cols.indexOf(c)])}`)
           .join(', ');
         const where = locateIdx
-          .map((i, k) => `${quoteIdentifier(locate[k])} = ${sqlLiteral(r[i])}`)
+          .map((i, k) => `${quoteIdentifier(locate[k])} = ${conditionLiteral(o.columnTypes?.[i] ?? '', r[i])}`)
           .join(' AND ');
         return `UPDATE ${qualified} SET ${set} WHERE ${where};`;
       });
@@ -522,142 +595,106 @@ export interface ParsedTable {
   rows: string[][];
   rowCount: number;
   colCount: number;
+  /** 按源行记录明确引用的空串和空值标记所在列。其他字段无需额外存储。 */
+  quotedLiterals?: ReadonlyMap<number, ReadonlySet<number>>;
+  /** 引用字段损坏时拒绝整批粘贴，不返回部分解析结果。 */
+  error?: string;
 }
 
 /**
  * 解析剪贴板文本。
  *
- * 优先级：HTML table > TSV > CSV。Excel/Numbers 同时提供 HTML 与 TSV，
- * HTML 能正确表达"单元格内含制表符/换行"，优先用它更稳。
+ * 仅完整的 HTML 表格和行片段按表格解析，文本字段中的 HTML 保留原文。
  */
 export function parseClipboard(text: string): ParsedTable {
-  const html = tryParseHtmlTable(text);
-  if (html) return html;
+  const parsed = readClipboard(text);
+  for (const row of parsed.rows) {
+    while (row.length < parsed.colCount) row.push('');
+  }
+  return parsed;
+}
 
-  const trimmed = (text ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  // 末尾换行是复制时的常态，不产生空行
-  const body = trimmed.replace(/\n+$/, '');
-  if (!body) return { source: 'unknown', rows: [], rowCount: 0, colCount: 0 };
+/** 生成粘贴计划时仅按目标列读取，缺列按需补齐，避免超限检查前把稀疏数据扩成巨大矩形。 */
+function readClipboard(text: string): ParsedTable {
+  const html = readHtmlTable(text);
+  if (html) {
+    const colCount = html.reduce((m, r) => Math.max(m, r.length), 0);
+    return { source: 'html', rows: html, rowCount: html.length, colCount };
+  }
 
-  const lines = body.split('\n');
-  const tabScore = medianCount(lines, '\t');
-  const commaScore = medianCount(lines, ',');
+  // 外部表格常带末尾换行。字段内的 CR、LF、CRLF 要逐字保留。
+  let end = text?.length ?? 0;
+  while (end > 0 && (text[end - 1] === '\n' || text[end - 1] === '\r')) end--;
+  if (!end) return { source: 'unknown', rows: [], rowCount: 0, colCount: 0 };
 
-  // 判定顺序：有制表符 → 一定是 TSV；否则有逗号、或任一行以引号开头（CSV 转义特征）→ CSV。
-  // ⚠️ 单行且既无逗号也无制表符的 CSV（如 `"a""b"`）只能靠"行首引号"识别出来，
-  //    少了这一条会退化成 TSV，引号不会被还原。
-  const quoted = lines.some((l) => l.startsWith('"'));
-  const asCsv = tabScore === 0 && (commaScore > 0 || quoted);
-
-  const rows = splitRows(body, asCsv);
+  const body = text.slice(0, end);
+  const source = delimitedSource(body);
+  const quotedLiterals = new Map<number, Set<number>>();
+  const rows = splitRows(body, source === 'tsv' ? '\t' : ',', quotedLiterals);
+  if (!rows) {
+    return { source, rows: [], rowCount: 0, colCount: 0, error: '剪贴板字段引号未闭合或结束位置有误，请检查后重新粘贴' };
+  }
   const colCount = rows.reduce((m, r) => Math.max(m, r.length), 0);
-  const padded = rows.map((r) => {
-    const out = r.slice();
-    while (out.length < colCount) out.push('');
-    return out;
-  });
-
-  return { source: asCsv ? 'csv' : 'tsv', rows: padded, rowCount: padded.length, colCount };
+  const parsed: ParsedTable = { source, rows, rowCount: rows.length, colCount };
+  if (quotedLiterals.size) parsed.quotedLiterals = quotedLiterals;
+  return parsed;
 }
 
-function medianCount(lines: string[], ch: string): number {
-  const counts = lines.filter((l) => l.length > 0).map((l) => l.split(ch).length - 1);
-  if (counts.length === 0) return 0;
-  counts.sort((a, b) => a - b);
-  return counts[Math.floor(counts.length / 2)];
+/** 从字段首引号向后找闭引号，跳过内部双写的引号。 */
+function quotedEnd(body: string, start: number): number {
+  let end = body.indexOf('"', start + 1);
+  while (end !== -1 && body[end + 1] === '"') end = body.indexOf('"', end + 2);
+  return end;
 }
 
-/** CSV 需要按引号解析；TSV 直接切 */
-function splitRows(body: string, asCsv: boolean): string[][] {
-  if (!asCsv) return body.split('\n').map((l) => l.split('\t'));
+/** 引号外只要有制表符就优先按 TSV 解析。行首引号是无逗号单列 CSV 的识别特征。 */
+function delimitedSource(body: string): 'tsv' | 'csv' {
+  let source: 'tsv' | 'csv' = 'tsv';
+  for (let i = 0; i < body.length; i++) {
+    if (body[i] === '\t') return 'tsv';
+    if (body[i] === ',') source = 'csv';
+    if (body[i] === '"' && (i === 0 || body[i - 1] === ',' || body[i - 1] === '\r' || body[i - 1] === '\n')) {
+      source = 'csv';
+      i = quotedEnd(body, i);
+      if (i === -1) break;
+    }
+  }
+  return source;
+}
 
+function splitRows(body: string, delimiter: string, quotedLiterals: Map<number, Set<number>>): string[][] | null {
   const rows: string[][] = [];
   let row: string[] = [];
-  let field = '';
-  let inQuotes = false;
   let i = 0;
-
-  while (i < body.length) {
-    const c = body[i];
-    if (inQuotes) {
-      if (c === '"') {
-        if (body[i + 1] === '"') {
-          field += '"';
-          i += 2;
-          continue;
+  while (i <= body.length) {
+    const start = i;
+    if (body[start] === '"') {
+      const end = quotedEnd(body, start);
+      if (end === -1) return null;
+      const value = body.slice(start + 1, end).replace(/""/g, '"');
+      if (needsLiteralQuotes(value)) {
+        let columns = quotedLiterals.get(rows.length);
+        if (!columns) {
+          columns = new Set();
+          quotedLiterals.set(rows.length, columns);
         }
-        inQuotes = false;
-        i++;
-        continue;
+        columns.add(row.length);
       }
-      field += c;
-      i++;
-      continue;
+      row.push(value);
+      i = end + 1;
+    } else {
+      while (i < body.length && body[i] !== delimiter && body[i] !== '\r' && body[i] !== '\n') i++;
+      row.push(body.slice(start, i));
     }
-    if (c === '"') {
-      inQuotes = true;
-      i++;
-      continue;
-    }
-    if (c === ',') {
-      row.push(field);
-      field = '';
-      i++;
-      continue;
-    }
-    if (c === '\n') {
-      row.push(field);
+    if (body[i] !== delimiter) {
+      if (i < body.length && body[i] !== '\r' && body[i] !== '\n') return null;
       rows.push(row);
       row = [];
-      field = '';
-      i++;
-      continue;
+      if (body[i] === '\r' && body[i + 1] === '\n') i++;
     }
-    field += c;
     i++;
   }
-  row.push(field);
-  rows.push(row);
   return rows;
-}
-
-const TD_RE = /<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi;
-const TR_RE = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
-
-function tryParseHtmlTable(text: string): ParsedTable | null {
-  if (!text || !/<t[dh]\b/i.test(text)) return null;
-  const rows: string[][] = [];
-  let m: RegExpExecArray | null;
-  TR_RE.lastIndex = 0;
-  while ((m = TR_RE.exec(text)) !== null) {
-    const cells: string[] = [];
-    let c: RegExpExecArray | null;
-    TD_RE.lastIndex = 0;
-    while ((c = TD_RE.exec(m[1])) !== null) cells.push(decodeHtmlEntities(c[1]));
-    if (cells.length > 0) rows.push(cells);
-  }
-  if (rows.length === 0) return null;
-
-  const colCount = rows.reduce((max, r) => Math.max(max, r.length), 0);
-  const padded = rows.map((r) => {
-    const out = r.slice();
-    while (out.length < colCount) out.push('');
-    return out;
-  });
-  return { source: 'html', rows: padded, rowCount: padded.length, colCount };
-}
-
-function decodeHtmlEntities(s: string): string {
-  return s
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/?[^>]+>/g, '')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
-    .replace(/&amp;/gi, '&')
-    .trim();
 }
 
 // ---------- 类型校验 ----------
@@ -670,42 +707,7 @@ export interface CellIssue {
   reason: string;
 }
 
-/** 提取基础类型名：varchar(64) → varchar */
-export function baseType(dataType: string): string {
-  return (dataType ?? '').replace(/\(.*\)$/, '').trim().toLowerCase();
-}
-
-export function isNumericType(dataType: string): boolean {
-  return /^(tinyint|smallint|mediumint|int|integer|bigint|decimal|numeric|float|double|real|bit)$/.test(baseType(dataType));
-}
-
-export function isIntegerType(dataType: string): boolean {
-  return /^(tinyint|smallint|mediumint|int|integer|bigint)$/.test(baseType(dataType));
-}
-
-export function isTemporalType(dataType: string): boolean {
-  return /^(date|datetime|timestamp|time|year)$/.test(baseType(dataType));
-}
-
-/** ENUM/SET 的候选值：enum('a','b') → ['a','b'] */
-export function enumValues(dataType: string): string[] {
-  const m = /^enum\((.*)\)$/i.exec((dataType ?? '').trim());
-  if (!m) return [];
-  return m[1]
-    .split(',')
-    .map((s) => s.trim().replace(/^'(.*)'$/, '$1').replace(/^"(.*)"$/, '$1'))
-    .filter((s) => s.length > 0);
-}
-
-/** varchar(64) 的长度上限；无长度声明返回 null */
-export function charMaxLength(dataType: string): number | null {
-  const m = /\(([^)]+)\)/.exec(dataType ?? '');
-  if (!m) return null;
-  const n = Number(m[1].split(',')[0]);
-  return Number.isFinite(n) && n > 0 ? n : null;
-}
-
-const DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?)?$/;
+export const { baseType, isNumericType, isIntegerType, isTemporalType, enumValues, charMaxLength } = cellValidation;
 
 /**
  * 逐格类型校验。
@@ -715,59 +717,16 @@ const DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?
  */
 export function validateCellText(raw: string, col: ColumnMeta): string | null {
   const text = raw ?? '';
-  const type = baseType(col.dataType);
-
-  // 约定：字面量 NULL 表示写 NULL（Excel 里没法表达真正的 NULL）
-  const isNullLiteral = text.trim().toUpperCase() === 'NULL' || text.trim() === '\\N';
-
   if (text === '') {
-    if (isNullLiteral) return null;
     return col.nullable ? null : `列 ${col.name} 不允许为 NULL（NOT NULL），但值为空`;
   }
-  if (isNullLiteral) {
-    return col.nullable ? null : `列 ${col.name} 不允许为 NULL（NOT NULL）`;
-  }
+  // 剪贴板用 NULL 和 \N 表达空值。手动编辑入口已经按各自约定解析，不能再转换一次。
+  return validateCellValue(isNullMarker(text) ? null : text, col);
+}
 
-  if (isNumericType(col.dataType)) {
-    if (!/^-?\d+(\.\d+)?$/.test(text.trim())) {
-      return `列 ${col.name} 是 ${type}，但值 "${text}" 不是合法数值`;
-    }
-    if (isIntegerType(col.dataType) && /\./.test(text.trim())) {
-      return `列 ${col.name} 是整数类型 ${type}，不接受小数 "${text}"`;
-    }
-    return null;
-  }
-
-  if (isTemporalType(col.dataType)) {
-    // 允许 NOW()/CURRENT_TIMESTAMP 这类服务端函数
-    if (/^(NOW\(\)|CURRENT_TIMESTAMP(?:\(\))?)$/i.test(text.trim())) return null;
-    const m = DATETIME_RE.exec(text.trim());
-    if (!m) return `列 ${col.name} 是 ${type}，但值 "${text}" 不是合法日期时间`;
-    const [, y, mo, d, h, mi, s] = m;
-    const dt = new Date(Number(y), Number(mo) - 1, Number(d), Number(h ?? 0), Number(mi ?? 0), Number(s ?? 0));
-    if (dt.getFullYear() !== Number(y) || dt.getMonth() !== Number(mo) - 1 || dt.getDate() !== Number(d)) {
-      return `列 ${col.name} 的日期 "${text}" 不存在（如 2026-02-30）`;
-    }
-    return null;
-  }
-
-  if (type === 'enum') {
-    const vals = enumValues(col.dataType);
-    if (vals.length > 0 && !vals.includes(text)) {
-      return `列 ${col.name} 是 ENUM，可选值：${vals.join(' / ')}`;
-    }
-    return null;
-  }
-
-  if (/^(char|varchar|text|tinytext|mediumtext|longtext)$/.test(type)) {
-    const max = charMaxLength(col.dataType);
-    // 字符数而非字节数：UI 提示按用户直觉走，服务端才是字节边界
-    if (max != null && [...text].length > max) {
-      return `列 ${col.name} 超长：${[...text].length} > ${max} 字符`;
-    }
-  }
-
-  return null;
+/** 按编辑器传来的实际值校验。空字符串是文本，只有 null 才是 SQL NULL。 */
+export function validateCellValue(text: string | null, col: ColumnMeta): string | null {
+  return cellValidation.validateValue(text, col, 'grid')?.reason ?? null;
 }
 
 // ---------- 粘贴计划 ----------
@@ -779,8 +738,10 @@ export interface PasteTarget {
   /** 起始单元格：粘贴从这一格开始按列对齐 */
   startRow: number;
   startCol: number;
-  /** 当前已加载的行数（超出部分追加新行） */
+  /** 已从数据库加载的行数，决定 UPDATE 与 INSERT 的分界。 */
   loadedRows: number;
+  /** 网格已有的待新增行数，未提供时按 0 处理。 */
+  draftRows?: number;
   /** 列元数据按原始 schema 下标排列。 */
   columns: ColumnMeta[];
   /** 网格可见列的原始下标，按显示顺序排列。缺省时参与全部列。 */
@@ -794,7 +755,7 @@ export interface PasteCell {
   row: number;
   col: number;
   column: string;
-  /** 写入值：NULL 字面量为 null，其余为原文字符串（由 mutation 归一化） */
+  /** 未引用的空值标记为 null，其余为原文字符串（由 mutation 归一化） */
   value: string | null;
   /** 是否为追加的新行 */
   isNewRow: boolean;
@@ -808,7 +769,7 @@ export interface PastePlan {
   /** 被丢弃的列数与提示（粘贴列数超出剩余列） */
   droppedColumns: number;
   dropNotice: string | null;
-  /** 追加的新行数 */
+  /** 本次粘贴实际延伸的行数，不重复计入已有的待新增行。 */
   appendedRows: number;
   /** 校验不通过的格子 */
   issues: CellIssue[];
@@ -853,6 +814,9 @@ export function buildPastePlan(
     };
   }
 
+  if (parsed.error) {
+    return { ...empty, rejected: parsed.error, summary: parsed.error };
+  }
   if (parsed.rowCount === 0 || parsed.colCount === 0) {
     return { ...empty, rejected: '剪贴板为空', summary: '剪贴板为空' };
   }
@@ -884,43 +848,39 @@ export function buildPastePlan(
     };
   }
 
-  const loadedRows = Math.max(0, target.loadedRows);
-  const startRow = Math.max(0, target.startRow);
-  // 起始行远在已加载区域之外 → 中间会出现无法定位的行洞，直接拒绝
-  if (startRow > loadedRows) {
-    return {
-      ...empty,
-      rejected: `起始行 ${startRow} 超出已加载的 ${loadedRows} 行，无法定位目标行`,
-      summary: `起始行 ${startRow} 超出已加载的 ${loadedRows} 行，无法定位目标行`,
-    };
+  const { loadedRows, draftRows = 0, startRow } = target;
+  const totalRows = loadedRows + draftRows;
+  if (![loadedRows, draftRows, totalRows, startRow, startRow + parsed.rowCount].every(n => Number.isSafeInteger(n) && n >= 0)) {
+    const reason = '起始行或网格行数无效，请重新选择粘贴位置';
+    return { ...empty, rejected: reason, summary: reason };
+  }
+  // 可在末尾紧接着添加，不允许从中间留出没有对应草稿的空行。
+  if (startRow > totalRows) {
+    const reason = `起始行 ${startRow} 超出网格现有的 ${totalRows} 行，无法定位目标行`;
+    return { ...empty, rejected: reason, summary: reason };
   }
 
   const cells: PasteCell[] = [];
   const issues: CellIssue[] = [];
-  let appendedRows = 0;
-  const newRowSet = new Set<number>();
+  const appendedRows = Math.max(0, startRow + parsed.rowCount - totalRows);
 
   for (let r = 0; r < parsed.rowCount; r++) {
     const targetRow = startRow + r;
     const isNewRow = targetRow >= loadedRows;
-    if (isNewRow) {
-      newRowSet.add(targetRow);
-      appendedRows++;
-    }
+    const quoted = parsed.quotedLiterals?.get(r);
     for (let c = 0; c < usableCols; c++) {
       const colIndex = displayColumns ? displayColumns[startCol + c] : startCol + c;
       const meta = target.columns[colIndex];
       if (!meta) continue;
 
       const raw = parsed.rows[r][c] ?? '';
-      const isNull = raw.trim().toUpperCase() === 'NULL' || raw.trim() === '\\N';
-      const value = isNull ? null : raw;
-
-      const reason = validateCellText(raw, meta);
+      const literal = quoted?.has(c);
+      const reason = literal ? validateCellValue(raw, meta) : validateCellText(raw, meta);
       if (reason) {
         issues.push({ row: targetRow, col: colIndex, column: meta.name, raw, reason });
         continue;
       }
+      const value = !literal && isNullMarker(raw) ? null : raw;
       cells.push({ row: targetRow, col: colIndex, column: meta.name, value, isNewRow });
     }
   }
@@ -952,7 +912,7 @@ export function buildPastePlan(
 
 /** 汇总一行：解析 + 计划，UI 里最常见的调用方式 */
 export function planPasteFromText(text: string, target: PasteTarget, maxRows = DEFAULT_MAX_PASTE_ROWS): PastePlan {
-  return buildPastePlan(parseClipboard(text), target, maxRows);
+  return buildPastePlan(readClipboard(text), target, maxRows);
 }
 
 // ---------- 与 core-mutation 的桥接 ----------

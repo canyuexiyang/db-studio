@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { quoteIdentifier } from '@dbstudio/core-sql-ident';
 import {
   newTableDesign,
   emptyColumn,
@@ -6,11 +7,15 @@ import {
   emptyForeignKey,
   validateDesign,
   buildCreateTable,
+  buildDesignPreview,
   buildAlterStatements,
   designFromTableMeta,
+  rebaseColumns,
+  retryDesign,
   parseDataType,
   typeSupportsLength,
   typeSupportsScale,
+  TYPE_GROUPS,
   runAlterStatements,
   describeAlterFailure,
   remainingAlterCount,
@@ -182,6 +187,166 @@ describe('buildAlterStatements', () => {
     expect(diff.summary).toEqual([]);
   });
 
+  it.each(['next', 'NAME', ' name', 'name ', 'name\t', 'id', '', '  '])('原列改名为 %j 时阻止整批生成，恢复后只修改长度', name => {
+    const d = baseDesign();
+    const column = d.columns[1];
+    column.name = name;
+    column.length = '99';
+    const issues = validateDesign(d).filter(i => i.field === 'col:' + column.key && i.level === 'error');
+    if (!name.trim()) expect(issues.some(i => i.message === '字段名不能为空')).toBe(true);
+    expect(issues.some(i => /不支持.*(改名|重命名)/.test(i.message))).toBe(true);
+    expect(buildCreateTable('db', d).sql).toBeNull();
+    expect(buildAlterStatements('db', 't', original, d)).toEqual({ statements: [], summary: [] });
+    column.name = 'name';
+    expect(validateDesign(d)).toEqual([]);
+    expect(buildAlterStatements('db', 't', original, d).statements).toEqual(['ALTER TABLE `db`.`t` MODIFY `name` varchar(99) NOT NULL']);
+  });
+
+  it('主键列与普通列交换名字、移动顺序且同时增删列也不能产生部分语句', () => {
+    const d = baseDesign();
+    const [id, name] = d.columns;
+    d.columns = [{ ...name, name: 'id' }, col({ name: 'extra', type: 'int' }), { ...id, name: 'name' }];
+    expect(validateDesign(d).filter(i => i.level === 'error').map(i => i.field)).toEqual(['col:' + name.key, 'col:' + id.key]);
+    expect(buildCreateTable('db', d).sql).toBeNull();
+    expect(buildAlterStatements('db', 't', original, d)).toEqual({ statements: [], summary: [] });
+    d.columns[0].name = 'name';
+    d.columns[2].name = 'id';
+    expect(validateDesign(d)).toEqual([]);
+    expect(buildAlterStatements('db', 't', original, d).statements).toEqual([
+      'ALTER TABLE `db`.`t` ADD COLUMN `extra` int NULL', 'ALTER TABLE `db`.`t` DROP COLUMN `legacy`',
+    ]);
+  });
+
+  it('已有主键及普通字段名中的前导空白参与匹配，删掉空格也须拒绝', () => {
+    const meta = { comment: null, engine: null, collation: null, columns: [
+      { ...original.columns[0], name: ' id' }, { ...original.columns[1], name: ' name' }, original.columns[1],
+    ] };
+    const d = designFromTableMeta('t', meta);
+    expect(validateDesign(d)).toEqual([]);
+    const diff = () => buildAlterStatements('db', 't', meta, d);
+    expect(diff().statements).toEqual([]);
+    d.columns[1].comment = '新备注';
+    expect(diff().statements).toEqual(["ALTER TABLE `db`.`t` MODIFY ` name` varchar(64) NOT NULL COMMENT '新备注'"]);
+    d.columns[0].name = 'id';
+    expect(diff().statements).toEqual([]);
+    expect(buildCreateTable('db', d).sql).toBeNull();
+    d.columns[0].name = ' id';
+    expect(buildCreateTable('db', d).sql).toContain('PRIMARY KEY (` id`)');
+  });
+
+  it('新建表的预置主键与自行新增列可以命名', () => {
+    const d = newTableDesign('t');
+    d.columns[0].name = 'uid';
+    d.columns.push(col({ name: 'new_name', type: 'int' }));
+    expect(validateDesign(d)).toEqual([]);
+    expect(buildCreateTable('db', d).sql).toContain('PRIMARY KEY (`uid`)');
+  });
+
+  it('部分成功后只绑定已落表新增列，未执行的仍可命名，拒绝后可恢复原名', () => {
+    const d = baseDesign();
+    d.columns.push(col({ name: 'added', type: 'int' }), col({ name: 'pending', type: 'int' }));
+    const fresh = { columns: [...original.columns, { ...original.columns[2], name: 'added' }] };
+    const next = rebaseColumns(d, fresh);
+    expect(buildAlterStatements('db', 't', fresh, next).statements).toEqual(['ALTER TABLE `db`.`t` ADD COLUMN `pending` int NULL']);
+    next.columns[4].name = 'pending2';
+    expect(validateDesign(next)).toEqual([]);
+    next.columns[3].name = 'renamed';
+    expect(buildAlterStatements('db', 't', fresh, next)).toEqual({ statements: [], summary: [] });
+    expect(buildCreateTable('db', next).sql).toBeNull();
+    next.columns[3].name = 'added';
+    expect(buildAlterStatements('db', 't', fresh, next).statements).toEqual(['ALTER TABLE `db`.`t` ADD COLUMN `pending2` int NULL']);
+  });
+
+  function designWithKeys() {
+    const d = baseDesign();
+    for (const name of ['id', 'name']) {
+      d.indexes.push({ ...emptyIndex(), columns: [{ column: name, prefixLength: '' }] });
+      d.foreignKeys.push({ ...emptyForeignKey(), columns: [name], refTable: 'other', refColumns: [name] });
+    }
+    return d;
+  }
+
+  async function interrupt(sql: string[], executed: number) {
+    const result = await runAlterStatements(sql, async (_, i) => {
+      if (i === executed) throw Error('模拟中断');
+    });
+    if (result.ok) throw Error('缺少中断');
+    return result.failure;
+  }
+
+  it.each([0, 1])('添加复合唯一索引后成功 %i 条，重读仅接受本次变更内的唯一键标志', async executed => {
+    const d = designWithKeys();
+    d.indexes[0].kind = 'unique';
+    d.indexes[0].columns.push({ column: 'name', prefixLength: '' });
+    const base = { ...original, name: 't' };
+    const plan = buildDesignPreview('db', d, base).alter.statements;
+    const failure = await interrupt(plan, executed);
+    const fresh = { ...base, columns: base.columns.map((c, i) => ({ ...c, isUnique: executed === 1 && i < 2 })) };
+    const next = retryDesign('db', d, base, fresh, failure);
+    expect(buildDesignPreview('db', next, fresh).alter.statements).toEqual(plan.slice(executed));
+    const unknown = { ...fresh, columns: fresh.columns.map(({ isUnique: _omitted, ...column }) => column) };
+    expect(retryDesign('db', d, base, unknown, failure)).toEqual(next);
+    for (const i of [0, 1, 2]) {
+      const changed = { ...fresh, columns: fresh.columns.map((c, n) => i === n ? { ...c, isUnique: !c.isUnique } : c) };
+      expect(() => retryDesign('db', d, base, changed, failure)).toThrow();
+    }
+    expect(base.columns.every(c => !c.isUnique)).toBe(true);
+  });
+
+  it.each([0, 1, 2, 3, 4, 5, 6])('新增列及复合主键、索引和外键成功 %i 条后，重读仅保留剩余差异', async executed => {
+    const d = designWithKeys();
+    d.columns.push(col({ name: 'code', type: 'varchar', length: '32', nullable: false, isPrimaryKey: true }));
+    const sql = buildAlterStatements('db', 't', original, d);
+    expect(sql.statements.map(s => s.slice('ALTER TABLE `db`.`t` '.length))).toEqual([
+      'ADD COLUMN `code` varchar(32) NOT NULL', 'DROP PRIMARY KEY', 'ADD PRIMARY KEY (`id`, `code`)',
+      'ADD INDEX `idx_id` (`id`)', 'ADD INDEX `idx_name` (`name`)',
+      'ADD CONSTRAINT `fk_id` FOREIGN KEY (`id`) REFERENCES `db`.`other` (`id`) ON DELETE NO ACTION ON UPDATE NO ACTION',
+      'ADD CONSTRAINT `fk_name` FOREIGN KEY (`name`) REFERENCES `db`.`other` (`name`) ON DELETE NO ACTION ON UPDATE NO ACTION',
+    ]);
+    const fresh = { name: 't', columns: [
+      ...original.columns.map(c => c.name === 'id' && executed === 2 ? { ...c, isPrimaryKey: false } : c),
+      ...(executed ? [{ ...original.columns[1], name: 'code', dataType: 'varchar(32)',
+        isPrimaryKey: executed >= 3, charset: 'utf8mb4', collation: 'utf8mb4_general_ci' }] : []),
+    ] };
+    const next = rebaseColumns(d, fresh, await interrupt(sql.statements, executed));
+    expect(next.columns[3]).toMatchObject({ key: d.columns[3].key, isPrimaryKey: true, charset: executed ? 'utf8mb4' : '',
+      collation: executed ? 'utf8mb4_general_ci' : '' });
+    expect(next.columns[3].originalName).toBe(executed ? 'code' : undefined);
+    expect(next.indexes).toEqual(d.indexes.slice(Math.max(0, executed - 3)));
+    expect(next.foreignKeys).toEqual(d.foreignKeys.slice(Math.max(0, executed - 5)));
+    const preview = buildDesignPreview('db', next, fresh);
+    expect(preview.create.issues).toEqual([]);
+    expect(preview.alter.statements).toEqual(sql.statements.slice(executed));
+    expect(preview.alter.summary).toEqual(sql.summary.slice(executed));
+    expect(d.indexes).toHaveLength(2);
+    expect(d.foreignKeys).toHaveLength(2);
+  });
+
+  it('第二次失败从本次计划继续，保留失败的外键，不重试已成功的索引与外键', async () => {
+    let d = designWithKeys();
+    const diff = () => buildAlterStatements('db', 't', original, d).statements;
+    const full = diff();
+    for (const executed of [1, 2]) {
+      const pending = diff();
+      d = rebaseColumns(d, original, await interrupt(pending, executed));
+      expect(diff()).toEqual(pending.slice(executed));
+    }
+    expect(diff()).toEqual(full.slice(3));
+    expect(d.foreignKeys.map(fk => fk.columns)).toEqual([['name']]);
+  });
+
+  it('重读结果出现未执行的同名字段也不替换设计值或绑定原名', async () => {
+    const d = baseDesign();
+    d.columns.push(col({ name: 'a' }), col({ name: 'b', comment: '仍在编辑', length: '36' }));
+    const sql = buildAlterStatements('db', 't', original, d).statements;
+    const fresh = { columns: [...original.columns, ...['a', 'b'].map(name => ({ ...original.columns[1], name,
+      charset: 'utf8mb4', collation: 'utf8mb4_bin' }))] };
+    const next = rebaseColumns(d, fresh, await interrupt(sql, 1));
+    expect(next.columns[3].originalName).toBe('a');
+    expect(next.columns[4]).toEqual(d.columns[4]);
+    expect(next.columns[4].originalName).toBeUndefined();
+  });
+
   it('新增字段 → ADD COLUMN', () => {
     const d = baseDesign();
     d.columns.push(col({ name: 'remark', type: 'varchar', length: '255', nullable: true }));
@@ -247,6 +412,222 @@ describe('buildAlterStatements', () => {
       diff.statements.some((s) => s.includes('ADD CONSTRAINT') && s.includes('FOREIGN KEY (`id`) REFERENCES `db`.`users`')),
     ).toBe(true);
   });
+
+  it('复合索引保留前缀与类型，仅建表预览附索引注释', () => {
+    const d = baseDesign();
+    d.indexes.push({ ...emptyIndex(), kind: 'unique', comment: "it's", columns: [
+      { column: 'name', prefixLength: '16' }, { column: 'id', prefixLength: '' },
+    ] });
+    const index = 'UNIQUE INDEX `idx_name_id` (`name`(16), `id`)';
+    expect(buildCreateTable('db', d).sql).toContain(index + " COMMENT 'it''s'");
+    expect(buildAlterStatements('db', 't', original, d).statements).toEqual(['ALTER TABLE `db`.`t` ADD ' + index]);
+  });
+
+  it.each(['', '  ', '\t　'])('索引未选列 %j 时拦下其他改动，补齐、清空和删除后重新生成', blank => {
+    const d = baseDesign();
+    d.columns[1].length = '77';
+    const modify = 'ALTER TABLE `db`.`t` MODIFY `name` varchar(77) NOT NULL';
+    const alter = () => buildAlterStatements('db', 't', original, d);
+    const idx = emptyIndex();
+    d.indexes.push(idx);
+    expect(alter()).toEqual({ statements: [], summary: [] });
+    idx.columns = [{ column: 'name', prefixLength: '7' }, { column: blank, prefixLength: '' }];
+    expect(alter()).toEqual({ statements: [], summary: [] });
+    expect(buildCreateTable('db', d).sql).toBeNull();
+    expect(validateDesign(d)).toContainEqual({ field: 'idx:' + idx.key, level: 'error', message: expect.stringMatching(/选.*索引字段/) });
+    idx.columns[1].column = 'id';
+    expect(alter().statements).toEqual([modify, 'ALTER TABLE `db`.`t` ADD INDEX `idx_name_id` (`name`(7), `id`)']);
+    idx.columns[0].column = '';
+    expect(alter()).toEqual({ statements: [], summary: [] });
+    d.indexes.pop();
+    expect(alter().statements).toEqual([modify]);
+  });
+
+  it.each(['columns', 'refColumns'] as const)('外键 %s 未选时新建和改表都不预演部分语句', field => {
+    for (const blank of ['', '  ', '\t　']) {
+      const d = baseDesign();
+      d.columns[1].length = '77';
+      const fk = { ...emptyForeignKey(), columns: ['id', 'name'], refTable: 'users', refColumns: ['uid', ' alias'] };
+      d.foreignKeys.push(fk);
+      fk[field][1] = blank;
+      const alter = () => buildAlterStatements('db', 't', original, d);
+      expect(alter()).toEqual({ statements: [], summary: [] });
+      const create = buildCreateTable('db', d);
+      expect(create.sql).toBeNull();
+      expect(create.issues).toContainEqual({ field: 'fk:' + fk.key, level: 'error',
+        message: expect.stringMatching(field === 'columns' ? /选.*本表字段/ : /选.*引用字段/) });
+      fk[field][1] = field === 'columns' ? 'name' : ' alias';
+      const definition = 'FOREIGN KEY (`id`, `name`) REFERENCES `db`.`users` (`uid`, ` alias`)';
+      expect(buildCreateTable('db', d).sql).toContain(definition);
+      expect(alter().statements).toHaveLength(2);
+      expect(alter().statements[1]).toContain(definition);
+      fk.refColumns[0] = '';
+      expect(alter().statements).toEqual([]);
+      d.foreignKeys.pop();
+      expect(alter().statements).toEqual(['ALTER TABLE `db`.`t` MODIFY `name` varchar(77) NOT NULL']);
+    }
+  });
+
+  it('已有列前导空白按原文引用，只有 SET NULL 警告时不拦预览', () => {
+    const originalColumns = [...original.columns, { ...original.columns[1], name: ' name' }];
+    const meta = { comment: null, engine: null, collation: null, columns: originalColumns };
+    const d = designFromTableMeta('t', meta);
+    d.indexes.push({ ...emptyIndex(), name: 'idx', columns: [{ column: ' name', prefixLength: '5' }] });
+    d.foreignKeys.push({ ...emptyForeignKey(), columns: [' name'], refTable: 'users', refColumns: [' id'], onDelete: 'SET NULL' });
+    expect(validateDesign(d)).toEqual([expect.objectContaining({ level: 'warning', message: expect.stringContaining('SET NULL') })]);
+    expect(buildCreateTable('db', d).sql).toContain('INDEX `idx` (` name`(5))');
+    const alter = buildAlterStatements('db', 't', meta, d);
+    expect(alter.statements[0]).toContain('ADD INDEX `idx` (` name`(5))');
+    expect(alter.statements[1]).toContain('FOREIGN KEY (` name`) REFERENCES `db`.`users` (` id`)');
+    d.indexes[0].columns[0].prefixLength = 'x';
+    expect(buildAlterStatements('db', 't', meta, d)).toEqual({ statements: [], summary: [] });
+  });
+
+  it.each(['表名', '字段名', '索引名', '外键名', '引用库', '引用表', '引用字段'] as const)(
+    '%s 使用实际标识符长度，非法时所有预览都不产出语句', target => {
+      for (const name of ['x'.repeat(64), 'x'.repeat(65), 'x\0y', '中文`'.repeat(21) + '字', ' ' + '字'.repeat(63)]) {
+        if (target === '表名' && !name.startsWith('x')) continue;
+        const d = baseDesign();
+        d.columns[1].comment = '保留草稿';
+        const fk = { ...emptyForeignKey(), columns: ['name'], refTable: 'users', refColumns: ['user_id'] };
+        if (target === '表名') d.tableName = name;
+        else if (target === '字段名') d.columns.push(col({ name, type: 'int' }));
+        else if (target === '索引名') d.indexes.push({ ...emptyIndex(), name, columns: [{ column: 'id', prefixLength: '' }] });
+        else {
+          if (target === '外键名') fk.name = name;
+          if (target === '引用库') fk.refDatabase = name;
+          if (target === '引用表') fk.refTable = name;
+          if (target === '引用字段') fk.refColumns = [name];
+          d.foreignKeys.push(fk);
+        }
+        const issues = validateDesign(d);
+        const create = buildCreateTable('db', d);
+        const alter = buildAlterStatements('db', 't', original, d);
+        if (name.length <= 64 && !name.includes('\0')) {
+          expect(issues).toEqual([]);
+          expect(create.sql).toContain(quoteIdentifier(['字段名', '引用字段'].includes(target) ? name : name.trim()));
+          expect(alter.statements.length).toBeGreaterThan(0);
+        } else {
+          expect(() => quoteIdentifier(name)).toThrow();
+          expect(issues.some(i => i.level === 'error' && i.message.includes(name.includes('\0') ? 'NUL' : '64'))).toBe(true);
+          expect(create.sql).toBeNull();
+          expect(alter).toEqual({ statements: [], summary: [] });
+        }
+      }
+    },
+  );
+
+  it.each(['索引', '复合索引', '外键'])('自动%s名过长时提示显式命名，保留字段原文', kind => {
+    const d = baseDesign();
+    const name = '字'.repeat(kind === '复合索引' ? 58 : 64);
+    d.columns.push(col({ name, type: 'int' }));
+    if (kind === '外键') d.foreignKeys.push({ ...emptyForeignKey(), columns: [name], refTable: 'users', refColumns: ['uid'] });
+    else d.indexes.push({ ...emptyIndex(), columns: (kind === '复合索引' ? [name, 'id'] : [name])
+      .map(column => ({ column, prefixLength: '' })) });
+    const preview = () => buildDesignPreview('db', d, { ...original, name: 't' });
+    const invalid = preview();
+    expect(invalid.create.sql).toBeNull();
+    expect(invalid.create.issues[0].message).toMatch(kind === '外键' ? /外键名.*64/ : /索引名.*64/);
+    expect(invalid.alter).toEqual({ statements: [], summary: [] });
+    const short = '短`名';
+    (d.foreignKeys[0] ?? d.indexes[0]).name = short;
+    const corrected = preview();
+    expect(corrected.create.issues).toEqual([]);
+    expect(corrected.alter.statements[1]).toContain(quoteIdentifier(short));
+    expect(corrected.alter.statements[1]).toContain(quoteIdentifier(name));
+    expect(corrected.create.sql).toContain(quoteIdentifier(name));
+  });
+
+  it.each([' '.repeat(63) + 'id', '未'.repeat(65), '未\0选'])('索引和外键引用本表字段时直接检查原文 %j', long => {
+    const d = baseDesign();
+    d.indexes.push({ ...emptyIndex(), name: 'idx', columns: [{ column: long, prefixLength: '' }] });
+    d.foreignKeys.push({ ...emptyForeignKey(), name: 'fk', columns: [long], refTable: 'users', refColumns: ['uid'] });
+    expect(validateDesign(d).filter(i => i.level === 'error' && i.message.includes(long.includes('\0') ? 'NUL' : '64'))).toHaveLength(2);
+    expect(buildCreateTable('db', d).sql).toBeNull();
+    expect(buildAlterStatements('db', 't', original, d).statements).toEqual([]);
+  });
+
+  it('目标库、原表与删除列名非法时也不输出部分语句', () => {
+    const d = baseDesign();
+    d.columns[1].comment = '变更';
+    for (const name of ['x\0y', '表'.repeat(65)]) {
+      expect(buildCreateTable(name, d).sql).toBeNull();
+      expect(buildAlterStatements(name, 't', original, d).statements).toEqual([]);
+      expect(buildAlterStatements('db', name, original, d).statements).toEqual([]);
+      const base = { name: 't', columns: [...original.columns, { ...original.columns[1], name }] };
+      const result = buildDesignPreview('db', d, base);
+      expect(result.create.sql).toBeNull();
+      expect(result.alter).toEqual({ statements: [], summary: [] });
+      expect(buildAlterStatements('db', 't', base, d).statements).toEqual([]);
+    }
+  });
+});
+
+describe('已有 ENUM 和 SET 的成员只读保真', () => {
+  function design(dataType: string) {
+    const column = { name: 'choice', dataType, nullable: true, defaultValue: null, comment: null,
+      isPrimaryKey: false, isUnique: false, autoIncrement: false, charset: null, collation: null };
+    const meta = { comment: null, engine: 'InnoDB', collation: null,
+      columns: [column, { ...column, name: 'note', dataType: 'varchar(72)' }] };
+    const d = designFromTableMeta('orders', meta);
+    return { d, alter: () => buildAlterStatements('db', 'orders', meta, d), create: () => buildCreateTable('db', d) };
+  }
+
+  it.each([
+    "enum('paid','unpaid','refunded')",
+    "ENUM('Yes','No','NULL','x,y','','unsigned',' ⏰  ⛱️','O''Brien','''()''')",
+    "set('Manager','Signed','UNSIGNED','a  b','a\tb','X''Y','𠮷')",
+    "SeT ( '首项' ,  '末项' )",
+  ])('未改不产生语句，修改注释只保留目标列与完整声明 %s', dataType => {
+    const { d, alter, create } = design(dataType);
+    const choice = d.columns[0];
+    const declaration = dataType.replace(/^[a-z]+/i, word => word.toLowerCase());
+    const definition = '`choice` ' + declaration + ' NULL';
+    expect(choice.unsigned).toBe(false);
+    expect(validateDesign(d)).toEqual([]);
+    expect(create().sql).toContain(definition);
+    expect(alter()).toEqual({ statements: [], summary: [] });
+    d.columns[1].comment = '只改备注列';
+    expect(alter().statements).toEqual(["ALTER TABLE `db`.`orders` MODIFY `note` varchar(72) NULL COMMENT '只改备注列'"]);
+    d.columns[1].comment = '';
+    choice.comment = '只改选择列';
+    expect(alter()).toEqual({ statements: [`ALTER TABLE \`db\`.\`orders\` MODIFY ${definition} COMMENT '只改选择列'`],
+      summary: ['修改字段 choice'] });
+  });
+
+  it.each(['enum', 'set'])('%s 缺失、截断、尾随语法或模式不明时整份设计禁止生成', kind => {
+    for (const list of ['', '()', '( )', '(4)', '(a)', '("a")', "('x',)", "('x','y)", "('x' 'y')",
+      "('x') unsigned", "('x') DEFAULT 'extra'", "('x') /* extra */", "('x',, 'y')", "('a\\b')",
+      "('a\0b')", "('a\ud800b')", "('x''y') extra", "('单引号''未闭合)"]) {
+      const { d, create, alter } = design(kind + list);
+      d.columns[1].comment = '不能产生部分语句';
+      expect(validateDesign(d).some(i => i.level === 'error' && i.message.includes('成员')), list).toBe(true);
+      expect(create().sql).toBeNull();
+      expect(alter().statements).toEqual([]);
+    }
+    expect(typeSupportsLength(kind)).toBe(false);
+  });
+
+  it.each([['set', 64], ['enum', 65_535]] as const)('%s 接受 %i 项，再多一项拒绝', (kind, max) => {
+    const values = Array.from({ length: max }, (_, i) => `'v${i}'`).join(',');
+    const legal = design(`${kind}(${values})`);
+    expect(legal.create().sql).toContain(`${kind}(${values})`);
+    expect(legal.alter().statements).toEqual([]);
+    const over = design(`${kind}(${values},'extra')`);
+    over.d.columns[0].comment = 'changed';
+    expect(over.create().sql).toBeNull();
+    expect(over.alter().statements).toEqual([]);
+  });
+
+  it('切换类型不会借用旧清单，SET 不接受含逗号的成员', () => {
+    const { d, create, alter } = design("enum('x','y')");
+    d.columns[0].type = 'set';
+    expect(create().sql).toBeNull();
+    expect(alter().statements).toEqual([]);
+    d.columns[0].type = 'text';
+    expect(alter().statements).toEqual(['ALTER TABLE `db`.`orders` MODIFY `choice` text NULL']);
+    expect(design("set('x,y')").create().sql).toBeNull();
+  });
 });
 
 describe('designFromTableMeta / parseDataType', () => {
@@ -286,6 +667,26 @@ describe('类型工具', () => {
     expect(typeSupportsScale('decimal')).toBe(true);
     expect(typeSupportsScale('varchar')).toBe(false);
   });
+});
+
+it('保留五组下拉项顺序、长度与小数位控件的可用性', () => {
+  expect(TYPE_GROUPS.map(g => [g.group, ...g.types.map(t => t.name)])).toEqual([
+    ['数值', 'tinyint', 'smallint', 'mediumint', 'int', 'bigint', 'decimal', 'float', 'double', 'bit'],
+    ['字符串', 'char', 'varchar', 'tinytext', 'text', 'mediumtext', 'longtext', 'binary', 'varbinary', 'enum', 'set'],
+    ['日期时间', 'date', 'datetime', 'timestamp', 'time', 'year'],
+    ['二进制', 'tinyblob', 'blob', 'mediumblob', 'longblob'],
+    ['JSON / 空间', 'json', 'geometry', 'point', 'linestring', 'polygon'],
+  ]);
+  for (const {name, hasLength, hasScale} of TYPE_GROUPS.flatMap(g => g.types)) {
+    expect(hasLength).toBe(['decimal', 'float', 'bit', 'char', 'varchar', 'binary', 'varbinary', 'datetime', 'timestamp', 'time'].includes(name));
+    expect(hasScale).toBe(['decimal', 'float'].includes(name));
+    expect(typeSupportsScale(name)).toBe(hasScale);
+    expect(typeSupportsLength(name)).toBe(hasLength);
+  }
+  for (const type of ['UNKNOWN', 'toString', 'char ', 'DATETIME', 'integer']) {
+    expect(typeSupportsLength(type)).toBe(false);
+    expect(typeSupportsScale(type)).toBe(false);
+  }
 });
 
 describe('typeDefaultLength', () => {

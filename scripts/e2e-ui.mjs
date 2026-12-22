@@ -810,13 +810,37 @@ try {
     await page.waitForTimeout(200);
     ok('取消排序清空角标', (await page.locator('.sort-mark').count()) === 0);
 
-    // A22：右键快速筛选 → 筛选条出现（demo 后端忽略 WHERE，但筛选链路 UI 全通）
+    // A22：验证单项 id 快筛的真实命中行，并在测滚动前恢复原始分页。
     await page.locator('.grid-row').nth(1).locator('.grid-cell').nth(1).click({ button: 'right' });
     await page.waitForTimeout(150);
     await page.getByRole('menuitem', { name: '等于此值', exact: true }).click(); // exact：避免命中「不等于此值」
     await page.waitForTimeout(400);
     ok('快速筛选后筛选条出现', (await page.locator('.filter-bar').count()) === 1,
       (await page.locator('.filter-bar .preview').textContent().catch(() => '')) ?? '');
+    const pane = page.getByTestId('pane-order');
+    const ids = pane.locator('.grid-row .grid-cell[data-col="0"]');
+    const more = pane.getByTestId('btn-load-more');
+    const idPreview = pane.getByTestId('fb-bar-preview');
+    await idPreview.waitFor({ state: 'visible' });
+    ok('A22 快筛只返回 id=2，且没有更多行',
+      await ids.count() === 1 && await ids.first().innerText() === '2' && await more.count() === 0);
+    await page.getByTestId('btn-filter').click();
+    const condition = page.locator('.filter-modal .filter-cond');
+    await condition.first().waitFor({ state: 'visible' });
+    ok('A22 重开筛选器回填已应用的 id、等于和 2',
+      await condition.count() === 1 && await condition.locator('.fb-col').inputValue() === 'id' &&
+      await condition.locator('.fb-op').inputValue() === 'eq' &&
+      await condition.locator('.fb-value input').inputValue() === '2');
+    await page.getByTestId('btn-filter-cancel').click();
+    await page.locator('.filter-modal').waitFor({ state: 'hidden' });
+    ok('A22 取消保留 id=2 的条件和命中行',
+      await idPreview.innerText() === "WHERE `id` = '2'" &&
+      await ids.count() === 1 && await ids.first().innerText() === '2');
+    await pane.getByTestId('fb-bar-clear').click();
+    await more.waitFor({ state: 'visible' });
+    ok('A22 清空恢复首行、多行和继续加载入口',
+      await idPreview.count() === 0 && await ids.count() > 1 && await ids.first().innerText() === '1' &&
+      await more.isEnabled() && /已加载 3,?000 行/.test(await page.getByTestId('status-row-count').innerText()));
   }
 
   // 7. 帧率（只在有头模式断言）
@@ -935,6 +959,8 @@ try {
   await page.locator('.toolbar button', { hasText: '筛选' }).click();
   await page.waitForTimeout(400);
   ok('筛选弹窗打开', (await page.locator('.filter-modal').count()) === 1);
+  // A22 在条件条上清空了筛选，空组需要显式添加条件。
+  await page.locator('.filter-modal .fb-empty').getByRole('button', { name: '添加条件' }).click();
   ok('筛选器有列下拉', (await page.locator('.filter-cond select.fb-col').count()) >= 1);
 
   /**
@@ -960,6 +986,7 @@ try {
 
   // 预览区应显示参数化后的可读条件，且值不拼进 SQL
   await page.locator('.filter-cond select.fb-col').first().selectOption({ index: 1 });
+  await page.locator('.filter-cond .fb-value input').first().fill('2');
   await page.waitForTimeout(200);
   const previewBefore = await page.locator('.filter-preview').innerText().catch(() => '');
   /**
@@ -968,13 +995,11 @@ try {
    *    （带反引号标识符，值以 `?` 参数形式存在、不拼进文本）。
    */
   ok('筛选预览：选中字段后显示参数化 WHERE（含反引号标识符）',
-    /^WHERE/.test(previewBefore.trim()) && previewBefore.includes('`'),
+    /^WHERE/.test(previewBefore.trim()) && previewBefore.includes('`') && previewBefore.trim() === "WHERE `id` = '2'",
     previewBefore.trim().slice(0, 60));
   /**
    * 🔴 口径断言：**有效条数 + 未填完条数 = 条件行总数**。
-   *    不写死「1 条」—— 这段之前 A22 快速筛选已经应用过一个条件，弹窗打开时
-   *    草稿是从 `tab.filter` 取种子的（这正是修复后的正确行为），所以草稿里
-   *    天生就带着那条。写死具体数字的断言在这里必然假红。
+   *    直接核对当前草稿中的有效与未填完行数，避免依赖前一次打开的筛选。
    */
   {
     const parts = await page.evaluate(() => {
@@ -1012,6 +1037,19 @@ try {
       await page.waitForTimeout(200);
       const orOn = await page.locator('.filter-cond .fb-logic button.on', { hasText: 'OR' }).count();
       ok('缺陷 4：点击 OR chip 一次即生效（无需展开下拉）', orOn >= 1, `OR 选中态=${orOn}`);
+      const group = page.locator('.filter-group').first();
+      const header = group.locator('.fb-group-head');
+      const rowChips = group.locator('.filter-cond .fb-logic');
+      await header.getByRole('button', { name: 'AND', exact: true }).click();
+      ok('组内 AND 覆盖行内 OR', await rowChips.first().locator('button.on').innerText() === 'AND');
+      await header.getByRole('button', { name: 'OR', exact: true }).click();
+      await group.locator('.fb-add').click();
+      ok('新条件继承组内 OR', await rowChips.last().locator('button.on').innerText() === 'OR');
+      await rowChips.last().getByRole('button', { name: 'AND', exact: true }).click();
+      ok('单行切换不影响其他行，组头显示混合',
+        await rowChips.first().locator('button.on').innerText() === 'OR' &&
+        (await header.innerText()).includes('混合') && await header.locator('[aria-pressed="true"]').count() === 0);
+      await group.locator('.filter-cond .fb-del').last().click();
     }
 
     /**
@@ -1059,9 +1097,7 @@ try {
    * 工具栏「筛选 (2)」、状态栏「筛选：2 条」照显示，**数据却没筛**；
    * 下次点「应用」还会把用户以为已丢弃的条件用上。取消等于空按钮。
    *
-   * ⚠️ 必须先「清除」建立**零基线**：这段之前的 A22 快速筛选已经应用过 1 个条件，
-   *    徽标本来就是「筛选(1)」。第一版断言直接要求徽标不含数字 → 6 条全假红，
-   *    而实现其实是对的（徽标显示的正是真值）。
+   * 先用弹窗的「清除」丢弃本段草稿，再从空白占位行验证徽标。
    */
   {
     const badge = async () =>
@@ -1175,17 +1211,36 @@ try {
   // ⚠️ 用 data-testid 定位，不用可见文案：hasText:'执行' 会同时命中「执行选中」「执行计划」，
   //    而按精确文案匹配等于把测试绑死在 UI 文案上（T29 改文案时就会被门禁拦住）
   await page.locator('.sql-toolbar [data-testid="sql-run-all"]').click();
-  await page.waitForTimeout(1500);
+  // 首条 SELECT 返回时已有消息和一个页签。等批次完成且两个关闭按钮均可用，再采样。
+  const resultTabSelector = '.ws-tab-pane:not(.hidden) [data-testid="sql-result-tabs"] .sql-tab';
+  await page.waitForFunction((selector) => {
+    const tabs = [...document.querySelectorAll(selector)];
+    const progress = document.querySelector('.ws-tab-pane:not(.hidden) [data-testid="sql-batch-log"] summary');
+    return /2\s*\/\s*2\s*$/.test(progress?.textContent ?? '') && tabs.length === 2 &&
+      tabs.every(tab => tab.getClientRects().length && tab.querySelector('button.sql-tab-close:enabled'));
+  }, resultTabSelector, { timeout: 15_000 });
   const msgText = await page.locator('.sql-message').innerText().catch(() => '');
   ok('执行后出现结果消息', /行|失败|取消/.test(msgText), msgText.replace(/\n/g, ' ').slice(0, 60));
 
-  // 结果页签可关闭（2026-09-26 三轮反馈）：关掉一个少一个，全关回到空态提示
+  // 按采样到的稳定 ID 点击末项，避免动态 last() 在等待按钮可用期间换了目标。
   {
-    const resBefore = await page.locator('[data-testid="sql-result-tabs"] .sql-tab').count();
-    await page.locator('[data-testid^="sql-result-close-"]').last().click();
-    await page.waitForTimeout(250);
-    const resAfter = await page.locator('[data-testid="sql-result-tabs"] .sql-tab').count();
-    ok('结果页签可关闭', resBefore >= 1 && resAfter === resBefore - 1, `${resBefore} → ${resAfter}`);
+    const resultTabs = page.locator(resultTabSelector);
+    const resBefore = await resultTabs.count();
+    const ids = await resultTabs.evaluateAll(tabs => tabs.map(tab => tab.dataset.testid));
+    const [firstId, lastId] = ids;
+    ok('两条 SELECT 均返回成功，结果页签 ID 独立',
+      resBefore === 2 && firstId !== lastId && ids.every(id => /^sql-result-tab-.+$/.test(id)) &&
+      (await resultTabs.locator('.sql-tab-close:enabled').count()) === 2 &&
+      (await page.locator(resultTabSelector + '.errored').count()) === 0 &&
+      /第\s*1\/2\s*条/.test(msgText), ids.join(' / '));
+    const lastTab = page.getByTestId(lastId);
+    await lastTab.getByTestId(lastId.replace('sql-result-tab-', 'sql-result-close-')).click({ timeout: 5000 });
+    await lastTab.waitFor({ state: 'detached', timeout: 5000 });
+    const resAfter = await resultTabs.count();
+    ok('结果页签可关闭', resBefore === 2 && resAfter === resBefore - 1 &&
+      (await resultTabs.first().getAttribute('data-testid')) === firstId &&
+      (await page.getByTestId(firstId).isVisible()) && (await lastTab.count()) === 0,
+      `${resBefore} → ${resAfter}，关闭 ${lastId}，保留 ${firstId}`);
   }
 
   // P0-4 多标签核心断言：切回表 tab，网格仍在且状态保留
@@ -1248,14 +1303,26 @@ try {
     const section = connectionForm.locator('summary').filter({ hasText: '组织与超时' });
     await section.click();
     ok('建连超时默认 20 秒，留空不覆盖默认值', await timeout.getAttribute('placeholder') === '20' && await timeout.inputValue() === '');
-    for (const invalid of ['0', '-1', '0.0001', '2147484']) {
+    for (const invalid of ['0', '-1', '0.0001', '1.0001', '2147483.648', '2147484']) {
       await timeout.fill(invalid);
       ok(`MySQL 建连超时 ${invalid} 秒拦截测试和保存`, await save.isDisabled() && await connectionButton('测试连接').isDisabled());
+    }
+    for (const valid of ['0.001', '1.001', '2.002', '2147483.647']) {
+      await timeout.fill(valid);
+      ok(`MySQL 建连超时 ${valid} 秒精确到毫秒`, await save.isEnabled() && await timeout.inputValue() === valid);
     }
     await timeout.fill('31');
     ok('MySQL 单独设置 31 秒不影响空闲超时', await save.isEnabled() && await connectionField('idleTimeoutMs').inputValue() !== '31');
     await timeout.fill('');
     ok('清空建连超时恢复默认', await save.isEnabled());
+    const idle = connectionField('idleTimeoutMs');
+    await idle.fill('-0.25');
+    ok('负空闲时长阻止测试和保存', await save.isDisabled() && await connectionButton('测试连接').isDisabled());
+    for (const valid of ['1.5', '0.25', '0']) {
+      await idle.fill(valid);
+      ok(`空闲超时保留 ${valid} 分钟`, await save.isEnabled() && await idle.inputValue() === valid);
+    }
+    await idle.fill('120');
     await section.click();
 
     await connectionGroups.selectOption('开发环境');
@@ -1565,13 +1632,25 @@ try {
 
       // 校验联动：清空字段名 → 错误条出现
       const firstName = page.locator('[data-testid="col-name-1"]');
+      ok('设计器显示已有订单号列', (await firstName.count()) === 1 && (await firstName.inputValue()) === 'order_no');
       if ((await firstName.count()) > 0) {
+        const original = await firstName.inputValue();
+        const save = page.getByTestId('designer-save');
+        const ddl = page.locator('.designer-ddl pre');
         await firstName.fill('');
         await page.waitForTimeout(300);
         const issueText = await page.locator('.designer-issues').innerText().catch(() => '');
         ok('设计器校验错误实时展示', /字段名不能为空/.test(issueText), issueText.split('\n')[0] ?? '');
-        await firstName.fill('remark');
-        await page.waitForTimeout(300);
+        await firstName.fill('customer_code');
+        const renameIssue = await page.locator('.designer-issues').allTextContents();
+        ok('设计器拒绝原列改名且不预演增删', /不支持.*改名/.test(renameIssue.join(' ')) &&
+          await save.isDisabled() && !/ALTER TABLE|ADD COLUMN|DROP COLUMN/i.test(await ddl.innerText()), renameIssue.join(' '));
+        await firstName.fill(original);
+        const length = page.locator('.designer-col-row').filter({ has: firstName }).locator('input[placeholder="长度"]');
+        await length.fill('99');
+        const changed = await ddl.innerText();
+        ok('设计器恢复原名后可以单独修改长度', await save.isEnabled() &&
+          /MODIFY `order_no` varchar\(99\)/.test(changed) && !/ADD COLUMN|DROP COLUMN/i.test(changed), changed.slice(0, 90));
       }
 
       // DDL 预览：改表模式下编辑字段 → 预览出现 MODIFY

@@ -21,7 +21,10 @@
 
 const { quoteIdentifier, quoteQualified, joinIdentifiers } = require('./sql-ident-core.cjs');
 const { connectWorker } = require('./worker-connection.cjs');
-const { makeCsvCellWriter, makePgCsvCellWriter, markdownCellText, excelWriterOptions } = require('./export-core.cjs');
+const {
+  csvDelimiterError, makeCsvCellWriter, makePgCsvCellWriter, makeMarkdownCellWriter, mysqlTextLiteral,
+  excelWriterOptions, XLSX_DATA_ROWS_PER_SHEET, sanitizeCell, columnName,
+} = require('./export-core.cjs');
 const parentPort = process.parentPort;
 
 function send(msg) {
@@ -34,14 +37,13 @@ function send(msg) {
 
 const BOM = '\uFEFF';
 
-/** SQL 字面量转义（与历史行为一致：反斜杠/单引号翻倍） */
+/** 仅文本复用筛选预览和复制 SQL 的转义规则，其他类型保留原有表示。 */
 function sqlEsc(v) {
   if (v === null || v === undefined) return 'NULL';
   if (typeof v === 'number') return String(v);
   if (v instanceof Uint8Array) return `X'${Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('hex')}'`;
   if (v instanceof Date) return `'${v.toISOString()}'`;
-  const s = String(v);
-  return `'${s.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
+  return mysqlTextLiteral(String(v));
 }
 
 async function main() {
@@ -59,14 +61,17 @@ async function main() {
   const streamedSnapshot = Number.isSafeInteger(job.snapshotRowCount) && job.snapshotRowCount > 0;
   // E2 细化选项：缺省回各格式历史默认值。xlsx/json/sql 刻意忽略 options（见各分支注释）
   const options = job.options || {};
-  const delimiter =
-    typeof options.delimiter === 'string' && options.delimiter.length > 0 ? options.delimiter : ',';
+  const delimiter = options.delimiter ?? ',';
+  // 尚未创建文件时直接拒绝，避免进入半截文件清理逻辑。
+  const message = format === 'csv' && csvDelimiterError(delimiter);
+  if (message) return send({ type: 'error', jobId, message, fatal: true });
   const bom = options.encoding === 'utf8-bom';
   const nullText = options.nullText == null ? '\\N' : String(options.nullText);
   const includeHeader = options.includeHeader !== false;
 
   const startedAt = Date.now();
   let rowsWritten = 0;
+  let xlsxCorrections;
   const batch = Math.max(1, batchSize || 1000);
 
   const fs = require('node:fs');
@@ -205,6 +210,7 @@ async function main() {
         closeAllFds();
       } else {
         // markdown 整库：每个表一个 `## 表名` 分节，复用单表的单元格规则
+        const mdCell = makeMarkdownCellWriter(nullText);
         const fd = openOutFd();
         if (bom) fs.writeSync(fd, BOM);
         for (let i = 0; i < tables.length; i++) {
@@ -221,11 +227,11 @@ async function main() {
           const cols = await showColumns(db, t);
           fs.writeSync(fd, `## ${t}\n\n`);
           if (includeHeader) {
-            fs.writeSync(fd, '| ' + cols.map((c) => markdownCellText(c, nullText)).join(' | ') + ' |\n');
+            fs.writeSync(fd, '| ' + cols.map(mdCell).join(' | ') + ' |\n');
             fs.writeSync(fd, '| ' + cols.map(() => '---').join(' | ') + ' |\n');
           }
           await streamQuery(`SELECT * FROM ${quoteQualified([db, t])}`, (row) => {
-            fs.writeSync(fd, '| ' + row.map((v) => markdownCellText(v, nullText)).join(' | ') + ' |\n');
+            fs.writeSync(fd, '| ' + row.map(mdCell).join(' | ') + ' |\n');
           });
           fs.writeSync(fd, '\n');
         }
@@ -243,14 +249,44 @@ async function main() {
       let handle = null;
 
       if (format === 'xlsx') {
-        // xlsx：忽略 options —— 列名行是 Excel 结构的一部分（不是可选"表头"），
-        // 且 exceljs 红线：这条路径一行都不动（日期保真）
+        // XLSX 单独计算每张表的数据行数，重复表头不影响全局进度和快照批次确认。
         const ExcelJS = require('exceljs');
         const wb = new ExcelJS.stream.xlsx.WorkbookWriter(excelWriterOptions(outputPath));
-        const ws = wb.addWorksheet('Sheet1');
+        let sheetIndex = 1;
+        let sheetRows = 0;
+        let ws = wb.addWorksheet('Sheet1');
+        // 仅当文本修正或二进制转码时复制当前行，重复表头按实际位置计数。
+        const writeRow = (values, rowNumber) => {
+          let row = values;
+          for (let i = 0; i < values.length; i++) {
+            if (typeof values[i] !== 'string' && !(values[i] instanceof Uint8Array)) continue;
+            const cell = sanitizeCell(values[i]);
+            if (cell.value === values[i]) continue;
+            if (row === values) row = values.slice();
+            row[i] = cell.value;
+            if (!cell.truncated) continue;
+            xlsxCorrections ??= { count: 0, cells: [] };
+            xlsxCorrections.count++;
+            if (xlsxCorrections.cells.length < 3) {
+              xlsxCorrections.cells.push(`Sheet${sheetIndex}!${columnName(i)}${rowNumber}`);
+            }
+          }
+          ws.addRow(row).commit();
+        };
+        const header = () => writeRow(outCols.map((c) => c.name), 1);
         handle = {
-          header: () => ws.addRow(outCols.map((c) => c.name)).commit(),
-          row: (vals) => ws.addRow(vals).commit(),
+          header,
+          row: (vals) => {
+            // 下一条数据到达才换表，恰好满页时不额外创建空表。
+            if (sheetRows === XLSX_DATA_ROWS_PER_SHEET) {
+              ws.commit();
+              ws = wb.addWorksheet('Sheet' + ++sheetIndex);
+              sheetRows = 0;
+              header();
+            }
+            writeRow(vals, sheetRows + 2);
+            sheetRows++;
+          },
           finish: async () => {
             await ws.commit();
             await wb.commit();
@@ -271,15 +307,16 @@ async function main() {
           finish: async () => closeAllFds(),
         };
       } else if (format === 'markdown') {
+        const mdCell = makeMarkdownCellWriter(nullText);
         const fd = openOutFd();
         if (bom) fs.writeSync(fd, BOM);
         handle = {
           header: () => {
             if (!includeHeader) return;
-            fs.writeSync(fd, '| ' + outCols.map((c) => markdownCellText(c.name, nullText)).join(' | ') + ' |\n');
+            fs.writeSync(fd, '| ' + outCols.map((c) => mdCell(c.name)).join(' | ') + ' |\n');
             fs.writeSync(fd, '| ' + outCols.map(() => '---').join(' | ') + ' |\n');
           },
-          row: (vals) => fs.writeSync(fd, '| ' + vals.map((v) => markdownCellText(v, nullText)).join(' | ') + ' |\n'),
+          row: (vals) => fs.writeSync(fd, '| ' + vals.map(mdCell).join(' | ') + ' |\n'),
           finish: async () => closeAllFds(),
         };
       } else if (format === 'json') {
@@ -299,7 +336,9 @@ async function main() {
             const obj = Object.create(null);
             outCols.forEach((c, i) => {
               const v = vals[i];
-              obj[c.name] = v instanceof Date ? v.toISOString() : v ?? null;
+              // 快照字节沿用 mysql2 Buffer 的 JSON 格式，只映射当前视图，不复制底层缓冲区。
+              if (v instanceof Uint8Array) obj[c.name] = Buffer.from(v.buffer, v.byteOffset, v.byteLength);
+              else obj[c.name] = v instanceof Date ? v.toISOString() : v ?? null;
             });
             fs.writeSync(fd, (first ? '' : ',') + JSON.stringify(obj));
             first = false;
@@ -386,7 +425,10 @@ async function main() {
         const c = await connectDb();
         await new Promise((resolve, reject) => {
           // 原生 execute 同样推送 fields/result/end，由 MySQL 识别并绑定占位符。
-          const stream = params?.length ? c.connection.execute(q, params) : c.connection.query(q);
+          const bound = !!params?.length;
+          const prepareRowFix = bound ? require('./ipc-codec-core.cjs').mysqlBinaryRowFixer : undefined;
+          const stream = bound ? c.connection.execute(q, params) : c.connection.query(q);
+          let fixRow;
           let failed = false;
           const fail = (error) => {
             failed = true;
@@ -398,6 +440,8 @@ async function main() {
           //    各格式表头都按 c.name 取值，直接塞字符串会全部退化成 NULL 文本。
           // 只在 outCols 为空时生效 —— 单表路径的列来自元数据，优先级更高。
           stream.on('fields', (fields) => {
+            // 仅 execute 使用二进制协议。按原始列精度准备一次，五种格式共用修正后的行。
+            fixRow = prepareRowFix?.(fields);
             if (!outCols.length && Array.isArray(fields)) {
               outCols = fields.map((f) => ({ name: String(f?.name ?? ''), dataType: String(f?.type ?? '') }));
               if (!headerDone && outCols.length) {
@@ -410,6 +454,7 @@ async function main() {
             .on('result', (row) => {
               if (failed) return;
               try {
+                fixRow?.(row);
                 handle.row(row);
                 rowsWritten++;
                 if (rowsWritten % batch === 0) {
@@ -428,7 +473,8 @@ async function main() {
     }
 
     const bytes = fs.existsSync(outputPath) ? fs.statSync(outputPath).size : 0;
-    send({ type: 'done', jobId, rowsWritten, elapsedMs: Date.now() - startedAt, bytes });
+    send({ type: 'done', jobId, rowsWritten, elapsedMs: Date.now() - startedAt, bytes,
+      ...(xlsxCorrections && { xlsxCorrections }) });
   } catch (e) {
     // 半截文件必须清理（PRD §八：取消/失败不留打不开的文件）；先把 fd 收干净再删
     closeAllFds();
