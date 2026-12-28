@@ -13,20 +13,8 @@
 
 import { useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import { measureText, formatTextMetrics } from './textMetrics';
-import {
-  SEARCH_INITIAL_STATE,
-  cancelSearch,
-  findAllMatches,
-  runSearch,
-  type SearchState,
-} from './textSearch';
+import { DetailSearchBar, useDetailSearch } from './DetailSearch';
 import { IconCopy, IconSearch, IconWrap, IconX } from '../ui/icons';
-import { isImeComposing } from '../ui/imeGuard';
-
-/** 小于这个字符数就同步搜完（一次 indexOf 级别的成本），超过才走可取消的分块搜索 */
-const SYNC_SEARCH_LIMIT = 1_000_000;
-/** 分块搜索每帧扫描的字符数（主线程不被一次搜索卡住的关键） */
-const SEARCH_CHUNK_CHARS = 200_000;
 
 export interface TextValueEditorProps {
   /** 受控草稿文本 */
@@ -62,14 +50,10 @@ export default function TextValueEditor({
   escHookRef,
 }: TextValueEditorProps) {
   const areaRef = useRef<HTMLTextAreaElement | null>(null);
-  const findInputRef = useRef<HTMLInputElement | null>(null);
 
   const [wrap, setWrap] = useState(true);
-  const [findOpen, setFindOpen] = useState(false);
-  const [query, setQuery] = useState('');
-  const [caseSensitive, setCaseSensitive] = useState(false);
-  const [hits, setHits] = useState<SearchState>(SEARCH_INITIAL_STATE);
-  const [cursor, setCursor] = useState(0);
+  const search = useDetailSearch(value);
+  const { open: findOpen, setOpen: setFindOpen } = search;
 
   const metrics = useMemo(() => measureText(value), [value]);
   const dirty = value !== baseValue;
@@ -80,7 +64,6 @@ export default function TextValueEditor({
     escHookRef.current = () => {
       if (findOpen) {
         setFindOpen(false);
-        setHits(cancelSearch(hits));
         return;
       }
       onExitEditing();
@@ -88,68 +71,7 @@ export default function TextValueEditor({
     return () => {
       if (escHookRef.current) escHookRef.current = null;
     };
-  }, [escHookRef, findOpen, hits, onExitEditing]);
-
-  /**
-   * 搜索：小文本一次跑完；大文本分块跑，期间的取消位由 UI 控制。
-   *
-   * 🔴 effect 依赖里带上 `value`（草稿在变）：上一次的 run 会在 cleanup 里被丢弃，
-   *    不会把过期结果渲染到界面上。
-   */
-  useEffect(() => {
-    if (!findOpen || query === '') {
-      setHits(SEARCH_INITIAL_STATE);
-      setCursor(0);
-      return;
-    }
-    if (value.length <= SYNC_SEARCH_LIMIT) {
-      setHits(findAllMatches(value, { text: query, caseSensitive }));
-      setCursor(0);
-      return;
-    }
-    let alive = true;
-    let timer: number | null = null;
-    let st: SearchState = SEARCH_INITIAL_STATE;
-    const tick = (): void => {
-      if (!alive) return;
-      st = runSearch(value, { text: query, caseSensitive }, st, SEARCH_CHUNK_CHARS);
-      setHits(st);
-      if (!st.done) timer = window.setTimeout(tick, 0);
-    };
-    tick();
-    return () => {
-      alive = false;
-      if (timer !== null) window.clearTimeout(timer);
-      // 卸载/重跑时把上一次的分块结果作废，避免「旧进度条继续前进」的假象
-      setHits((s) => cancelSearch(s));
-    };
-  }, [findOpen, query, caseSensitive, value]);
-
-  /** 跳到第 n 处命中：浏览器会把 caret 滚进视野，无需手写 scroll 计算 */
-  const gotoHit = (delta: number): void => {
-    const total = hits.matches.length;
-    if (total === 0) return;
-    const next = (cursor + delta + total) % total;
-    setCursor(next);
-    const start = hits.matches[next];
-    const ta = areaRef.current;
-    if (ta) {
-      ta.focus();
-      ta.setSelectionRange(start, start + query.length);
-    }
-  };
-
-  const hitCount = hits.matches.length;
-  const statusText = (): string => {
-    if (query === '') return '输入要查找的内容';
-    if (hits.cancelled) return `已取消（保留找到的 ${hitCount} 处）`;
-    if (!hits.done) {
-      const pct = Math.min(100, Math.floor((hits.scanned / Math.max(1, value.length)) * 100));
-      return `搜索中… 已扫描 ${pct}%（${hitCount} 处）`;
-    }
-    if (hitCount === 0) return '无匹配';
-    return hits.truncated ? `${cursor + 1}/${hitCount}+ 处（命中过多，已截断）` : `第 ${cursor + 1}/${hitCount} 处`;
-  };
+  }, [escHookRef, findOpen, onExitEditing]);
 
   return (
     <div className="cv-editor">
@@ -209,46 +131,10 @@ export default function TextValueEditor({
         </button>
       </div>
 
-      {findOpen ? (
-        <div className="cv-find" data-testid="cv-editor-find">
-          <input
-            ref={findInputRef}
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (isImeComposing(e)) return;
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                gotoHit(e.shiftKey ? -1 : 1);
-              }
-            }}
-            placeholder="查找内容（Esc 取消）"
-            data-testid="cv-editor-find-input"
-          />
-          <label className="cv-find-cs">
-            <input type="checkbox" checked={caseSensitive} onChange={(e) => setCaseSensitive(e.target.checked)} data-testid="cv-editor-find-case" />
-            区分大小写
-          </label>
-          <button type="button" disabled={hitCount === 0} onClick={() => gotoHit(-1)} title={hitCount === 0 ? '没有命中，无法跳转' : '上一处'} data-testid="cv-editor-find-prev">
-            上一个
-          </button>
-          <button type="button" disabled={hitCount === 0} onClick={() => gotoHit(1)} title={hitCount === 0 ? '没有命中，无法跳转' : '下一处'} data-testid="cv-editor-find-next">
-            下一个
-          </button>
-          <button
-            type="button"
-            disabled={hits.done}
-            onClick={() => setHits((s) => cancelSearch(s))}
-            title={hits.done ? '搜索已结束，无需停止' : '停止搜索（已找到的内容保留）'}
-            data-testid="cv-editor-find-stop"
-          >
-            停止
-          </button>
-          <span className="cv-find-status" data-testid="cv-editor-find-status">
-            {statusText()}
-          </span>
-        </div>
-      ) : null}
+      <DetailSearchBar search={search} onNavigate={(start, length) => {
+        areaRef.current?.focus();
+        areaRef.current?.setSelectionRange(start, start + length);
+      }} />
 
       <textarea
         ref={areaRef}

@@ -162,7 +162,7 @@ export default defineConfig({
               // 向导与它独用的预览和 SQL 助手一并按需发布，减少单独分块的 gzip 开销。
               test: /\/(transfer\/(ImportWizard|ExportModal|SqlScriptModal|exportScope|exportSql)\.tsx?|core-import\/src\/(preview\.ts|preview-runtime\.cjs))$/,
             },
-            { name: 'text-detail', test: /\/detail\/(JsonTreeView|TextValueEditor|textSearch|jsonTreeModel)\.tsx?$/ },
+            { name: 'text-detail', test: /\/detail\/(JsonTreeView|TextValueEditor|DetailSearch|textSearch|textMetrics|jsonTreeModel)\.tsx?$/ },
           ],
         },
       },
