@@ -38,6 +38,38 @@ function find(node: unknown, name: string): Control | undefined {
   return find(p.children, name);
 }
 
+it.each(['numeric(7,2)', 'integer(11)', 'real(8,0)'])('打开已有 %s 列显示其实际类型，改换类型时不沿用参数或增加建表选项', dataType => {
+  hooks.slots = [];
+  const props: TableDesignerProps = {
+    backend: {} as TableDesignerProps['backend'], database: 'demo', connId: 'test', databases: [],
+    existingTable: { name: 'orders', kind: 'table', estimatedRows: null, engine: 'InnoDB', collation: null,
+      comment: null, columns: [{ name: 'count', dataType, nullable: false, defaultValue: null, comment: null,
+        isPrimaryKey: false, isUnique: false, autoIncrement: false, charset: null, collation: null }] },
+    readOnly: false, onClose: vi.fn(), onToast: vi.fn(), onSaved: vi.fn(), confirmDanger: vi.fn(),
+  };
+  const render = () => {
+    hooks.i = 0;
+    return TableDesigner(props);
+  };
+  const type = dataType.split('(')[0];
+  const initial = render();
+  expect(renderToStaticMarkup(initial)).toContain('selected="">' + type + '</option>');
+  expect(find(initial, 'designer-save')?.disabled).toBe(true);
+  function typeSelect(node: unknown): Control | undefined {
+    if (Array.isArray(node)) return node.map(typeSelect).find(Boolean);
+    if (!isValidElement<Control & { value?: string }>(node)) return;
+    if (node.type === 'select' && node.props.value === type) return node.props;
+    return typeSelect(node.props.children);
+  }
+  typeSelect(initial)!.onChange({ target: { value: 'smallint' } });
+  const changed = renderToStaticMarkup(render());
+  expect(changed).toContain('MODIFY `count` smallint NOT NULL');
+  expect(changed).not.toContain('>' + type + '</option>');
+  hooks.slots = [];
+  props.existingTable = null;
+  expect(renderToStaticMarkup(render())).not.toContain('>' + type + '</option>');
+});
+
 it('只读连接仍可编辑并查看两种预览，权限切换不丢草稿，直接调用也不能保存', async () => {
   hooks.slots = [];
   const queryRun = vi.fn();

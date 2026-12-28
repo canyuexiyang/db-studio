@@ -187,6 +187,52 @@ describe('buildAlterStatements', () => {
     expect(diff.summary).toEqual([]);
   });
 
+  it.each([
+    'tinyint(1)', 'smallint(6)', 'mediumint(9)', 'int(11)', 'integer(10)', 'bigint(20)',
+    'year(4)', 'bit(64)', 'float(12,0)', 'double(10,3)', 'double(7,6)', 'real(8,0)',
+    'decimal(65,0)', 'decimal(65,30)', 'numeric(7,2)', 'numeric(4,0)',
+  ])('已存在的 %s 保留参数，不因备注或可空切换产生额外的类型变更', type => {
+    for (const sign of /^(year|bit)/.test(type) ? [''] : ['', ' UNSIGNED']) {
+      const dataType = type.toUpperCase() + sign.toLowerCase();
+      const meta = { name: 't', comment: null, engine: null, collation: null,
+        columns: [original.columns[0], { ...original.columns[1], dataType }] };
+      const d = designFromTableMeta('t', meta);
+      const preview = () => buildDesignPreview('db', d, meta);
+      const definition = '`name` ' + type + sign;
+      expect(preview().create.sql).toContain(definition + ' NOT NULL');
+      expect(preview().alter).toEqual({ statements: [], summary: [] });
+      d.columns[0].comment = '其他列';
+      expect(preview().alter.statements).toEqual(["ALTER TABLE `db`.`t` MODIFY `id` bigint UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '其他列'"]);
+      d.columns[0].comment = '';
+      d.columns[1].comment = '说明';
+      expect(preview().alter).toEqual({
+        statements: ['ALTER TABLE `db`.`t` MODIFY ' + definition + " NOT NULL COMMENT '说明'"],
+        summary: ['修改字段 name'],
+      });
+      d.columns[1].comment = '';
+      d.columns[1].nullable = true;
+      expect(preview().alter).toEqual({
+        statements: ['ALTER TABLE `db`.`t` MODIFY ' + definition + ' NULL'], summary: ['修改字段 name（可空）'],
+      });
+      d.columns[1].nullable = false;
+      expect(preview().alter.statements).toEqual([]);
+    }
+  });
+
+  it('保留原数值参数不开放新建列的显示宽度，也不拼入未校验的文本', () => {
+    const d = baseDesign();
+    d.columns.push(col({ name: 'n', type: 'int', length: '10' }));
+    expect(buildCreateTable('db', d).sql).toContain('`n` int NULL');
+    expect(buildAlterStatements('db', 't', original, d).statements).toEqual(['ALTER TABLE `db`.`t` ADD COLUMN `n` int NULL']);
+    const meta = { comment: null, engine: null, collation: null, columns: [{ ...original.columns[2], dataType: 'double(7,0)' }] };
+    for (const key of ['length', 'scale'] as const) {
+      const edited = designFromTableMeta('t', meta);
+      edited.columns[0][key] = '0) COMMENT';
+      expect(buildCreateTable('db', edited).sql).toBeNull();
+      expect(buildAlterStatements('db', 't', meta, edited).statements).toEqual([]);
+    }
+  });
+
   it.each(['next', 'NAME', ' name', 'name ', 'name\t', 'id', '', '  '])('原列改名为 %j 时阻止整批生成，恢复后只修改长度', name => {
     const d = baseDesign();
     const column = d.columns[1];
@@ -273,6 +319,27 @@ describe('buildAlterStatements', () => {
     if (result.ok) throw Error('缺少中断');
     return result.failure;
   }
+
+  it('部分成功后只重试待修改列，不重写已生效的数值声明，外部变更仍须拒绝', async () => {
+    const base = { name: 't', comment: null, engine: null, collation: null, columns: [
+      { ...original.columns[0], dataType: 'integer(11) unsigned' },
+      { ...original.columns[1], dataType: 'double(12,0)' },
+    ] };
+    const d = designFromTableMeta('t', base);
+    d.columns[0].comment = '编号';
+    d.columns[1].nullable = true;
+    const sql = buildDesignPreview('db', d, base).alter.statements;
+    expect(sql).toEqual([
+      "ALTER TABLE `db`.`t` MODIFY `id` integer(11) UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '编号'",
+      'ALTER TABLE `db`.`t` MODIFY `name` double(12,0) NULL',
+    ]);
+    const error = await interrupt(sql, 1);
+    const fresh = { ...base, columns: [{ ...base.columns[0], comment: '编号' }, base.columns[1]] };
+    const next = retryDesign('db', d, base, fresh, error);
+    expect(buildDesignPreview('db', next, fresh).alter.statements).toEqual(sql.slice(1));
+    const drift = { ...fresh, columns: [fresh.columns[0], { ...fresh.columns[1], dataType: 'double(12,2)' }] };
+    expect(() => retryDesign('db', d, base, drift, error)).toThrow();
+  });
 
   it.each([0, 1])('添加复合唯一索引后成功 %i 条，重读仅接受本次变更内的唯一键标志', async executed => {
     const d = designWithKeys();

@@ -364,6 +364,7 @@ export function TableDesigner({
                       </td>
                       <td>
                         <select value={c.type} disabled={saving} onChange={(e) => changeColumnType(c, e.target.value)}>
+                          {/^(integer|numeric|real)$/.test(c.type) && option(c.type)}
                           {TYPE_CHOICES.map(([group, ...types]) => (
                             <optgroup key={group} label={group}>
                               {types.map(option)}

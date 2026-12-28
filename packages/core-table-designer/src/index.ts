@@ -296,7 +296,7 @@ export function validateDesign(d: TableDesign, targets: string[] = []): DesignIs
       // MySQL 允许非主键自增（需有索引），但设计器简化：提示即可
       issue(field, `自增字段 ${c.name} 建议设为主键`, 'warning');
     }
-    if (c.autoIncrement && !/^(tinyint|smallint|mediumint|int|bigint)$/.test(c.type)) {
+    if (c.autoIncrement && !/^(tinyint|smallint|mediumint|int|integer|bigint)$/.test(c.type)) {
       issue(field, `字段 ${c.name}：只有整数类型可以自增`);
     }
 
@@ -365,7 +365,9 @@ const VALUE_FUNCS = /^(NOW\(\)|CURRENT_TIMESTAMP(?:\(\))?|NULL|UUID\(\)|RAND\(\)
 function columnType(c: DesignColumn): string {
   if (MEMBER_TYPE.test(c.type)) return c.memberType!;
   let t = c.type;
-  if (typeSupportsLength(t) && c.length) {
+  // 旧列的整数显示宽度、YEAR(4) 和浮点精度即使不能新建也须保留。
+  // 只拼装已校验的数字，类型切换时沿用原来的清空参数规则。
+  if (c.length && (typeSupportsLength(t) || (c.originalName && (NUMERIC_TYPES.test(t) || t === 'year')))) {
     t += c.scale ? `(${c.length},${c.scale})` : `(${c.length})`;
   }
   if (c.unsigned) t += ' UNSIGNED';
