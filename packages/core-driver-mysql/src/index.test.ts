@@ -415,6 +415,12 @@ describe('元数据 introspect', () => {
       ['varchar(50)', 'CURRENT_TIMESTAMP', 'DEFAULT_GENERATED'],
       ['varchar(50)', 'STORED GENERATED', ''],
       ['varchar(50)', 'concat(1,2)', 'INVISIBLE'],
+      ['varchar(40)', 'INVISIBLE', 'not-INVISIBLE'],
+      ['varchar(40)', null, 'INVISIBLE_COLUMN'],
+      ['varchar(40)', null, "'INVISIBLE'"],
+      ['int', null, 'INVISIBLE;'],
+      ['datetime', 'CURRENT_TIMESTAMP', 'DEFAULT_GENERATED INVISIBLE'],
+      ['int', null, '  iNvIsIbLe\tauto_increment'],
       ['int', null, 'auto_increment'],
     ] as const;
     const d = new MySqlDriver({ host: 'demo', port: 3306, user: 'test', password: null }, {}, {
@@ -434,7 +440,10 @@ describe('元数据 introspect', () => {
     expect(columns.map(c => c.mysqlExpression)).toEqual([
       'virtual', 'stored', 'default', 'default', 'default', 'default', 'default',
       undefined, undefined, undefined, 'default', undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined,
     ]);
+    expect(columns.flatMap((c, i) => c.mysqlInvisible === true ? [i] : [])).toEqual([1, 2, 12, 17, 18]);
+    expect(columns.at(-2)?.autoIncrement).toBe(true);
     expect(columns.map(c => c.defaultValue)).toEqual(fields.map(([, value]) => value));
     expect(columns.at(-1)?.autoIncrement).toBe(true);
   });

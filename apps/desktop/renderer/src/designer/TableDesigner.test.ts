@@ -70,6 +70,28 @@ it.each([['varchar', 'varchar(255)'], ['date', 'date'], ['bigint', 'bigint UNSIG
   },
 );
 
+it('切换已有隐藏列类型时，清除旧类型的补零和宽度，保留 INVISIBLE', () => {
+  hooks.slots = [];
+  const field = { name: 'qty', dataType: 'bigint', nullable: false, defaultValue: null, comment: null,
+    isPrimaryKey: false, isUnique: false, autoIncrement: false, charset: null, collation: null };
+  const props: TableDesignerProps = {
+    backend: {} as TableDesignerProps['backend'], database: 'demo', connId: 'test', databases: [],
+    existingTable: { name: 'orders', kind: 'table', estimatedRows: null, engine: 'InnoDB', collation: null,
+      comment: null, columns: [field, { ...field, name: 'amount', dataType: 'int(8) zerofill', mysqlInvisible: true }] },
+    readOnly: false, onClose: vi.fn(), onToast: vi.fn(), onSaved: vi.fn(), confirmDanger: vi.fn(),
+  };
+  const render = () => {
+    hooks.i = 0;
+    return TableDesigner(props);
+  };
+  const initial = render();
+  expect(find(initial, 'designer-save')?.disabled).toBe(true);
+  typeSelect(initial, 'int')!.onChange({ target: { value: 'date' } });
+  const next = render();
+  expect(find(next, 'designer-save')?.disabled).toBe(false);
+  expect(renderToStaticMarkup(next)).toContain('MODIFY `amount` date NOT NULL INVISIBLE');
+});
+
 it.each(['numeric(7,2)', 'integer(11)', 'real(8,0)'])('打开已有 %s 列显示其实际类型，改换类型时不沿用参数或增加建表选项', dataType => {
   hooks.slots = [];
   const props: TableDesignerProps = {

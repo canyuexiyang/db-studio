@@ -43,6 +43,8 @@ export interface ColumnMeta {
   autoIncrement: boolean;
   /** MySQL 未建模的生成列或默认表达式。只传类别，不用额外的服务器表达式生成 DDL。 */
   mysqlExpression?: 'virtual' | 'stored' | 'default';
+  /** MySQL EXTRA 中明确声明的隐藏列，保留可见性时不复用原始 EXTRA。 */
+  mysqlInvisible?: true;
   /** 字符集（可空） */
   charset: string | null;
   /** 排序规则（可空） */

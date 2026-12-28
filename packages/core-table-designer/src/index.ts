@@ -31,6 +31,7 @@ export interface DesignColumn {
   readonly originalName?: string;
   /** 保留来源标记，复制或切换类型都不能丢失。 */
   readonly mysqlExpression?: ColumnMeta['mysqlExpression'];
+  readonly mysqlInvisible?: true;
   /** 基础类型，如 int / varchar / decimal */
   type: string;
   /** 仅从原表读取的 ENUM / SET 声明，保留引号和成员间隔。生成前必须完整校验。 */
@@ -289,6 +290,10 @@ export function validateDesign(d: TableDesign, targets: string[] = [], base?: Or
     if (c.originalName !== undefined && c.name !== c.originalName) issue(field, `不支持将已有字段「${c.originalName}」改名`);
     // 仅允许保留原列或显式删除。基线也要核对，以免替换草稿字段时丢失来源标记。
     const o = originals.get(key);
+    if ((base && c.mysqlInvisible !== o?.mysqlInvisible) ||
+        (c.mysqlInvisible !== undefined && (c.mysqlInvisible !== true || !c.originalName))) {
+      issue(field, `不支持更改字段 ${c.name} 的可见性`);
+    }
     if ((c.mysqlExpression || o?.mysqlExpression) && (!o || c.originalName !== o.name ||
         c.mysqlExpression !== o.mysqlExpression || c.isPrimaryKey !== o.isPrimaryKey ||
         c.defaultValue !== o.defaultValue || columnChange(o, c) !== undefined)) {
@@ -392,23 +397,19 @@ function columnType(c: DesignColumn): string {
   return t;
 }
 
-function columnDefault(c: DesignColumn): string {
-  if (c.defaultValue === null) return '';
-  const v = c.defaultValue.trim();
-  if (v && (supportsUnsigned(c.type) || c.type === 'bit' || VALUE_FUNCS.test(v))) {
-    return ` DEFAULT ${v}`;
-  }
-  return ` DEFAULT '${v.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
-}
-
 function columnDef(c: DesignColumn): string {
-  // 顺序按 MySQL 语法：类型 → 字符集/排序规则 → NULL → 默认 → 自增 → 注释
+  // 顺序按 MySQL 语法：类型 → 字符集/排序规则 → NULL → 默认 → 可见性 → 自增 → 注释
   // 🔴 CHARACTER SET 必须在 NULL/NOT NULL 之前（真库实测：反了是 ER_PARSE_ERROR）
   let s = `${quoteIdentifier(c.name)} ${columnType(c)}`;
   if (c.charset) s += ` CHARACTER SET ${c.charset}`;
   if (c.collation) s += ` COLLATE ${c.collation}`;
   s += c.nullable ? ' NULL' : ' NOT NULL';
-  s += columnDefault(c);
+  if (c.defaultValue !== null) {
+    const v = c.defaultValue.trim();
+    const bare = v && (supportsUnsigned(c.type) || c.type === 'bit' || VALUE_FUNCS.test(v));
+    s += ' DEFAULT ' + (bare ? v : `'${v.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`);
+  }
+  if (c.mysqlInvisible) s += ' INVISIBLE';
   if (c.autoIncrement) s += ' AUTO_INCREMENT';
   if (c.comment) s += ` COMMENT '${c.comment.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
   return s;
@@ -483,6 +484,7 @@ interface OriginalTable {
     comment: string | null; isPrimaryKey: boolean; autoIncrement: boolean; isUnique?: boolean;
     charset: string | null; collation: string | null;
     mysqlExpression?: ColumnMeta['mysqlExpression'];
+    mysqlInvisible?: true;
   }[];
 }
 
@@ -571,7 +573,8 @@ function alterDiff(database: string, tableName: string, original: OriginalTable,
     const change = columnChange(o, c);
     if (change !== undefined) {
       if (append(`MODIFY ${columnDef(c)}`, `修改字段 ${c.name}${change}`)) {
-        columns!.set(o.name, { name: o.name, defaultValue: c.defaultValue, isPrimaryKey: o.isPrimaryKey, isUnique: o.isUnique });
+        columns!.set(o.name, { name: o.name, defaultValue: c.defaultValue, isPrimaryKey: o.isPrimaryKey,
+          isUnique: o.isUnique, mysqlInvisible: o.mysqlInvisible });
       }
     }
   }
@@ -614,8 +617,8 @@ export function retryDesign(database: string, d: TableDesign, base: OriginalTabl
   const { statements } = alterDiff(database, base.name, base, d, columns, executed);
   const next = rebaseColumns(d, table, failure);
   if (table.name !== base.name || columns.size !== table.columns.length ||
-    [...columns.values()].some((c, i) => c.mysqlExpression !== table.columns[i].mysqlExpression ||
-      (Object.keys(c) as (keyof typeof c)[]).some(k =>
+    [...columns.values()].some((c, i) =>
+      (['mysqlExpression', 'mysqlInvisible', ...Object.keys(c)] as (keyof typeof c)[]).some(k =>
       (k !== 'isUnique' || (c[k] != null && table.columns[i][k] != null)) && c[k] !== table.columns[i][k])) ||
     JSON.stringify(buildDesignPreview(database, next, table).alter.statements) !== JSON.stringify(statements.slice(executed))) {
     throw new Error();
@@ -721,6 +724,7 @@ export function designFromTableMeta(tableName: string, meta: OriginalTable & {
       name: c.name,
       originalName: c.name,
       mysqlExpression: c.mysqlExpression,
+      mysqlInvisible: c.mysqlInvisible,
       type, length, scale, unsigned, zeroFill: unsigned && !!zero,
       memberType: MEMBER_TYPE.test(type) ? c.dataType.trim().replace(/^[a-z]+/i, type) : undefined,
       nullable: c.nullable,

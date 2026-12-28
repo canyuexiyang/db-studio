@@ -362,6 +362,113 @@ describe('buildAlterStatements', () => {
     return result.failure;
   }
 
+  function hiddenTable() {
+    return { name: 't', comment: null, engine: 'InnoDB', collation: null, columns: [
+      original.columns[0], { ...original.columns[1], dataType: 'smallint(5) unsigned zerofill',
+        defaultValue: '00007', mysqlInvisible: true as const }, original.columns[2],
+    ] };
+  }
+
+  it('隐藏列在完整建表、克隆、改可空或注释时保留可见性，不制造其他变更', () => {
+    const base = hiddenTable();
+    const d = designFromTableMeta('t', base);
+    const preview = () => buildDesignPreview('db', d, base);
+    const def = '`name` smallint(5) UNSIGNED ZEROFILL NOT NULL DEFAULT 00007 INVISIBLE';
+    expect(d.columns[1].mysqlInvisible).toBe(true);
+    expect(preview().create.sql).toContain(def);
+    expect(buildCreateTable('db', { ...structuredClone(d), tableName: 'copy' }).sql).toContain(def);
+    expect(preview().alter.statements).toEqual([]);
+    d.columns[2].comment = '别列';
+    expect(preview().alter.statements).toEqual(["ALTER TABLE `db`.`t` MODIFY `legacy` int NULL COMMENT '别列'"]);
+    d.columns[2].comment = '';
+    d.columns[1].comment = '备注';
+    expect(preview().alter.statements).toEqual(["ALTER TABLE `db`.`t` MODIFY " + def + " COMMENT '备注'"]);
+    d.columns[1].nullable = true;
+    expect(buildAlterStatements('db', 't', base, d).statements).toEqual([
+      "ALTER TABLE `db`.`t` MODIFY `name` smallint(5) UNSIGNED ZEROFILL NULL DEFAULT 00007 INVISIBLE COMMENT '备注'",
+    ]);
+  });
+
+  it('不能改动已有列的可见性标记，也不能在新列或克隆中拼接任意属性', () => {
+    const base = hiddenTable();
+    for (const [index, mysqlInvisible] of [[0, true], [1, undefined]] as const) {
+      const d = designFromTableMeta('t', base);
+      d.columns[2].comment = '不应部分提交';
+      d.columns[index] = { ...d.columns[index], mysqlInvisible };
+      const { create, alter } = buildDesignPreview('db', d, base);
+      expect(create.issues.some(i => i.level === 'error' && /隐藏|可见/.test(i.message))).toBe(true);
+      expect(create.sql).toBeNull();
+      expect(alter.statements).toEqual([]);
+      expect(buildAlterStatements('db', 't', base, d).statements).toEqual([]);
+    }
+    const clone = designFromTableMeta('copy', base);
+    clone.columns[1] = { ...clone.columns[1], mysqlInvisible: 'INVISIBLE UNKNOWN' as unknown as true };
+    expect(buildCreateTable('db', clone).sql).toBeNull();
+    clone.columns[1] = { ...clone.columns[1], mysqlInvisible: true, originalName: undefined };
+    expect(buildCreateTable('db', clone).sql).toBeNull();
+  });
+
+  it('重读核对已修改与未修改的隐藏列，拒绝可见性漂移', async () => {
+    const base = hiddenTable();
+    const d = designFromTableMeta('t', base);
+    d.columns[1].comment = '已修改';
+    d.columns[2].comment = '未完成';
+    const sql = buildDesignPreview('db', d, base).alter.statements;
+    const failure = await interrupt(sql, 1);
+    const fresh = { ...base, columns: [base.columns[0], { ...base.columns[1], comment: '已修改' }, base.columns[2]] };
+    const next = retryDesign('db', d, base, fresh, failure);
+    expect(buildDesignPreview('db', next, fresh).alter.statements).toEqual(sql.slice(1));
+    for (const [index, mysqlInvisible] of [[0, true], [1, undefined], [2, true]] as const) {
+      const changed = { ...fresh, columns: fresh.columns.map((c, i) => i === index ? { ...c, mysqlInvisible } : c) };
+      expect(() => retryDesign('db', d, base, changed, failure)).toThrow();
+    }
+  });
+
+  it('已有隐藏自增主键、时间默认值、普通空串和可见列均保留各自属性', () => {
+    const base = { ...hiddenTable(), columns: [
+      { ...original.columns[0], mysqlInvisible: true as const },
+      { ...original.columns[1], defaultValue: '' },
+      { ...original.columns[2], dataType: 'timestamp', defaultValue: 'CURRENT_TIMESTAMP', mysqlInvisible: true as const },
+    ] };
+    const d = designFromTableMeta('t', base);
+    const { create, alter } = buildDesignPreview('db', d, base);
+    expect(alter.statements).toEqual([]);
+    expect(create.sql).toContain([
+      '`id` bigint UNSIGNED NOT NULL INVISIBLE AUTO_INCREMENT,',
+      "  `name` varchar(64) NOT NULL DEFAULT '',",
+      '  `legacy` timestamp NULL DEFAULT CURRENT_TIMESTAMP INVISIBLE,',
+    ].join('\n'));
+    d.columns[2].comment = "时间'戳";
+    expect(buildAlterStatements('db', 't', base, d).statements).toEqual([
+      "ALTER TABLE `db`.`t` MODIFY `legacy` timestamp NULL DEFAULT CURRENT_TIMESTAMP INVISIBLE COMMENT '时间''戳'",
+    ]);
+  });
+
+  it('已经执行的可见列若在重读时意外隐藏，不因仅剩新增索引就放行', async () => {
+    const base = hiddenTable();
+    const d = designFromTableMeta('t', base);
+    d.columns[0].comment = '已改';
+    d.indexes.push({ ...emptyIndex(), columns: [{ column: 'legacy', prefixLength: '' }] });
+    const sql = buildDesignPreview('db', d, base).alter.statements;
+    const failure = await interrupt(sql, 1);
+    const fresh = { ...base, columns: [{ ...base.columns[0], comment: '已改' }, ...base.columns.slice(1)] };
+    expect(retryDesign('db', d, base, fresh, failure).indexes).toEqual(d.indexes);
+    const drift = { ...fresh, columns: [{ ...fresh.columns[0], mysqlInvisible: true as const }, ...fresh.columns.slice(1)] };
+    expect(() => retryDesign('db', d, base, drift, failure)).toThrow();
+  });
+
+  it.each(['virtual', 'stored', 'default'] as const)('隐藏的 %s 仍受生成列和默认表达式保护', kind => {
+    const base = expressionTable(kind);
+    const hidden = { ...base, columns: base.columns.map((c, i) => i === 2 ? { ...c, mysqlInvisible: true as const } : c) };
+    const d = designFromTableMeta('t', hidden);
+    expect(d.columns[2].mysqlInvisible).toBe(true);
+    expect(buildDesignPreview('db', d, hidden).create.sql).toBeNull();
+    d.columns[1].comment = '别列';
+    expect(buildDesignPreview('db', d, hidden).alter.statements).toHaveLength(1);
+    d.columns[2].comment = '禁止';
+    expect(buildDesignPreview('db', d, hidden).alter.statements).toEqual([]);
+  });
+
   function expressionTable(mysqlExpression: 'virtual' | 'stored' | 'default') {
     const special = { ...original.columns[2], mysqlExpression,
       defaultValue: mysqlExpression === 'default' ? '(`id` + 5)' : null };
