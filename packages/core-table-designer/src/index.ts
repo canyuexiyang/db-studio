@@ -18,6 +18,7 @@
  */
 
 import { identifierIssue, quoteIdentifier, quoteQualified } from '@dbstudio/core-sql-ident';
+import type { ColumnMeta } from '@dbstudio/core-schema-cache';
 
 // ---------- 模型 ----------
 
@@ -28,6 +29,8 @@ export interface DesignColumn {
   name: string;
   /** 已落表的原名随行移动，不能按位置或改后的名字猜测列身份。 */
   readonly originalName?: string;
+  /** 保留来源标记，复制或切换类型都不能丢失。 */
+  readonly mysqlExpression?: ColumnMeta['mysqlExpression'];
   /** 基础类型，如 int / varchar / decimal */
   type: string;
   /** 仅从原表读取的 ENUM / SET 声明，保留引号和成员间隔。生成前必须完整校验。 */
@@ -242,7 +245,7 @@ function invalidMembers(c: DesignColumn): boolean {
   return true;
 }
 
-export function validateDesign(d: TableDesign, targets: string[] = []): DesignIssue[] {
+export function validateDesign(d: TableDesign, targets: string[] = [], base?: OriginalTable): DesignIssue[] {
   const issues: DesignIssue[] = [];
   function issue(field: string, message: string, level: DesignIssue['level'] = 'error') {
     issues.push({ level, field, message });
@@ -270,6 +273,7 @@ export function validateDesign(d: TableDesign, targets: string[] = []): DesignIs
     issue('columns', '至少需要一列');
   }
 
+  const originals = columnsByName(base);
   const seen = new Map<string, DesignColumn>();
   for (const c of d.columns) {
     const field = `col:${c.key}`;
@@ -283,6 +287,13 @@ export function validateDesign(d: TableDesign, targets: string[] = []): DesignIs
       seen.set(key, c);
     }
     if (c.originalName !== undefined && c.name !== c.originalName) issue(field, `不支持将已有字段「${c.originalName}」改名`);
+    // 仅允许保留原列或显式删除。基线也要核对，以免替换草稿字段时丢失来源标记。
+    const o = originals.get(key);
+    if ((c.mysqlExpression || o?.mysqlExpression) && (!o || c.originalName !== o.name ||
+        c.mysqlExpression !== o.mysqlExpression || c.isPrimaryKey !== o.isPrimaryKey ||
+        c.defaultValue !== o.defaultValue || columnChange(o, c) !== undefined)) {
+      issue(field, `不支持修改生成列或带表达式默认值的字段 ${c.name}，请用 SQL 编辑器`);
+    }
 
     if (!c.type) {
       issue(field, '字段类型不能为空');
@@ -436,11 +447,11 @@ export interface CreateDdlResult {
 
 /**
  * 生成 CREATE TABLE（新表保存）。
- * 返回 null + issues 表示有校验错误，不能执行。
+ * 编辑模式下无法完整还原生成列时，只关闭完整预览，仍允许校验通过的差异。
  */
 export function buildCreateTable(database: string, d: TableDesign, base?: (OriginalTable & { name: string }) | null): CreateDdlResult {
-  const issues = validateDesign(d, base ? targets(database, base.name, base) : [database]).filter(i => i.level === 'error');
-  if (issues.length) return { sql: null, issues };
+  const issues = validateDesign(d, base ? targets(database, base.name, base) : [database], base ?? undefined).filter(i => i.level === 'error');
+  if (issues.length || d.columns.some(c => c.mysqlExpression)) return { sql: null, issues };
 
   const parts = d.columns.map(columnDef);
   const pk = d.columns.filter((c) => c.isPrimaryKey);
@@ -471,7 +482,19 @@ interface OriginalTable {
     name: string; dataType: string; nullable: boolean; defaultValue: string | null;
     comment: string | null; isPrimaryKey: boolean; autoIncrement: boolean; isUnique?: boolean;
     charset: string | null; collation: string | null;
+    mysqlExpression?: ColumnMeta['mysqlExpression'];
   }[];
+}
+
+function columnsByName(base?: OriginalTable) {
+  return new Map(base?.columns.map(c => [c.name.toLowerCase(), c]));
+}
+
+/** undefined 表示定义不变。仅修改注释等属性时，摘要后缀为空串。 */
+function columnChange(o: OriginalTable['columns'][number], c: DesignColumn) {
+  const change = (normalizeType(o.dataType) !== normalizeType(columnType(c)) ? '（类型）' : '') +
+    (o.nullable !== c.nullable ? '（可空）' : '') + (o.autoIncrement !== c.autoIncrement ? '（自增）' : '');
+  if (change || (['defaultValue', 'comment', 'charset', 'collation'] as const).some(k => (o[k] ?? '') !== (c[k] ?? ''))) return change;
 }
 
 /** DROP 引用的原始列不一定仍留在草稿中。 */
@@ -482,7 +505,7 @@ function targets(database: string, name: string, base: OriginalTable) {
 /** 两个预览共享同一次校验。编辑中有错误时不拼装任何差异，避免显示部分变更。 */
 export function buildDesignPreview(database: string, design: TableDesign, base: (OriginalTable & { name: string }) | null) {
   const create = buildCreateTable(database, design, base);
-  const alter = base && create.sql ? alterDiff(database, base.name, base, design) : { statements: [], summary: [] };
+  const alter = base && !create.issues.length ? alterDiff(database, base.name, base, design) : { statements: [], summary: [] };
   return { create, alter };
 }
 
@@ -503,7 +526,7 @@ export function buildAlterStatements(
   original: OriginalTable,
   design: TableDesign,
 ): AlterDiff {
-  if (validateDesign(design, targets(database, tableName, original)).some(i => i.level === 'error')) return { statements: [], summary: [] };
+  if (validateDesign(design, targets(database, tableName, original), original).some(i => i.level === 'error')) return { statements: [], summary: [] };
   return alterDiff(database, tableName, original, design);
 }
 
@@ -521,7 +544,7 @@ function alterDiff(database: string, tableName: string, original: OriginalTable,
     return stmts.length <= executed;
   }
 
-  const origByName = new Map(original.columns.map((c) => [c.name.toLowerCase(), c]));
+  const origByName = columnsByName(original);
 
   // ADD COLUMN
   for (const c of design.columns) {
@@ -545,9 +568,8 @@ function alterDiff(database: string, tableName: string, original: OriginalTable,
     const o = origByName.get(columnKey(c));
     if (!o) continue; // 新列已走 ADD
 
-    const change = (normalizeType(o.dataType) !== normalizeType(columnType(c)) ? '（类型）' : '') +
-      (o.nullable !== c.nullable ? '（可空）' : '') + (o.autoIncrement !== c.autoIncrement ? '（自增）' : '');
-    if (change || (['defaultValue', 'comment', 'charset', 'collation'] as const).some(k => (o[k] ?? '') !== (c[k] ?? ''))) {
+    const change = columnChange(o, c);
+    if (change !== undefined) {
       if (append(`MODIFY ${columnDef(c)}`, `修改字段 ${c.name}${change}`)) {
         columns!.set(o.name, { name: o.name, defaultValue: c.defaultValue, isPrimaryKey: o.isPrimaryKey, isUnique: o.isUnique });
       }
@@ -586,12 +608,14 @@ function alterDiff(database: string, tableName: string, original: OriginalTable,
  * 尚未修改或删除的原列还要逐项核实，避免相同的 MODIFY/DROP 覆盖外部修改。 */
 export function retryDesign(database: string, d: TableDesign, base: OriginalTable & { name: string },
   table: OriginalTable & { name: string }, failure: AlterRunFailure) {
+  if (validateDesign(d, [], base).some(i => i.level === 'error')) throw new Error();
   const columns = new Map(base.columns.map(c => [c.name, { ...c }]));
   const { executed } = failure;
   const { statements } = alterDiff(database, base.name, base, d, columns, executed);
   const next = rebaseColumns(d, table, failure);
   if (table.name !== base.name || columns.size !== table.columns.length ||
-    [...columns.values()].some((c, i) => (Object.keys(c) as (keyof typeof c)[]).some(k =>
+    [...columns.values()].some((c, i) => c.mysqlExpression !== table.columns[i].mysqlExpression ||
+      (Object.keys(c) as (keyof typeof c)[]).some(k =>
       (k !== 'isUnique' || (c[k] != null && table.columns[i][k] != null)) && c[k] !== table.columns[i][k])) ||
     JSON.stringify(buildDesignPreview(database, next, table).alter.statements) !== JSON.stringify(statements.slice(executed))) {
     throw new Error();
@@ -684,22 +708,10 @@ function normalizeType(dataType: string): string {
 }
 
 /** 从 TableMeta（introspect 形态）构造设计态（编辑已有表的入口） */
-export function designFromTableMeta(tableName: string, meta: {
+export function designFromTableMeta(tableName: string, meta: OriginalTable & {
   comment: string | null;
   engine: string | null;
   collation: string | null;
-  columns: {
-    name: string;
-    dataType: string;
-    nullable: boolean;
-    defaultValue: string | null;
-    comment: string | null;
-    isPrimaryKey: boolean;
-    isUnique: boolean;
-    autoIncrement: boolean;
-    charset: string | null;
-    collation: string | null;
-  }[];
 }): TableDesign {
   const columns: DesignColumn[] = meta.columns.map((c) => {
     const [, type = '', length = '', scale = '', sign, zero] = columnParameters(c.dataType);
@@ -708,6 +720,7 @@ export function designFromTableMeta(tableName: string, meta: {
       key: nextKey(),
       name: c.name,
       originalName: c.name,
+      mysqlExpression: c.mysqlExpression,
       type, length, scale, unsigned, zeroFill: unsigned && !!zero,
       memberType: MEMBER_TYPE.test(type) ? c.dataType.trim().replace(/^[a-z]+/i, type) : undefined,
       nullable: c.nullable,

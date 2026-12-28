@@ -96,6 +96,55 @@ it.each(['numeric(7,2)', 'integer(11)', 'real(8,0)'])('打开已有 %s 列显示
   expect(renderToStaticMarkup(render())).not.toContain('>' + type + '</option>');
 });
 
+it.each(['stored', 'virtual', 'default'] as const)('已有 %s 列时区分完整预览与可安全保存的差异', async mysqlExpression => {
+  hooks.slots = [];
+  const queryRun = vi.fn();
+  const confirmDanger = vi.fn().mockResolvedValue(false);
+  const field = { name: 'qty', dataType: 'int', nullable: false, defaultValue: null, comment: null,
+    isPrimaryKey: false, isUnique: false, autoIncrement: false, charset: null, collation: null };
+  const props: TableDesignerProps = {
+    backend: { queryRun } as unknown as TableDesignerProps['backend'], database: 'demo', connId: 'test', databases: [],
+    existingTable: { name: 'orders', kind: 'table', estimatedRows: null, engine: 'InnoDB', collation: null,
+      comment: null, columns: [field, { ...field, name: 'cost', dataType: 'bigint', mysqlExpression,
+        defaultValue: mysqlExpression === 'default' ? '(`qty` + 3)' : null }] },
+    readOnly: false, onClose: vi.fn(), onToast: vi.fn(), onSaved: vi.fn(), confirmDanger,
+  };
+  const render = () => {
+    hooks.i = 0;
+    return TableDesigner(props);
+  };
+  const get = (name: string) => find(render(), name)!;
+  expect(renderToStaticMarkup(render())).toContain('无结构改动');
+  get('完整 DDL').onClick();
+  expect(renderToStaticMarkup(render())).not.toContain('CREATE TABLE');
+  expect(renderToStaticMarkup(render())).toMatch(/生成列|表达式/);
+  get('差异视图').onClick();
+  typeSelect(render(), 'int')!.onChange({ target: { value: 'smallint' } });
+  expect(get('designer-save').disabled).toBe(false);
+  expect(renderToStaticMarkup(render())).toContain('MODIFY `qty` smallint NOT NULL');
+  typeSelect(render(), 'bigint')!.onChange({ target: { value: 'tinyint' } });
+  expect(renderToStaticMarkup(render())).not.toMatch(/MODIFY|CREATE TABLE/);
+  expect(get('designer-save').disabled).toBe(true);
+  expect(get('designer-save').title).toMatch(/生成列|表达式/);
+  await get('designer-save').onClick();
+  expect(confirmDanger).not.toHaveBeenCalled();
+  typeSelect(render(), 'tinyint')!.onChange({ target: { value: 'bigint' } });
+  await get('designer-save').onClick();
+  expect(confirmDanger).toHaveBeenCalledOnce();
+  expect(confirmDanger.mock.calls[0][0].statements).toEqual(['ALTER TABLE `demo`.`orders` MODIFY `qty` smallint NOT NULL']);
+  expect(queryRun).not.toHaveBeenCalled();
+
+  // 只有显式删除整列才能生成 DROP，仍须二次手输目标表名。
+  hooks.slots = [];
+  props.existingTable!.columns.reverse();
+  get('删除字段').onClick();
+  await get('designer-save').onClick();
+  expect(confirmDanger.mock.calls[1][0]).toMatchObject({
+    requireText: 'orders', statements: ['ALTER TABLE `demo`.`orders` DROP COLUMN `cost`'],
+  });
+  expect(queryRun).not.toHaveBeenCalled();
+});
+
 it('只读连接仍可编辑并查看两种预览，权限切换不丢草稿，直接调用也不能保存', async () => {
   hooks.slots = [];
   const queryRun = vi.fn();

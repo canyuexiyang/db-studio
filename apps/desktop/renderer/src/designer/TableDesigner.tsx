@@ -229,9 +229,9 @@ export function TableDesigner({
   // ---------- 渲染 ----------
   const colNames = design.columns.map((c) => c.name).filter(Boolean);
 
-  const ddlPreview = create.sql && isEdit && ddlView === 'diff'
+  const ddlPreview = errors.length ? '-- 校验未通过' : isEdit && ddlView === 'diff'
     ? statements.map(s => s + ';').join('\n') || '-- 无结构改动'
-    : create.sql ?? '-- 校验未通过';
+    : create.sql ?? '-- 含生成列或表达式默认值，无法生成完整 DDL';
 
   return (
     <div className="modal-mask" onClick={close}>

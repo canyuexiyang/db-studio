@@ -863,6 +863,14 @@ export class MySqlDriver {
         charset: r[9] != null ? String(r[9]) : null,
         collation: r[10] != null ? String(r[10]) : null,
       };
+      // DEFAULT_GENERATED 也用于普通时间默认值。仅排除可原样重建、无其他附加属性的形式。
+      if (/\bVIRTUAL\s+GENERATED\b/i.test(extra)) col.mysqlExpression = 'virtual';
+      else if (/\bSTORED\s+GENERATED\b/i.test(extra)) col.mysqlExpression = 'stored';
+      else if (/\bDEFAULT_GENERATED\b/i.test(extra) && !(
+        /^DEFAULT_GENERATED$/i.test(extra.trim()) &&
+        /^(datetime|timestamp)(?:\(0\))?$/i.test(col.dataType) &&
+        /^(CURRENT_TIMESTAMP(?:\(\))?|NOW\(\))$/i.test(col.defaultValue ?? '')
+      )) col.mysqlExpression = 'default';
       meta.columns.push(col);
     }
 

@@ -41,6 +41,8 @@ export interface ColumnMeta {
   isUnique: boolean;
   /** 是否自增 */
   autoIncrement: boolean;
+  /** MySQL 未建模的生成列或默认表达式。只传类别，不用额外的服务器表达式生成 DDL。 */
+  mysqlExpression?: 'virtual' | 'stored' | 'default';
   /** 字符集（可空） */
   charset: string | null;
   /** 排序规则（可空） */

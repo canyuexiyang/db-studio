@@ -362,6 +362,80 @@ describe('buildAlterStatements', () => {
     return result.failure;
   }
 
+  function expressionTable(mysqlExpression: 'virtual' | 'stored' | 'default') {
+    const special = { ...original.columns[2], mysqlExpression,
+      defaultValue: mysqlExpression === 'default' ? '(`id` + 5)' : null };
+    return { name: 't', comment: null, engine: 'InnoDB', collation: null,
+      columns: [original.columns[0], original.columns[1], special] };
+  }
+
+  it.each(['virtual', 'stored', 'default'] as const)('保护 %s 列，保留普通差异、显式删除，拒绝不完整复制', kind => {
+    const base = expressionTable(kind);
+    const d = designFromTableMeta('t', base);
+    const preview = () => buildDesignPreview('db', d, base);
+    const direct = () => buildAlterStatements('db', 't', base, d);
+    expect(d.columns[2].mysqlExpression).toBe(kind);
+    expect(preview().create.sql).toBeNull();
+    expect(preview().create.issues).toEqual([]);
+    expect(preview().alter.statements).toEqual([]);
+    expect(direct()).toEqual(preview().alter);
+    const copy = buildCreateTable('db', { ...structuredClone(d), tableName: 'copy' });
+    expect(copy.sql).toBeNull();
+    expect(copy.issues[0].message).toMatch(/生成列|表达式/);
+    d.columns[1].comment = '普通列';
+    expect(direct().statements).toEqual(["ALTER TABLE `db`.`t` MODIFY `name` varchar(64) NOT NULL COMMENT '普通列'"]);
+    expect(preview().alter).toEqual(direct());
+    expect(preview().create.issues).toEqual([]);
+    const protectedColumn = d.columns[2];
+    for (const patch of [{ comment: '修改' }, { nullable: false }, { type: 'bigint' },
+      { isPrimaryKey: true, nullable: false }, { defaultValue: '' }, { defaultValue: '0' },
+      { mysqlExpression: undefined }, { originalName: undefined }, { charset: 'utf8mb4' }]) {
+      d.columns[2] = { ...protectedColumn, ...patch };
+      expect(preview().create.issues.some(i => i.level === 'error' && /生成列|表达式/.test(i.message))).toBe(true);
+      expect(preview().create.sql).toBeNull();
+      expect(direct()).toEqual({ statements: [], summary: [] });
+      expect(preview().alter).toEqual(direct());
+    }
+    d.columns[2] = protectedColumn;
+    expect(direct().statements).toHaveLength(1);
+    d.columns.pop();
+    d.columns[1].comment = '';
+    expect(preview().alter.statements).toEqual(['ALTER TABLE `db`.`t` DROP COLUMN `legacy`']);
+    d.columns.push({ ...protectedColumn, name: 'new_name', originalName: undefined });
+    expect(direct().statements).toEqual([]);
+    expect(preview().create.sql).toBeNull();
+  });
+
+  it('部分成功后可继续修改普通列，受保护标志新增、变化或消失时必须重新打开', async () => {
+    const base = expressionTable('virtual');
+    const d = designFromTableMeta('t', base);
+    d.columns[0].comment = '已改';
+    d.columns[1].comment = '待改';
+    const sql = buildDesignPreview('db', d, base).alter.statements;
+    expect(sql).toHaveLength(2);
+    const failure = await interrupt(sql, 1);
+    const fresh = { ...base, columns: [{ ...base.columns[0], comment: '已改' }, ...base.columns.slice(1)] };
+    const next = retryDesign('db', d, base, fresh, failure);
+    expect(buildDesignPreview('db', next, fresh).alter.statements).toEqual(sql.slice(1));
+    next.columns[2].comment = '不应写入';
+    expect(buildAlterStatements('db', 't', fresh, next).statements).toEqual([]);
+    expect(() => retryDesign('db', next, fresh, fresh, failure)).toThrow();
+    for (const [index, mysqlExpression] of [[0, 'default'], [1, 'virtual'], [2, 'stored'], [2, undefined]] as const) {
+      const changed = { ...fresh, columns: fresh.columns.map((c, i) => i === index ? { ...c, mysqlExpression } : c) };
+      expect(() => retryDesign('db', d, base, changed, failure)).toThrow();
+    }
+  });
+
+  it('仅凭普通字符串长得像函数或表达式，不能禁止编辑或将该文本当成可执行默认值', () => {
+    const normal = { ...original.columns[1], defaultValue: 'concat(1,2)' };
+    const base = { name: 't', engine: null, collation: null, comment: null, columns: [normal] };
+    const d = designFromTableMeta('t', base);
+    d.columns[0].comment = '文本';
+    const { create, alter } = buildDesignPreview('db', d, base);
+    expect(create.sql).toContain("DEFAULT 'concat(1,2)'");
+    expect(alter.statements).toEqual(["ALTER TABLE `db`.`t` MODIFY `name` varchar(64) NOT NULL DEFAULT 'concat(1,2)' COMMENT '文本'"]);
+  });
+
   it('部分成功后只重试待修改列，不重写已生效的数值声明，外部变更仍须拒绝', async () => {
     const base = { name: 't', comment: null, engine: null, collation: null, columns: [
       { ...original.columns[0], dataType: 'integer(11) unsigned' },

@@ -400,6 +400,45 @@ describe('网格打开 SQL 构造（§6.3.1）', () => {
 });
 
 describe('元数据 introspect', () => {
+  it.each([undefined, 'ledger'])('按 EXTRA 识别生成列和表达式默认值，单表范围 %s 与整库一致', async scope => {
+    const fields = [
+      ['int', null, 'VIRTUAL GENERATED'],
+      ['int', null, 'stored generated INVISIBLE'],
+      ['varchar(70)', "concat('item',`qty`)", 'DEFAULT_GENERATED INVISIBLE'],
+      ['int', '(`qty` + 5)', 'DEFAULT_GENERATED'],
+      ['date', 'curdate()', 'DEFAULT_GENERATED'],
+      ['timestamp(3)', 'CURRENT_TIMESTAMP(3)', 'DEFAULT_GENERATED'],
+      ['timestamp', 'CURRENT_TIMESTAMP', 'DEFAULT_GENERATED on update CURRENT_TIMESTAMP'],
+      ['datetime', 'CURRENT_TIMESTAMP()', 'DEFAULT_GENERATED'],
+      ['timestamp(0)', 'current_timestamp', 'default_generated'],
+      ['datetime', 'NOW()', 'DEFAULT_GENERATED'],
+      ['varchar(50)', 'CURRENT_TIMESTAMP', 'DEFAULT_GENERATED'],
+      ['varchar(50)', 'STORED GENERATED', ''],
+      ['varchar(50)', 'concat(1,2)', 'INVISIBLE'],
+      ['int', null, 'auto_increment'],
+    ] as const;
+    const d = new MySqlDriver({ host: 'demo', port: 3306, user: 'test', password: null }, {}, {
+      loadModule: async () => fakeModule(sql => {
+        if (sql.includes('SELECT VERSION()')) return versionOnly();
+        if (sql.includes('information_schema.TABLES')) return [[['bench', 'ledger', 'BASE TABLE', 'InnoDB', 1, '', null]], []];
+        if (sql.includes('information_schema.COLUMNS')) {
+          expect(sql).toContain('EXTRA');
+          return [fields.map(([type, value, extra], i) => ['bench', 'ledger', 'c' + i, type, 'YES', value, '', '', extra, null, null]), []];
+        }
+        return [[], []];
+      }),
+    });
+    await d.connect();
+    const columns = (await d.introspect(['bench'], scope))[0].tables[0].columns;
+    await d.close();
+    expect(columns.map(c => c.mysqlExpression)).toEqual([
+      'virtual', 'stored', 'default', 'default', 'default', 'default', 'default',
+      undefined, undefined, undefined, 'default', undefined, undefined, undefined,
+    ]);
+    expect(columns.map(c => c.defaultValue)).toEqual(fields.map(([, value]) => value));
+    expect(columns.at(-1)?.autoIncrement).toBe(true);
+  });
+
   it('把 information_schema 结果组装成 DatabaseMeta[]', async () => {
     const d = new MySqlDriver(
       { host: 'h', port: 3306, user: 'u', password: null },
