@@ -311,6 +311,73 @@ describe('只提交被编辑的单元格（头号红线）', () => {
   });
 });
 
+describe('MySQL 唯一键必须按原值逐行确认', () => {
+  const table = compositeUniqueTable();
+  table.columns[0].nullable = true;
+  const single = pkTable({ columns: [col('a', { isUnique: true }), col('v')] });
+
+  it.each([
+    { key: ['a'], values: [null] },
+    { key: ['a', 'b'], values: [null, 7] },
+    { key: ['b', 'a'], values: [7, null] },
+  ])('原键 $key 含 NULL 时，修改键值、跳过冲突检测和删除均不能误命中其他行', ({ key, values }) => {
+    const t = { ...table, uniqueGroups: [key] };
+    expect(isEditable(t)).toBe(true);
+    const group = edits([{ rowId: '6', column: 'a', oldValue: null, newValue: 18, locate: 'unique', locateValues: values }]);
+    expect(() => buildUpdate('db', t, group)).toThrow(/唯一键.*NULL/);
+    for (const skipConflictCheck of [false, true]) {
+      const plan = buildMutationPlan('db', t, {
+        updates: [group], deletes: [{ rowId: '9', locate: 'unique', locateValues: values }],
+      }, { skipConflictCheck });
+      expect(plan.statements).toEqual([]);
+      expect(plan.rejected).toEqual([
+        { rowId: '6', column: 'a', reason: expect.stringMatching(/唯一键.*NULL/) },
+        { rowId: '9', column: '*', reason: expect.stringMatching(/唯一键.*NULL/) },
+      ]);
+    }
+  });
+
+  it.each([[], [7], [1, 2, 3], [undefined, 7], [7, undefined], new Array(2), [, 7], [7, ,]]
+    .map(values => ({ values })))('定位数组缺失成员或长度不符，传入 pk 也不能绕过真实策略 %#', ({ values }) => {
+    const group = edits([{ column: 'v', locate: 'pk', locateValues: values }]);
+    expect(() => buildUpdate('db', table, group)).toThrow(/唯一键.*不完整/);
+    const plan = buildMutationPlan('db', table, {
+      updates: [group], deletes: [{ rowId: '2', locate: 'pk', locateValues: values }],
+    });
+    expect(plan.statements).toEqual([]);
+    expect(plan.rejected.map(r => r.rowId)).toEqual(['1', '2']);
+    for (const r of plan.rejected) expect(r.reason).toMatch(/唯一键.*不完整/);
+  });
+
+  it('同行第二项缺原值也不生成部分 UPDATE，空值以外的正常行仍可核对', () => {
+    const group = edits([{ column: 'v', locateValues: [8] }, { column: 'a', locateValues: [undefined] }]);
+    expect(() => buildUpdate('db', single, group)).toThrow(/唯一键.*不完整/);
+    const plan = buildMutationPlan('db', single, {
+      updates: [group], deletes: [{ rowId: '5', locate: 'unique', locateValues: [0] }],
+      inserts: [{ tempId: '6', values: { a: null, v: 'new' } }],
+    });
+    expect(plan.rejected.map(r => r.column)).toEqual(['v', 'a']);
+    expect(plan.statements.map(s => s.kind)).toEqual(['delete', 'insert']);
+    expect(plan.statements.map(s => s.params)).toEqual([[0], [null, 'new']]);
+  });
+
+  it.each([0, '', 'NULL', '18446744073709551615', '2024-01-01 12:34:56.123456'])(
+    '可空列上的完整原键 %j 原样绑定，非键旧值仍可用 IS NULL 检查', value => {
+      const group = edits([{ column: 'v', locate: 'unique', oldValue: null, locateValues: [value] }]);
+      const plan = buildMutationPlan('db', single, {
+        updates: [group], deletes: [{ rowId: '5', locate: 'unique', locateValues: [value] }],
+      });
+      expect(plan.rejected).toEqual([]);
+      expect(plan.statements.map(s => s.params)).toEqual([['paid', value], [value]]);
+      expect(plan.statements[0].sql).toContain('WHERE `a` = ? AND `v` IS NULL');
+      expect(plan.statements[1].sql).toContain('WHERE `a` = ?');
+      const overwrite = buildMutationPlan('db', single, { updates: [group] }, { skipConflictCheck: true });
+      expect(overwrite.rejected).toEqual([]);
+      expect(overwrite.statements[0].sql).toMatch(/WHERE `a` = \?$/);
+      expect(overwrite.statements[0].params).toEqual(['paid', value]);
+    });
+});
+
 describe('冲突检测（不覆盖他人改动）', () => {
   it('WHERE 带被编辑列的原值', () => {
     const stmt = buildUpdate('db', pkTable(), edits([{ column: 'status', oldValue: 'new', newValue: 'paid' }]));

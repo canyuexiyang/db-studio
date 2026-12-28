@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
+import { buildMutationPlan } from '@dbstudio/core-mutation';
 import { SavePreviewModal, type SavePreviewModalProps } from './SavePreviewModal';
 
 const update = {
@@ -21,6 +22,26 @@ function render(patch: Partial<SavePreviewModalProps> = {}) {
 }
 
 describe('保存预演的拒绝、无改动和可提交状态', () => {
+  it('MySQL 同批删除有一行唯一键为 NULL 时，说明问题行并阻止提交其余行', () => {
+    const plan = buildMutationPlan('db', {
+      name: 'orders', kind: 'table', comment: null, engine: null, collation: null, estimatedRows: 2,
+      columns: [{ name: 'code', dataType: 'int', isUnique: true, isPrimaryKey: false, nullable: true,
+        defaultValue: null, comment: null, autoIncrement: false, collation: null, charset: null }],
+    }, { deletes: [
+      { rowId: '0', locate: 'unique', locateValues: [null] },
+      { rowId: '1', locate: 'unique', locateValues: [7] },
+    ] });
+    const { html, header, confirm } = render({
+      postgres: false, statements: plan.statements,
+      rejected: plan.rejected.map(r => ({ ...r, row: Number(r.rowId) })),
+    });
+    expect(header).toContain('1 条语句仅供核对');
+    expect(html).toMatch(/第 1 行 · \* —— [^<]*唯一键[^<]*NULL/);
+    expect(html).toContain('本批改动不会提交');
+    expect(html).not.toContain('IS NULL');
+    expect(confirm).toContain('disabled=""');
+  });
+
   it('只有拒绝项时给出具体原因，保留取消，不误报没有改动或将执行零条语句', () => {
     const { html, header, confirm } = render({ rejected });
     expect(header).toContain('1 处被拒绝');

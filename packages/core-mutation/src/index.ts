@@ -356,6 +356,15 @@ function ctx(database: string, table: TableMeta): BuildContext {
   return { database, table, qualified: quoteQualified([database, table.name]) };
 }
 
+/** MySQL 允许同一唯一键中出现多条含 NULL 的记录，影响一行也不能证明是原行。 */
+function uniqueKeyError(columns: ColumnMeta[], values?: unknown[]): string | undefined {
+  if (!Array.isArray(values) || values.length !== columns.length ||
+      columns.some((_, i) => !Object.hasOwn(values, i) || values[i] === undefined)) {
+    return '唯一键原值不完整，无法安全定位此行';
+  }
+  if (values.includes(null)) return '唯一键原值含 SQL NULL，无法安全定位此行';
+}
+
 /** 构造定位用的 WHERE 片段（含原值冲突检测） */
 function whereClause(
   c: BuildContext,
@@ -417,6 +426,12 @@ export function buildUpdate(
 
   const locateCols = locateColumns(table);
   const first = edits[0];
+  if (strategy === 'unique') {
+    for (const edit of edits) {
+      const reason = uniqueKeyError(locateCols, edit.locateValues);
+      if (reason) throw new MutationError(reason, 'UNSAFE_UNIQUE_KEY');
+    }
+  }
   if (!first.locateValues) {
     throw new MutationError('缺少定位列原值，无法构造 WHERE', 'MISSING_LOCATE_VALUES');
   }
@@ -584,6 +599,13 @@ export function buildMutationPlan(
     }
     const c = ctx(database, table);
     const locateCols = locateColumns(table);
+    if (strategy === 'unique') {
+      const reason = uniqueKeyError(locateCols, d.locateValues);
+      if (reason) {
+        rejected.push({ rowId: d.rowId, column: '*', reason });
+        continue;
+      }
+    }
     const where = whereClause(c, locateCols, d.locateValues, { withOriginalValues: true });
     statements.push({
       sql: `DELETE FROM ${c.qualified} WHERE ${where.sql}`,

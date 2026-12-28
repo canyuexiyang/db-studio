@@ -27,7 +27,7 @@ UPDATE `db`.`order` SET `status` = ?, `note` = ? WHERE `id` = ? AND `status` = ?
 进 `plan.rejected` 并带原因。
 
 复合唯一键**整组参与**定位（依赖 `core-driver-mysql` introspect 写的
-`TableMeta.uniqueGroups`）—— 单列判定会过约束。
+`TableMeta.uniqueGroups`）。MySQL 更新和删除还会逐行检查唯一键原值。缺少成员或含 SQL NULL 的行进入 `plan.rejected`，整批不能提交。跳过冲突检测也不免除此检查。
 
 ### 2. 冲突检测：WHERE 带被编辑列的原值
 
