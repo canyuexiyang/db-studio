@@ -95,6 +95,7 @@ async function main() {
 
   // 打开的 fd 登记在册：失败/收尾路径统一关闭，不留句柄（半截文件由外层 catch 负责删）
   const openFds = [];
+  let abortWorkbook;
   function openOutFd() {
     const fd = fs.openSync(outputPath, 'w');
     openFds.push(fd);
@@ -117,29 +118,43 @@ async function main() {
   //    PromiseConnection 会把 query 包装成整批 Promise，丢失流式 ——
   //    所以这里必须用 conn.connection（底层原生连接）。
   //    rowsWritten 是跨表累计值（E4 整库按全局行数推进度）。
-  async function streamQuery(query, cols, onRow) {
+  async function streamQuery(query, cols, onRow, bindings, onFields) {
     const c = await connectDb();
     return new Promise((resolve, reject) => {
-      let checked = false;
-      let failed = false;
+      let width = 0;
+      let settled = false;
       const fail = (error) => {
-        if (failed) return;
-        failed = true;
+        if (settled) return;
+        settled = true;
         reject(error);
         try { c.destroy(); } catch { /* 外层 finally 仍会关闭连接和隧道 */ }
       };
-      const mismatch = () => fail(new Error('整库导出返回列与表结构不一致，请刷新后重试'));
-      c.connection.query(query)
+      const mismatch = () => fail(new Error(cols
+        ? '导出返回列与表结构不一致，请刷新表结构后重试'
+        : '导出查询未返回完整的列信息，请重试'));
+      // 参数绑定走二进制协议。按字段只准备一次校准函数，整库和普通 query 不做转换。
+      const bound = !!bindings?.length;
+      const prepareRowFix = bound ? require('./ipc-codec-core.cjs').mysqlBinaryRowFixer : undefined;
+      let fixRow;
+      const stream = bound ? c.connection.execute(query, bindings) : c.connection.query(query);
+      stream
         .on('fields', (fields) => {
-          // SHOW COLUMNS 和读取数据之间可能改过列名或顺序。空表同样要核对。
-          if (!Array.isArray(fields) || fields.length !== cols.length ||
-              cols.some((name, i) => fields[i]?.name !== name)) return mismatch();
-          checked = true;
+          if (settled) return;
+          // 单表按用户选择时的签名，整库按 SHOW COLUMNS 核对。自定义查询采用本次实际字段。
+          if (width || !Array.isArray(fields) || !fields.length) return mismatch();
+          try {
+            if (cols && (fields.length !== cols.length ||
+                cols.some((name, i) => fields[i]?.name !== name))) return mismatch();
+            fixRow = prepareRowFix?.(fields);
+            onFields?.(fields);
+            width = fields.length;
+          } catch (error) { fail(error); }
         })
         .on('result', (row) => {
-          if (failed) return;
-          if (!checked || !Array.isArray(row) || row.length !== cols.length) return mismatch();
+          if (settled) return;
+          if (!width || !Array.isArray(row) || row.length !== width) return mismatch();
           try {
+            fixRow?.(row);
             onRow(row);
             rowsWritten++;
             if (rowsWritten % batch === 0) {
@@ -147,7 +162,12 @@ async function main() {
             }
           } catch (error) { fail(error); }
         })
-        .on('end', () => checked ? resolve() : mismatch())
+        .on('end', () => {
+          if (settled) return;
+          if (!width) return mismatch(); // 空表也必须收到完整字段
+          settled = true;
+          resolve();
+        })
         .on('error', fail);
     });
   }
@@ -185,6 +205,7 @@ async function main() {
     return { cols, list, query: `SELECT ${explicit ? list : '*'} FROM ${table}` };
   }
 
+  let terminal;
   try {
     if (scope === 'database') {
       // ================= E4 整库导出（mysqldump 语义的轻量版） =================
@@ -286,19 +307,25 @@ async function main() {
       const qualifiedTable = () => connection.database
         ? quoteQualified([connection.database, tableName])
         : quoteIdentifier(tableName);
-      const q = snapshotRows || streamedSnapshot ? null : sql || `SELECT * FROM ${qualifiedTable()}`;
-      // 自定义查询的表头以本次重查为准，快照和普通整表保留调用方提供的列定义。
-      let outCols = (snapshotRows || streamedSnapshot || !sql) && columns?.length ? columns.slice() : [];
+      const snapshot = snapshotRows || streamedSnapshot;
+      const q = snapshot ? null : sql || `SELECT * FROM ${qualifiedTable()}`;
+      // 兼容旧版普通表任务：无 SQL 且附带列定义时，本就要求 SELECT * 与列定义对齐。
+      const verify = !snapshot && (job.verifyTableColumns === true || (!sql && columns?.length));
+      const expected = verify && Array.isArray(columns) ? Array.from(columns, c => c?.name) : null;
+      if (verify && (!expected?.length || expected.some(name => typeof name !== 'string' || !name))) {
+        throw new Error('导出缺少预期列，请刷新表结构后重试');
+      }
+      let outCols = snapshot || verify ? columns ?? [] : [];
 
       let handle = null;
 
       if (format === 'xlsx') {
         // XLSX 单独计算每张表的数据行数，重复表头不影响全局进度和快照批次确认。
         const ExcelJS = require('exceljs');
-        const wb = new ExcelJS.stream.xlsx.WorkbookWriter(excelWriterOptions(outputPath));
+        let wb;
         let sheetIndex = 1;
         let sheetRows = 0;
-        let ws = wb.addWorksheet('Sheet1');
+        let ws;
         // 仅当文本修正或二进制转码时复制当前行，重复表头按实际位置计数。
         const writeRow = (values, rowNumber) => {
           let row = values;
@@ -317,16 +344,30 @@ async function main() {
           }
           ws.addRow(row).commit();
         };
-        const header = () => writeRow(outCols.map((c) => c.name), 1);
+        const startSheet = () => {
+          ws = wb.addWorksheet('Sheet' + sheetIndex);
+          writeRow(outCols.map((c) => c.name), 1);
+        };
         handle = {
-          header,
+          header: () => {
+            // 字段核对通过后再异步建文件。中途失败要等写流关闭，避免清理后又出现空文件。
+            wb = new ExcelJS.stream.xlsx.WorkbookWriter(excelWriterOptions(outputPath));
+            abortWorkbook = async () => {
+              try { wb.zip.abort(); } catch { /* 压缩结束异常时仍需关闭写流 */ }
+              if (wb.stream.closed) return;
+              const closed = new Promise(resolve => wb.stream.once('close', resolve));
+              wb.stream.destroy();
+              await closed;
+            };
+            startSheet();
+          },
           row: (vals) => {
             // 下一条数据到达才换表，恰好满页时不额外创建空表。
             if (sheetRows === XLSX_DATA_ROWS_PER_SHEET) {
               ws.commit();
-              ws = wb.addWorksheet('Sheet' + ++sheetIndex);
+              sheetIndex++;
               sheetRows = 0;
-              header();
+              startSheet();
             }
             writeRow(vals, sheetRows + 2);
             sheetRows++;
@@ -421,12 +462,7 @@ async function main() {
         };
       }
 
-      // 表头时机：列名已知 → 立刻写；列名未知（自定义 SQL 且渲染层没传 columns）
-      // → 等 fields 事件到了再写（mysql2 在首行前推送 fields）
-      let headerDone = outCols.length > 0;
-      if (headerDone) handle.header();
-
-      if (snapshotRows || streamedSnapshot) {
+      if (snapshot) {
         /**
          * P0-1：快照路径 —— 行已经在渲染层手上，这里只编码写盘。
          *
@@ -435,6 +471,7 @@ async function main() {
          * 列数不符就报错 —— 悄悄少写几列会得到一个能打开但错位的文件。
          */
         if (!outCols.length) throw new Error('快照导出缺少列定义，无法确定表头');
+        handle.header();
         function writeSnapshotRow(row) {
           if (!Array.isArray(row) || row.length !== outCols.length) {
             throw new Error(
@@ -465,51 +502,11 @@ async function main() {
           }
         }
       } else {
-        // 重查路径才需要连接（懒建：快照路径上面已经写完了）
-        const c = await connectDb();
-        await new Promise((resolve, reject) => {
-          // 原生 execute 同样推送 fields/result/end，由 MySQL 识别并绑定占位符。
-          const bound = !!params?.length;
-          const prepareRowFix = bound ? require('./ipc-codec-core.cjs').mysqlBinaryRowFixer : undefined;
-          const stream = bound ? c.connection.execute(q, params) : c.connection.query(q);
-          let fixRow;
-          let failed = false;
-          const fail = (error) => {
-            failed = true;
-            reject(error);
-            c.destroy();
-          };
-          // B7 兜底：渲染层给不出自定义 SQL 的列定义时，从 fields 事件取列名。
-          // 🔴 必须归一成 {name, dataType} 对象数组（与 job.columns 同形状）——
-          //    各格式表头都按 c.name 取值，直接塞字符串会全部退化成 NULL 文本。
-          // 只在 outCols 为空时生效 —— 单表路径的列来自元数据，优先级更高。
-          stream.on('fields', (fields) => {
-            // 仅 execute 使用二进制协议。按原始列精度准备一次，五种格式共用修正后的行。
-            fixRow = prepareRowFix?.(fields);
-            if (!outCols.length && Array.isArray(fields)) {
-              outCols = fields.map((f) => ({ name: String(f?.name ?? ''), dataType: String(f?.type ?? '') }));
-              if (!headerDone && outCols.length) {
-                headerDone = true;
-                try { handle.header(); } catch (error) { fail(error); }
-              }
-            }
-          });
-          stream
-            .on('result', (row) => {
-              if (failed) return;
-              try {
-                fixRow?.(row);
-                handle.row(row);
-                rowsWritten++;
-                if (rowsWritten % batch === 0) {
-                  send({ type: 'progress', jobId, rowsWritten, elapsedMs: Date.now() - startedAt });
-                }
-              } catch (error) {
-                fail(error);
-              }
-            })
-            .on('end', resolve)
-            .on('error', reject);
+        await streamQuery(q, expected, handle.row, params, fields => {
+          if (!expected) {
+            outCols = fields.map(f => ({ name: String(f?.name ?? ''), dataType: String(f?.type ?? '') }));
+          }
+          handle.header();
         });
       }
 
@@ -517,18 +514,21 @@ async function main() {
     }
 
     const bytes = fs.existsSync(outputPath) ? fs.statSync(outputPath).size : 0;
-    send({ type: 'done', jobId, rowsWritten, elapsedMs: Date.now() - startedAt, bytes,
-      ...(xlsxCorrections && { xlsxCorrections }) });
+    terminal = { type: 'done', jobId, rowsWritten, elapsedMs: Date.now() - startedAt, bytes,
+      ...(xlsxCorrections && { xlsxCorrections }) };
   } catch (e) {
     // 半截文件必须清理（PRD §八：取消/失败不留打不开的文件）；先把 fd 收干净再删
     closeAllFds();
+    try { await abortWorkbook?.(); } catch { /* 保留本次任务的原始错误，继续清理暂存文件 */ }
     try {
       if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath);
     } catch {}
-    send({ type: 'error', jobId, message: String((e && e.message) || e), fatal: true });
+    terminal = { type: 'error', jobId, message: String((e && e.message) || e), fatal: true };
   } finally {
-    await connected?.close();
+    // 先释放本次重查的连接和隧道，再通知主进程结束任务。
+    try { await connected?.close(); } catch { /* 连接已异常时保留原任务结果 */ }
   }
+  send(terminal);
 }
 
 main().catch((e) => {

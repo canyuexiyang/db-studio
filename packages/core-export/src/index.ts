@@ -71,6 +71,8 @@ export interface ExportJob {
   };
   /** 查询 SQL（若为 null 则 SELECT * FROM table） */
   sql?: string;
+  /** 单表重查须核对预期列。用户查询、快照和整库使用各自的字段来源。 */
+  verifyTableColumns?: boolean;
   /** 查询 SQL 的占位参数 */
   params?: readonly unknown[];
   /**

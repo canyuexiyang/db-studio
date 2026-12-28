@@ -165,7 +165,7 @@ describe('MySQL 单表 SQL 导出共享弹窗校验与快照读取', () => {
       const matched = scope === 'matched';
       const select = onlyVisible ? '`pic`, `sku``code`' : '`id`, `sku``code`, `pic`, `qty`';
       expect(ui.exportStart).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-        scope: matched ? 'table' : 'snapshot', columns, format: 'sql',
+        scope: matched ? 'table' : 'snapshot', columns, format: 'sql', verifyTableColumns: matched,
         snapshotRowCount: matched ? undefined : scope === 'loaded' ? 2 : 1,
         sql: matched ? 'SELECT ' + select + ' FROM `db`.`line``items` WHERE (`calc` > ? AND `sku``code` = ?)' : null,
         params: matched ? ['45', "Q'4"] : undefined,
@@ -218,7 +218,7 @@ describe('MySQL 单表 SQL 导出共享弹窗校验与快照读取', () => {
     expect(ui.html()).toContain(' · 6 列');
     await ui.start();
     expect(ui.exportStart).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      sql: null, format, columns: ui.source.columns, scope: 'table',
+      sql: null, format, columns: ui.source.columns, scope: 'table', verifyTableColumns: true,
     }));
   });
 
@@ -283,7 +283,7 @@ describe('MySQL 单表 SQL 导出共享弹窗校验与快照读取', () => {
     const ui = open([], { sql, columns, filter: null });
     ui.choose('format-sql');
     await ui.start();
-    expect(ui.exportStart).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sql, columns }));
+    expect(ui.exportStart).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sql, columns, verifyTableColumns: false }));
   });
 
   it('选择整库后不继承单表的空列限制，保留整库提示和参数', async () => {

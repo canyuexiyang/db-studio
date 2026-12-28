@@ -68,12 +68,13 @@ describe('导出 worker', () => {
     close,
   }));
 
-  async function workerTerminal(job: object, chunks?: readonly unknown[][][], core: object = exportCore): Promise<unknown> {
+  async function workerTerminal(job: object, chunks?: readonly unknown[][][], core: object = exportCore,
+      excel: object = ExcelJS): Promise<unknown> {
     const parentPort = new EventEmitter();
     const run = runInThisContext(`(function(require, process) {\n${source}\n})`);
     const modules = new Map<string, unknown>([
       ['node:fs', { ...fs, openSync, unlinkSync }],
-      ['exceljs', ExcelJS],
+      ['exceljs', excel],
       ['./export-core.cjs', core],
       ['./ipc-codec-core.cjs', codec],
       ['./sql-ident-core.cjs', sqlIdent],
@@ -396,6 +397,145 @@ describe('导出 worker', () => {
     expect(execute).toHaveBeenCalledWith(sql, params);
     expect(nativeQuery).not.toHaveBeenCalled();
     expect(csv).toBe("payload\n引号'和?\n");
+  });
+
+  describe('单表重查核对导出前的列顺序', () => {
+    const columns = [{ name: 'id', dataType: 'bigint' }, { name: 'amount', dataType: 'decimal(12,2)' }];
+    const filtered = { verifyTableColumns: true, sql: 'SELECT * FROM `db`.`base` WHERE `id` > ?', params: ['5'] };
+
+    for (const format of ['csv', 'markdown', 'json', 'sql', 'xlsx']) {
+      it.each([false, true])(format + ' 增列、少列、改名和重排均失败，空表也不例外（带筛选 %s）', async bound => {
+        for (const names of [['id', 'extra', 'amount'], ['amount'], ['id', 'Amount'], ['amount', 'id']]) {
+          const rows = names[0] === 'id' ? [names.map(() => '不可出现在错误中')] : [];
+          const stream = () => rowsStream(rows, names.map(name => ({ name })));
+          if (bound) execute.mockImplementationOnce(stream);
+          else nativeQuery.mockImplementationOnce(stream);
+          const result = await workerTerminal({ format, columns, ...bound && filtered });
+          expect(result).toMatchObject({ type: 'error', fatal: true, message: expect.stringMatching(/列.*刷新/) });
+          expect(JSON.stringify(result)).not.toContain('不可出现在错误中');
+          expect(destroy).toHaveBeenCalledOnce();
+          expect(close).toHaveBeenCalledOnce();
+          expect(fs.existsSync(outputPath)).toBe(false);
+          if (bound) expect(execute).toHaveBeenCalledExactlyOnceWith(filtered.sql, filtered.params);
+          else expect(nativeQuery).toHaveBeenCalledExactlyOnceWith('SELECT * FROM `db`.`base`');
+          expect(metadataQuery).not.toHaveBeenCalled();
+          vi.clearAllMocks();
+        }
+      });
+
+      it(format + ' 首批写入后行宽异常应终止并清理，不让后续事件恢复任务', async () => {
+        execute.mockImplementationOnce(() => rowsStream([['10', '413.00'], ['私有值'], ['14', '820.00']], columns));
+        const result = await workerTerminal({ format, columns, ...filtered, batchSize: 1 });
+        expect(result).toMatchObject({ type: 'error', fatal: true, message: expect.stringContaining('列') });
+        expect(JSON.stringify(result)).not.toContain('私有值');
+        expect(destroy).toHaveBeenCalledOnce();
+        expect(close).toHaveBeenCalledOnce();
+        expect(fs.existsSync(outputPath)).toBe(false);
+      });
+
+      it(format + ' 同名同序空表正常完成，类型码不与目录类型串比较', async () => {
+        nativeQuery.mockImplementationOnce(() => rowsStream([], [{ name: 'id', type: 8 }, { name: 'amount', type: 246 }]));
+        expect(await writeWorkerFile({ format, columns })).toMatchObject({ rowsWritten: 0 });
+        expect(fs.existsSync(outputPath)).toBe(true);
+        if (format === 'xlsx') {
+          const book = new ExcelJS.Workbook();
+          await book.xlsx.readFile(outputPath);
+          expect(book.worksheets[0].getRow(1).values).toEqual([, 'id', 'amount']);
+        }
+      });
+    }
+
+    it.each(['no-fields', 'row-first', 'repeat', 'empty'])('拒绝不完整的字段事件 %s', async mode => {
+      nativeQuery.mockImplementationOnce(() => {
+        const stream = new EventEmitter();
+        queueMicrotask(() => {
+          if (mode === 'row-first') stream.emit('result', ['10', '413.00']);
+          if (mode !== 'no-fields') stream.emit('fields', mode === 'empty' ? [] : columns);
+          if (mode === 'repeat') stream.emit('fields', columns);
+          stream.emit('end');
+        });
+        return stream;
+      });
+      const result = await workerTerminal({ format: 'csv', columns });
+      expect(result).toMatchObject({ type: 'error', fatal: true, message: expect.stringContaining('列') });
+      expect(fs.existsSync(outputPath)).toBe(false);
+    });
+
+    it.each(['csv', 'markdown', 'json', 'sql', 'xlsx'])('自定义 SQL 即使没有返回数据也需要字段事件（%s）', async format => {
+      nativeQuery.mockImplementationOnce(() => {
+        const stream = new EventEmitter();
+        queueMicrotask(() => stream.emit('end'));
+        return stream;
+      });
+      const result = await workerTerminal({ format, sql: 'SELECT * FROM base', columns });
+      expect(result).toMatchObject({ type: 'error', fatal: true, jobId: 'test', message: expect.stringContaining('列') });
+      expect(destroy).toHaveBeenCalledOnce();
+      expect(close).toHaveBeenCalledOnce();
+      expect(fs.existsSync(outputPath)).toBe(false);
+    });
+
+    it('Excel 结束压缩异常时仍关闭写流、清理暂存并上报原任务错误', async () => {
+      const stream = new EventEmitter();
+      const stop = vi.fn(() => stream.emit('close'));
+      const abort = vi.fn(() => { throw new Error('清理错误'); });
+      class WorkbookWriter {
+        zip = { abort };
+        stream = Object.assign(stream, { destroy: stop });
+        addWorksheet() {
+          fs.writeFileSync(outputPath, '部分文件');
+          return { addRow: () => ({ commit() {} }) };
+        }
+      }
+      nativeQuery.mockImplementationOnce(() => rowsStream([[10]], columns));
+      const result = await workerTerminal({ format: 'xlsx', columns }, undefined, exportCore,
+        { stream: { xlsx: { WorkbookWriter } } });
+      expect(result).toMatchObject({ type: 'error', fatal: true, jobId: 'test', message: expect.stringContaining('列') });
+      expect(abort).toHaveBeenCalledOnce();
+      expect(stop).toHaveBeenCalledOnce();
+      expect(close).toHaveBeenCalledOnce();
+      expect(fs.existsSync(outputPath)).toBe(false);
+    });
+
+    it('指明单表但缺少字段签名时不允许按重查结果猜测', async () => {
+      const result = await workerTerminal({ format: 'json', ...filtered, columns: [] });
+      expect(result).toMatchObject({ type: 'error', fatal: true, message: expect.stringContaining('列') });
+      expect(connectWorker).not.toHaveBeenCalled();
+      expect(fs.existsSync(outputPath)).toBe(false);
+    });
+
+    it('字段变化时先释放连接与隧道，再报告原任务错误', async () => {
+      let released = false;
+      close.mockImplementationOnce(async () => {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        released = true;
+      });
+      nativeQuery.mockImplementationOnce(() => rowsStream([], [...columns].reverse()));
+      const result = await workerTerminal({ format: 'csv', columns });
+      expect(result).toMatchObject({ type: 'error', fatal: true, jobId: 'test' });
+      expect(released).toBe(true);
+      expect(close).toHaveBeenCalledOnce();
+    });
+
+    it('显式投影以查询结果顺序为准，不比较物理列顺序，保留原参数和校准后的时间', async () => {
+      const sql = 'SELECT `dt`, `id` FROM `db`.`base` WHERE `id` > ?';
+      const selected = [{ name: 'dt', dataType: 'datetime(6)' }, columns[0]];
+      execute.mockImplementationOnce(() => rowsStream([['2026-12-28 00:00:00', '9007199254740993']],
+        [{ name: 'dt', type: 12, decimals: 6 }, { name: 'id', type: 8 }]));
+      const out = await runWorker({ ...filtered, format: 'csv', sql, columns: selected });
+      expect(out).toBe('dt,id\n2026-12-28 00:00:00.000000,9007199254740993\n');
+      expect(execute).toHaveBeenCalledExactlyOnceWith(sql, filtered.params);
+    });
+
+    it('旧自定义 SQL 的新列采用返回字段，重复列仍按 JSON 规则拒绝；快照沿用原值', async () => {
+      const job = { format: 'json', sql: 'SELECT * FROM `db`.`base`', columns };
+      nativeQuery.mockImplementationOnce(() => rowsStream([[10, 'fresh', 413]],
+        [{ name: 'id' }, { name: 'more' }, { name: 'amount' }]));
+      expect(await runWorker(job)).toBe('[{"id":10,"more":"fresh","amount":413}]');
+      nativeQuery.mockImplementationOnce(() => rowsStream([[10, 413]], [{ name: 'n' }, { name: 'n' }]));
+      expect(await workerTerminal(job)).toMatchObject({ type: 'error', message: expect.stringContaining('列名重复') });
+      expect(await runWorker({ format: 'json', columns, rows: [[10, 413]] })).toBe('[{"id":10,"amount":413}]');
+      expect(connectWorker).toHaveBeenCalledTimes(2);
+    });
   });
 
   it.each(['snapshot', 'table', 'database'])('%s 导出 SQL 的文本与反斜杠模式无关，保留类型和分批', async (scope) => {

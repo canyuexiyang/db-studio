@@ -265,6 +265,7 @@ export function ExportModal({
         table: dbScope ? '*' : table?.name ?? '查询结果',
         sql: resolved?.sql ?? null,
         params: resolved?.params,
+        verifyTableColumns: scope === 'matched' && !hasSql,
         columns: snapshotScope && snapshot
           ? indexes.map((index) => {
             const column = snapshot.columns[index];

@@ -43,6 +43,8 @@ export interface ExportRequest extends ConnectionCredentials {
   table: string;
   /** 不传 = SELECT * FROM table */
   sql?: string | null;
+  /** 即使带有 SQL，也按已知表核对列。用户自定义 SQL 不设置。 */
+  verifyTableColumns?: boolean;
   /** 参数化筛选的占位值，顺序与 SQL 中的 ? 一致 */
   params?: readonly unknown[] | null;
   /** 不传 = 从表元数据取（渲染层负责传，worker 不查 schema） */
@@ -356,7 +358,7 @@ export class TransferManager {
     let columns = req.columns && req.columns.length > 0 ? req.columns : null;
     if (!columns && !req.sql && !snapshotRows && !streamed && req.scope !== 'database') {
       const table = await this.deps.sessions.getTable(req.connId, req.database, req.table);
-      columns = (table?.columns ?? []).map((c) => ({ name: c.name, dataType: c.dataType }));
+      columns = (table?.columns ?? []).filter(c => !c.mysqlInvisible).map((c) => ({ name: c.name, dataType: c.dataType }));
     }
 
     const requestedPath = resolve(req.outputPath);
@@ -374,6 +376,7 @@ export class TransferManager {
       outputPath: staging,
       tableName: req.table,
       columns: columns ?? [],
+      verifyTableColumns: req.verifyTableColumns === true,
       connection,
       sql: req.sql || undefined,
       params: req.params ?? undefined,

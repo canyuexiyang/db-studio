@@ -13,19 +13,23 @@ describe('导出任务派发', () => {
   let transfers: TransferManager;
   const postMessage = vi.fn<(job: unknown) => void>();
   const passwordFor = vi.fn(async () => null);
+  const getTable = vi.fn(async () => ({
+    columns: [{ name: 'hidden', dataType: 'int', mysqlInvisible: true }, { name: 'id', dataType: 'int' }],
+  }));
   let worker: EventEmitter;
 
   beforeEach(() => {
     directory = mkdtempSync(join(tmpdir(), 'dbstudio-export-test-'));
     postMessage.mockClear();
     passwordFor.mockClear();
+    getTable.mockClear();
     worker = new EventEmitter();
     transfers = new TransferManager({
       connections: {
         get: () => defaultConnectionConfig({ defaultDatabase: 'connection_default' }),
         passwordFor,
       },
-      sessions: { isLive: () => true, isChangingTarget: () => false },
+      sessions: { isLive: () => true, isChangingTarget: () => false, getTable },
       getWindow: () => null,
       fork: () => Object.assign(worker, { kill: () => true, postMessage }),
     } as unknown as TransferManagerDeps);
@@ -83,6 +87,32 @@ describe('导出任务派发', () => {
     await expect(transfers.exportStart(request('records_db', 'DELETE FROM `records` WHERE `name` = ?')))
       .rejects.toMatchObject({ code: 'READ_ONLY' });
     expect(postMessage).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('单表核对标记随列签名传递，字段异常时保留原文件与清理暂存（带筛选 %s）', async filtered => {
+    const columns = [{ name: 'id', dataType: 'int' }];
+    const input = request('records_db', 'SELECT * FROM records WHERE id = ?');
+    const req = { ...input, sql: filtered ? input.sql : null,
+      verifyTableColumns: true, columns, params: filtered ? ['10'] : [] };
+    writeFileSync(req.outputPath, '原文件');
+    const { jobId } = await transfers.exportStart(req);
+    const job = postMessage.mock.calls[0][0] as { outputPath: string };
+    expect(job).toMatchObject({ columns, verifyTableColumns: true, params: req.params });
+    expect(getTable).not.toHaveBeenCalled();
+    expect(job.outputPath).not.toBe(req.outputPath);
+    writeFileSync(job.outputPath, '半截内容');
+    worker.emit('message', { type: 'error', fatal: true, message: '列变化', jobId });
+    worker.emit('message', { type: 'done', jobId });
+    expect(readFileSync(req.outputPath, 'utf8')).toBe('原文件');
+    expect(readdirSync(directory)).toEqual(['rows.csv']);
+  });
+
+  it('旧表任务缺失表头时按 SELECT * 排除目录隐藏列', async () => {
+    await transfers.exportStart({ ...request('records_db', ''), sql: null, params: [] });
+    expect(getTable).toHaveBeenCalledOnce();
+    expect(postMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      columns: [{ name: 'id', dataType: 'int' }],
+    }));
   });
 
   it('拒绝无库上下文的重查，保留相同情况下的快照导出', async () => {

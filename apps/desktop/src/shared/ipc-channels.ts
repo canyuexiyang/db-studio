@@ -842,8 +842,10 @@ export interface ExportStartRequest extends ConnectionCredentials {
    * 也接受 '*' 作为整库语义的兼容写法。
    */
   table: string;
-  /** 非空时按 SQL 导出（B7 查询结果导出），忽略 table 的行数据语义 */
+  /** 单表筛选、列投影或 B7 查询结果的重查语句 */
   sql?: string | null;
+  /** 单表重查须与 columns 的名称、数量和顺序一致。自定义查询以实际返回字段为准。 */
+  verifyTableColumns?: boolean;
   /** 参数化筛选的占位值，顺序与 SQL 中的 ? 一致 */
   params?: readonly unknown[] | null;
   columns?: { name: string; dataType: string }[] | null;

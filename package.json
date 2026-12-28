@@ -1,6 +1,6 @@
 {
   "name": "db-studio",
-  "version": "0.21.10",
+  "version": "0.21.11",
   "private": true,
   "description": "DB Studio - 反应最快的 macOS 数据库查看器",
   "repository": {
