@@ -38,6 +38,38 @@ function find(node: unknown, name: string): Control | undefined {
   return find(p.children, name);
 }
 
+function typeSelect(node: unknown, type: string): Control | undefined {
+  if (Array.isArray(node)) return node.map(child => typeSelect(child, type)).find(Boolean);
+  if (!isValidElement<Control & { value?: string }>(node)) return;
+  if (node.type === 'select' && node.props.value === type) return node.props;
+  return typeSelect(node.props.children, type);
+}
+
+it.each([['varchar', 'varchar(255)'], ['date', 'date'], ['bigint', 'bigint UNSIGNED']])(
+  '补零列切换为 %s 后去除旧补零，仅数值类型保留无符号，切回也不复用旧宽度', (type, expected) => {
+    hooks.slots = [];
+    const props: TableDesignerProps = {
+      backend: {} as TableDesignerProps['backend'], database: 'demo', connId: 'test', databases: [],
+      existingTable: { name: 'orders', kind: 'table', estimatedRows: null, engine: 'InnoDB', collation: null,
+        comment: null, columns: [{ name: 'amount', dataType: 'int(8) zerofill', nullable: false,
+          defaultValue: null, comment: null, isPrimaryKey: false, isUnique: false, autoIncrement: false, charset: null, collation: null }] },
+      readOnly: false, onClose: vi.fn(), onToast: vi.fn(), onSaved: vi.fn(), confirmDanger: vi.fn(),
+    };
+    const render = () => {
+      hooks.i = 0;
+      return TableDesigner(props);
+    };
+    const initial = render();
+    expect(find(initial, 'designer-save')?.disabled).toBe(true);
+    expect(renderToStaticMarkup(initial)).toMatch(/type="checkbox" checked=""/);
+    typeSelect(initial, 'int')!.onChange({ target: { value: type } });
+    const next = render();
+    expect(renderToStaticMarkup(next)).toContain('MODIFY `amount` ' + expected + ' NOT NULL');
+    typeSelect(next, type)!.onChange({ target: { value: 'int' } });
+    expect(renderToStaticMarkup(render())).not.toMatch(/ZEROFILL|int\(8\)/);
+  },
+);
+
 it.each(['numeric(7,2)', 'integer(11)', 'real(8,0)'])('打开已有 %s 列显示其实际类型，改换类型时不沿用参数或增加建表选项', dataType => {
   hooks.slots = [];
   const props: TableDesignerProps = {
@@ -55,13 +87,7 @@ it.each(['numeric(7,2)', 'integer(11)', 'real(8,0)'])('打开已有 %s 列显示
   const initial = render();
   expect(renderToStaticMarkup(initial)).toContain('selected="">' + type + '</option>');
   expect(find(initial, 'designer-save')?.disabled).toBe(true);
-  function typeSelect(node: unknown): Control | undefined {
-    if (Array.isArray(node)) return node.map(typeSelect).find(Boolean);
-    if (!isValidElement<Control & { value?: string }>(node)) return;
-    if (node.type === 'select' && node.props.value === type) return node.props;
-    return typeSelect(node.props.children);
-  }
-  typeSelect(initial)!.onChange({ target: { value: 'smallint' } });
+  typeSelect(initial, type)!.onChange({ target: { value: 'smallint' } });
   const changed = renderToStaticMarkup(render());
   expect(changed).toContain('MODIFY `count` smallint NOT NULL');
   expect(changed).not.toContain('>' + type + '</option>');

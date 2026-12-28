@@ -37,6 +37,8 @@ export interface DesignColumn {
   /** 小数位（decimal(M,D) 的 D） */
   scale: string;
   unsigned: boolean;
+  /** 仅从原列读取，随无符号属性一起生效。 */
+  zeroFill?: boolean;
   nullable: boolean;
   /** 默认值原文；null = 无默认；'' = 空串默认（二者语义不同，不能合并） */
   defaultValue: string | null;
@@ -92,6 +94,7 @@ export interface TableDesign {
 
 const DEFAULT_LENGTH = new Map([
   ['varchar', '255'], ['varbinary', '255'], ['char', '16'], ['binary', '16'], ['decimal', '10'], ['bit', '1'],
+  ['float', ''], ['datetime', ''], ['timestamp', ''], ['time', ''],
 ]);
 
 /** 下拉框只需要分组名与类型名。完整描述沿用相同的长度和小数位规则。 */
@@ -112,7 +115,7 @@ export const TYPE_GROUPS: { group: string; types: { name: string; hasLength: boo
 
 /** 有默认长度的类型都允许修改长度。另有浮点和时间精度可填但默认留空。 */
 export function typeSupportsLength(type: string): boolean {
-  return DEFAULT_LENGTH.has(type) || ['float', 'datetime', 'timestamp', 'time'].includes(type);
+  return DEFAULT_LENGTH.has(type);
 }
 
 export function typeSupportsScale(type: string): boolean {
@@ -192,6 +195,11 @@ export interface DesignIssue {
 }
 
 const MEMBER_TYPE = /^(enum|set)$/;
+export const INTEGER_TYPES = /^(tinyint|smallint|mediumint|int|integer|bigint)$/;
+
+export function supportsUnsigned(type: string): boolean {
+  return INTEGER_TYPES.test(type) || /^(decimal|numeric|float|double|real)$/.test(type);
+}
 
 /** 仅在重读成功后更新草稿。alterDiff 首先逐条加列，最后逐条加索引、外键。 */
 export function rebaseColumns(d: TableDesign, meta: { columns: {
@@ -296,7 +304,7 @@ export function validateDesign(d: TableDesign, targets: string[] = []): DesignIs
       // MySQL 允许非主键自增（需有索引），但设计器简化：提示即可
       issue(field, `自增字段 ${c.name} 建议设为主键`, 'warning');
     }
-    if (c.autoIncrement && !/^(tinyint|smallint|mediumint|int|integer|bigint)$/.test(c.type)) {
+    if (c.autoIncrement && !INTEGER_TYPES.test(c.type)) {
       issue(field, `字段 ${c.name}：只有整数类型可以自增`);
     }
 
@@ -359,7 +367,6 @@ export function validateDesign(d: TableDesign, targets: string[] = []): DesignIs
 // ---------- DDL 生成：列 ----------
 
 /** 该类型的默认值是否需要引号（数值不加，函数/表达式不加，其余加） */
-const NUMERIC_TYPES = /^(tinyint|smallint|mediumint|int|bigint|integer|decimal|numeric|float|double|real|bit)$/;
 const VALUE_FUNCS = /^(NOW\(\)|CURRENT_TIMESTAMP(?:\(\))?|NULL|UUID\(\)|RAND\(\))$/i;
 
 function columnType(c: DesignColumn): string {
@@ -367,17 +374,17 @@ function columnType(c: DesignColumn): string {
   let t = c.type;
   // 旧列的整数显示宽度、YEAR(4) 和浮点精度即使不能新建也须保留。
   // 只拼装已校验的数字，类型切换时沿用原来的清空参数规则。
-  if (c.length && (typeSupportsLength(t) || (c.originalName && (NUMERIC_TYPES.test(t) || t === 'year')))) {
+  if (c.length && (typeSupportsLength(t) || (c.originalName && (supportsUnsigned(t) || t === 'year')))) {
     t += c.scale ? `(${c.length},${c.scale})` : `(${c.length})`;
   }
-  if (c.unsigned) t += ' UNSIGNED';
+  if (c.unsigned) t += c.originalName && c.zeroFill ? ' UNSIGNED ZEROFILL' : ' UNSIGNED';
   return t;
 }
 
 function columnDefault(c: DesignColumn): string {
   if (c.defaultValue === null) return '';
   const v = c.defaultValue.trim();
-  if (v && (NUMERIC_TYPES.test(c.type) || VALUE_FUNCS.test(v))) {
+  if (v && (supportsUnsigned(c.type) || c.type === 'bit' || VALUE_FUNCS.test(v))) {
     return ` DEFAULT ${v}`;
   }
   return ` DEFAULT '${v.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
@@ -386,7 +393,7 @@ function columnDefault(c: DesignColumn): string {
 function columnDef(c: DesignColumn): string {
   // 顺序按 MySQL 语法：类型 → 字符集/排序规则 → NULL → 默认 → 自增 → 注释
   // 🔴 CHARACTER SET 必须在 NULL/NOT NULL 之前（真库实测：反了是 ER_PARSE_ERROR）
-  let s = `  ${quoteIdentifier(c.name)} ${columnType(c)}`;
+  let s = `${quoteIdentifier(c.name)} ${columnType(c)}`;
   if (c.charset) s += ` CHARACTER SET ${c.charset}`;
   if (c.collation) s += ` COLLATE ${c.collation}`;
   s += c.nullable ? ' NULL' : ' NOT NULL';
@@ -402,7 +409,7 @@ function columnDef(c: DesignColumn): string {
 function indexDef(idx: DesignIndex, includeComment = true): string {
   const parts = idx.columns.map(ic => quoteIdentifier(ic.column) + (ic.prefixLength ? `(${ic.prefixLength})` : ''));
   const kind = /^(unique|fulltext|spatial)$/.test(idx.kind) ? idx.kind.toUpperCase() + ' ' : '';
-  return `  ${kind}INDEX ${quoteIdentifier(indexName(idx))} (${parts.join(', ')})${includeComment && idx.comment ? ` COMMENT '${idx.comment.replace(/'/g, "''")}'` : ''}`;
+  return `${kind}INDEX ${quoteIdentifier(indexName(idx))} (${parts.join(', ')})${includeComment && idx.comment ? ` COMMENT '${idx.comment.replace(/'/g, "''")}'` : ''}`;
 }
 
 /** 自动生成索引名（未命名时）：idx_<col1>_<col2>（复合取前两个） */
@@ -415,7 +422,7 @@ function fkName(fk: DesignForeignKey): string {
 }
 
 function fkDef(fk: DesignForeignKey, database: string): string {
-  return `  CONSTRAINT ${quoteIdentifier(fkName(fk))} FOREIGN KEY (${fk.columns.map(quoteIdentifier).join(', ')})` +
+  return `CONSTRAINT ${quoteIdentifier(fkName(fk))} FOREIGN KEY (${fk.columns.map(quoteIdentifier).join(', ')})` +
     ` REFERENCES ${quoteQualified([fk.refDatabase.trim() || database, fk.refTable.trim()])} (${fk.refColumns.map(quoteIdentifier).join(', ')})` +
     ` ON DELETE ${fk.onDelete} ON UPDATE ${fk.onUpdate}`;
 }
@@ -438,12 +445,12 @@ export function buildCreateTable(database: string, d: TableDesign, base?: (Origi
   const parts = d.columns.map(columnDef);
   const pk = d.columns.filter((c) => c.isPrimaryKey);
   if (pk.length) {
-    parts.push(`  PRIMARY KEY (${pk.map((c) => quoteIdentifier(c.name)).join(', ')})`);
+    parts.push(`PRIMARY KEY (${pk.map((c) => quoteIdentifier(c.name)).join(', ')})`);
   }
   for (const idx of d.indexes) parts.push(indexDef(idx));
   for (const fk of d.foreignKeys) parts.push(fkDef(fk, database));
 
-  let sql = `CREATE TABLE ${quoteQualified([database, d.tableName.trim()])} (\n${parts.join(',\n')}\n) ENGINE=${d.engine || 'InnoDB'}`;
+  let sql = `CREATE TABLE ${quoteQualified([database, d.tableName.trim()])} (\n  ${parts.join(',\n  ')}\n) ENGINE=${d.engine || 'InnoDB'}`;
   if (d.collation) sql += ` DEFAULT CHARSET=utf8mb4 COLLATE=${d.collation}`;
   if (d.comment) sql += ` COMMENT='${d.comment.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
   sql += ';';
@@ -519,7 +526,7 @@ function alterDiff(database: string, tableName: string, original: OriginalTable,
   // ADD COLUMN
   for (const c of design.columns) {
     if (!origByName.has(columnKey(c))) {
-      if (append(`ADD COLUMN ${columnDef(c).trim()}`, `新增字段 ${c.name}`)) {
+      if (append(`ADD COLUMN ${columnDef(c)}`, `新增字段 ${c.name}`)) {
         columns!.set(c.name, { name: c.name, defaultValue: c.defaultValue, isPrimaryKey: false, isUnique: false });
       }
     }
@@ -541,7 +548,7 @@ function alterDiff(database: string, tableName: string, original: OriginalTable,
     const change = (normalizeType(o.dataType) !== normalizeType(columnType(c)) ? '（类型）' : '') +
       (o.nullable !== c.nullable ? '（可空）' : '') + (o.autoIncrement !== c.autoIncrement ? '（自增）' : '');
     if (change || (['defaultValue', 'comment', 'charset', 'collation'] as const).some(k => (o[k] ?? '') !== (c[k] ?? ''))) {
-      if (append(`MODIFY ${columnDef(c).trim()}`, `修改字段 ${c.name}${change}`)) {
+      if (append(`MODIFY ${columnDef(c)}`, `修改字段 ${c.name}${change}`)) {
         columns!.set(o.name, { name: o.name, defaultValue: c.defaultValue, isPrimaryKey: o.isPrimaryKey, isUnique: o.isUnique });
       }
     }
@@ -562,14 +569,14 @@ function alterDiff(database: string, tableName: string, original: OriginalTable,
   // 索引：v1 只生成「新增索引」（原有索引的删除需要索引元数据支持，v1 设计器
   // 新建索引保存后刷新 schema；删除索引走 SQL 编辑器）
   for (const idx of design.indexes) {
-    if (append(`ADD ${indexDef(idx, false).trim()}`, `新增索引 ${indexName(idx)}`) && idx.kind === 'unique') {
+    if (append(`ADD ${indexDef(idx, false)}`, `新增索引 ${indexName(idx)}`) && idx.kind === 'unique') {
       for (const c of idx.columns) columns!.get(c.column)!.isUnique = true;
     }
   }
 
   // 外键：同上，v1 只生成新增
   for (const fk of design.foreignKeys) {
-    append(`ADD ${fkDef(fk, database).trim()}`, `新增外键 ${fk.name.trim() || fk.columns[0]}`);
+    append(`ADD ${fkDef(fk, database)}`, `新增外键 ${fk.name.trim() || fk.columns[0]}`);
   }
 
   return { statements: stmts, summary };
@@ -672,8 +679,11 @@ export function remainingAlterCount(f: AlterRunFailure): number {
 
 /** 类型归一化比较：varchar(255) vs varchar —— 长度不同的完整形态才算变化 */
 function normalizeType(dataType: string): string {
-  return (dataType || '').toLowerCase().replace(/\s+/g, ' ').trim();
-}/** 从 TableMeta（introspect 形态）构造设计态（编辑已有表的入口） */
+  // MySQL 的 ZEROFILL 自动包含 UNSIGNED，原列与预览按相同语义比较。
+  return (dataType || '').toLowerCase().replace(/\s+/g, ' ').trim().replace(/( unsigned)? zerofill$/, ' unsigned zerofill');
+}
+
+/** 从 TableMeta（introspect 形态）构造设计态（编辑已有表的入口） */
 export function designFromTableMeta(tableName: string, meta: {
   comment: string | null;
   engine: string | null;
@@ -692,17 +702,14 @@ export function designFromTableMeta(tableName: string, meta: {
   }[];
 }): TableDesign {
   const columns: DesignColumn[] = meta.columns.map((c) => {
-    const parsed = parseDataType(c.dataType);
-    const members = MEMBER_TYPE.test(parsed.base);
+    const [, type = '', length = '', scale = '', sign, zero] = columnParameters(c.dataType);
+    const unsigned = !!sign && supportsUnsigned(type) && !(scale && INTEGER_TYPES.test(type));
     return {
       key: nextKey(),
       name: c.name,
       originalName: c.name,
-      type: parsed.base,
-      memberType: members ? c.dataType.trim().replace(/^[a-z]+/i, parsed.base) : undefined,
-      length: parsed.length,
-      scale: parsed.scale,
-      unsigned: !members && /unsigned/i.test(c.dataType),
+      type, length, scale, unsigned, zeroFill: unsigned && !!zero,
+      memberType: MEMBER_TYPE.test(type) ? c.dataType.trim().replace(/^[a-z]+/i, type) : undefined,
       nullable: c.nullable,
       defaultValue: c.defaultValue,
       autoIncrement: c.autoIncrement,
@@ -725,7 +732,11 @@ export function designFromTableMeta(tableName: string, meta: {
 
 /** varchar(255) → { base: 'varchar', length: '255', scale: '' }；bigint unsigned → base=bigint */
 export function parseDataType(dataType: string): { base: string; length: string; scale: string } {
-  const text = (dataType || '').trim();
-  const [, base = text, length = '', scale = ''] = /^([a-z]+)(?:\((\d+)(?:,(\d+))?\))?/i.exec(text) ?? [];
-  return { base: base.toLowerCase(), length, scale };
+  const [, base = '', length = '', scale = ''] = columnParameters(dataType);
+  return { base, length, scale };
+}
+
+function columnParameters(dataType: string) {
+  // 修饰符必须完整匹配到声明末尾，不能在 ENUM 字符串或额外语法中搜索。
+  return /^([a-z]+)(?:\((\d+)(?:,(\d+))?\))?( unsigned( zerofill)?$)?/.exec(normalizeType(dataType)) ?? [];
 }

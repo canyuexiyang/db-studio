@@ -29,6 +29,8 @@ import {
   typeDefaultLength,
   typeSupportsLength,
   typeSupportsScale,
+  INTEGER_TYPES,
+  supportsUnsigned,
   buildDesignPreview,
   runAlterStatements,
   describeAlterFailure,
@@ -138,7 +140,9 @@ export function TableDesigner({
       memberType: undefined,
       length: typeDefaultLength(type),
       scale: '',
-      autoIncrement: c.autoIncrement && /^(tinyint|smallint|mediumint|int|bigint)$/.test(type),
+      unsigned: c.unsigned && supportsUnsigned(type),
+      zeroFill: false,
+      autoIncrement: c.autoIncrement && INTEGER_TYPES.test(type),
     });
   }
 

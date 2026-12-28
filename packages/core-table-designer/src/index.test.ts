@@ -233,6 +233,48 @@ describe('buildAlterStatements', () => {
     }
   });
 
+  it.each(['tinyint(3)', 'smallint(5)', 'mediumint(9)', 'int(10)', 'integer', 'bigint(20)',
+    'decimal(11,0)', 'numeric(7,3)', 'float(9,2)', 'double(10,3)', 'real'])(
+    '已有 %s 的 ZEROFILL 隐含无符号，仅保留在自己的声明中', type => {
+      for (const suffix of [' UNSIGNED ZEROFILL', ' zerofill', '  Unsigned\tZeroFill  ']) {
+        const meta = { name: 't', comment: null, engine: null, collation: null,
+          columns: [original.columns[0], { ...original.columns[1], dataType: type + suffix }] };
+        const d = designFromTableMeta('t', meta);
+        const column = d.columns[1];
+        const preview = () => buildDesignPreview('db', d, meta);
+        const declaration = '`name` ' + type + ' UNSIGNED ZEROFILL NOT NULL';
+        expect(column.unsigned).toBe(true);
+        expect(preview().create.sql).toContain(declaration);
+        expect(preview().alter).toEqual({ statements: [], summary: [] });
+        d.columns[0].comment = '其他';
+        expect(preview().alter.statements).toEqual(["ALTER TABLE `db`.`t` MODIFY `id` bigint UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '其他'"]);
+        d.columns[0].comment = '';
+        column.comment = '保留';
+        expect(preview().alter).toEqual({ statements: ['ALTER TABLE `db`.`t` MODIFY ' + declaration + " COMMENT '保留'"],
+          summary: ['修改字段 name'] });
+        column.comment = '';
+        column.unsigned = false;
+        expect(preview().alter.statements).toEqual(['ALTER TABLE `db`.`t` MODIFY `name` ' + type + ' NOT NULL']);
+        column.unsigned = true;
+        expect(preview().alter.statements).toEqual([]);
+      }
+    },
+  );
+
+  it('只接受已知数值类型的完整补零声明，字符串、相似词与尾随片段不能变成类型修饰符', () => {
+    for (const dataType of ["enum('unsigned','zerofill')", "set('unsigned zerofill')", 'bit(3) zerofill',
+      'char(24) unsigned zerofill', 'year(4) zerofill', 'int(10) unsigned zerofillx',
+      'int(10) zerofill unsigned', 'int(10) unsigned zerofill EXTRA', 'int(/* other */) zerofill',
+      'int(10) unsigned zerofill; SELECT 2', 'int(10) extra unsigned zerofill']) {
+      const meta = { name: 't', comment: null, engine: null, collation: null,
+        columns: [{ ...original.columns[1], dataType }] };
+      const d = designFromTableMeta('t', meta);
+      expect(d.columns[0].unsigned, dataType).toBe(false);
+      expect(buildCreateTable('db', d).sql).not.toMatch(/ ZEROFILL| EXTRA|SELECT 2/);
+    }
+    expect(buildCreateTable('db', newTableDesign('t')).sql).not.toContain('ZEROFILL');
+  });
+
   it.each(['next', 'NAME', ' name', 'name ', 'name\t', 'id', '', '  '])('原列改名为 %j 时阻止整批生成，恢复后只修改长度', name => {
     const d = baseDesign();
     const column = d.columns[1];
@@ -339,6 +381,27 @@ describe('buildAlterStatements', () => {
     expect(buildDesignPreview('db', next, fresh).alter.statements).toEqual(sql.slice(1));
     const drift = { ...fresh, columns: [fresh.columns[0], { ...fresh.columns[1], dataType: 'double(12,2)' }] };
     expect(() => retryDesign('db', d, base, drift, error)).toThrow();
+  });
+
+  it('补零列修改后重读保留待执行定义，已生效的补零属性若丢失则禁止直接重试', async () => {
+    const base = { name: 't', comment: null, engine: null, collation: null, columns: [
+      { ...original.columns[0], dataType: 'bigint(20) unsigned zerofill' },
+      { ...original.columns[1], dataType: 'decimal(8,2) unsigned zerofill' },
+    ] };
+    const d = designFromTableMeta('t', base);
+    d.columns[0].comment = '标识';
+    d.columns[1].nullable = true;
+    const sql = buildDesignPreview('db', d, base).alter.statements;
+    expect(sql).toEqual([
+      "ALTER TABLE `db`.`t` MODIFY `id` bigint(20) UNSIGNED ZEROFILL NOT NULL AUTO_INCREMENT COMMENT '标识'",
+      'ALTER TABLE `db`.`t` MODIFY `name` decimal(8,2) UNSIGNED ZEROFILL NULL',
+    ]);
+    const error = await interrupt(sql, 1);
+    const fresh = { ...base, columns: [{ ...base.columns[0], comment: '标识' }, base.columns[1]] };
+    const next = retryDesign('db', d, base, fresh, error);
+    expect(buildDesignPreview('db', next, fresh).alter.statements).toEqual(sql.slice(1));
+    const changed = { ...fresh, columns: [{ ...fresh.columns[0], dataType: 'bigint(20) unsigned' }, fresh.columns[1]] };
+    expect(() => retryDesign('db', d, base, changed, error)).toThrow();
   });
 
   it.each([0, 1])('添加复合唯一索引后成功 %i 条，重读仅接受本次变更内的唯一键标志', async executed => {
