@@ -323,7 +323,7 @@ export function ExportModal({
 
   // 范围一句话总结：把「快照 / 重查」再落到当前选择上（选项说明之外的第二道明示）
   const scopeSummary = dbScope
-    ? 'SQL 包含建表语句与数据，Markdown 为每张基础表生成一个分节。'
+    ? 'SQL 备份含隐藏列，Markdown 仅含可见列。'
     : selectedScope?.disabledReason ?? selectedScope?.hint;
 
   return (

@@ -32,6 +32,8 @@ describe('导出弹窗初始状态', () => {
     expect(control(html, 'export-format-xlsx')).not.toContain('checked');
     expect(control(html, 'export-start')).not.toContain('disabled');
     expect(html).toContain('不含视图');
+    expect(html).toMatch(/SQL[^<。]*含隐藏列/);
+    expect(html).toMatch(/Markdown[^<。]*仅[^<。]*可见列/);
   });
 
   it('无库上下文的结果默认导出快照，全部匹配禁用且说明原因', () => {

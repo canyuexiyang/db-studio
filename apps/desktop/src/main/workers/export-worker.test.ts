@@ -6,12 +6,25 @@ import { runInThisContext } from 'node:vm';
 import ExcelJS from 'exceljs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as exportCore from '@dbstudio/core-export';
+import { classifyScriptStatement, createStatementSplitter } from '@dbstudio/core-import';
 import * as codec from '@dbstudio/core-ipc-codec';
 import * as sqlIdent from '@dbstudio/core-sql-ident';
 import * as fs from 'node:fs';
 
 const source = readFileSync(new URL('./export-worker.cjs', import.meta.url), 'utf8');
 const fields = [{ name: 'payload', type: 252 }];
+const backupStart = [
+  'SET @dbstudio_backup_mode = @@SESSION.sql_mode',
+  'SET @dbstudio_backup_fk = @@SESSION.foreign_key_checks',
+  "SET SESSION sql_mode = IF(FIND_IN_SET('NO_AUTO_VALUE_ON_ZERO', @dbstudio_backup_mode), " +
+    "@dbstudio_backup_mode, CONCAT_WS(',', NULLIF(@dbstudio_backup_mode, ''), 'NO_AUTO_VALUE_ON_ZERO'))",
+  'SET FOREIGN_KEY_CHECKS=0',
+];
+const backupEnd = [
+  'SET SESSION foreign_key_checks = @dbstudio_backup_fk',
+  'SET SESSION sql_mode = @dbstudio_backup_mode',
+];
+const backupSuffix = '\n' + backupEnd.join(';\n') + ';\n';
 
 function rowsStream(rows: unknown[][], metadata: unknown[] = fields): EventEmitter {
   const stream = new EventEmitter();
@@ -30,10 +43,10 @@ describe('导出 worker', () => {
   const execute = vi.fn((_sql: string, values: string[]) => rowsStream([[values[0]]]));
   const openSync = vi.fn(fs.openSync);
   const unlinkSync = vi.fn(fs.unlinkSync);
-  const metadataQuery = vi.fn(async (sql: string) => {
+  const metadataQuery = vi.fn(async (sql: string): Promise<unknown[][][]> => {
     if (sql === 'SHOW TABLES') return [[['base'], ['visible_view']]];
     if (sql === "SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'") return [[['base', 'BASE TABLE']]];
-    if (sql.startsWith('SHOW COLUMNS')) return [[['payload']]];
+    if (sql.startsWith('SHOW COLUMNS')) return [[['payload', 'blob', 'YES', '', null, '']]];
     if (sql.startsWith('SHOW CREATE TABLE')) return [[['base', 'CREATE TABLE `base` (`payload` blob)']]];
     throw new Error(`未预期的元数据查询 ${sql}`);
   });
@@ -48,9 +61,11 @@ describe('导出 worker', () => {
     rmSync(directory, { recursive: true, force: true });
   });
 
+  const close = vi.fn(async () => undefined);
+  const destroy = vi.fn();
   const connectWorker = vi.fn(async () => ({
-    connection: { connection: { query: nativeQuery, execute }, query: metadataQuery },
-    close: async () => undefined,
+    connection: { connection: { query: nativeQuery, execute }, query: metadataQuery, destroy },
+    close,
   }));
 
   async function workerTerminal(job: object, chunks?: readonly unknown[][][], core: object = exportCore): Promise<unknown> {
@@ -406,8 +421,8 @@ describe('导出 worker', () => {
       "(X'')",
     ].map((values) => prefix + values + ';\n').join('');
     if (scope === 'database') {
-      expect(sql).toContain('SET FOREIGN_KEY_CHECKS=0;\n');
-      expect(sql.slice(sql.indexOf('INSERT INTO'))).toBe(inserts + '\nSET FOREIGN_KEY_CHECKS=1;\n');
+      expect(sql).toContain(backupStart.join(';\n') + ';\n\n');
+      expect(sql.slice(sql.indexOf('INSERT INTO'))).toBe(inserts + backupSuffix);
     } else {
       expect(sql).toBe(inserts);
     }
@@ -452,6 +467,130 @@ describe('导出 worker', () => {
     expect(nativeQuery).toHaveBeenCalledExactlyOnceWith('SELECT * FROM `db`.`base`');
     expect(sql).not.toContain('visible_view');
     expect(sql).toContain("(X'c0ff00');");
+  });
+
+  it('整库脚本先保护零自增键，再按表回放，最后恢复目标连接原有的外键检查和 SQL 模式', async () => {
+    const tables = ['visible', 'hidden'];
+    metadataQuery.mockResolvedValueOnce([tables.map(name => [name, 'BASE TABLE'])]);
+    const body: string[] = [];
+    for (const name of tables) {
+      const attr = name === 'hidden' ? ' INVISIBLE' : '';
+      const ddl = 'CREATE TABLE `' + name + '` (`id` int AUTO_INCREMENT' + attr + ', `note` text, PRIMARY KEY (`id`))';
+      metadataQuery.mockResolvedValueOnce([[['id', 'int', 'NO', 'PRI', null, 'auto_increment' + attr],
+        ['note', 'text', 'YES', '', null, '']]]).mockResolvedValueOnce([[[name, ddl]]]);
+      nativeQuery.mockImplementationOnce(() => rowsStream([[0, 'a;b'], [4, null], [9, '']],
+        [{ name: 'id' }, { name: 'note' }]));
+      const insert = 'INSERT INTO `' + name + '` (`id`, `note`) VALUES\n';
+      body.push(ddl, insert + "(0, 'a;b'),\n(4, NULL)", insert + "(9, '')");
+    }
+    const text = await runWorker({ format: 'sql', scope: 'database', batchSize: 2 });
+    const statements: string[] = [];
+    const splitter = createStatementSplitter(sql => statements.push(sql));
+    for (let i = 0; i < text.length; i += 7) splitter.push(text.slice(i, i + 7));
+    splitter.flush();
+    expect(statements).toEqual([...backupStart, ...body, ...backupEnd]);
+    expect(text).toContain('-- 请用专用连接恢复。若中途中断，请断开该连接。\n');
+    expect(statements.map(sql => classifyScriptStatement(sql))).toEqual([
+      'session', 'session', 'session', 'session', 'ddl', 'dml', 'dml', 'ddl', 'dml', 'dml', 'session', 'session',
+    ]);
+    expect(metadataQuery.mock.calls.map(([sql]) => sql.split(' ')[0])).toEqual(Array(5).fill('SHOW'));
+    expect(nativeQuery.mock.calls).toEqual([
+      ['SELECT * FROM `db`.`visible`'], ['SELECT `id`, `note` FROM `db`.`hidden`'],
+    ]);
+  });
+
+  describe('整库备份按 MySQL 列属性对齐数据', () => {
+    const columns = [
+      ['a`id', 'auto_increment INVISIBLE'], ['qty', ''], ['score', 'VIRTUAL GENERATED'],
+      ['stamp', 'DEFAULT_GENERATED on update CURRENT_TIMESTAMP'], ['total', 'stored  generated'],
+      ['private`tag', 'DEFAULT_GENERATED invisible'], ['derived', 'VIRTUAL GENERATED INVISIBLE'],
+      ['note', ''],
+    ].map(([name, extra]) => [name, 'int', 'YES', '', null, extra]);
+    const ddl = 'CREATE TABLE `items``24` (\n  `a``id` bigint AUTO_INCREMENT INVISIBLE,\n  `qty` int,\n' +
+      '  `score` int AS (`qty` + 1) VIRTUAL,\n  `stamp` timestamp(6) DEFAULT CURRENT_TIMESTAMP(6),\n' +
+      '  `total` int AS (`qty` * `qty`) STORED,\n  `private``tag` varchar(20) DEFAULT (uuid()) INVISIBLE,\n' +
+      '  `derived` int AS (`qty` + 2) VIRTUAL INVISIBLE,\n  `note` text,\n  PRIMARY KEY (`a``id`)\n)';
+    const setup = (metadata = columns) => {
+      metadataQuery.mockResolvedValueOnce([[['items`24', 'BASE TABLE']]]).mockResolvedValueOnce([metadata]);
+    };
+
+    it('SQL 逐批保留隐藏键和默认表达式结果，跳过两种生成列，保留原 DDL 和插入列顺序', async () => {
+      setup();
+      metadataQuery.mockResolvedValueOnce([[['items`24', ddl]]]);
+      nativeQuery.mockImplementationOnce(() => rowsStream([
+        ['9007199254740993', 7, '2026-12-28 12:30:00.123456', 'private', null],
+        [2, 8, null, '', '普通'], [3, 9, null, 'x', '末行'],
+      ], ['a`id', 'qty', 'stamp', 'private`tag', 'note'].map(name => ({ name }))));
+      expect(await writeWorkerFile({ format: 'sql', scope: 'database', batchSize: 2 })).toMatchObject({ rowsWritten: 3 });
+      const text = readFileSync(outputPath, 'utf8');
+      const list = '`a``id`, `qty`, `stamp`, `private``tag`, `note`';
+      expect(nativeQuery).toHaveBeenCalledExactlyOnceWith('SELECT ' + list + ' FROM `db`.`items``24`');
+      expect(text).toContain(ddl + ';');
+      expect(text.slice(text.indexOf('INSERT INTO'))).toBe(
+        'INSERT INTO `items``24` (' + list + ') VALUES\n' +
+        "('9007199254740993', 7, '2026-12-28 12:30:00.123456', 'private', NULL),\n(2, 8, NULL, '', '普通');\n" +
+        'INSERT INTO `items``24` (' + list + ") VALUES\n(3, 9, NULL, 'x', '末行');\n" + backupSuffix);
+    });
+
+    it('Markdown 只保留 SELECT * 的可见列，含生成结果，不出现隐藏表头', async () => {
+      setup();
+      nativeQuery.mockImplementationOnce(() => rowsStream([[7, 8, null, 49, 'x|y']],
+        ['qty', 'score', 'stamp', 'total', 'note'].map(name => ({ name }))));
+      const md = await runWorker({ format: 'markdown', scope: 'database' });
+      expect(nativeQuery).toHaveBeenCalledExactlyOnceWith('SELECT * FROM `db`.`items``24`');
+      expect(md).toBe('## items`24\n\n| qty | score | stamp | total | note |\n' +
+        '| --- | --- | --- | --- | --- |\n| 7 | 8 | \\N | 49 | x\\|y |\n\n');
+    });
+
+    it('仅独立的 EXTRA 属性决定投影，空表仍输出完整定义，不产生空 INSERT', async () => {
+      setup([['payload', 'blob', 'YES', '', null, 'NOT_INVISIBLE DEFAULT_GENERATED VIRTUAL_GENERATED']]);
+      const emptyDdl = 'CREATE TABLE `items``24` (`payload` blob)';
+      metadataQuery.mockResolvedValueOnce([[['items`24', emptyDdl]]]);
+      nativeQuery.mockImplementationOnce(() => rowsStream([]));
+      const sql = await runWorker({ format: 'sql', scope: 'database' });
+      expect(nativeQuery).toHaveBeenCalledExactlyOnceWith('SELECT * FROM `db`.`items``24`');
+      expect(sql).toContain(emptyDdl + ';');
+      expect(sql).not.toContain('INSERT INTO');
+    });
+
+    it('缺失建表语句时停止，不能把无定义的数据文件报告为成功', async () => {
+      setup();
+      metadataQuery.mockResolvedValueOnce([[['items`24', null]]]);
+      const result = await workerTerminal({ format: 'sql', scope: 'database' });
+      expect(result).toMatchObject({ type: 'error', message: expect.stringContaining('建表语句') });
+      expect(nativeQuery).not.toHaveBeenCalled();
+      expect(close).toHaveBeenCalledOnce();
+      expect(fs.existsSync(outputPath)).toBe(false);
+    });
+
+    it.each(['sql', 'markdown'])('%s 流式列次序变化、缺列、空集缺字段都终止并清理', async format => {
+      for (const [names, rows] of [
+        [['y', 'x'], []], [['x'], [[1]]], [[], []], [['x', 'y'], [[1, 2], ['内容不应出现在错误中'], [3, 4]]],
+      ] as [string[], unknown[][]][]) {
+        vi.clearAllMocks();
+        setup(['x', 'y'].map(name => [name, 'int', 'YES', '', null, '']));
+        nativeQuery.mockImplementationOnce(() => rowsStream(rows, names.map(name => ({ name }))));
+        const result = await workerTerminal({ format, scope: 'database', batchSize: 1 });
+        expect(result).toMatchObject({ type: 'error', jobId: 'test', fatal: true, message: expect.stringContaining('列') });
+        expect(JSON.stringify(result)).not.toContain('内容不应出现在错误中');
+        expect(destroy).toHaveBeenCalledOnce();
+        expect(close).toHaveBeenCalledOnce();
+        expect(unlinkSync).toHaveBeenCalledExactlyOnceWith(outputPath);
+        expect(fs.existsSync(outputPath)).toBe(false);
+      }
+    });
+
+    it.each(['sql', 'markdown'])('%s 表列元数据缺失时不开始读行', async format => {
+      for (const metadata of [[], [['payload']], [[null]], [columns[0], columns[0]]]) {
+        vi.clearAllMocks();
+        setup(metadata);
+        const result = await workerTerminal({ format, scope: 'database' });
+        expect(result).toMatchObject({ type: 'error', message: expect.stringContaining('列') });
+        expect(nativeQuery).not.toHaveBeenCalled();
+        expect(close).toHaveBeenCalledOnce();
+        expect(fs.existsSync(outputPath)).toBe(false);
+      }
+    });
   });
 
   it('按批消费并确认，快照不查库且保留大整数、微秒与二进制原值', async () => {

@@ -117,23 +117,39 @@ async function main() {
   //    PromiseConnection 会把 query 包装成整批 Promise，丢失流式 ——
   //    所以这里必须用 conn.connection（底层原生连接）。
   //    rowsWritten 是跨表累计值（E4 整库按全局行数推进度）。
-  function streamQuery(query, onRow) {
-    return connectDb().then(
-      (c) =>
-        new Promise((resolve, reject) => {
-          const stream = c.connection.query(query);
-          stream
-            .on('result', (row) => {
-              rowsWritten++;
-              onRow(row);
-              if (rowsWritten % batch === 0) {
-                send({ type: 'progress', jobId, rowsWritten, elapsedMs: Date.now() - startedAt });
-              }
-            })
-            .on('end', resolve)
-            .on('error', reject);
-        }),
-    );
+  async function streamQuery(query, cols, onRow) {
+    const c = await connectDb();
+    return new Promise((resolve, reject) => {
+      let checked = false;
+      let failed = false;
+      const fail = (error) => {
+        if (failed) return;
+        failed = true;
+        reject(error);
+        try { c.destroy(); } catch { /* 外层 finally 仍会关闭连接和隧道 */ }
+      };
+      const mismatch = () => fail(new Error('整库导出返回列与表结构不一致，请刷新后重试'));
+      c.connection.query(query)
+        .on('fields', (fields) => {
+          // SHOW COLUMNS 和读取数据之间可能改过列名或顺序。空表同样要核对。
+          if (!Array.isArray(fields) || fields.length !== cols.length ||
+              cols.some((name, i) => fields[i]?.name !== name)) return mismatch();
+          checked = true;
+        })
+        .on('result', (row) => {
+          if (failed) return;
+          if (!checked || !Array.isArray(row) || row.length !== cols.length) return mismatch();
+          try {
+            onRow(row);
+            rowsWritten++;
+            if (rowsWritten % batch === 0) {
+              send({ type: 'progress', jobId, rowsWritten, elapsedMs: Date.now() - startedAt });
+            }
+          } catch (error) { fail(error); }
+        })
+        .on('end', () => checked ? resolve() : mismatch())
+        .on('error', fail);
+    });
   }
 
   /** 非流式查询（SHOW FULL TABLES / SHOW COLUMNS / SHOW CREATE，结果集小） */
@@ -143,10 +159,30 @@ async function main() {
     return rows;
   }
 
-  /** 整库路径用：某张表的列名（rowsAsArray → 每行 [Field, Type, ...]） */
-  async function showColumns(db, t) {
-    const rows = await queryRows(`SHOW COLUMNS FROM ${quoteQualified([db, t])}`);
-    return rows.map((r) => String(r[0]));
+  /** SQL 恢复需要隐藏列的原值，生成列由表定义计算。Markdown 跟随 SELECT * 的可见范围。 */
+  async function tableProjection(db, t) {
+    const table = quoteQualified([db, t]);
+    const rows = await queryRows(`SHOW COLUMNS FROM ${table}`);
+    if (!Array.isArray(rows) || !rows.length) throw new Error('无法读取整库导出的列定义');
+    const cols = [];
+    const seen = new Set();
+    let explicit = false;
+    for (const row of rows) {
+      // SHOW COLUMNS 返回 [Field, Type, Null, Key, Default, Extra]。
+      const name = row?.[0];
+      const extra = row?.[5];
+      if (!Array.isArray(row) || typeof name !== 'string' || !name || seen.has(name) || typeof extra !== 'string') {
+        throw new Error('整库导出的列定义缺失或重复');
+      }
+      seen.add(name);
+      const hidden = /(?:^|\s)INVISIBLE(?:\s|$)/i.test(extra);
+      const generated = /(?:^|\s)(?:VIRTUAL|STORED)\s+GENERATED(?:\s|$)/i.test(extra);
+      if (format === 'sql' && (hidden || generated)) explicit = true;
+      if (format === 'sql' ? !generated : !hidden) cols.push(name);
+    }
+    if (!cols.length) throw new Error('整库导出缺少可用列');
+    const list = format === 'sql' ? joinIdentifiers(cols) : null;
+    return { cols, list, query: `SELECT ${explicit ? list : '*'} FROM ${table}` };
   }
 
   try {
@@ -168,9 +204,14 @@ async function main() {
         fs.writeSync(fd, `-- DB Studio 整库备份 · ${db} · ${new Date().toISOString()}\n`);
         // 保守默认：不写 DROP TABLE IF EXISTS —— 备份文件默认只追加，误在恢复库上
         // 覆盖的风险太大；是否先删表由恢复方自己决定。（要加的话在这里补一行）
-        // 外键约束会让逐表恢复顺序敏感，用会话级开关包住（mysqldump 同款做法），
-        // 恢复结束自动恢复校验 —— 这不破坏任何数据，只是让恢复真正可执行。
-        fs.writeSync(fd, 'SET FOREIGN_KEY_CHECKS=0;\n\n');
+        // 在回放会话中保留原有模式，仅补足自增列显式 0 的语义，并暂时关闭外键检查。
+        fs.writeSync(fd,
+          '-- 请用专用连接恢复。若中途中断，请断开该连接。\n' +
+          'SET @dbstudio_backup_mode = @@SESSION.sql_mode;\n' +
+          'SET @dbstudio_backup_fk = @@SESSION.foreign_key_checks;\n' +
+          "SET SESSION sql_mode = IF(FIND_IN_SET('NO_AUTO_VALUE_ON_ZERO', @dbstudio_backup_mode), " +
+          "@dbstudio_backup_mode, CONCAT_WS(',', NULLIF(@dbstudio_backup_mode, ''), 'NO_AUTO_VALUE_ON_ZERO'));\n" +
+          'SET FOREIGN_KEY_CHECKS=0;\n\n');
         for (let i = 0; i < tables.length; i++) {
           const t = tables[i];
           send({
@@ -182,9 +223,10 @@ async function main() {
             tableIndex: i + 1,
             tableCount: tables.length,
           });
-          const cols = await showColumns(db, t);
+          const { cols, list, query } = await tableProjection(db, t);
           const createRows = await queryRows(`SHOW CREATE TABLE ${quoteQualified([db, t])}`);
-          const ddl = String(createRows[0][1]);
+          const ddl = createRows?.[0]?.[1];
+          if (typeof ddl !== 'string' || !ddl.trim()) throw new Error('整库导出缺少建表语句');
           fs.writeSync(
             fd,
             `-- ----------------------------\n-- 表结构 ${db}.${t}\n-- ----------------------------\n${ddl};\n\n`,
@@ -194,9 +236,9 @@ async function main() {
           //    库名 —— 若带源库名，恢复时数据会直接写回源库（重复主键/污染在线库），
           //    而 DDL（SHOW CREATE）本来就不带库名，两者必须一致。恢复方先 USE
           //    目标库再执行本文件。
-          const prefix = `INSERT INTO ${quoteIdentifier(t)} (${joinIdentifiers(cols)}) VALUES\n`;
+          const prefix = `INSERT INTO ${quoteIdentifier(t)} (${list}) VALUES\n`;
           const buf = [];
-          await streamQuery(`SELECT * FROM ${quoteQualified([db, t])}`, (row) => {
+          await streamQuery(query, cols, (row) => {
             buf.push('(' + row.map(sqlEsc).join(', ') + ')');
             if (buf.length >= batch) {
               fs.writeSync(fd, prefix + buf.join(',\n') + ';\n');
@@ -206,7 +248,9 @@ async function main() {
           if (buf.length > 0) fs.writeSync(fd, prefix + buf.join(',\n') + ';\n');
           fs.writeSync(fd, '\n');
         }
-        fs.writeSync(fd, 'SET FOREIGN_KEY_CHECKS=1;\n');
+        fs.writeSync(fd,
+          'SET SESSION foreign_key_checks = @dbstudio_backup_fk;\n' +
+          'SET SESSION sql_mode = @dbstudio_backup_mode;\n');
         closeAllFds();
       } else {
         // markdown 整库：每个表一个 `## 表名` 分节，复用单表的单元格规则
@@ -224,13 +268,13 @@ async function main() {
             tableIndex: i + 1,
             tableCount: tables.length,
           });
-          const cols = await showColumns(db, t);
+          const { cols, query } = await tableProjection(db, t);
           fs.writeSync(fd, `## ${t}\n\n`);
           if (includeHeader) {
             fs.writeSync(fd, '| ' + cols.map(mdCell).join(' | ') + ' |\n');
             fs.writeSync(fd, '| ' + cols.map(() => '---').join(' | ') + ' |\n');
           }
-          await streamQuery(`SELECT * FROM ${quoteQualified([db, t])}`, (row) => {
+          await streamQuery(query, cols, (row) => {
             fs.writeSync(fd, '| ' + row.map(mdCell).join(' | ') + ' |\n');
           });
           fs.writeSync(fd, '\n');
