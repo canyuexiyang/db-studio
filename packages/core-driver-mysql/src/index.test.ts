@@ -564,6 +564,39 @@ describe('元数据 introspect', () => {
     await d.close();
   });
 
+  it.each([
+    { parts: ['a', null] }, { parts: [null, 'a'] }, { parts: [null] },
+    { parts: ['a', null, 'b'] }, { parts: ['a', 'missing'] },
+  ])('全库和单表排除含表达式或缺列的整组唯一键，保留真实名为 null 的列 %#', async ({ parts }) => {
+    const rows = parts.map((part, i) => ['db', 't', 'func', part, 0, i + 1]);
+    const d = new MySqlDriver({ host: 'h', port: 3306, user: 'u', password: null }, {}, {
+      loadModule: async () => fakeModule(sql => {
+        if (sql.includes('SELECT VERSION()')) return versionOnly();
+        if (sql.includes('information_schema.TABLES')) return [[['db', 't', 'BASE TABLE', 'InnoDB', 10, '', null]], []];
+        if (sql.includes('information_schema.COLUMNS')) return [
+          ['a', 'b', 'null', 'code', 'hidden'].map(name =>
+            ['db', 't', name, 'int', 'NO', null, '', name === 'a' ? 'UNI' : '', name === 'hidden' ? 'INVISIBLE' : '', null, null]),
+          [],
+        ];
+        if (sql.includes('information_schema.STATISTICS')) return [rows, []];
+        return [[], []];
+      }),
+    });
+    await d.connect();
+    for (const only of [undefined, 't']) {
+      const table = (await d.introspect(['db'], only))[0].tables[0];
+      expect(table.uniqueGroups).toEqual([]);
+      expect(table.columns.filter(c => c.isUnique)).toEqual([]);
+    }
+    rows.push(['db', 't', 'valid', 'null', 0, 1], ['db', 't', 'valid', 'code', 0, 2]);
+    for (const only of [undefined, 't']) {
+      const table = (await d.introspect(['db'], only))[0].tables[0];
+      expect(table.uniqueGroups).toEqual([['null', 'code']]);
+      expect(table.columns.filter(c => c.isUnique).map(c => c.name)).toEqual(['null', 'code']);
+    }
+    await d.close();
+  });
+
   it('排除系统库', async () => {
     const seen: unknown[][] = [];
     const d = new MySqlDriver(

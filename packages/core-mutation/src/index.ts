@@ -141,13 +141,28 @@ export function isComparableColumn(col: ColumnMeta): boolean {
   return !NON_COMPARABLE.test(base);
 }
 
+/** MySQL 的 SELECT * 跳过隐藏列。只在网格投影上重建可用键，原目录仍供结构和设计器使用。 */
+export function projectGridTable(table: TableMeta): TableMeta {
+  if (table.postgres || !table.columns.some(c => c.mysqlInvisible)) return table;
+  const visible = table.columns.filter(c => !c.mysqlInvisible);
+  const names = new Set(visible.map(c => c.name));
+  const completePk = !table.columns.some(c => c.isPrimaryKey && c.mysqlInvisible);
+  const uniqueGroups = (table.uniqueGroups ?? []).filter(group => group.length && group.every(name => names.has(name)));
+  // isUnique 也标在复合键的每个成员上，不能让定位逻辑回退到残缺的列集合。
+  const unique = new Set(uniqueGroups.flat());
+  return {
+    ...table, uniqueGroups,
+    columns: visible.map(c => ({ ...c, isPrimaryKey: completePk && c.isPrimaryKey, isUnique: unique.has(c.name) })),
+  };
+}
+
 /** 取用于定位的列：优先主键，其次唯一键组 */
 export function locateColumns(table: TableMeta): ColumnMeta[] {
   if (table.postgres) return pgLocateColumns(table);
   const pk = table.columns.filter((c) => c.isPrimaryKey);
   if (pk.length > 0) return pk;
 
-  const groups = (table as TableMeta & { uniqueGroups?: string[][] }).uniqueGroups ?? [];
+  const groups = table.uniqueGroups ?? [];
   for (const g of groups) {
     const cols = g
       .map((name) => table.columns.find((c) => c.name === name))
@@ -155,8 +170,8 @@ export function locateColumns(table: TableMeta): ColumnMeta[] {
     if (cols.length === g.length && cols.length > 0) return cols;
   }
 
-  const uniq = table.columns.filter((c) => c.isUnique);
-  return uniq;
+  // 仅没有索引分组信息的旧元数据可使用列级标记。
+  return table.uniqueGroups === undefined ? table.columns.filter(c => c.isUnique) : [];
 }
 
 export function locateStrategy(table: TableMeta): LocateStrategy {

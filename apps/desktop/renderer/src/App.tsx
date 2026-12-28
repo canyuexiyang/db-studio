@@ -54,12 +54,13 @@ import {
   parseConnectionBundle,
   planConnectionImport,
 } from './connection/connectionBundle';
-import { isDocumentTab, useWorkspaceTabs, type TableTabState, type WorkspaceTab } from './workspace/useWorkspaceTabs';
+import { isDocumentTab, projectTabTable, useWorkspaceTabs, type TableTabState, type WorkspaceTab } from './workspace/useWorkspaceTabs';
 import { dirtyEntriesOf } from './workspace/tabContextMenuModel';
 // 0.8.0（#46）：表数据拉取的并发闸门（同一 tab 只有最新请求的结果能写入）
 import { RequestGate } from './workspace/requestGate';
 import {
   notifyAppliedFilter, reloadViewOptions, tableLoadErrorToast, tableLoadFailure, tableReloadStarted,
+  canReloadView, hiddenGridColumn, hiddenViewBlocked, hiddenViewError,
   toastAfterSuccessfulLoad, type FilterNotice, type ReloadOptions, type WorkspaceToast,
 } from './workspace/tableReload';
 // 0.8.0（#68）：SQL 执行前置流程期间的可中止闸门
@@ -120,6 +121,7 @@ import {
   isEditable,
   locateColumns,
   locateStrategy,
+  projectGridTable,
   validateSqlExpression,
   type EditWithLocate,
   type ChangeSummary,
@@ -1414,6 +1416,7 @@ export function App() {
        * 三条出口 —— 先保存（走既有预演链路，确认成功后由 onConfirmSave 重拉）/
        * 明确放弃（清脏标记后照常重载）/ 取消（本次不重载，调用方回滚乐观写入）。
        */
+      if (!canReloadView(ws.getTable(tabId)?.loadError ?? null, opts)) return null;
       if (ws.activeId === tabId) capturePosition(tabId);
       const guardSource = sourcesRef.current.get(tabId)?.source;
       if (guardSource && guardSource.dirtyCount > 0) {
@@ -1459,16 +1462,23 @@ export function App() {
          *    这里只负责把筛选参数交给它，不自己拼 SQL。
          */
         const current = ws.getTable(tabId);
-        let table = !pg && (current?.staleSchema || !ctx.table.columns.length)
+        const input = !pg && (current?.staleSchema || !ctx.table.columns.length)
           ? (await backend.schemaGetTable(ctx.connId, ctx.database, ctx.tableName, { scope: 'table' })).table
           : ctx.table;
         if (!isCurrent()) return null;
+        const metadata = projectTabTable(input, current);
         const sortsForQuery = opts.keepSort ? (opts.sorts ?? []) : [];
         const f = opts.filter === undefined ? null : opts.filter;
+        const blocked = hiddenViewError(metadata.catalogTable, f, sortsForQuery);
+        if (blocked) {
+          // 不改变原载荷和已生效条件。恢复会话时若尚无载荷，仍可查看完整结构。
+          ws.patchTable(tabId, { ...(!current?.payload && metadata), loading: false, loadError: blocked });
+          return null;
+        }
         const built = !pg && f ? toOpenTableFilter(f) : null;
         const limit = opts.limit ?? rowLimitsRef.current[tabId] ?? TABLE_PAGE_LIMIT;
         const orderBy = sortsForQuery;
-        queriedTable = table;
+        queriedTable = metadata.table;
         const pgOut = pg ? await backend.pgOpenTable({
           connId: ctx.connId, target: { database: ctx.database, schema: pg, table: ctx.tableName },
           limit, orderBy, filter: f,
@@ -1495,7 +1505,7 @@ export function App() {
           ws.patchTable(tabId, { loading: false });
           return null;
         }
-        if (pgOut) table = pgOut.table;
+        const table = pgOut?.table ?? metadata.table;
         const relation = pg ? pgWorkspaceRelation(pgCatalogRef.current[ctx.connId]?.database, pg, ctx.tableName) : null;
         // 等待网络期间用户可能再次编辑。尚未确认的改动优先于这次响应。
         if (sourcesRef.current.get(tabId)?.source.dirtyCount) {
@@ -1515,6 +1525,7 @@ export function App() {
           snapshotQueryId: pgOut?.snapshotQueryId,
           pgNodeKey: relation ? pgTreeKey(ctx.connId, 'object', ctx.database, relation.schema, relation.kind, relation.name, '', '') : undefined,
           table,
+          catalogTable: metadata.catalogTable,
           payload: out.payload,
           released: false,
           queryMs: out.elapsedMs,
@@ -1606,13 +1617,13 @@ export function App() {
    *    后者重建整棵树的表结构快照。报告 §8.2 明确要求拆开叫法。
    */
   const reloadTableData = useCallback(
-    async (tabId: string) => {
+    async (tabId: string, clearView = false) => {
       const t = ws.getTable(tabId);
       if (!t) return;
       await loadTable(
         tabId,
         { connId: t.connId, database: t.database, tableName: t.tableName, table: t.table },
-        reloadViewOptions(t),
+        clearView ? { clearHiddenView: true } : reloadViewOptions(t),
       );
     },
     [ws, loadTable],
@@ -1827,7 +1838,7 @@ export function App() {
         let filter: FilterModel | null = null;
         let locateNote = '';
         if (locate) {
-          const keyCols = locateColumns(table).map((c) => c.name);
+          const keyCols = locateColumns(projectGridTable(table)).map((c) => c.name);
           const location = resolveResultLocation(keyCols, locate);
           if (location.kind === 'none') {
             locateNote = '该表没有主键/唯一键，无法定位到具体行';
@@ -3142,6 +3153,7 @@ export function App() {
     try {
       const bundle = await backend.schemaGetTable(connId, database, table, { scope: 'table' });
       if (request !== referenceRequest.current) return;
+      if (hiddenViewError(bundle.table, option.filter, [])) throw new Error('引用字段是隐藏列，无法在网格中筛选');
       closeReferences();
       // 已打开的子表可能仍显示上一次的条件。新结果就绪后才激活，避免多出一次历史跳转。
       const { id } = ws.openTable(connId, database, bundle.table, { activate: false });
@@ -3171,6 +3183,7 @@ export function App() {
           const ensure = await ensureConnection(tab.connId);
           if (ensure !== 'ready') return;
           const bundle = await backend.schemaGetTable(tab.connId, fk.referencedDatabase, fk.referencedTable);
+          if (hiddenGridColumn(bundle.table, fk.referencedColumn)) return setToast('引用字段是隐藏列，无法在网格中筛选');
           // 复用既有 tab 也要重拉：跳转的意义就是「带上引用列 = 本格值这个筛选」，
           // 沿用 tab 里的旧筛选会跳到错误的行集（所以不看 needsLoad，一律 loadTable）
           const { id } = ws.openTable(tab.connId, fk.referencedDatabase, bundle.table, { activate: false });
@@ -3211,6 +3224,15 @@ export function App() {
     async (tabId: string, fk: GridForeignKey, keyword: string | null) => {
       const tab = ws.getTable(tabId);
       if (!tab) return null;
+      // 复用已知目录或已开表的结构，不为每次输入额外发起查询。
+      const catalog = schemas[tab.connId]?.find(db => db.name === fk.referencedDatabase)?.tables
+        .find(t => t.name === fk.referencedTable && (t.kind === 'table' || t.kind === 'view'));
+      const opened = tabsRef.current.find((t): t is TableTabState => t.kind === 'table' && t.connId === tab.connId &&
+        t.database === fk.referencedDatabase && t.tableName === fk.referencedTable);
+      if ([catalog, opened?.catalogTable].some(t => hiddenGridColumn(t, fk.referencedColumn) ||
+          (fk.displayColumn && hiddenGridColumn(t, fk.displayColumn)))) {
+        throw new Error('引用字段是隐藏列，无可用候选值，请手动输入');
+      }
       try {
         return await backend.schemaGetReferencedValues({
           connId: tab.connId,
@@ -3226,7 +3248,7 @@ export function App() {
         return null;
       }
     },
-    [ws],
+    [ws, schemas],
   );
 
   // ---- T38：未保存改动的 undo/redo（每张表一个栈，宿主持有） ----
@@ -5751,6 +5773,7 @@ if (table.kind === 'table') {
    */
   const refreshCurrent = useCallback(() => {
     if (openTab) {
+      if (hiddenViewBlocked(openTab.loadError)) return;
       void loadTable(
         openTab.id,
         { connId: openTab.connId, database: openTab.database, tableName: openTab.tableName, table: openTab.table },
@@ -6829,7 +6852,7 @@ if (table.kind === 'table') {
       ) : null}
 
       {!documentTab && <DetailPanel
-        table={detail?.table ?? null}
+        table={detail === openTab ? openTab?.catalogTable ?? openTab?.table ?? null : detail?.table ?? null}
         database={detail?.database ?? null}
         connId={detailConnId}
         collapsed={hideDetail}

@@ -116,6 +116,24 @@ describe('SchemaCache — 落盘与读回', () => {
     expect(st.snapshot).toBeNull();
   });
 
+  it('只有旧快照把函数成员与名为 null 的列混淆，明确无歧义的 v1 树可以离线恢复', () => {
+    const db = { ...sampleDb[0], tables: [{ ...sampleDb[0].tables[0],
+      columns: [col('a'), col('null')], uniqueGroups: [['a', 'null']] }] };
+    const snapshot = cache.save('indices', [db]);
+    expect(cache.load('indices').snapshot).toEqual(snapshot);
+    const p = join(dir, 'schema-cache', 'indices.json');
+    const legacy = { ...snapshot, version: 1 };
+    writeFileSync(p, JSON.stringify(legacy));
+    expect(cache.load('indices')).toMatchObject({ compatible: false, snapshot: null });
+    db.tables[0].uniqueGroups = [['a']];
+    writeFileSync(p, JSON.stringify(legacy));
+    expect(cache.load('indices').snapshot).toEqual(legacy);
+    for (const damaged of [null, { version: 1, databases: [null] }, { version: 1, databases: [{ tables: [{ columns: [], uniqueGroups: [null] }] }] }]) {
+      writeFileSync(p, JSON.stringify(damaged));
+      expect(cache.load('indices').snapshot).toBeNull();
+    }
+  });
+
   it('快照损坏时不抛异常，当作无快照', () => {
     const p = join(dir, 'schema-cache', 'conn-1.json');
     mkdirSync(join(dir, 'schema-cache'), { recursive: true });
@@ -248,6 +266,16 @@ describe('SchemaCache — 行定位策略（B5 / R4 红线）', () => {
     expect(cache.locateStrategy(t)).toBe('none');
     expect(cache.isEditable(t)).toBe(false);
     expect(cache.locateColumns(t)).toEqual([]);
+  });
+
+  it('已有分组信息时仅认可完整唯一键，无完整组时不得回退旧成员标记', () => {
+    const columns = [col('a', { isUnique: true }), col('null'), col('code')];
+    const table = { ...sampleDb[0].tables[0], columns, uniqueGroups: [['a', 'missing']] };
+    expect(cache.locateColumns(table)).toEqual([]);
+    expect(cache.isEditable(table)).toBe(false);
+    table.uniqueGroups.push(['code', 'null']);
+    expect(cache.locateColumns(table)).toEqual([columns[2], columns[1]]);
+    expect(cache.isEditable(table)).toBe(true);
   });
 
   it('视图不可编辑（无列级主键信息时退化为 none）', () => {

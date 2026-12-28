@@ -12,9 +12,37 @@ export interface ReloadOptions {
   limit?: number;
   /** 仅用户主动应用或清除条件时设置。分页、排序和刷新同样会带 filter。 */
   filterChange?: boolean;
+  /** 仅由隐藏列提示下的显式恢复按钮发起。 */
+  clearHiddenView?: true;
 }
 
-export type TableLoadError = string | { kind: 'filter-change'; message: string; draft?: FilterModel };
+export type TableLoadError = string | { kind: 'filter-change'; message: string; draft?: FilterModel }
+  | { kind: 'hidden-column'; message: string; draft?: never };
+
+export function hiddenViewBlocked(error: TableLoadError | null): boolean {
+  return typeof error === 'object' && error?.kind === 'hidden-column';
+}
+
+/** 冷开时视图记忆还未生效，按标签的空条件重试会意外改成全表查询。 */
+export function canReloadView(error: TableLoadError | null, options: ReloadOptions): boolean {
+  return hiddenViewBlocked(error) === !!options.clearHiddenView;
+}
+
+/** 仅处理 MySQL 表网格的自动取值。限定名和任意 SQL 不在此处解析。 */
+export function hiddenGridColumn(table: TableMeta | undefined, name: string): boolean {
+  return !!table && !table.postgres && table.columns.some(c => c.mysqlInvisible && c.name.toLowerCase() === name.toLowerCase());
+}
+
+/** 外键导航和视图记忆可能引用后来被隐藏的列，不能自行删减条件后继续加载。 */
+export function hiddenViewError(table: TableMeta | undefined, filter: FilterModel | null, sorts: SortSpec[]) {
+  if (!table || table.postgres) return null;
+  const hidden = new Set(table.columns.filter(c => c.mysqlInvisible).map(c => c.name.toLowerCase()));
+  if (hidden.size && (sorts.some(s => hidden.has(s.column.toLowerCase())) ||
+    filter?.groups.some(g => g.conditions.some(c => isConditionActive(c) && hidden.has(c.column.toLowerCase()))))) {
+    return { kind: 'hidden-column' as const, message: '筛选或排序引用了隐藏列，本次未查询。' };
+  }
+  return null;
+}
 export type FilterNotice = string | { text: string; tone: ToastTone };
 
 export interface WorkspaceToast {

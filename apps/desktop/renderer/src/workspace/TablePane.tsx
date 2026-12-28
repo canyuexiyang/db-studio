@@ -15,7 +15,7 @@ import { useImperativeHandle, useCallback, useEffect, useMemo, useRef, useState 
 import { DataGrid, type DataGridHandle, type GridColumn, type GridForeignKey } from '../grid/DataGrid';
 import type { GridSnapshotSource } from '../grid/exportSnapshot';
 import { pgWorkspaceTableKey } from './postgresWorkspace';
-import { failedFilterDraft } from './tableReload';
+import { failedFilterDraft, hiddenViewBlocked } from './tableReload';
 import type { Backend } from '../backend';
 import type { PgRelation } from '@dbstudio/core-schema-cache';
 import type { PgTableTarget } from '@dbstudio/shared-ipc';
@@ -227,7 +227,7 @@ export interface TablePaneProps {
    */
   disconnected?: boolean;
   /** T47：失败态的重试入口（App 侧重新执行当前查询条件） */
-  onReload?: (tabId: string) => void | Promise<void>;
+  onReload?: (tabId: string, clearView?: boolean) => void | Promise<void>;
 
   // ---- T38 撤销/重做 ----
   /** 该 tab 的未保存改动是否可以撤销 / 重做（栈在 App 侧，按 tab 一个） */
@@ -308,6 +308,9 @@ export function TablePane({
   const countRequest = useRef<string | null>(null);
   const [counting, setCounting] = useState(false);
   const [exactCount, setExactCount] = useState<string | null>(null);
+  const schemaMismatch = tab.staleSchema === true || (!!tab.payload && !gridColumnsMatchTable(table, tab.payload));
+  const hiddenView = hiddenViewBlocked(tab.loadError);
+  const countBlocked = schemaMismatch || hiddenView;
 
   useEffect(() => {
     setExactCount(null);
@@ -317,9 +320,10 @@ export function TablePane({
       countRequest.current = null;
       if (queryId) void backend.queryCancel(queryId).catch(() => undefined);
     };
-  }, [backend, tab.filter, source]);
+  }, [backend, tab.filter, source, countBlocked]);
 
   const countRows = async () => {
+    if (countBlocked) return;
     const activeId = countRequest.current;
     if (activeId) {
       try {
@@ -327,7 +331,7 @@ export function TablePane({
           handlers.onNotice?.(tab.id, '计数即将结束');
         }
       } catch (error) {
-        handlers.onNotice?.(tab.id, `取消计数失败：${String(error)}`);
+        if (countRequest.current === activeId) handlers.onNotice?.(tab.id, `取消计数失败：${String(error)}`);
       }
       return;
     }
@@ -358,7 +362,6 @@ export function TablePane({
    * 只读连接下的表不能再显示成「可编辑」。
    */
   const edit = useMemo(() => resolveEditability(table, !!readOnly), [table, readOnly]);
-  const schemaMismatch = tab.staleSchema === true || (!!tab.payload && !gridColumnsMatchTable(table, tab.payload));
   const writable = edit.writable && !schemaMismatch;
 
   // A20：UPDATE 复制的定位列 —— 判定只在 core-mutation 一处（与保存预演同源）
@@ -513,8 +516,8 @@ export function TablePane({
   const showStateBlock = needsStateBlock(gridState);
   const failedDraft = failedFilterDraft(tab, active && !schemaMismatch, pgActiveDatabase);
   const handleReload = useCallback(() => {
-    void onReload?.(tab.id);
-  }, [onReload, tab.id]);
+    void onReload?.(tab.id, hiddenView);
+  }, [onReload, tab.id, hiddenView]);
   const handleUndo = useCallback(() => onUndo?.(tab.id), [onUndo, tab.id]);
   const handleRedo = useCallback(() => onRedo?.(tab.id), [onRedo, tab.id]);
   const handleFollowFk = useCallback(
@@ -666,9 +669,10 @@ export function TablePane({
         </div>
         {view === 'data' && source ? (
           <div className="table-count-actions">
-            {exactCount !== null ? <output>{BigInt(exactCount).toLocaleString('zh-CN')} 行（精确）</output> : null}
-            <button data-testid="table-count" onClick={() => void countRows()} disabled={disconnected || tab.loading || !!pg}
-              title={pg ? 'PostgreSQL 使用目录行数估算' : '按当前筛选向服务器发起精确计数，可取消'}>
+            {!countBlocked && exactCount !== null ? <output>{BigInt(exactCount).toLocaleString('zh-CN')} 行（精确）</output> : null}
+            <button data-testid="table-count" onClick={() => void countRows()} disabled={countBlocked || disconnected || tab.loading || !!pg}
+              title={pg ? 'PostgreSQL 使用目录行数估算' : hiddenView ? '请先清空筛选和排序后加载'
+                : schemaMismatch ? '请先刷新数据以匹配新结构' : '按当前筛选向服务器发起精确计数，可取消'}>
               {counting ? '取消计数' : '计算行数'}
             </button>
           </div>
@@ -812,7 +816,7 @@ export function TablePane({
             backend={backend}
             connId={tab.connId}
             database={tab.database}
-            table={table}
+            table={tab.catalogTable ?? table}
             pgRelation={pgRelation}
             onOpenPgReference={onOpenPgReference}
             onEdit={() => handlers.onOpenDesigner?.(tab.id)}

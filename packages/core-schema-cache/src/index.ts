@@ -15,7 +15,7 @@ import { pgLocateColumns, type PgColumnDetails, type PgTableDetails } from './po
 
 export * from './postgresql';
 
-export const SCHEMA_CACHE_VERSION = 1;
+export const SCHEMA_CACHE_VERSION = 2;
 export const DEFAULT_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 天
 
 /**
@@ -61,6 +61,8 @@ export interface TableMeta {
   engine: string | null;
   collation: string | null;
   columns: ColumnMeta[];
+  /** MySQL 唯一索引按组保留列顺序。旧快照可能只有列级 isUnique 标记。 */
+  uniqueGroups?: string[][];
   postgres?: PgTableDetails;
   /**
    * 触发器专有（kind === 'trigger'）：作用的目标表。
@@ -100,6 +102,25 @@ export interface CacheState {
   ageMs: number | null;
   /** 版本是否兼容（不兼容则不可用，需整份重建） */
   compatible: boolean;
+}
+
+/** v1 将函数索引的 SQL NULL 写成字符串 "null"，只有存在歧义的旧快照需要回源。 */
+function compatibleSnapshot(snapshot: SchemaSnapshot): boolean {
+  if (snapshot?.version !== SCHEMA_CACHE_VERSION && snapshot?.version !== 1) return false;
+  if (!Array.isArray(snapshot.databases)) return false;
+  for (const db of snapshot.databases) {
+    if (!Array.isArray(db?.tables)) return false;
+    for (const table of db.tables) {
+      if (!Array.isArray(table?.columns)) return false;
+      if (table.uniqueGroups === undefined) continue;
+      if (!Array.isArray(table.uniqueGroups)) return false;
+      for (const group of table.uniqueGroups) {
+        if (!Array.isArray(group) || group.some(name => typeof name !== 'string')) return false;
+        if (snapshot.version === 1 && group.includes('null')) return false;
+      }
+    }
+  }
+  return true;
 }
 
 export class SchemaCache {
@@ -150,15 +171,15 @@ export class SchemaCache {
       return { snapshot: null, stale: true, ageMs: null, compatible: false };
     }
 
-    const compatible = raw.version === SCHEMA_CACHE_VERSION;
+    if (!compatibleSnapshot(raw)) return { snapshot: null, stale: true, ageMs: null, compatible: false };
     const ageMs = Date.now() - raw.capturedAt;
     const stale = ageMs > ttlMs;
 
     return {
-      snapshot: compatible ? raw : null,
+      snapshot: raw,
       stale,
       ageMs,
-      compatible,
+      compatible: true,
     };
   }
 
@@ -211,17 +232,9 @@ export class SchemaCache {
   /** 判断表的行定位策略 —— 决定网格能否编辑 */
   locateStrategy(table: TableMeta): 'pk' | 'unique' | 'none' {
     if (table.postgres) return pgLocateColumns(table).length > 0 ? table.postgres.key?.kind ?? 'none' : 'none';
-    const pkCols = table.columns.filter((c) => c.isPrimaryKey);
-    if (pkCols.length > 0) return 'pk';
-
-    // 非空唯一键：可定位，但可空唯一键存在歧义风险
-    const uniqueCols = table.columns.filter((c) => c.isUnique && !c.nullable);
-    if (uniqueCols.length > 0) return 'unique';
-
-    const anyUnique = table.columns.filter((c) => c.isUnique);
-    if (anyUnique.length > 0) return 'unique'; // 可空唯一键，UI 需提示歧义风险
-
-    return 'none'; // 无主键/无唯一键 → 网格只读
+    const cols = this.locateColumns(table);
+    if (!cols.length) return 'none';
+    return cols[0].isPrimaryKey ? 'pk' : 'unique';
   }
 
   /** 网格是否可编辑（无唯一键则只读，这是红线） */
@@ -234,7 +247,12 @@ export class SchemaCache {
     if (table.postgres) return pgLocateColumns(table);
     const pk = table.columns.filter((c) => c.isPrimaryKey);
     if (pk.length > 0) return pk;
-    return table.columns.filter((c) => c.isUnique);
+    if (table.uniqueGroups === undefined) return table.columns.filter(c => c.isUnique);
+    for (const group of table.uniqueGroups) {
+      const columns = group.map(name => table.columns.find(c => c.name === name));
+      if (columns.length && columns.every((c): c is ColumnMeta => !!c)) return columns;
+    }
+    return [];
   }
 }
 

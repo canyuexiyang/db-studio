@@ -95,6 +95,10 @@ const EMPTY_NO_FILTER: GridState = {
 export function resolveGridState(input: GridStateInput): GridState {
   if (input.loading) return LOADING;
   if (input.error) {
+    if (typeof input.error !== 'string' && input.error.kind === 'hidden-column') return {
+      kind: 'error', title: '无法加载原视图', hint: input.error.message,
+      retryLabel: '清空筛选和排序后加载', tone: 'error',
+    };
     if (typeof input.error !== 'string') return {
       kind: 'error',
       title: FILTER_CHANGE_FAILED,

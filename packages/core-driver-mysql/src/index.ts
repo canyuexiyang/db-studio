@@ -806,12 +806,12 @@ export class MySqlDriver {
     }
 
     // 唯一键分组（NON_UNIQUE = 0 且非 PRIMARY）
-    const uniqueGroups = new Map<string, Map<string, string[]>>();
+    const uniqueGroups = new Map<string, Map<string, string[] | null>>();
     for (const r of idxRes.rows) {
       const db = String(r[0]);
       const tbl = String(r[1]);
       const idxName = String(r[2]);
-      const col = String(r[3]);
+      const col = r[3];
       const nonUnique = Number(r[4]);
       if (nonUnique !== 0) continue;
       if (idxName === 'PRIMARY') continue;
@@ -821,13 +821,17 @@ export class MySqlDriver {
         groups = new Map();
         uniqueGroups.set(k, groups);
       }
-      const arr = groups.get(idxName) ?? [];
-      arr.push(col);
-      groups.set(idxName, arr);
+      const parts = groups.get(idxName);
+      // 函数索引的 COLUMN_NAME 是 SQL NULL，绝不能与真实名为 null 的列混同。
+      // 按 SEQ_IN_INDEX 读取，缺少中间成员时即使其余列都存在也不是完整的键。
+      if (parts === null) continue;
+      if (typeof col !== 'string' || !col || Number(r[5]) !== (parts?.length ?? 0) + 1) {
+        groups.set(idxName, null);
+      } else if (parts) parts.push(col);
+      else groups.set(idxName, [col]);
     }
 
     // 字段
-    const seenSingleUnique = new Map<string, Set<string>>();
     for (const r of colRes.rows) {
       const db = String(r[0]);
       const tbl = String(r[1]);
@@ -838,19 +842,6 @@ export class MySqlDriver {
       const extra = String(r[8] ?? '');
       const isPrimaryKey = String(r[7] ?? '') === 'PRI';
 
-      // 唯一键：单列唯一（UNI）直接标记；复合唯一靠 uniqueGroups 判定
-      const groups = uniqueGroups.get(tableKey(db, tbl));
-      const inUniqueGroup = groups
-        ? [...groups.values()].some((cols) => cols.includes(colName))
-        : false;
-      const isUnique = String(r[7] ?? '') === 'UNI' || inUniqueGroup;
-
-      if (isUnique && !isPrimaryKey) {
-        const s = seenSingleUnique.get(tableKey(db, tbl)) ?? new Set();
-        s.add(colName);
-        seenSingleUnique.set(tableKey(db, tbl), s);
-      }
-
       const col: ColumnMeta = {
         name: colName,
         dataType: String(r[3] ?? ''),
@@ -858,7 +849,7 @@ export class MySqlDriver {
         defaultValue: r[5] != null ? String(r[5]) : null,
         comment: r[6] != null ? String(r[6]) : null,
         isPrimaryKey,
-        isUnique,
+        isUnique: false, // 读取所有字段后，统一按可证实的完整索引赋值。
         autoIncrement: extra.includes('auto_increment'),
         charset: r[9] != null ? String(r[9]) : null,
         collation: r[10] != null ? String(r[10]) : null,
@@ -876,11 +867,17 @@ export class MySqlDriver {
       meta.columns.push(col);
     }
 
-    // 复合唯一键分组挂到表上（可选字段，core-mutation 会用）
+    // STATISTICS 和 COLUMNS 必须互相印证，避免部分索引被错误当作定位键。
     for (const [k, groups] of uniqueGroups) {
       const meta = tableMap.get(k);
-      if (!meta || groups.size === 0) continue;
-      (meta as TableMeta & { uniqueGroups?: string[][] }).uniqueGroups = [...groups.values()];
+      if (!meta) continue;
+      const columns = new Map(meta.columns.map(col => [col.name, col]));
+      meta.uniqueGroups = [];
+      for (const group of groups.values()) {
+        if (!group || !group.every(name => columns.has(name))) continue;
+        meta.uniqueGroups.push(group);
+        for (const name of group) columns.get(name)!.isUnique = true;
+      }
     }
 
     // 触发器（C1）：跟随 procedure/function 的表示方式 —— 进 db.tables、用 kind 区分。

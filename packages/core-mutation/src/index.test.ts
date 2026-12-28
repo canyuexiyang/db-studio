@@ -11,6 +11,7 @@ import {
   isEditable,
   locateColumns,
   locateStrategy,
+  projectGridTable,
   normalizeValue,
   previewSql,
   type EditWithLocate,
@@ -120,6 +121,78 @@ function edits(over: Partial<EditWithLocate>[]): EditWithLocate[] {
     ...e,
   }));
 }
+
+describe('MySQL SELECT * 的网格投影', () => {
+  const hidden = col('tenant', { isPrimaryKey: true, isUnique: true, mysqlInvisible: true });
+  const partial = col('id', { isPrimaryKey: true, isUnique: true });
+  const code = col('code', { isUnique: true });
+  const name = col('name');
+  const base = pkTable({ columns: [partial, hidden, code, name] });
+
+  it('有分组信息的普通表不回退到不完整索引的单列标志，只有旧版无分组元数据保留原兼容行为', () => {
+    const ordinary = pkTable({ columns: [code, name] });
+    expect(locateColumns(ordinary)).toEqual([code]);
+    for (const uniqueGroups of [[], [['code', 'missing']]]) {
+      const table = { ...ordinary, uniqueGroups };
+      expect(locateColumns(table)).toEqual([]);
+      expect(isEditable(table)).toBe(false);
+      expect(locateStrategy(table)).toBe('none');
+      expect(locateColumns({ ...table, columns: [partial, code, name] })).toEqual([partial]);
+    }
+  });
+
+  it.each([undefined, [], [['tenant', 'id']], [['code', 'tenant']], [['missing', 'id']]].map(uniqueGroups => ({ uniqueGroups })))(
+    '部分主键和孤立的唯一标志不能用于定位，无完整可见唯一键场景 %#', ({ uniqueGroups }) => {
+      const table = { ...base, uniqueGroups };
+      const view = projectGridTable(table);
+      expect(view.columns.map(c => c.name)).toEqual(['id', 'code', 'name']);
+      expect(view.columns.some(c => c.isPrimaryKey || c.isUnique)).toBe(false);
+      expect(locateColumns(view)).toEqual([]);
+      expect(locateStrategy(view)).toBe('none');
+      expect(isEditable(view)).toBe(false);
+      const plan = buildMutationPlan('db', view, {
+        updates: [edits([{ column: 'name' }])], deletes: [{ rowId: '2', locate: 'unique', locateValues: [3] }],
+      });
+      expect(plan.statements).toEqual([]);
+      expect(plan.rejected).toHaveLength(2);
+    },
+  );
+
+  it('跳过不完整的键组，按完整索引的声明顺序生成预演，原目录和可见列次序不变', () => {
+    const table = { ...base, uniqueGroups: [['tenant', 'id'], ['code', 'id']] };
+    const before = structuredClone(table);
+    const view = projectGridTable(table);
+    expect(table).toEqual(before);
+    expect(projectGridTable(view)).toBe(view);
+    expect(view.columns.map(c => c.name)).toEqual(['id', 'code', 'name']);
+    expect(view.uniqueGroups).toEqual([['code', 'id']]);
+    expect(locateColumns(view).map(c => c.name)).toEqual(['code', 'id']);
+    expect(locateStrategy(view)).toBe('unique');
+    expect(isEditable(view)).toBe(true);
+    const plan = buildMutationPlan('db', view, {
+      updates: [edits([{ column: 'name', locate: 'unique', locateValues: ['A', 3] }])],
+      deletes: [{ rowId: '2', locate: 'unique', locateValues: ['B', 4] }],
+    });
+    expect(plan.rejected).toEqual([]);
+    expect(plan.statements.map(s => s.params)).toEqual([['paid', 'A', 3, 'new'], ['B', 4]]);
+    for (const s of plan.statements) {
+      expect(s.sql).toContain('WHERE `code` = ? AND `id` = ?');
+      expect(s.sql).not.toContain('tenant');
+    }
+  });
+
+  it('完整主键优先。无隐藏列及 PostgreSQL 沿用原元数据和既有定位判定', () => {
+    const full = { ...base, columns: [partial, { ...hidden, isPrimaryKey: false }, code, name], uniqueGroups: [['code']] };
+    const view = projectGridTable(full);
+    expect(locateStrategy(view)).toBe('pk');
+    expect(locateColumns(view).map(c => c.name)).toEqual(['id']);
+    const ordinary = pkTable({ columns: [code, name] });
+    expect(projectGridTable(ordinary)).toBe(ordinary);
+    expect(locateStrategy(ordinary)).toBe('unique');
+    const pg = { ...base, postgres: { schema: 'public' } as NonNullable<TableMeta['postgres']> };
+    expect(projectGridTable(pg)).toBe(pg);
+  });
+});
 
 describe('行定位策略（B5 红线的技术前提）', () => {
   it('有主键 → pk，可编辑', () => {

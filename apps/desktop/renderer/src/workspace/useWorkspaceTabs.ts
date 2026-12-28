@@ -17,6 +17,7 @@ import type { ColumnarPayload } from '@dbstudio/core-ipc-codec';
 import type { SortSpec } from '@dbstudio/core-grid-view';
 import type { FilterModel } from '@dbstudio/core-filter';
 import type { TableMeta } from '@dbstudio/core-schema-cache';
+import { projectGridTable } from '@dbstudio/core-mutation';
 import type { MongoCollectionRef } from '@dbstudio/core-driver-mongodb/protocol';
 import type { PgWorkspaceTarget } from './postgresWorkspace';
 import type { TableLoadError } from './tableReload';
@@ -38,8 +39,10 @@ export interface TableTabState {
   tableName: string;
   pg?: PgWorkspaceTarget;
   pgNodeKey?: string;
-  /** 打开时取的元数据（schema 刷新后由调用方更新） */
+  /** 与当前 SELECT * 的列位置一一对应。 */
   table: TableMeta;
+  /** 仅当网格投影不同于完整结构时保留原表。两者随载荷一起更新。 */
+  catalogTable?: TableMeta;
   // ---- 数据状态（切换保留） ----
   payload: ColumnarPayload | null;
   released?: boolean;
@@ -65,6 +68,15 @@ export interface TableTabState {
   loadError: TableLoadError | null;
   /** 脏单元格计数（关闭拦截用） */
   dirtyCount: number;
+}
+
+/** 刷新/翻页传入的是投影，首次打开或重新读取结构传入的是完整表。 */
+export function projectTabTable(input: TableMeta, current?: Pick<TableTabState, 'table' | 'catalogTable'> | null) {
+  if (current && (input === current.table || input === current.catalogTable)) {
+    return { table: current.table, catalogTable: current.catalogTable };
+  }
+  const table = projectGridTable(input);
+  return { table, catalogTable: table === input ? undefined : input };
 }
 
 export interface QueryTabState {
@@ -221,7 +233,10 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
       const shouldActivate = opts?.activate !== false;
       if (existing) {
         // 旧结果和旧元数据必须成对保留，直到新数据成功返回。
-        const changed = existing.table !== table && JSON.stringify(existing.table.columns) !== JSON.stringify(table.columns);
+        const previous = existing.catalogTable ?? existing.table;
+        const changed = existing.table !== table && previous !== table &&
+          (JSON.stringify(previous.columns) !== JSON.stringify(table.columns) ||
+            (!!existing.catalogTable && JSON.stringify(previous.uniqueGroups) !== JSON.stringify(table.uniqueGroups)));
         if (changed || existing.deferred || (!opts?.temporary && existing.temporary) || (opts?.pgNodeKey && existing.pgNodeKey !== opts.pgNodeKey)) {
           // 显式开表已负责读取，激活恢复标签的 effect 不应再请求一次。
           setTabs(ts => ts.map(t => t.id === existing.id && t.kind === 'table'
@@ -242,7 +257,7 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
         tableName: table.name,
         pg: opts?.pg,
         pgNodeKey: opts?.pgNodeKey,
-        table,
+        ...projectTabTable(table),
         payload: null,
         sorts: [],
         filter: null,

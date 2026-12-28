@@ -2,10 +2,11 @@ import type { FilterModel } from '@dbstudio/core-filter';
 import type { TableMeta } from '@dbstudio/core-schema-cache';
 import { describe, expect, it, vi } from 'vitest';
 import { cellFilterNotice } from '../grid/filterBarModel';
+import { resolveGridState } from '../grid/gridStates';
 import { RequestGate } from './requestGate';
 import {
   failedFilterDraft, notifyAppliedFilter, reloadViewOptions, tableLoadErrorToast, tableLoadFailure, tableReloadStarted,
-  toastAfterSuccessfulLoad,
+  toastAfterSuccessfulLoad, hiddenViewError, hiddenGridColumn, canReloadView,
 } from './tableReload';
 
 const original: FilterModel = { groups: [{ id: 'g', logic: 'AND', conditions: [
@@ -15,6 +16,25 @@ const next: FilterModel = { groups: [{ id: 'g', logic: 'AND', conditions: [
   { id: 'date', column: 'created_at', operator: 'eq', value: '2025-02-29' },
 ] }] };
 const sorts = [{ column: 'id', direction: 'DESC' as const }];
+
+describe('隐藏列视图的恢复', () => {
+  it('冷开视图记忆未生效时，重开、空模型刷新、旧条件重试均不能绕过显式清空', () => {
+    const error = { kind: 'hidden-column' as const, message: '未查询' };
+    const tab = { filter: null, sorts: [] };
+    for (const options of [{}, reloadViewOptions(tab), reloadViewOptions({ filter: original, sorts })]) {
+      expect(canReloadView(error, options)).toBe(false);
+    }
+    expect(canReloadView(error, { clearHiddenView: true })).toBe(true);
+    expect(canReloadView(tableReloadStarted(error).loadError, reloadViewOptions(tab))).toBe(false);
+    expect(tab).toStrictEqual({ filter: null, sorts: [] });
+  });
+
+  it.each([null, '读取失败', { kind: 'filter-change' as const, message: '条件无效' }])(
+    '普通表或其他加载错误可照常重试，过期的清空操作不再生效 %j', error => {
+      expect(canReloadView(error, reloadViewOptions({ filter: original, sorts }))).toBe(true);
+      expect(canReloadView(error, { clearHiddenView: true })).toBe(false);
+    });
+});
 
 describe('表格重载成功后的错误提示', () => {
   it.each([
@@ -57,6 +77,27 @@ describe('修正本次查询失败的条件', () => {
   };
   const tab = { table, sorts, filter: original, database: 'shop' };
   const options = reloadViewOptions(tab, next);
+
+  it('视图记忆或外键导航引用隐藏列时明确要求重选，不把旧条件降级为全表查询', () => {
+    const hidden = { ...table, columns: table.columns.map(c => c.name === 'id' ? { ...c, mysqlInvisible: true as const } : c) };
+    expect(hiddenGridColumn(hidden, 'ID')).toBe(true);
+    expect(hiddenGridColumn(hidden, 'name')).toBe(false);
+    expect(hiddenGridColumn(undefined, 'id')).toBe(false);
+    expect(hiddenViewError(table, original, sorts)).toBeNull();
+    for (const reason of [hiddenViewError(hidden, original, []), hiddenViewError(hidden, next, sorts)]) {
+      expect(reason?.kind).toBe('hidden-column');
+      const state = resolveGridState({ disconnected: false, loading: false, hasPayload: true, rowCount: 5, error: reason });
+      expect(state.hint).toContain('隐藏列');
+      expect(state.retryLabel).toContain('清空筛选和排序');
+    }
+    const disabled = structuredClone(original);
+    disabled.groups[0].conditions[0].enabled = false;
+    expect(hiddenViewError(hidden, disabled, [])).toBeNull();
+    expect(hiddenViewError(hidden, next, [])).toBeNull();
+    expect(hiddenViewError(hidden, null, [])).toBeNull();
+    expect(original.groups[0].conditions[0].column).toBe('id');
+    expect(tab.sorts).toEqual(sorts);
+  });
 
   it('失败只保留草稿，重新打开与取消不改变生效模型，下一次失败换成新草稿', () => {
     const first = { ...tab, ...tableLoadFailure(options, '无效日期', table) };
