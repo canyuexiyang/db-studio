@@ -1,9 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { isValidElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
 import type { Backend } from '../backend';
-import { ExportModal } from './ExportModal';
+import { buildGridSnapshotSource } from '../grid/exportSnapshot';
+import { ExportModal, type ExportModalProps } from './ExportModal';
 
 // 保留真实弹窗的状态与事件回调，直接验证无效值不会打开原生保存框。
 const hooks = vi.hoisted(() => ({ i: 0, slots: [] as unknown[] }));
@@ -26,7 +28,7 @@ vi.mock('../ui/useEscapeClose', () => ({ useEscapeClose() {} }));
 type Control = {
   'data-testid'?: string; 'aria-label'?: string; 'aria-invalid'?: boolean; 'aria-describedby'?: string;
   children?: unknown; title?: string; disabled?: boolean; value?: string;
-  onClick?: () => void; onChange?: (event: { target: { value: string } }) => void;
+  onClick?: () => void; onChange?: (event: { target: { value: string; checked?: boolean } }) => void;
 };
 
 function find(node: unknown, name: string): Control | undefined {
@@ -100,4 +102,213 @@ it('导出按钮禁用时沿用向导的禁用样式', () => {
   const style = css.match(/\.export-modal > footer button(?:\.primary)?:disabled[^{]*\{([^}]*)\}/)?.[1];
   expect(style).toMatch(/opacity:\s*0\.42;/);
   expect(style).toMatch(/cursor:\s*default;/);
+});
+
+describe('MySQL 单表 SQL 导出共享弹窗校验与快照读取', () => {
+  beforeEach(() => { hooks.slots.length = 0; });
+  const col = (name: string, attrs: Partial<ColumnMeta> = {}): ColumnMeta => ({
+    name, dataType: 'int', autoIncrement: false, isPrimaryKey: false, isUnique: false,
+    comment: null, nullable: true, defaultValue: null, charset: null, collation: null, ...attrs,
+  });
+  const table: TableMeta = {
+    name: 'line`items', kind: 'table', comment: null, estimatedRows: null, engine: 'InnoDB', collation: null,
+    columns: [
+      col('secret', { mysqlInvisible: true }), col('id', { autoIncrement: true }),
+      col('calc', { mysqlExpression: 'virtual' }), col('sku`code', { mysqlExpression: 'default', dataType: 'text' }),
+      col('cost', { mysqlExpression: 'stored' }), col('pic', { dataType: 'blob' }), col('qty'),
+    ],
+  };
+  const rows = [
+    [1, 52, 'old', 7, new Uint8Array(), 9],
+    ['9007199254740993', 54, "Q'4", 8, new Uint8Array([0, 255]), null],
+  ];
+  function open(visible = [4, 1, 2], patch: Partial<ExportModalProps> = {}) {
+    const cols = table.columns.slice(1);
+    const valueAt = vi.fn((r: number, c: number) => rows[r][c]);
+    const source = buildGridSnapshotSource({ columns: cols, columnCount: cols.length, rowCount: rows.length,
+      visibleColumns: visible.map(i => cols[i].name), visibleColumnIndexes: visible,
+      ranges: [], selectedRows: [1], valueAt });
+    const read = source.readBatch;
+    const readBatch = vi.spyOn(source, 'readBatch').mockImplementation((...args) => read(args[0], args[1], args[2], 1));
+    const exportPickPath = vi.fn(async () => 'sample.sql');
+    const exportStart = vi.fn(async (_job: unknown) => ({ jobId: 'job' }));
+    const exportSnapshotWrite = vi.fn(async (_batch: unknown) => {});
+    const backend = { exportPickPath, exportStart, exportSnapshotWrite } as unknown as Backend;
+    const render = () => {
+      hooks.i = 0;
+      return ExportModal({ backend, connId: 'c', database: 'db', table, snapshot: source, onClose: vi.fn(), onToast: vi.fn(),
+        filter: { groups: [{ id: 'g', logic: 'AND', conditions: [
+          { id: 'a', column: 'calc', operator: 'gt', value: '45' },
+          { id: 'b', column: 'sku`code', operator: 'eq', value: "Q'4" },
+        ] }] }, ...patch });
+    };
+    const button = (name: string) => find(render(), 'export-' + name)!;
+    const choose = (name: string, checked = true) => button(name).onChange!({ target: { value: '', checked } });
+    const start = async () => {
+      button('start').onClick!();
+      await new Promise<void>(resolve => setImmediate(resolve));
+    };
+    return { button, choose, start, valueAt, readBatch, source, exportPickPath, exportStart, exportSnapshotWrite,
+      html: () => renderToStaticMarkup(render()) };
+  }
+
+  for (const scope of ['selection', 'loaded', 'matched']) {
+    it.each([false, true])(scope + ' 保留原列顺序、真实行和参数（仅可见 %s）', async onlyVisible => {
+      const ui = open();
+      ui.choose('scope-' + scope);
+      ui.choose('format-sql');
+      ui.choose('only-visible-columns', onlyVisible);
+      expect(ui.valueAt).not.toHaveBeenCalled();
+      await ui.start();
+      const indexes = onlyVisible ? [4, 2] : [0, 2, 4, 5];
+      const columns = indexes.map(i => ui.source.columns[i]);
+      const matched = scope === 'matched';
+      const select = onlyVisible ? '`pic`, `sku``code`' : '`id`, `sku``code`, `pic`, `qty`';
+      expect(ui.exportStart).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        scope: matched ? 'table' : 'snapshot', columns, format: 'sql',
+        snapshotRowCount: matched ? undefined : scope === 'loaded' ? 2 : 1,
+        sql: matched ? 'SELECT ' + select + ' FROM `db`.`line``items` WHERE (`calc` > ? AND `sku``code` = ?)' : null,
+        params: matched ? ['45', "Q'4"] : undefined,
+      }));
+      if (matched) {
+        expect(ui.readBatch).not.toHaveBeenCalled();
+        expect(ui.exportSnapshotWrite).not.toHaveBeenCalled();
+      } else {
+        const selected = scope === 'loaded' ? rows : [rows[1]];
+        expect(ui.readBatch.mock.calls).toEqual(selected.map((_, offset) => [scope, offset, indexes]));
+        expect(ui.exportSnapshotWrite.mock.calls).toEqual(selected.map((row, offset) =>
+          [{ jobId: 'job', offset, rows: [indexes.map(i => row[i])] }]));
+      }
+    });
+
+    it(scope + ' 只有生成列可见时不打开保存框，改格式或取消列限制可恢复', async () => {
+      const ui = open([1, 3]);
+      ui.choose('scope-' + scope);
+      ui.choose('only-visible-columns');
+      ui.choose('format-sql');
+      expect(ui.button('start')).toMatchObject({ disabled: true, title: expect.stringContaining('生成列') });
+      expect(ui.html()).toContain('role="alert"');
+      expect(ui.html()).toContain(' · 0 列');
+      expect(ui.button('only-visible-columns').disabled).toBe(false);
+      await ui.start();
+      expect(ui.exportPickPath).not.toHaveBeenCalled();
+      ui.choose('format-csv');
+      expect(ui.button('start').disabled).toBe(false);
+      expect(ui.html()).toContain(' · 2 列');
+      ui.choose('format-sql');
+      ui.choose('only-visible-columns', false);
+      expect(ui.button('start').disabled).toBe(false);
+      expect(ui.html()).toContain(' · 4 列');
+      expect(ui.html()).toContain('跳过生成列');
+    });
+  }
+
+  it('目录未打开表没有快照时仅重查询已知可写列，过滤条件为空', async () => {
+    const ui = open([], { snapshot: null, filter: null });
+    ui.choose('format-sql');
+    await ui.start();
+    expect(ui.exportStart).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      sql: 'SELECT `id`, `sku``code`, `pic`, `qty` FROM `db`.`line``items`', params: undefined,
+    }));
+  });
+
+  it.each(['csv', 'json', 'markdown', 'xlsx'])('目录冷启动的 %s 表头对齐 SELECT *，保留生成结果且排除隐藏列', async format => {
+    const ui = open([], { snapshot: null, filter: null });
+    ui.choose('format-' + format);
+    expect(ui.html()).toContain(' · 6 列');
+    await ui.start();
+    expect(ui.exportStart).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      sql: null, format, columns: ui.source.columns, scope: 'table',
+    }));
+  });
+
+  it('树上只有生成列和隐藏键时 SQL 被阻止，切回 CSV 保留两个生成结果', async () => {
+    const ui = open([], { table: { ...table, columns: [table.columns[0], table.columns[2], table.columns[4]] },
+      snapshot: null, filter: null });
+    ui.choose('format-sql');
+    expect(ui.html()).toContain(' · 0 列');
+    await ui.start();
+    expect(ui.exportPickPath).not.toHaveBeenCalled();
+    ui.choose('format-csv');
+    expect(ui.html()).toContain(' · 2 列');
+    await ui.start();
+    expect(ui.exportStart).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      sql: null, format: 'csv', columns: [ui.source.columns[1], ui.source.columns[3]], scope: 'table',
+    }));
+  });
+
+  it.each(['matched', 'loaded', 'selection'])('在 %s 中切回 CSV 时可见范围和实际数据仅有两列生成结果', async scope => {
+    const ui = open([1, 3]);
+    ui.choose('scope-' + scope);
+    ui.choose('format-sql');
+    ui.choose('only-visible-columns');
+    expect(ui.button('start').disabled).toBe(true);
+    ui.choose('format-csv');
+    expect(ui.html()).toContain('（2/6）');
+    expect(ui.html()).toContain(' · 2 列');
+    await ui.start();
+    expect(ui.exportStart).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      format: 'csv', columns: [ui.source.columns[1], ui.source.columns[3]],
+      sql: scope === 'matched' ? 'SELECT `calc`, `cost` FROM `db`.`line``items` WHERE (`calc` > ? AND `sku``code` = ?)' : null,
+    }));
+    const expected = scope === 'matched' ? [] : scope === 'loaded' ? rows : [rows[1]];
+    expect(ui.exportSnapshotWrite.mock.calls).toEqual(expected.map((row, offset) =>
+      [{ jobId: 'job', offset, rows: [[row[1], row[3]]] }]));
+  });
+
+  it('快照与当前表无法匹配时拒绝，不能降级为重查或猜列', async () => {
+    const ui = open();
+    ui.source.columns[2].name = 'gone';
+    ui.choose('format-sql');
+    ui.choose('scope-loaded');
+    await ui.start();
+    expect(ui.exportPickPath).not.toHaveBeenCalled();
+    expect(ui.readBatch).not.toHaveBeenCalled();
+    expect(ui.exportStart).not.toHaveBeenCalled();
+  });
+
+  it('仅可见列的名称与下标不一致时不能查询另一列', async () => {
+    const ui = open([4, 2]);
+    ui.source.visibleColumns[0] = 'qty';
+    ui.choose('format-sql');
+    ui.choose('only-visible-columns');
+    expect(ui.button('start')).toMatchObject({ disabled: true, title: expect.stringContaining('刷新') });
+    await ui.start();
+    expect(ui.exportPickPath).not.toHaveBeenCalled();
+  });
+
+  it('自定义 SQL 即便有表信息也不改写，不按同名生成列过滤', async () => {
+    const sql = 'SELECT 1 AS calc';
+    const columns = [{ name: 'calc', dataType: 'int' }];
+    const ui = open([], { sql, columns, filter: null });
+    ui.choose('format-sql');
+    await ui.start();
+    expect(ui.exportStart).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sql, columns }));
+  });
+
+  it('选择整库后不继承单表的空列限制，保留整库提示和参数', async () => {
+    const ui = open([1, 3]);
+    ui.choose('format-sql');
+    ui.choose('only-visible-columns');
+    expect(ui.button('start').disabled).toBe(true);
+    ui.choose('scope-database');
+    expect(ui.html()).toContain('SQL 备份含隐藏列');
+    expect(ui.html()).not.toContain('跳过生成列');
+    await ui.start();
+    expect(ui.exportStart).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      format: 'sql', scope: 'database', table: '*', sql: null, params: undefined, columns: [],
+    }));
+  });
+
+  it('PostgreSQL 保留 CSV 快照授权与原始列位置，仅选择可见列不丢失生成结果', async () => {
+    const ui = open([3, 1], { postgres: true, snapshotQueryId: 'pg-source', filter: null });
+    ui.choose('only-visible-columns');
+    expect(ui.button('format-sql').disabled).toBe(true);
+    await ui.start();
+    expect(ui.exportStart).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      format: 'csv', sql: null, scope: 'snapshot', snapshotQueryId: 'pg-source', snapshotColumnIndices: [3, 1],
+      columns: [ui.source.columns[3], ui.source.columns[1]],
+    }));
+    expect(ui.readBatch.mock.calls).toEqual([['loaded', 0, [3, 1]], ['loaded', 1, [3, 1]]]);
+  });
 });

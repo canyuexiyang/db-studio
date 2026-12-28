@@ -32,7 +32,8 @@ import { toOpenTableFilter, type FilterModel } from '@dbstudio/core-filter';
 import {
   describeColumnScope,
   describeScopeOptions,
-  resolveExport,
+  resolveRequery,
+  tableInsertColumns,
   type ExportScopeId,
   type ScopeFacts,
 } from './exportScope';
@@ -151,7 +152,6 @@ export function ExportModal({
   const [advOpen, setAdvOpen] = useState(false);
   const [delimiter, setDelimiter] = useState<string>(',');
   const issueId = useId();
-  const delimiterError = format === 'csv' ? csvDelimiterError(delimiter) : undefined;
   const [encoding, setEncoding] = useState<'utf8' | 'utf8-bom'>('utf8');
   const [nullText, setNullText] = useState<string>('\\N');
   const [includeHeader, setIncludeHeader] = useState<boolean>(true);
@@ -167,7 +167,10 @@ export function ExportModal({
 
   // 生效的 WHERE：只有「当前表 tab + 有筛选」才重建（树右键导出未打开的表没有筛选上下文）
   const exportFilter = !postgres && table && filter ? toOpenTableFilter(filter) : null;
-  const resultColumns = hasSql ? columns ?? [] : table?.columns ?? [];
+  // 树上可拿到完整目录，而网格与重查都基于 SELECT *，二者先统一原始列下标。
+  const mysqlColumns = phase === 'pick' && !dbScope && !hasSql && !postgres && table?.kind === 'table'
+    ? table.columns.filter(c => !c.mysqlInvisible) : undefined;
+  const resultColumns = hasSql ? columns ?? [] : mysqlColumns ?? table?.columns ?? [];
 
   // T40：范围选项的可用性完全由宿主能力决定 —— 缺什么就禁用并说清原因
   const visibleColumns = snapshot?.visibleColumns ?? null;
@@ -192,6 +195,12 @@ export function ExportModal({
   const columnScope = describeColumnScope(facts, scope);
   // 开关不可用时，之前残留的勾选不作数（切到整库 / 自定义 SQL 时不能假装在裁列）
   const onlyVisible = onlyVisibleColumns && columnScope.enabled;
+  const snapshotScope = scope === 'selection' || scope === 'loaded' ? scope : null;
+  const projection = format === 'sql' && mysqlColumns
+    ? tableInsertColumns(mysqlColumns, snapshot, onlyVisible, !!snapshotScope) : undefined;
+  const issue = format === 'csv' ? csvDelimiterError(delimiter) : projection?.error;
+  const visibleCount = projection?.visible ?? columnScope.visible;
+  const columnCount = projection?.total ?? columnScope.total;
 
   // 订阅进度推送（挂载一次）
   const receiveEvent = useCallback((msg: ExportMsg) => {
@@ -199,47 +208,32 @@ export function ExportModal({
       if (msg.type === 'progress' || msg.type === 'done') {
         setProgress(current => current?.type === 'done' ? current : msg);
         if (msg.type === 'done') setPhase('done');
-      } else if (msg.type === 'error') {
-        setError(msg.message ?? '导出失败');
-        setPhase('error');
-      } else if (msg.type === 'cancelled') {
-        setError('已取消');
+      } else if (msg.type === 'error' || msg.type === 'cancelled') {
+        setError(msg.type === 'cancelled' ? '已取消' : msg.message ?? '导出失败');
         setPhase('error');
       }
   }, []);
   useEffect(() => backend.onTransferEvent('export', (payload) => receiveEvent(payload as ExportMsg)), [backend, receiveEvent]);
 
   /** E4：整库只允许 sql/markdown，其余格式禁用；从整库切回单表时恢复 */
-  const pickScope = useCallback(
-    (s: ExportScopeId) => {
-      setScope(s);
-      if (s === 'database' && format !== 'sql' && format !== 'markdown') setFormat('sql');
-    },
-    [format],
-  );
+  function pickScope(s: ExportScopeId) {
+    setScope(s);
+    if (s === 'database' && format !== 'sql' && format !== 'markdown') setFormat('sql');
+  }
 
-  const pickFormat = useCallback(
-    (f: ExportFormat) => {
-      if (dbScope && f !== 'sql' && f !== 'markdown') return;
-      setFormat(f);
-    },
-    [dbScope],
-  );
-
-  const start = useCallback(async () => {
-    if (startingRef.current || delimiterError) return;
+  async function start() {
+    if (startingRef.current || issue) return;
     startingRef.current = true;
     let jobId: string | null = null;
     try {
-      const snapshotScope = scope === 'selection' || scope === 'loaded' ? scope : null;
       if (postgres && (!snapshotScope || format !== 'csv' || !snapshotQueryId)) throw new Error('PostgreSQL 仅导出已加载的 CSV 快照');
       if (snapshotScope && !snapshot) throw new Error('当前视图没有快照');
       const rowCount = snapshotScope === 'selection' ? snapshot?.selectedRowCount : snapshot?.loadedRowCount;
-      const indexes = snapshot && snapshotScope
+      const indexes = projection?.indexes ?? (snapshot && snapshotScope
         ? onlyVisible ? snapshot.visibleColumnIndexes : snapshot.columns.map((_, index) => index)
-        : [];
+        : []);
       if (snapshotScope && (!rowCount || !indexes.length)) throw new Error('快照缺少可导出的行或列');
-      const resolved = snapshotScope ? null : resolveExport({
+      const resolved = scope === 'matched' || scope === 'database' ? resolveRequery({
         scope,
         database,
         tableName: table?.name ?? null,
@@ -248,7 +242,7 @@ export function ExportModal({
         columns: resultColumns,
         visibleColumns,
         onlyVisibleColumns: onlyVisible,
-      });
+      }, projection) : null;
 
       // 2. 主进程弹保存框（demo 模式返回 null → 直接提示）。
       //    整库用库名做默认文件名；自定义 SQL 结果集用「查询结果」。
@@ -307,13 +301,13 @@ export function ExportModal({
     } finally {
       startingRef.current = false;
     }
-  }, [backend, connId, database, format, table, sql, columns, hasSql, dbScope, delimiter, delimiterError, encoding, nullText, includeHeader, scope, exportFilter, resultColumns, snapshot, visibleColumns, onlyVisible, onToast, tasks, receiveEvent, postgres, snapshotQueryId]);
+  }
 
-  const cancel = useCallback(async () => {
+  async function cancel() {
     if (!jobIdRef.current) return;
     if (tasks) await tasks.cancel(jobIdRef.current);
     else await backend.exportCancel(jobIdRef.current);
-  }, [backend, tasks]);
+  }
 
   // Esc 关闭退路：与遮罩点击 /「取消」按钮共用 onClose；running 阶段遮罩都不关，Esc 同样不绕过。
   useEscapeClose(onClose, phase !== 'running', ':has(> .export-modal)');
@@ -378,7 +372,7 @@ export function ExportModal({
                         disabled={!columnScope.enabled}
                         data-testid="export-only-visible-columns"
                       />
-                      仅导出可见列{columnScope.enabled ? `（${columnScope.visible}/${columnScope.total}）` : ''}
+                      仅导出可见列{columnScope.enabled ? `（${visibleCount}/${columnCount}）` : ''}
                     </label>
                     {columnScope.enabled ? null : (
                       <p className="export-hint" style={{ margin: '2px 0 0' }} data-testid="export-only-visible-columns-reason">
@@ -400,7 +394,7 @@ export function ExportModal({
                         name="export-format"
                         value={f}
                         checked={format === f}
-                        onChange={() => pickFormat(f)}
+                        onChange={() => { if (!disabled) setFormat(f); }}
                         disabled={disabled}
                         data-testid={`export-format-${f}`}
                       />
@@ -411,7 +405,8 @@ export function ExportModal({
               </div>
               <p className="export-hint" data-testid="export-scope-summary">
                 {FORMAT_LABELS[format]} · {selectedScope?.label}
-                {!dbScope && resultColumns.length > 0 ? ' · ' + (onlyVisible ? visibleColumns?.length : resultColumns.length) + ' 列' : ''}
+                {!dbScope && resultColumns.length > 0 ? ' · ' + (onlyVisible ? visibleCount : columnCount) + ' 列' : ''}
+                {projection?.generated ? ' · 跳过生成列' : ''}
                 {exportFilter && scope === 'matched' ? ' · 已应用筛选' : ''}
                 <br />{scopeSummary} {postgres && limited ? '结果尚有未加载的行。' : ''}导出在后台执行，可随时取消。
               </p>
@@ -444,8 +439,8 @@ export function ExportModal({
                               placeholder="自定义"
                               title="自定义分隔符（1~4 个字符）"
                               aria-label="自定义分隔符"
-                              aria-invalid={!!delimiterError}
-                              aria-describedby={delimiterError ? issueId : undefined}
+                              aria-invalid={!!issue}
+                              aria-describedby={issue ? issueId : undefined}
                             />
                           </div>
                         </div>
@@ -517,15 +512,15 @@ export function ExportModal({
             </div>
           )}
         </div>
-        {phase === 'pick' && delimiterError && (
-          <span className="export-hint" id={issueId} role="alert"><b className="bad">{delimiterError}</b></span>
+        {phase === 'pick' && issue && (
+          <span className="export-hint" id={issueId} role="alert"><b className="bad">{issue}</b></span>
         )}
         <footer>
           {phase === 'pick' ? (
             <>
               <button onClick={onClose}>取消</button>
-              <button className="primary" disabled={!selectedScope?.enabled || !!delimiterError}
-                title={delimiterError ?? selectedScope?.disabledReason ?? undefined} onClick={() => void start()} data-testid="export-start">
+              <button className="primary" disabled={!selectedScope?.enabled || !!issue}
+                title={issue ?? selectedScope?.disabledReason ?? undefined} onClick={() => void start()} data-testid="export-start">
                 选择位置并导出
               </button>
             </>
