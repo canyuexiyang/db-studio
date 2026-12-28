@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { mysqlTextLiteral } from '@dbstudio/core-export';
+import { quoteIdentifier } from '@dbstudio/core-sql-ident';
 import {
   parseDelimited,
   createDelimitedParser,
@@ -310,6 +311,53 @@ describe('cellTextToValue', () => {
   });
   it('空串 → null（Excel 无法表达 NULL 的约定）', () => {
     expect(cellTextToValue('')).toBeNull();
+  });
+});
+
+describe('导入的 MySQL 目标标识符', () => {
+  const preview = require_('./preview-runtime.cjs');
+  const opts = { withPreview: true, hasHeader: false };
+  const values = [["O'Reilly ?", 'x'], ['原文', 'y']];
+
+  it.each(['order', '列.名?', 'a`b', '```', '计'.repeat(62) + '`表'])('流式、整批和独立预演逐段引用 %s', name => {
+    const database = '账.`册';
+    const table = name;
+    const names = ['select?', name];
+    const cols = names.map(n => C({ name: n }));
+    const prefix = 'INSERT INTO ' + quoteIdentifier(database) + '.' + quoteIdentifier(table) + ' (' +
+      names.map(quoteIdentifier).join(', ') + ') VALUES ';
+    const expected = {
+      sql: prefix + '(?, ?), (?, ?)', params: values.flat(), rowCount: 2,
+      previewSql: prefix + "('O''Reilly ?', 'x'), ('原文', 'y');",
+    };
+    for (const api of [runtime, preview]) {
+      expect(api.buildInsertBatches(database, table, values, names, cols, opts).statements).toEqual([expected]);
+      expect(api.createImportBatchBuilder(database, table, names, cols, opts).buildStatement(values)).toEqual(expected);
+    }
+  });
+
+  it.each(['', undefined, null])('只允许省略库名前缀（%s）', db => {
+    const result = runtime.buildInsertBatches(db, 'line.items', values, [null, 'c'], [C()], opts);
+    expect(result.statements[0]).toEqual({
+      sql: 'INSERT INTO `line.items` (`c`) VALUES (?), (?)', params: ['x', 'y'], rowCount: 2,
+      previewSql: "INSERT INTO `line.items` (`c`) VALUES ('x'), ('y');",
+    });
+  });
+
+  it.each(['库', '表', '列'])('%s名非法时拒绝整个计划，不丢失限定段或只写另一列', part => {
+    const invalid: unknown[] = ['a\0b', '名'.repeat(65), 42, false, {}, ['order']];
+    if (part === '表') invalid.push('', null, undefined);
+    if (part === '列') invalid.push('');
+    for (const bad of invalid) {
+      const db = part === '库' ? bad : 'records';
+      const table = part === '表' ? bad : 'order';
+      const names = [part === '列' ? bad : 'id', 'amount'];
+      const cols = names.map(name => C({ name: name as string }));
+      for (const api of [runtime, preview]) {
+        expect(() => api.createImportBatchBuilder(db, table, names, cols, opts)).toThrow(/标识符/);
+        expect(() => api.buildInsertBatches(db, table, values, names, cols, opts)).toThrow(/标识符/);
+      }
+    }
   });
 });
 

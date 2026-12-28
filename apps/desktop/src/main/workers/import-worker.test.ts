@@ -117,6 +117,36 @@ function readPreview(filePath: string, maxRows = 50) {
 const integer = (name: string): Column => ({ name, dataType: 'bigint', nullable: false });
 const text = (name: string): Column => ({ name, dataType: 'text', nullable: true });
 
+describe('导入工作线程的目标名称', () => {
+  for (const format of ['csv', 'json'] as const) {
+    const input = () => ({
+      jobId: 'test-import', format, hasHeader: false, database: '账.`册', tableName: 'minutes`24',
+      mapping: ['sum`net', 'select?'], columns: [text('sum`net'), text('select?')],
+      filePath: createFile('names.' + format, format === 'csv' ? "O'Reilly ?,y" : `[{"a":"O'Reilly ?","b":"y"}]`),
+    });
+
+    it(format + ' 引用名中的点、反引号与问号，值只通过绑定提供', async () => {
+      const worker = runWorker('./import-worker.cjs', input());
+      expect(await worker.result).toMatchObject({ type: 'done', rowsDone: 1 });
+      expect(worker.execute).toHaveBeenCalledExactlyOnceWith(
+        'INSERT INTO `账.``册`.`minutes``24` (`sum``net`, `select?`) VALUES (?, ?)', ["O'Reilly ?", 'y']);
+      expect(worker.query).not.toHaveBeenCalled();
+    });
+
+    it(format + ' 缺表名或目标非法时不建连，不以库名替代表名', async () => {
+      const source = { ...input(), database: 'db', tableName: 'base', mapping: ['a', 'b'], columns: [text('a'), text('b')] };
+      for (const invalid of [{ tableName: '' }, { tableName: null }, { tableName: undefined },
+        { database: 'a\0b' }, { mapping: ['a', 'x'.repeat(65)], columns: [text('a'), text('x'.repeat(65))] }]) {
+        const worker = runWorker('./import-worker.cjs', { ...source, ...invalid });
+        expect(await worker.result).toMatchObject({ type: 'error', rowsDone: 0, message: expect.stringMatching(/标识符/) });
+        expect(worker.connectWorker).not.toHaveBeenCalled();
+        expect(worker.execute).not.toHaveBeenCalled();
+        expect(worker.query).not.toHaveBeenCalled();
+      }
+    });
+  }
+});
+
 describe('CSV / TSV 预览区分字节上限、行数上限与文件末尾', () => {
   const limit = 4 * 1024 * 1024;
   const long = '😀'.repeat(limit / 4);

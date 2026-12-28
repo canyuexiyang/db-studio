@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import { strict as assert } from 'node:assert';
-import { readFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import yaml from 'js-yaml';
 import { auditMongoPackages, auditPgPackages, auditRedisPackages, auditResources, packageFiles } from './package-resources.mjs';
 
@@ -20,6 +22,36 @@ test('导入 worker 的包资源包含入口、预演与共享单元格校验', 
     assert.ok(item.filter.includes(file), file);
     assert.ok(readFileSync(new URL('../' + item.from + '/' + file, import.meta.url)).length > 0);
   }
+});
+
+test('隔离安装的导入模块与项目外的导出 worker 都能引用同一份标识符规则', t => {
+  const root = mkdtempSync(join(tmpdir(), 'dbstudio-ident-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const config = yaml.load(readFileSync(new URL('../electron-builder.yml', import.meta.url), 'utf8'));
+  const copy = (source, dest) => {
+    const path = join(root, dest);
+    mkdirSync(dirname(path), { recursive: true });
+    copyFileSync(new URL('../' + source, import.meta.url), path);
+  };
+  for (const name of ['core-import', 'core-sql-ident']) {
+    const entry = config.extraResources.find(item => item.to === 'node_modules/@dbstudio/' + name);
+    assert.equal(entry?.from, 'packages/' + name);
+    for (const file of entry.filter) copy(entry.from + '/' + file, entry.to + '/' + file);
+  }
+  const files = packageFiles();
+  for (const file of ['sql-ident-core.cjs', 'mysql.cjs']) {
+    const path = 'apps/desktop/dist/main/workers/' + file;
+    assert.ok(files.includes(path), file);
+    copy(path, 'workers/' + file);
+  }
+  const isolated = createRequire(join(root, 'workers', 'test.cjs'));
+  const { quoteIdentifier, IdentifierError } = isolated('./sql-ident-core.cjs');
+  assert.equal(quoteIdentifier('price`net'), '`price``net`');
+  assert.throws(() => quoteIdentifier(''), IdentifierError);
+  const { buildInsertBatches } = isolated('@dbstudio/core-import');
+  const cols = [{ name: 'price`net', dataType: 'int' }];
+  const plan = buildInsertBatches('', 'order', [['1']], ['price`net'], cols, { hasHeader: false });
+  assert.equal(plan.statements[0].sql, 'INSERT INTO `order` (`price``net`) VALUES (?)');
 });
 
 test('当前清单覆盖主程序、编辑器、预加载、主题与 worker，缺资源和过期构建必须失败', () => {

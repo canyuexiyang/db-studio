@@ -24,7 +24,8 @@ vi.mock('react', async (original) => ({
   useEffect: (effect: Effect) => hooks.effects.push(effect),
   useLayoutEffect: (effect: Effect) => hooks.effects.push(effect),
 }));
-vi.mock('../ui/useEscapeClose', () => ({ useEscapeClose() {} }));
+const escapeClose = vi.hoisted(() => vi.fn());
+vi.mock('../ui/useEscapeClose', () => ({ useEscapeClose: escapeClose }));
 
 function pending<T>() {
   let resolve!: (value: T) => void;
@@ -38,25 +39,29 @@ const sample = (...data: string[]): ImportPeekResult => ({
   format: 'csv', delimiter: ',', rows: [['remark'], ...data.map(value => [value])],
 });
 
-type Control = { onClick?: () => void; onChange?: (event: { target: { value: string } }) => void; disabled?: boolean };
+type Control = { onClick?: () => void; onChange?: (event: { target: { value: string } }) => void; disabled?: boolean;
+  title?: string; value?: string };
 function find(node: unknown, name: string): Control | undefined {
   if (Array.isArray(node)) return node.map(child => find(child, name)).find(Boolean);
   if (!isValidElement<Control & { 'data-testid'?: string; children?: unknown }>(node)) return;
   const props = node.props;
-  return props['data-testid'] === name || props.children === name ? props : find(props.children, name);
+  return props['data-testid'] === name || props.children === name || (node.type === 'select' && props.value === name)
+    ? props : find(props.children, name);
 }
 
-function wizard() {
+function wizard(table = DEMO_TABLE_META, database = 'db') {
   hooks.slots = [];
+  const close = vi.fn();
+  const start = vi.fn();
   const pick = vi.fn<Backend['importPickPath']>();
   const peek = vi.fn<Backend['importPeek']>();
   const toast = vi.fn();
-  const backend = { importPickPath: pick, importPeek: peek, onTransferEvent: () => () => {} } as unknown as Backend;
+  const backend = { importPickPath: pick, importPeek: peek, importStart: start, onTransferEvent: () => () => {} } as unknown as Backend;
   function render(initialFilePath?: string) {
     hooks.index = 0;
     hooks.effects = [];
-    return ImportWizard({ backend, initialFilePath, table: DEMO_TABLE_META, connId: 'c', database: 'db',
-      onClose: vi.fn(), onToast: toast, onImported: vi.fn() });
+    return ImportWizard({ backend, initialFilePath, table, connId: 'c', database,
+      onClose: close, onToast: toast, onImported: vi.fn() });
   }
   function mount(path?: string) {
     render(path);
@@ -64,8 +69,77 @@ function wizard() {
     return () => cleanups.forEach(cleanup => cleanup?.());
   }
   const click = async (name: string) => { find(render(), name)!.onClick!(); await tick(); };
-  return { pick, peek, toast, render, mount, click };
+  return { pick, peek, toast, render, mount, click, close, start };
 }
+
+describe('导入向导校验目标标识符', () => {
+  const meta = (name: string, column: string) => ({ ...DEMO_TABLE_META, name,
+    columns: [column, 'safe'].map(n => ({ ...DEMO_TABLE_META.columns[0], name: n, dataType: 'int' })) });
+  const long = '列'.repeat(65);
+  it.each([['a\0b', 't', 'remark'], ['db', '', 'remark'], ['db', long, 'remark'], ['db', 't', long],
+    ['db', 't', {} as string]])('目标不合法时保持可编辑，说明原因并允许退出（%s / %s / %s）', async (db, name, column) => {
+    const { peek, pick, click, render, start, close } = wizard(meta(name, column), db);
+    pick.mockResolvedValueOnce('input.csv');
+    peek.mockResolvedValueOnce(sample('1'));
+    await click('import-pick-file');
+    const view = render();
+    const reason = find(view, 'import-next-3')?.title;
+    expect(reason).toMatch(/导入目标|标识符|映射/);
+    expect(find(view, 'import-next-3')?.disabled).toBe(true);
+    const html = renderToStaticMarkup(view);
+    expect(html).toContain('data-testid="import-mapping"');
+    expect(html).toContain('>' + reason + '<');
+    expect(html).not.toContain('全部通过');
+    expect(escapeClose.mock.lastCall?.[1]).toBe(true);
+    escapeClose.mock.lastCall![0]();
+    expect(close).toHaveBeenCalledOnce();
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it('自动匹配到缺失列名不能作为用户手动跳过并提交其余列', async () => {
+    const { peek, pick, click, render, start } = wizard(meta('t', null as unknown as string));
+    pick.mockResolvedValueOnce('data.csv');
+    peek.mockResolvedValueOnce({ ...sample(), rows: [['other', 'safe'], ['1', '2']] });
+    await click('import-pick-file');
+    expect(find(render(), 'import-next-3')?.disabled).toBe(true);
+    expect(renderToStaticMarkup(render())).toContain('列映射');
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it('待确认时目标失效也会提示并禁用导入，允许退回重新映射', async () => {
+    const table = meta('t', 'remark');
+    const { peek, pick, click, render, start } = wizard(table);
+    pick.mockResolvedValueOnce('data.csv');
+    peek.mockResolvedValueOnce(sample('7'));
+    await click('import-pick-file');
+    await click('import-next-3');
+    await click('import-next-4');
+    table.name = '';
+    expect(find(render(), 'import-confirm')?.disabled).toBe(true);
+    expect(renderToStaticMarkup(render())).toContain('无法预览');
+    await click('上一步');
+    expect(find(render(), 'import-next-4')?.disabled).toBe(true);
+    expect(renderToStaticMarkup(render())).not.toContain('全部通过');
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it('改映射后解除错误，反引号名称可正常预演并保留待确认状态', async () => {
+    const { peek, pick, click, render, start } = wizard(meta('minutes`24', long), 'data`base');
+    pick.mockResolvedValueOnce('file.csv');
+    peek.mockResolvedValueOnce(sample('1'));
+    await click('import-pick-file');
+    expect(find(render(), 'import-next-3')?.disabled).toBe(true);
+    find(render(), long)!.onChange!({ target: { value: 'safe' } });
+    expect(find(render(), 'import-next-3')?.disabled).toBe(false);
+    await click('import-next-3');
+    await click('import-preview-sql');
+    expect(renderToStaticMarkup(render())).toContain('INSERT INTO `data``base`.`minutes``24` (`safe`) VALUES');
+    expect(find(render(), 'import-next-4')?.disabled).toBe(false);
+    await click('import-next-4');
+    expect(find(render(), 'import-confirm')).toBeDefined();
+    expect(start).not.toHaveBeenCalled();
+  });
+});
 
 describe('导入向导的异步预览', () => {
   it.each(['成功', '空样本', '失败'])('第二份已进入步骤三，第一份迟到的%s不再生效', async outcome => {

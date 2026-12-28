@@ -1,40 +1,15 @@
 'use strict';
 // 预演与写入共用规则。渲染层只引入本模块，避免加载文件解析与 SQL 脚本分句器。
 
-// ---------- 标识符转义（与 core-sql-ident 同规则；独立实现避免 worker 依赖链） ----------
-
-function quoteIdentifier(name) {
-  const s = String(name);
-  if (/`/.test(s)) throw new Error('非法标识符：' + s);
-  return '`' + s + '`';
-}
-
-function quoteQualified(parts) {
-  return parts.filter((p) => p !== '' && p != null).map(quoteIdentifier).join('.');
-}
-
+// 工作区与安装包都将这两个包放在同级，独立 CJS 也能使用同一份标识符规则。
+const { identifierIssue, quoteIdentifier } = require('../../core-sql-ident/src/mysql.cjs');
 const { validateValue } = require('./cell-validation.cjs');
 
 function isNullLiteral(text) {
   return text.toUpperCase() === 'NULL' || text === '\\N';
 }
 
-function validateCellText(raw, col, opts) {
-  const text = raw == null ? '' : raw;
-  if (text === '' && !opts?.emptyAsString) {
-    return col.nullable ? null : `列 ${col.name} 不允许为 NULL（NOT NULL），但值为空`;
-  }
-  return validateValue(isNullLiteral(text.trim()) ? null : text, col, 'import')?.reason ?? null;
-}
-
 // ---------- 值转录 ----------
-
-function cellTextToValue(raw) {
-  const t = (raw == null ? '' : raw).trim();
-  if (t === '') return null; // 空单元格 → NULL（Excel 无法表达 NULL 的现实约定）
-  if (isNullLiteral(t)) return null;
-  return raw;
-}
 
 /**
  * 0.10.0 P0-03：按「解析为」归一化一个单元格。
@@ -51,8 +26,6 @@ function normalizeImportCell(raw, parseAs, emptyAsNull, json) {
   if (!json && isNullLiteral(trimmed)) return null;
 
   switch (parseAs) {
-    case 'text':
-      return text;
     case 'number': {
       // 千分位与前后空白是表格软件最常见的导出噪声；其他非法字符保留，让校验报错
       return trimmed.replace(/[,\s]/g, '');
@@ -77,7 +50,7 @@ function normalizeImportCell(raw, parseAs, emptyAsNull, json) {
 // ---------- 列映射 ----------
 
 function normName(s) {
-  return (s || '').trim().toLowerCase().replace(/^["']|["']$/g, '');
+  return String(s ?? '').trim().toLowerCase().replace(/^["']|["']$/g, '');
 }
 
 function guessMapping(fileHeaders, tableColumns) {
@@ -91,29 +64,27 @@ function guessMapping(fileHeaders, tableColumns) {
   fileHeaders.forEach((h, fi) => {
     const ti = byName.get(normName(h));
     if (ti !== undefined && !used.has(ti)) {
-      mapping[fi] = tableColumns[ti].name;
+      const name = tableColumns[ti].name ?? '';
+      mapping[fi] = name;
       used.add(ti);
-      if (h !== tableColumns[ti].name) notes.push(`「${h}」按名称匹配到列「${tableColumns[ti].name}」`);
+      if (h !== name) notes.push(`「${h}」按名称匹配到列「${name}」`);
     }
   });
 
+  // 未匹配的表列按原始顺序只走一遍，避免每个文件列都从头寻找。
+  // null 专供用户跳过，缺失的目标名称以空串交给标识符校验。
+  const remaining = tableColumns.filter((_, i) => !used.has(i)).map(c => c.name ?? '');
+  let next = 0;
   fileHeaders.forEach((h, fi) => {
     if (mapping[fi] !== null) return;
-    for (let ti = 0; ti < tableColumns.length; ti++) {
-      if (used.has(ti)) continue;
-      mapping[fi] = tableColumns[ti].name;
-      used.add(ti);
-      notes.push(`「${h}」无同名列，按位置对齐到「${tableColumns[ti].name}」`);
-      break;
-    }
-    if (mapping[fi] === null) notes.push(`文件列「${h}」无表列可对齐，将被跳过`);
+    if (next < remaining.length) {
+      const name = remaining[next++];
+      mapping[fi] = name;
+      notes.push(`「${h}」无同名列，按位置对齐到「${name}」`);
+    } else notes.push(`文件列「${h}」无表列可对齐，将被跳过`);
   });
 
-  const unmatchedTableColumns = tableColumns
-    .map((c, i) => (used.has(i) ? null : c.name))
-    .filter((n) => n !== null);
-
-  return { mapping, unmatchedTableColumns, notes };
+  return { mapping, unmatchedTableColumns: remaining.slice(next), notes };
 }
 
 // ---------- INSERT 生成 ----------
@@ -122,7 +93,8 @@ function usableColumns(mapping, columns) {
   const out = [];
   for (let fi = 0; fi < mapping.length; fi++) {
     const name = mapping[fi];
-    if (!name) continue;
+    if (name === null) continue;
+    if (identifierIssue(name)) throw new Error('导入列标识符无效');
     const col = columns.find((c) => c.name === name);
     if (!col) continue;
     out.push({ fileIdx: fi, col });
@@ -154,24 +126,23 @@ function createImportBatchBuilder(database, tableName, mapping, columns, opts = 
   if (!cols.length || cols.length > 65535) throw new Error('导入列数超出范围');
   const batchSize = Math.min(Math.max(1, Math.floor(Number(opts.batchSize) || 1000)), Math.floor(65535 / cols.length));
   const colList = cols.map((c) => quoteIdentifier(c.col.name)).join(', ');
-  const qualified = quoteQualified([database, tableName]);
+  // 库名可省略，表名必须单独校验，避免把库名误用作表名。
+  const db = database == null || database === '' ? '' : quoteIdentifier(database) + '.';
+  const prefix = `INSERT INTO ${db}${quoteIdentifier(tableName)} (${colList}) VALUES `;
   const rowTemplate = '(' + cols.map(() => '?').join(', ') + ')';
   function buildStatement(rows) {
     const placeholders = rows.map(() => rowTemplate).join(', ');
     const params = [];
     for (const v of rows) params.push(...v);
     const statement = {
-      sql: `INSERT INTO ${qualified} (${colList}) VALUES ${placeholders}`,
+      sql: prefix + placeholders,
       params,
       rowCount: rows.length,
     };
     if (opts.withPreview === true) {
       // 只给预览用：把参数转成可读字面量。执行路径永远用 `?` 参数绑定。
-      const groups = [];
-      for (let i = 0; i < params.length; i += cols.length) {
-        groups.push(`(${params.slice(i, i + cols.length).map(sqlLiteral).join(', ')})`);
-      }
-      statement.previewSql = `INSERT INTO ${qualified} (${colList}) VALUES ${groups.join(', ')};`;
+      const groups = rows.map(row => '(' + row.map(sqlLiteral).join(', ') + ')');
+      statement.previewSql = prefix + groups.join(', ') + ';';
     }
     return statement;
   }
@@ -276,12 +247,11 @@ function filterRetryRows(totalRows, retryRows) {
 
 module.exports = {
   guessMapping,
-  cellTextToValue,
+  isNullLiteral,
   normalizeImportCell,
   buildInsertBatches,
   createImportBatchBuilder,
   validatePreview,
   issuesToCsv,
-  validateCellText,
   filterRetryRows,
 };

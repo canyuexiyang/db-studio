@@ -780,6 +780,22 @@ const MERGED_INSERT_MAX_BYTES = 4 * 1024 * 1024;
 /** 单批最多合并多少条 —— 给错误定位留出可读的粒度，也限制内存占用 */
 const MERGED_INSERT_MAX_ROWS = 500;
 
+// 包入口仍兼容旧单元格 API。向导只使用整行预演，不需要这两个包装函数。
+const { isNullLiteral, ...preview } = require('./preview-runtime.cjs');
+const { validateValue } = require('./cell-validation.cjs');
+
+function cellTextToValue(raw) {
+  return preview.normalizeImportCell(raw, 'auto', true, false);
+}
+
+function validateCellText(raw, col, opts) {
+  const text = raw == null ? '' : raw;
+  if (text === '' && !opts?.emptyAsString) {
+    return col.nullable ? null : `列 ${col.name} 不允许为 NULL（NOT NULL），但值为空`;
+  }
+  return validateValue(isNullLiteral(text.trim()) ? null : text, col, 'import')?.reason ?? null;
+}
+
 module.exports = {
   parseDelimited,
   createDelimitedParser,
@@ -789,7 +805,9 @@ module.exports = {
   decodeBytes,
   normalizeEncoding,
   sniffDelimiter,
-  ...require('./preview-runtime.cjs'),
+  ...preview,
+  cellTextToValue,
+  validateCellText,
   normalizeJsonRows,
   jsonCellText,
   createStatementSplitter,

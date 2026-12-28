@@ -41,7 +41,11 @@ if (workers.length === 0) {
 }
 console.log(`[copy-workers] 完成：${workers.length} 个 worker`);
 
-// Worker 原样发布为 CJS，直接复用无本地子模块的 TypeScript 实现。
+// 转译后的 sql-ident-core.cjs 会从同目录加载共享的 MySQL 标识符规则。
+copyFileSync(join(root, 'packages/core-sql-ident/src/mysql.cjs'), join(destDir, 'mysql.cjs'));
+workers.push('mysql.cjs');
+
+// Worker 原样发布为 CJS，直接复用纯 TypeScript 实现。
 for (const name of ['sql-ident', 'ssh-tunnel', 'export', 'ipc-codec']) {
   const source = join(root, 'packages', `core-${name}`, 'src/index.ts');
   const { outputText } = ts.transpileModule(readFileSync(source, 'utf8'), {
