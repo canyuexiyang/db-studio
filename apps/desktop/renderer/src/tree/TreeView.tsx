@@ -258,16 +258,9 @@ export function TreeView({
       if (node.kind !== 'connection' || node.connection?.type !== 'mysql') continue;
       if (!expanded.has(node.key)) continue;
       const depth = visible[i].depth;
-      // 只认**库层**的行（连接的直接子节点）；库展开后的表/类别不算，否则按钮会被
-      // 顶到最后一张表的下一层，看起来像"这张表里能建库"
+      // 末库展开时，入口要等它的类别和对象全部显示完。缩进仍与数据库同级。
       let last = i;
-      for (let j = i + 1; j < visible.length; j++) {
-        const g = visible[j];
-        if (g.depth <= depth) break;
-        if (g.depth === depth + 1 && g.node.kind === 'database') last = j;
-      }
-      // 缩进必须按**连接**的层级算（+1 = 库层），不能按"被追加的那一行"算 ——
-      // 追加点是最后一个库行，本身已经是库层，再 +1 就缩到类别层去了（e2e 抓到）
+      while (last + 1 < visible.length && visible[last + 1].depth > depth) last++;
       m.set(last, { connId: node.connection.id, depth: depth + 1 });
     }
     return m;
