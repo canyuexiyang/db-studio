@@ -43,17 +43,9 @@ reader.decodeAll();                                          // 导出才用，�
 
 ## R10 字符串化数值的还原
 
-见 `core-driver-mysql/README.md`：R10 下 mysql2 把 INT 也返回成字符串。
-要让网格拿到真正的数值列，**必须传列定义**：
+R10 下 mysql2 可能把整数返回成字符串。MySQL 表格通过 [gridColumnTypes](../../apps/desktop/src/main/session-registry.ts) 按实际字段名匹配可见列声明，只有协议类型与声明同时支持数值时才尝试还原。不能按目录列下标给 `SELECT *` 的结果传类型，隐藏列会让后续字段错位。没有可信声明时省略 `encodeColumnar` 的第三个参数。
 
-```ts
-const types = fields.map(f => table.columns.find(c => c.name === f.name)?.dataType);
-const payload = encodeColumnar(rows, fieldNames, types);
-```
-
-安全边界：`safeToNumber()` 只在 `String(n) === v` 时才转，
-因此 `9007199254740993` 保持字符串（转 Float64 会静默丢精度），
-DECIMAL `"10.00"` 也保持字符串（`1.5 !== "1.50"`），不引入浮点误差。
+`safeToNumber()` 要求数值有限、转回字符串与原文完全一致，整数还必须在 JavaScript 的安全整数范围内。`9223372036854776000` 转成浮点数后字符串看似不变，但实际值是 `9223372036854775808`，所以应保留原文。`"007"` 和 `"10.00"` 也保留原文。
 
 ## 布局
 

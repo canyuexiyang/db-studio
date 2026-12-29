@@ -218,6 +218,8 @@ export function isNumericDataType(dataType: string): boolean {
 export function safeToNumber(v: string): number | null {
   const n = Number(v);
   if (!Number.isFinite(n)) return null;
+  // 超出安全整数范围时，最短十进制表示可能与原文相同，但实际二进制值已经不同。
+  if (Number.isInteger(n) && !Number.isSafeInteger(n)) return null;
   // 原文很长或含非规范写法时，转回字符串不一致 → 说明转数值会丢信息
   if (String(n) !== v) return null;
   return n;

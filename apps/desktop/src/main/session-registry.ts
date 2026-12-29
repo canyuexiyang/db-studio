@@ -76,7 +76,7 @@ import {
   statementKindOf,
   type StatementKind,
 } from '@dbstudio/core-sql-guard';
-import { encodeColumnar, type ColumnarPayload } from '@dbstudio/core-ipc-codec';
+import { encodeColumnar, MYSQL_FIELD_TYPE as MYSQL, type ColumnarPayload } from '@dbstudio/core-ipc-codec';
 import type { ConnectionConfig, SslConfig } from '@dbstudio/core-connection';
 import { interpretResult } from '@dbstudio/core-mutation';
 import type {
@@ -110,6 +110,21 @@ export const DEFAULT_PAGE_SIZE = 3000;
 const STREAM_PREVIEW_ROWS = [128, 512, 2048];
 const STREAM_PREVIEW_BYTES = 1024 * 1024;
 const STREAM_STOP_TIMEOUT_MS = 3000;
+
+// 驱动缺少字段类型时也会返回 0，不能把它当作旧 DECIMAL 的可靠证据。
+const MYSQL_NUMERIC_FIELDS = new Set<number>([
+  MYSQL.TINY, MYSQL.SHORT, MYSQL.INT24, MYSQL.LONG, MYSQL.LONGLONG,
+  MYSQL.FLOAT, MYSQL.DOUBLE, MYSQL.NEWDECIMAL, MYSQL.BIT,
+]);
+
+/** SELECT * 略过隐形列，缓存也可能早于实际结果。按返回列原名提供声明，编码器再检查声明是否为数值类型。 */
+function gridColumnTypes(fields: readonly FieldMeta[], columns: TableMeta['columns']) {
+  const visible = new Map<string, string>();
+  for (const column of columns) {
+    if (!column.mysqlInvisible) visible.set(column.name, column.dataType);
+  }
+  return fields.map((field) => MYSQL_NUMERIC_FIELDS.has(field.type) ? visible.get(field.name) : undefined);
+}
 
 function describeFields(fields: readonly FieldMeta[]) {
   return fields.map((f) => ({
@@ -1988,7 +2003,6 @@ export class SessionRegistry {
       ?.tables.find((table) => table.name === o.table && (table.kind === 'table' || table.kind === 'view'));
     // 树缓存未加载跨库外键的目标表时，读取该表就足以完成数据编码。
     const table = cached ?? await this.getTable(connId, o.database, o.table, { scope: 'table' });
-    const columnTypes = table?.columns.map((c) => c.dataType);
     const built = buildOpenTableSql({
       database: o.database,
       table: o.table,
@@ -1999,7 +2013,8 @@ export class SessionRegistry {
       whereParams: o.whereParams ?? [],
     });
     return this.runQuery(connId, built.sql, built.params, {
-      columnTypes, pageLimit: limit, gridTarget: { database: o.database, table: o.table, kind: table?.kind },
+      pageLimit: limit,
+      gridTarget: { database: o.database, table: o.table, kind: table?.kind, columns: table?.columns },
     });
   }
 
@@ -2020,7 +2035,7 @@ export class SessionRegistry {
       onProgress?: (payload: ColumnarPayload, queryId: string) => void;
       pageLimit?: number;
       /** 只由目录打开表和精确计数提供，编辑器显式查询仍按自己的会话对象执行。 */
-      gridTarget?: GridTarget;
+      gridTarget?: GridTarget & { columns?: TableMeta['columns'] };
     } = {},
   ): Promise<QueryOutcome> {
     const pending = this.activeBackgroundSchema(connId);
@@ -2112,6 +2127,11 @@ export class SessionRegistry {
         }
       }
       let fields: FieldMeta[] = [];
+      let columnTypes = opts.columnTypes;
+      const onFields = (incoming: FieldMeta[]) => {
+        fields = incoming;
+        if (opts.gridTarget?.columns) columnTypes = gridColumnTypes(fields, opts.gridTarget.columns);
+      };
       let rows: unknown[][];
       let truncated = false;
       const { pageLimit } = opts;
@@ -2121,7 +2141,7 @@ export class SessionRegistry {
         const collected = createResultCollector();
         try {
           await streamRows(sql, params, {
-            onFields: (incoming) => { fields = incoming; },
+            onFields,
             onRow: (row) => {
               // 预算停止后继续排空已到达的包，不保留或再编码它们。
               if (stopRequest) return;
@@ -2135,7 +2155,7 @@ export class SessionRegistry {
                 return;
               }
               if (opts.onProgress && STREAM_PREVIEW_ROWS.includes(collected.rows.length) && collected.bytes <= STREAM_PREVIEW_BYTES) {
-                opts.onProgress(encodeColumnar(collected.rows, describeFields(fields), opts.columnTypes), queryId);
+                opts.onProgress(encodeColumnar(collected.rows, describeFields(fields), columnTypes), queryId);
               }
             },
           });
@@ -2153,7 +2173,7 @@ export class SessionRegistry {
         hasMore = pageLimit !== undefined && packetRows.length > pageLimit;
         const budget = applyResultBudget(hasMore ? packetRows.slice(0, pageLimit) : packetRows);
         rows = budget.rows;
-        fields = packet?.fields ?? [];
+        onFields(packet?.fields ?? []);
         truncated = budget.truncated;
         if (!cancelled && /^(?:CHECK|ANALYZE|OPTIMIZE|REPAIR)\s+TABLE\b/i.test(sql.trimStart())) {
           const typeIndex = fields.findIndex((field) => field.name.toLowerCase() === 'msg_type');
@@ -2174,7 +2194,7 @@ export class SessionRegistry {
       if (selectedDatabase) s.currentDb = cancelled ? null : selectedDatabase;
       const elapsedMs = Date.now() - startedAt;
       const descriptors = describeFields(fields);
-      const payload = encodeColumnar(rows, descriptors, opts.columnTypes);
+      const payload = encodeColumnar(rows, descriptors, columnTypes);
       const rowCount = rows.length;
       const table = extractSingleTable(sql, 'mysql');
       let source = table;

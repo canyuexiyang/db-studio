@@ -22,7 +22,8 @@ import {
   type DriverLike,
   type TunnelManager,
 } from './session-registry.js';
-import { TypeCode } from '@dbstudio/core-ipc-codec';
+import { ColumnarReader, MYSQL_FIELD_TYPE as MYSQL, TypeCode } from '@dbstudio/core-ipc-codec';
+import { buildMutationPlan, projectGridTable } from '@dbstudio/core-mutation';
 import { SchemaCache } from '@dbstudio/core-schema-cache';
 import { defaultConnectionConfig, type ConnectionConfig, type ConnectionState } from '@dbstudio/core-connection';
 import type { DatabaseMeta, ObjectKind, TableMeta } from '@dbstudio/core-schema-cache';
@@ -885,6 +886,93 @@ describe('查询', () => {
     expect(out.payload.rowCount).toBe(5);
     expect(out.truncated).toBe(false);
     expect(out.hasMore).toBe(rows > 5);
+  });
+
+  describe('openTable 仅还原实际协议和可见声明共同确认的数值列', () => {
+    const target = { database: 'app_db', table: 'order' };
+    const template = SCHEMA[0].tables[0];
+    const column = (name: string, dataType: string) => ({ ...template.columns[2], name, dataType, nullable: false });
+    function declare(...columns: TableMeta['columns']) {
+      const table = { ...template, columns };
+      driver.introspectResult = [{ ...SCHEMA[0], tables: [table] }];
+      return table;
+    }
+    async function open(fields: QueryResult['fields'], rows: unknown[][], stream = false) {
+      if (stream) {
+        Object.assign(driver, {
+          queryRows: async (_sql: string, _params: unknown[], observer: QueryRowObserver) => {
+            observer.onFields(fields);
+            for (const row of rows) observer.onRow(row);
+          },
+        });
+      } else {
+        driver.handler = () => ({ fields, rows, affectedRows: 0, insertId: null, info: null, warnings: 0, elapsedMs: 1 });
+      }
+      return new ColumnarReader((await registry.openTable('c1', target)).payload);
+    }
+
+    it.each([
+      { stream: true, mixed: false }, { stream: false, mixed: false },
+      { stream: true, mixed: true }, { stream: false, mixed: true },
+    ])('隐藏 INT 不污染后面的文本主键及其 UPDATE/DELETE 参数，流式=$stream 混合行=$mixed', async ({ stream, mixed }) => {
+      const table = declare({ ...column('seq', 'int'), mysqlInvisible: true },
+        { ...column('code', 'varchar(32)'), isPrimaryKey: true }, column('label', 'varchar(60)'), column('qty', 'int'));
+      // 只加载 '1' 才能独立复现错绑；同页有 '01' 时混合类型会让整列退回字符串。
+      const rows = [['1', 'waiting', '75']];
+      if (mixed) rows.push(['01', 'another', '0']);
+      const reader = await open([
+        { name: 'code', type: MYSQL.VAR_STRING }, { name: 'label', type: MYSQL.VAR_STRING }, { name: 'qty', type: MYSQL.LONG },
+      ], rows, stream);
+      const [code, label] = reader.decodeRow(0);
+      const locate = { rowId: '0', locate: 'pk' as const, locateValues: [code] };
+      const grid = projectGridTable(table);
+      const update = buildMutationPlan(target.database, grid, {
+        updates: [[{ ...locate, column: 'label', oldValue: label, newValue: 'received' }]],
+      });
+      const deletion = buildMutationPlan(target.database, grid, { deletes: [locate] });
+      expect([update.statements[0].params, deletion.statements[0].params]).toEqual([['received', '1', 'waiting'], ['1']]);
+      expect(reader.decodeRow(0)).toEqual(['1', 'waiting', 75]);
+      if (mixed) expect(reader.decodeRow(1)).toEqual(['01', 'another', 0]);
+    });
+
+    it.each([MYSQL.VAR_STRING, MYSQL.VARCHAR, MYSQL.STRING, MYSQL.ENUM, MYSQL.SET, MYSQL.JSON, MYSQL.BLOB, 0, 999])(
+      '单表刷新后即使全库缓存仍为 INT，也不能把协议类型 %i 的文本数字化', async (type) => {
+        declare(column('code', 'int'));
+        await registry.getSchema('c1', { force: true });
+        const fresh = declare(column('code', 'varchar(32)'));
+        expect(await registry.getTable('c1', target.database, target.table, { scope: 'table' })).toEqual(fresh);
+        const calls = driver.introspectCalls;
+        const reader = await open([{ name: 'code', type }], [['1']]);
+        expect(reader.decodeCell(0, 0)).toBe('1');
+        expect(driver.introspectCalls).toBe(calls);
+      });
+
+    it('按返回列原名匹配声明，顺序变化、未知列、类型冲突和未投影列均不能借用相邻的声明', async () => {
+      declare(column('qty', 'int'), column('code', 'varchar(10)'), column('amount', 'decimal(12,2)'),
+        { ...column('hidden', 'int'), mysqlInvisible: true });
+      const reader = await open([
+        { name: 'code', type: MYSQL.LONG }, { name: 'qty', type: MYSQL.LONG },
+        { name: 'extra', type: MYSQL.LONG }, { name: 'hidden', type: MYSQL.LONG },
+        { name: 'amount', type: MYSQL.NEWDECIMAL },
+      ], [['1', '2', '3', '4', '5.20']]);
+      expect(reader.decodeRow(0)).toEqual(['1', 2, '3', '4', '5.20']);
+    });
+
+    it('BIGINT 和 DECIMAL 即使转回十进制看似原值，超出安全整数也保留原文', async () => {
+      declare(column('id', 'bigint unsigned'), column('cost', 'decimal(30,0)'), column('n', 'bigint'));
+      const reader = await open([
+        { name: 'id', type: MYSQL.LONGLONG }, { name: 'cost', type: MYSQL.NEWDECIMAL }, { name: 'n', type: MYSQL.LONGLONG },
+      ], [['9223372036854776000', '1000000000000000100', '42']]);
+      expect(reader.decodeRow(0)).toEqual(['9223372036854776000', '1000000000000000100', 42]);
+    });
+
+    it('没有目录声明时保留驱动原值，空结果也保留列名', async () => {
+      driver.introspectResult = [];
+      const fields = [{ name: 'qty', type: MYSQL.LONG }];
+      expect((await open(fields, [['1']])).decodeRow(0)).toEqual(['1']);
+      const empty = await open(fields, [], true);
+      expect([empty.rowCount, empty.columnName(0)]).toEqual([0, 'qty']);
+    });
   });
 
   it('openTable 传列定义 dataType（把 R10 字符串化的数值还原成真数值）', async () => {

@@ -290,6 +290,15 @@ describe('R10 字符串化数值的还原（真库实测暴露）', () => {
     expect(reader.decodeCell(0, 0)).toBe('1');
   });
 
+  it('safeToNumber 的整数边界不依赖格式化时四舍五入的显示值', () => {
+    for (const sign of ['', '-']) {
+      expect(safeToNumber(sign + '9007199254740991')).toBe(Number(sign + '9007199254740991'));
+      expect(safeToNumber(sign + '9007199254740992')).toBeNull();
+      expect(safeToNumber(sign + '9223372036854776000')).toBeNull();
+    }
+    expect(safeToNumber('1.5')).toBe(1.5);
+  });
+
   it('safeToNumber 对非规范写法返回 null（不静默失真）', () => {
     expect(safeToNumber('1.50')).toBe(null); // String(1.5) === '1.5' ≠ '1.50'
     expect(safeToNumber('007')).toBe(null);
