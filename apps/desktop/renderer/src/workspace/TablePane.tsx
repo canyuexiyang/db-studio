@@ -308,7 +308,10 @@ export function TablePane({
   const countRequest = useRef<string | null>(null);
   const [counting, setCounting] = useState(false);
   const [exactCount, setExactCount] = useState<string | null>(null);
-  const schemaMismatch = tab.staleSchema === true || (!!tab.payload && !gridColumnsMatchTable(table, tab.payload));
+  const payloadMismatch = !!tab.payload && !gridColumnsMatchTable(table, tab.payload);
+  const schemaMismatch = tab.staleSchema === true || payloadMismatch;
+  // 目录已更新，但旧载荷与自身列定义仍对应，保留旧网格供查看、撤销。真正的错列仍然阻断。
+  const staleResult = tab.staleSchema && tab.pendingSchema !== undefined && !!tab.payload && !payloadMismatch;
   const hiddenView = hiddenViewBlocked(tab.loadError);
   const countBlocked = schemaMismatch || hiddenView;
 
@@ -365,7 +368,8 @@ export function TablePane({
   const writable = edit.writable && !schemaMismatch;
 
   // A20：UPDATE 复制的定位列 —— 判定只在 core-mutation 一处（与保存预演同源）
-  const locateColumnNames = useMemo(() => mutationLocateColumns(table).map((c) => c.name), [table]);
+  const locateColumnNames = useMemo(() => schemaMismatch ? [] : mutationLocateColumns(table).map((c) => c.name),
+    [schemaMismatch, table]);
 
   const columns = useMemo<GridColumn[]>(
     () =>
@@ -508,7 +512,7 @@ export function TablePane({
     hasPayload: !!tab.payload,
     rowCount: tab.payload?.rowCount ?? 0,
     truncated,
-    schemaMismatch,
+    schemaMismatch: schemaMismatch && !staleResult,
     // 空表下点了「新增空白行」后要让网格出现，否则草稿行看不见（P0-4）
     extraRows: source?.extraRows ?? 0,
     hasFilter,
@@ -710,9 +714,9 @@ export function TablePane({
         />
       ) : null}
 
-      {edit.message && !schemaMismatch ? (
-        <div className="readonly-banner" data-testid="readonly-banner" data-reason={edit.reason}>
-          {edit.message}
+      {staleResult || (edit.message && !schemaMismatch) ? (
+        <div className="readonly-banner" data-testid="readonly-banner" data-reason={staleResult ? 'schema-changed' : edit.reason}>
+          {staleResult ? '表结构已变化，旧结果只读。请刷新数据后再编辑。' : edit.message}
         </div>
       ) : null}
 
@@ -754,7 +758,7 @@ export function TablePane({
           columns={columns}
           rowHeightMode={rowHeightMode}
           editable={writable}
-          editWarning={strategy === 'unique' ? '可空唯一键定位，存在歧义风险' : null}
+          editWarning={!schemaMismatch && strategy === 'unique' ? '可空唯一键定位，存在歧义风险' : null}
           sorts={tab.sorts}
           onSortChange={handleSort}
           onSave={handleSave}
@@ -782,14 +786,14 @@ export function TablePane({
           // A22：右键快速筛选
           onQuickFilter={handleQuickFilter}
           // V9：外键导航与候选值下拉
-          foreignKeys={foreignKeys}
-          onFollowForeignKey={handlers.onFollowForeignKey ? handleFollowFk : undefined}
-          onFindReferencingRows={!pg && handlers.onFindReferencingRows ? (row) => handlers.onFindReferencingRows?.(tab.id, source, row) : undefined}
-          onLookupForeignKeyValues={handlers.onLookupForeignKeyValues ? handleLookupFk : undefined}
+          foreignKeys={schemaMismatch ? undefined : foreignKeys}
+          onFollowForeignKey={!schemaMismatch && handlers.onFollowForeignKey ? handleFollowFk : undefined}
+          onFindReferencingRows={!schemaMismatch && !pg && handlers.onFindReferencingRows ? (row) => handlers.onFindReferencingRows?.(tab.id, source, row) : undefined}
+          onLookupForeignKeyValues={!schemaMismatch && handlers.onLookupForeignKeyValues ? handleLookupFk : undefined}
           // V13：批量编辑条（Apply 只标脏，落库仍走既有保存预演）
           onBatchEdit={handlers.onBatchEdit && (!pg || pg.canUpdate) ? handleBatchEdit : undefined}
           onBatchDiscard={handlers.onBatchDiscard ? handleBatchDiscard : undefined}
-          readOnly={readOnly}
+          readOnly={readOnly || schemaMismatch}
           // A15：列宽/显隐/换行的表级记忆键（connId:database:table）
           memoryKey={pg ? pgWorkspaceTableKey(tab.connId, tab.database, pg.schema, tab.tableName) : `${tab.connId}:${tab.database}:${tab.tableName}`}
           onVisibleColumnsChange={onVisibleColumnsChange}

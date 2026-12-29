@@ -65,6 +65,18 @@ describe('schemaShapeChanged', () => {
     expect(schemaShapeChanged(before, after)).toBe(false);
   });
 
+  it('只有唯一键变化也要推送新目录，逐组逐列比较，不能把字段名当分隔符', () => {
+    const catalog = (uniqueGroups?: string[][]) => [db('shop', [{ ...table('orders'), uniqueGroups }])];
+    const groups = [['a'], ['b', 'c']];
+    expect(schemaShapeChanged(catalog(groups), catalog(structuredClone(groups)))).toBe(false);
+    for (const changed of [[], [['a']], [['a', 'b'], ['c']], [['b', 'c'], ['a']], [['a'], ['c', 'b']], [['a'], ['b', 'd']]]) {
+      expect(schemaShapeChanged(catalog(groups), catalog(changed))).toBe(true);
+      expect(schemaShapeChanged(catalog(changed), catalog(groups))).toBe(true);
+    }
+    expect(schemaShapeChanged(catalog(undefined), catalog([]))).toBe(true);
+    expect(schemaShapeChanged(catalog([['a,b'], ['\u0001']]), catalog([['a', 'b'], ['\u0001']]))).toBe(true);
+  });
+
   it('before 为 null（首次快照兜底）且有内容 → 报变化', () => {
     expect(schemaShapeChanged(null, [db('shop', [table('orders')])])).toBe(true);
   });

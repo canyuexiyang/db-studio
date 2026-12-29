@@ -56,8 +56,6 @@ import {
 } from './connection/connectionBundle';
 import { isDocumentTab, projectTabTable, useWorkspaceTabs, type TableTabState, type WorkspaceTab } from './workspace/useWorkspaceTabs';
 import { dirtyEntriesOf } from './workspace/tabContextMenuModel';
-// 0.8.0（#46）：表数据拉取的并发闸门（同一 tab 只有最新请求的结果能写入）
-import { RequestGate } from './workspace/requestGate';
 import {
   notifyAppliedFilter, reloadViewOptions, tableLoadErrorToast, tableLoadFailure, tableReloadStarted,
   canReloadView, hiddenGridColumn, hiddenViewBlocked, hiddenViewError,
@@ -514,10 +512,6 @@ export function App() {
     pgHistory.current = [entry, ...pgHistory.current.slice(0, 499)];
   }, []);
   const [captureTimes, setCaptureTimes] = useState<Record<string, number>>({});
-  const updateSchema = useCallback((id: string, value: { databases: DatabaseMeta[]; capturedAt: number }) => {
-    setSchemas(prev => ({ ...prev, [id]: value.databases }));
-    setCaptureTimes(prev => ({ ...prev, [id]: value.capturedAt }));
-  }, []);
   const [connStates, setConnStates] = useState<Record<string, {
     state: string; lastError: string | null; mongoRole?: MongoRole | null; redisCatalog?: RedisCatalog;
   }>>({});
@@ -589,6 +583,12 @@ export function App() {
     if (viewport) visit.viewport = viewport;
   }, [visits]);
   const ws = useWorkspaceTabs(capturePosition);
+  const updateSchema = useCallback((id: string, value: { databases: DatabaseMeta[]; capturedAt: number }) => {
+    // 同步失效，避免下一次渲染前到达的保存或加载回执继续使用旧定位键。
+    ws.syncSchema(id, value.databases);
+    setSchemas(prev => ({ ...prev, [id]: value.databases }));
+    setCaptureTimes(prev => ({ ...prev, [id]: value.capturedAt }));
+  }, [ws.syncSchema]);
   const tabsRef = useRef(ws.tabs);
   tabsRef.current = ws.tabs;
   const transferTasks = useTransferTasks(backend);
@@ -1219,7 +1219,7 @@ export function App() {
       else setCaptureTimes(prev => ({ ...prev, [ev.id]: ev.capturedAt }));
     });
     return unsub;
-  }, []);
+  }, [updateSchema]);
 
   // ---------- 树 ----------
   const treeRoots: TreeNode[] = useMemo(() => {
@@ -1359,14 +1359,6 @@ export function App() {
   const onRequestSaveRef = useRef<((tabId: string, source: GridDataSource, afterSave?: SaveContinuation) => boolean) | null>(null);
 
   /**
-   * 0.8.0（P1-2 / #46）：表数据拉取的并发闸门（tabId 维度请求序号）。
-   * loadTable 是表的唯一拉取通道，排序/筛选/刷新/加载更多可能对同一 tab 并发触发；
-   * 慢的旧响应若后到，会用旧条件结果覆盖新条件结果。闸门保证「只有最新序号的响应能写入」。
-   * 用 ref：不参与渲染，只在 loadTable 调用时读写。
-   */
-  const loadGateRef = useRef(new RequestGate());
-
-  /**
    * 0.8.0（#68）：SQL 执行前置流程的取消闸门。
    *
    * 点「执行」到查询真正落到主进程之间有一段前置流程（ensureConnection 可能建
@@ -1441,7 +1433,7 @@ export function App() {
         rerender();
       }
 
-      const gate = loadGateRef.current;
+      const gate = ws.loadGate;
       const seq = gate.begin(tabId);
       const isCurrent = () => gate.isCurrent(tabId, seq) && ws.getTable(tabId) !== null;
       let queriedTable: TableMeta | undefined;
@@ -1462,10 +1454,13 @@ export function App() {
          *    这里只负责把筛选参数交给它，不自己拼 SQL。
          */
         const current = ws.getTable(tabId);
-        const input = !pg && (current?.staleSchema || !ctx.table.columns.length)
+        const basis = pg ? ctx.table : current?.table ?? ctx.table;
+        const input = !pg && (current?.staleSchema || !basis.columns.length)
           ? (await backend.schemaGetTable(ctx.connId, ctx.database, ctx.tableName, { scope: 'table' })).table
-          : ctx.table;
+          : basis;
         if (!isCurrent()) return null;
+        // 尚无列的会话恢复标签也要让随后抵达的目录能辨别本次查询所用的结构。
+        if (!pg && !basis.columns.length) ws.patchTable(tabId, { pendingSchema: input });
         const metadata = projectTabTable(input, current);
         const sortsForQuery = opts.keepSort ? (opts.sorts ?? []) : [];
         const f = opts.filter === undefined ? null : opts.filter;
@@ -1520,6 +1515,7 @@ export function App() {
         if (opts.limit) setRowLimits(prev => ({ ...prev, [tabId]: opts.limit! }));
         ws.patchTable(tabId, {
           staleSchema: false,
+          pendingSchema: undefined,
           hasMore: out.hasMore,
           stableOrder: pgOut?.stableOrder,
           snapshotQueryId: pgOut?.snapshotQueryId,
@@ -2398,15 +2394,21 @@ export function App() {
     return true;
   }, [ensurePgDatabase, ws, openSavePreview, setToast]);
 
-  const onRequestSave = useCallback((tabId: string, source: GridDataSource, afterSave?: SaveContinuation): boolean => {
+  const currentEditTable = useCallback((tabId: string, source: GridDataSource) => {
     const tab = ws.getTable(tabId);
+    if (!tab) return null;
+    if (tab.staleSchema || !tab.payload || source.reader.payload !== tab.payload ||
+        !gridColumnsMatchTable(tab.table, tab.payload) || sourcesRef.current.get(tabId)?.source !== source) {
+      setToast('表结构或数据已变化，请刷新后再编辑');
+      return null;
+    }
+    return tab;
+  }, [ws.getTable, setToast]);
+
+  const onRequestSave = useCallback((tabId: string, source: GridDataSource, afterSave?: SaveContinuation): boolean => {
+    const tab = currentEditTable(tabId, source);
     if (!tab) return false;
     const table = tab.table;
-    if (tab.staleSchema || !tab.payload || source.reader.payload !== tab.payload ||
-        !gridColumnsMatchTable(table, tab.payload) || sourcesRef.current.get(tabId)?.source !== source) {
-      setToast('表结构或数据已变化，请刷新后再编辑');
-      return false;
-    }
     const dirty = source.dirtyCells();
     if (source.dirtyCount === 0) {
       setToast('没有待保存的改动');
@@ -2523,7 +2525,7 @@ export function App() {
       rejected: plan.rejected.map((r) => ({ row: Number(r.rowId ?? 0), column: r.column, reason: r.reason })),
     }, afterSave?.resolve);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ws, openSavePreview, preparePgGrid]);
+  }, [currentEditTable, openSavePreview, preparePgGrid]);
 
   // T01：把 onRequestSave 灌进 ref 桥，供 loadTable 的守卫在待保存时调用
   onRequestSaveRef.current = onRequestSave;
@@ -2712,7 +2714,7 @@ export function App() {
   // ---- A4：复制行 ⌘D —— buildDuplicateRowPlan 构造追加脏行（落库仍走保存预演红线） ----
   const onDuplicateRow = useCallback(
     (tabId: string, source: GridDataSource, row: number) => {
-      const tab = ws.getTable(tabId);
+      const tab = currentEditTable(tabId, source);
       if (!tab) return;
       if (tab.table.postgres ? !tab.table.postgres.canInsert || readOnlyConns[tab.connId] : !isEditable(tab.table)) {
         setToast('该表无主键/唯一键，网格只读，不支持复制行');
@@ -2754,7 +2756,7 @@ export function App() {
       setToast(plan.summary);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [ws],
+    [ws, currentEditTable, readOnlyConns],
   );
 
   // ---- T19：新增空白行 —— buildBlankRowPlan 构造一列值都没有的追加行 ----
@@ -2898,7 +2900,7 @@ export function App() {
    */
   const onDeleteRows = useCallback(
     (tabId: string, source: GridDataSource, rows: number[]) => {
-      const tab = ws.getTable(tabId);
+      const tab = currentEditTable(tabId, source);
       if (!tab) return;
       const table = tab.table;
       if (!isEditable(table)) {
@@ -2958,7 +2960,7 @@ export function App() {
       }
       // eslint-disable-next-line react-hooks/exhaustive-deps
     },
-    [ws, readOnlyConns, openSavePreview, preparePgGrid],
+    [currentEditTable, readOnlyConns, openSavePreview, preparePgGrid],
   );
 
   // ---- V13：批量编辑条（Apply / Discard） ----
@@ -2975,7 +2977,7 @@ export function App() {
    */
   const onBatchEdit = useCallback(
     (tabId: string, source: GridDataSource, cells: { row: number; col: number; value: string | null; valueKind: 'literal' | 'sql-expr' }[]) => {
-      const tab = ws.getTable(tabId);
+      const tab = currentEditTable(tabId, source);
       if (!tab || cells.length === 0) return;
       if (!isEditable(tab.table)) {
         setToast('该表无主键/唯一键，网格只读，不支持批量编辑');
@@ -3017,7 +3019,7 @@ export function App() {
       setToast(`已标记 ${cells.length} 行的「${colName}」${exprTag}，按 ⌘S 预演后提交`);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [ws, readOnlyConns],
+    [ws, readOnlyConns, currentEditTable],
   );
 
   /** Discard：清掉这批格子的脏标记（回到原始值） */
@@ -3308,8 +3310,9 @@ export function App() {
     () => ({
       onSortChange,
       onCellEdited: (tabId, source, row, col, value, valueKind) => {
-        const current = ws.getTable(tabId);
-        if (current?.table.postgres) {
+        const current = currentEditTable(tabId, source);
+        if (!current) return;
+        if (current.table.postgres) {
           if (readOnlyConns[current.connId] || pgCatalogRef.current[current.connId]?.activeDatabase !== current.database ||
             !isEditable(current.table) || valueKind === 'sql-expr' || !canWritePgCell(current.table, col, row >= source.rowCount)) {
             setToast('该字段当前不可写，PostgreSQL 网格仅支持绑定字面值');
@@ -3318,7 +3321,7 @@ export function App() {
         }
         historyFor(tabId).push({
           label: '编辑单元格',
-          changes: [applyCellDraft(source, current?.table.columns[col], row, col, value, valueKind)],
+          changes: [applyCellDraft(source, current.table.columns[col], row, col, value, valueKind)],
         });
         ws.patchTable(tabId, { dirtyCount: source.dirtyCount });
         rerender();
@@ -3368,7 +3371,7 @@ export function App() {
           // T31：脏格才有待提交值；provided: false 走「宿主未提供」分支（诚实降级）
           pending: s && dirty ? { value: s.value(row, col) as string | null, provided: true } : undefined,
           // T32：可写表才给编辑入口（只读连接 / 无定位键的表都不给 —— 不做假 UI）
-          editable: isEditable(t.table) && !readOnlyConns[t.connId] &&
+          editable: !t.staleSchema && isEditable(t.table) && !readOnlyConns[t.connId] &&
             (!t.table.postgres || (pgCatalogRef.current[t.connId]?.activeDatabase === t.database &&
               canWritePgCell(t.table, col, !!s && row >= s.rowCount))),
         });
@@ -3456,7 +3459,7 @@ export function App() {
       },
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [beginFilterDraft, filterTabId, pgCatalogRef, setToast, onSortChange, onRequestSave, openTab, sources, ws, onDuplicateRow, onAddBlankRow, onQuickFilter, reloadWithFilterNotice, onPasteRows, onDeleteRows, onBatchEdit, onBatchDiscard, onFindReferencingRows, onFollowForeignKey, onLookupForeignKeyValues, readOnlyConns, registerExportSnapshot],
+    [beginFilterDraft, filterTabId, pgCatalogRef, setToast, onSortChange, onRequestSave, currentEditTable, openTab, sources, ws, onDuplicateRow, onAddBlankRow, onQuickFilter, reloadWithFilterNotice, onPasteRows, onDeleteRows, onBatchEdit, onBatchDiscard, onFindReferencingRows, onFollowForeignKey, onLookupForeignKeyValues, readOnlyConns, registerExportSnapshot],
   );
 
   const onCellModalCommitDraft = useCallback((text: string | null) => {
@@ -6003,7 +6006,7 @@ if (table.kind === 'table') {
   /** 无激活表时不显示任何原因（否则 title 会挂一句与现状无关的话） */
   const statusReadOnlyReason = inactivePgDatabase ? '请重载该表，切换到它的 PostgreSQL 数据库'
     : openTab?.staleSchema ? '结构已更改，请刷新数据' : openTab ? statusEdit.message : '';
-  const statusStrategy = openTab ? locateStrategy(openTab.table) : 'none';
+  const statusStrategy = openTab && !openTab.staleSchema ? locateStrategy(openTab.table) : 'none';
 
   const detail = preferGridDetail && openTab && !browseMode ? openTab : detailContext ?? openTab;
   const detailConnId = detail?.connId ?? null;

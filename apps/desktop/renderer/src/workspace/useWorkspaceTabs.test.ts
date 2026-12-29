@@ -1,9 +1,9 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import type { TableMeta } from '@dbstudio/core-schema-cache';
+import type { DatabaseMeta, TableMeta } from '@dbstudio/core-schema-cache';
 import { encodeColumnar } from '@dbstudio/core-ipc-codec';
-import { locateColumns } from '@dbstudio/core-mutation';
+import { buildUpdate, locateColumns } from '@dbstudio/core-mutation';
 import { gridColumnsMatchTable } from '../grid/useGridData';
 import { projectTabTable, useWorkspaceTabs, type WorkspaceTabsApi } from './useWorkspaceTabs';
 
@@ -21,6 +21,114 @@ function createWorkspace(): WorkspaceTabsApi {
 function table(name: string): TableMeta {
   return { name, kind: 'table', comment: null, engine: null, collation: null, estimatedRows: null, columns: [] };
 }
+
+function db(name: string, ...tables: TableMeta[]): DatabaseMeta {
+  return { name, tables, charset: null, collation: null };
+}
+
+function uniqueTable(groups: string[][] = [['a'], ['b']]): TableMeta {
+  return {
+    ...table('t'), uniqueGroups: groups,
+    columns: ['a', 'b', 'label'].map((name, i) => ({
+      name, dataType: i < 2 ? 'int' : 'varchar(64)', nullable: true, isPrimaryKey: false, isUnique: i < 2,
+      defaultValue: null, autoIncrement: false, comment: null, charset: null, collation: null,
+    })),
+  };
+}
+
+describe('已打开表的目录更新', () => {
+  const payload = encodeColumnar([[1, 2, 'old']], ['a', 'b', 'label']);
+  it('普通表仅唯一键合并也要重读，并保留未确认放弃的旧载荷和草稿', () => {
+    const ws = createWorkspace();
+    const old = uniqueTable();
+    const { id } = ws.openTable('c', 'db', old);
+    const loading = ws.loadGate.begin(id);
+    ws.patchTable(id, { payload, dirtyCount: 1, loading: true });
+    expect(locateColumns(old).map(c => c.name)).toEqual(['a']);
+    const fresh = uniqueTable([['a', 'b']]);
+    expect(ws.openTable('c', 'db', fresh)).toEqual({ id, needsLoad: true });
+    expect(ws.loadGate.isCurrent(id, loading)).toBe(false);
+    expect(ws.getTable(id)).toMatchObject({ staleSchema: true, dirtyCount: 1, loading: false });
+    expect(ws.getTable(id)?.payload).toBe(payload);
+    expect(ws.getTable(id)?.table).toBe(old);
+  });
+
+  it('完整目录到达即锁定旧键，区分连接、数据库、同名例程和 PostgreSQL，重读失败不解锁', () => {
+    const ws = createWorkspace();
+    const old = uniqueTable();
+    const id = ws.openTable('c', 'db', old).id;
+    const untouched = [
+      ws.openTable('c', 'other', old).id,
+      ws.openTable('other', 'db', old).id,
+      ws.openTable('c', 'db', old, { pg: { engine: 'postgresql', version: 1, target: 'test', schema: 'public' } }).id,
+    ];
+    ws.patchTable(id, { payload, dirtyCount: 2 });
+    const previous = ws.getTable(id);
+    const fresh = uniqueTable([['a', 'b']]);
+    const catalog = (input: TableMeta) => [
+      db('db', { ...table('t'), kind: 'procedure' }, input), db('other', uniqueTable()),
+    ];
+    ws.syncSchema('c', catalog({ ...uniqueTable(), estimatedRows: 100 }));
+    expect(ws.getTable(id)).toBe(previous);
+    ws.syncSchema('c', catalog(fresh));
+    for (const other of untouched) expect(ws.getTable(other)?.staleSchema).toBeFalsy();
+    expect(ws.getTable(id)).toMatchObject({ staleSchema: true, dirtyCount: 2, loading: false });
+    expect(ws.getTable(id)?.payload).toBe(payload);
+    expect(ws.getTable(id)?.table).toBe(old);
+    ws.patchTable(id, { dirtyCount: 0, loadError: '读取失败' });
+    expect(ws.openTable('c', 'db', old)).toEqual({ id, needsLoad: true });
+    expect(ws.getTable(id)?.staleSchema).toBe(true);
+    const next = encodeColumnar([[1, 3, 'old']], ['a', 'b', 'label']);
+    ws.patchTable(id, { ...projectTabTable(fresh), payload: next, staleSchema: false, pendingSchema: undefined, loadError: null });
+    expect(ws.openTable('c', 'db', structuredClone(fresh))).toEqual({ id, needsLoad: false });
+    const current = ws.getTable(id)!;
+    const keys = locateColumns(current.table);
+    expect(keys.map(c => c.name)).toEqual(['a', 'b']);
+    const update = buildUpdate('db', current.table, [
+      { rowId: '0', locate: 'unique', column: 'label', oldValue: 'old', newValue: 'new', locateValues: [1, 3] },
+    ]);
+    expect(update.sql).toContain('WHERE `a` = ? AND `b` = ? AND `label` = ?');
+    expect(update.params).toEqual(['new', 1, 3, 'old']);
+  });
+
+  it('临时和延迟标签保留身份，元数据过期时在途请求无法用旧结果解除锁定', () => {
+    const ws = createWorkspace();
+    const { id } = ws.openTable('c', 'db', uniqueTable(), { temporary: true });
+    ws.patchTable(id, { payload, loading: true });
+    const deferred = ws.openTable('c', 'db', table('later'), { activate: false }).id;
+    ws.patchTable(deferred, { deferred: true, staleSchema: true });
+    const held = ws.loadGate.begin(id);
+    const fresh = uniqueTable([['a', 'b']]);
+    ws.syncSchema('c', [db('db', fresh, { ...uniqueTable(), name: 'later' })]);
+    expect(ws.getTable(deferred)).toMatchObject({ deferred: true, staleSchema: true, loading: false });
+    expect(ws.loadGate.isCurrent(id, held)).toBe(false);
+    expect(ws.getTable(id)).toMatchObject({ temporary: true, staleSchema: true, loading: false });
+    expect(ws.getTable(id)?.payload).toBe(payload);
+    const retry = ws.loadGate.begin(id);
+    ws.patchTable(id, { loading: true });
+    ws.syncSchema('c', [db('db', structuredClone(fresh))]);
+    expect(ws.loadGate.isCurrent(id, retry)).toBe(true);
+    // 又恢复了之前的两个单列键，仍不能接受先前复合键的迟到响应。
+    ws.syncSchema('c', [db('db', uniqueTable())]);
+    expect(ws.loadGate.isCurrent(id, retry)).toBe(false);
+    expect(ws.getTable(id)).toMatchObject({ staleSchema: true, loading: false });
+  });
+
+  it('空壳标签激活后，握手回源不打断首次取结构，拿到单表定义后才有可比较的在途请求', () => {
+    const ws = createWorkspace();
+    const { id } = ws.openTable('c', 'db', table('t'), { activate: false });
+    const seq = ws.loadGate.begin(id);
+    ws.patchTable(id, { staleSchema: true, loading: true });
+    ws.syncSchema('c', [db('db', uniqueTable())]);
+    expect(ws.loadGate.isCurrent(id, seq)).toBe(true);
+    ws.patchTable(id, { pendingSchema: uniqueTable() });
+    ws.syncSchema('c', [db('db', uniqueTable())]);
+    expect(ws.loadGate.isCurrent(id, seq)).toBe(true);
+    ws.syncSchema('c', [db('db', uniqueTable([['b'], ['a']]))]);
+    expect(ws.loadGate.isCurrent(id, seq)).toBe(false);
+    expect(ws.getTable(id)).toMatchObject({ loading: false, staleSchema: true, payload: null });
+  });
+});
 
 describe('工作区发起异步请求前的标签身份', () => {
   function catalog(): TableMeta {
@@ -79,6 +187,23 @@ describe('工作区发起异步请求前的标签身份', () => {
     expect(next.catalogTable ?? next.table).toBe(fresh);
     expect(gridColumnsMatchTable(next.table, payload)).toBe(what !== 'visibility');
     expect(locateColumns(next.table).map(c => c.name)).toEqual(what === 'visibility' ? ['id', 'part'] : []);
+  });
+
+  it('目录用完整结构比较投影，统计变化不影响网格，隐藏字段或定位键变化立即失效', () => {
+    for (const change of ['columns', 'uniqueGroups', 'removed']) {
+      const ws = createWorkspace();
+      const { id } = ws.openTable('c', 'db', catalog());
+      const previous = ws.getTable(id)!;
+      const updated = { ...catalog(), estimatedRows: 5 };
+      ws.syncSchema('c', [db('db', updated)]);
+      expect(ws.getTable(id)).toBe(previous);
+      if (change === 'columns') updated.columns[1].mysqlInvisible = undefined;
+      if (change === 'uniqueGroups') updated.uniqueGroups = [];
+      ws.syncSchema('c', [change === 'removed' ? db('db') : db('db', updated)]);
+      expect(ws.getTable(id)?.staleSchema).toBe(true);
+      expect(ws.getTable(id)?.table).toBe(previous.table);
+      expect(ws.getTable(id)?.catalogTable).toBe(previous.catalogTable);
+    }
   });
 
   it('在下一次渲染前就能确认新建的目标仍存在，也能识别其已关闭', () => {

@@ -16,11 +16,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ColumnarPayload } from '@dbstudio/core-ipc-codec';
 import type { SortSpec } from '@dbstudio/core-grid-view';
 import type { FilterModel } from '@dbstudio/core-filter';
-import type { TableMeta } from '@dbstudio/core-schema-cache';
+import type { DatabaseMeta, TableMeta } from '@dbstudio/core-schema-cache';
 import { projectGridTable } from '@dbstudio/core-mutation';
 import type { MongoCollectionRef } from '@dbstudio/core-driver-mongodb/protocol';
 import type { PgWorkspaceTarget } from './postgresWorkspace';
 import type { TableLoadError } from './tableReload';
+import { RequestGate } from './requestGate';
 // P1-7：排序 / 固定的纯逻辑（单测在 workspace/tabOrder.test.ts）
 import { applyPin, moveTabOrder } from './tabOrder';
 
@@ -54,6 +55,8 @@ export interface TableTabState {
   snapshotQueryId?: string | null;
   /** 结构已经变化，旧结果只允许查看，成功重载后解除。 */
   staleSchema?: boolean;
+  /** 过期期间最后获知的目录结构（null 表示已移除）。只做版本比较，不能用来定位旧行。 */
+  pendingSchema?: TableMeta | null;
   deferred?: boolean;
   temporary?: boolean;
   queryMs: number | null;
@@ -141,6 +144,8 @@ export interface WorkspaceTabsApi {
   activeId: string | null;
   active: WorkspaceTab | null;
   draftRevision: number;
+  loadGate: RequestGate;
+  syncSchema(connId: string, databases: DatabaseMeta[]): void;
   recordQueryDraft(id: string, sql: string, dirty: boolean): void;
   getQueryDraft(id: string): QueryDraft | undefined;
   /**
@@ -178,6 +183,7 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
   const [tabs, renderTabs] = useState<WorkspaceTab[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [draftRevision, setDraftRevision] = useState(0);
+  const [loadGate] = useState(() => new RequestGate());
   const tabsRef = useRef(tabs);
   // 请求有可能在下一次 React 提交之前返回。同步维护最新清单，关闭或替换的标签立刻失效。
   const setTabs = useCallback((update: (latest: WorkspaceTab[]) => WorkspaceTab[]) => {
@@ -206,6 +212,36 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
     setActiveId(id);
   }, [onLeaveTable]);
 
+  // 旧结果、列投影、编辑历史必须保持配对。这里只锁定，成功读回新数据才能换键。
+  const checkSchema = useCallback((tab: TableTabState, next: TableMeta | null) => {
+    if (tab.pg || tab.table.postgres) {
+      return next && tab.table !== next && JSON.stringify(tab.table.columns) !== JSON.stringify(next.columns)
+        ? { ...tab, staleSchema: true } : tab;
+    }
+    if (tab.catalogTable && next === tab.table) return tab;
+    const previous = tab.pendingSchema === undefined ? tab.catalogTable ?? tab.table : tab.pendingSchema;
+    if (previous === next || (previous && next && previous.kind === next.kind &&
+      JSON.stringify(previous.uniqueGroups) === JSON.stringify(next.uniqueGroups) &&
+      JSON.stringify(previous.columns) === JSON.stringify(next.columns))) return tab;
+    // 请求已发出时，即使新旧列名一致也不能用旧响应解除锁定。重复推送同一目录不打断重读。
+    if (tab.loading) loadGate.begin(tab.id);
+    return { ...tab, staleSchema: true, pendingSchema: next, loading: false };
+  }, [loadGate]);
+
+  const syncSchema = useCallback((connId: string, databases: DatabaseMeta[]) => {
+    // 仅在完整目录到达时查找本连接已开的 MySQL 表。其它库不遍历列，例程同名不参与。
+    const current = tabsRef.current;
+    const next = current.map(tab => {
+      if (tab.kind !== 'table' || tab.connId !== connId || tab.pg || tab.table.postgres || tab.deferred) return tab;
+      // 首次激活的空壳标签尚未取到单表定义，不能把握手期间的目录推送误当作旧数据失效。
+      if (!tab.payload && !tab.table.columns.length && tab.pendingSchema === undefined) return tab;
+      const db = databases.find(db => db.name === tab.database);
+      const table = db?.tables.find(t => t.name === tab.tableName && (t.kind === 'table' || t.kind === 'view'));
+      return checkSchema(tab, table ?? null);
+    });
+    if (next.some((tab, i) => tab !== current[i])) setTabs(() => next);
+  }, [checkSchema, setTabs]);
+
   /**
    * 打开表 tab。
    *
@@ -232,19 +268,15 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
       );
       const shouldActivate = opts?.activate !== false;
       if (existing) {
-        // 旧结果和旧元数据必须成对保留，直到新数据成功返回。
-        const previous = existing.catalogTable ?? existing.table;
-        const changed = existing.table !== table && previous !== table &&
-          (JSON.stringify(previous.columns) !== JSON.stringify(table.columns) ||
-            (!!existing.catalogTable && JSON.stringify(previous.uniqueGroups) !== JSON.stringify(table.uniqueGroups)));
-        if (changed || existing.deferred || (!opts?.temporary && existing.temporary) || (opts?.pgNodeKey && existing.pgNodeKey !== opts.pgNodeKey)) {
+        const checked = checkSchema(existing, table);
+        if (checked !== existing || existing.deferred || (!opts?.temporary && existing.temporary) || (opts?.pgNodeKey && existing.pgNodeKey !== opts.pgNodeKey)) {
           // 显式开表已负责读取，激活恢复标签的 effect 不应再请求一次。
           setTabs(ts => ts.map(t => t.id === existing.id && t.kind === 'table'
-            ? { ...t, deferred: false, staleSchema: changed || t.staleSchema, temporary: !!opts?.temporary && t.temporary, pgNodeKey: opts?.pgNodeKey ?? t.pgNodeKey }
+            ? { ...checked, deferred: false, temporary: !!opts?.temporary && t.temporary, pgNodeKey: opts?.pgNodeKey ?? t.pgNodeKey }
             : t));
         }
         if (shouldActivate) activate(existing.id);
-        return { id: existing.id, needsLoad: existing.payload === null || changed || !!existing.staleSchema };
+        return { id: existing.id, needsLoad: existing.payload === null || !!checked.staleSchema };
       }
       const id = nextTabId('table');
       const tab: TableTabState = {
@@ -275,7 +307,7 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
       if (shouldActivate) activate(id);
       return { id, needsLoad: true };
     },
-    [activate, setTabs],
+    [activate, checkSchema, setTabs],
   );
 
   const newQuery = useCallback(
@@ -325,6 +357,7 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
 
   const closeTab = useCallback((id: string) => {
     queryDrafts.current.delete(id);
+    loadGate.clear(id);
     setTabs((ts) => {
       const idx = ts.findIndex((t) => t.id === id);
       if (idx < 0) return ts;
@@ -336,7 +369,7 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
       });
       return next;
     });
-  }, [setTabs]);
+  }, [loadGate, setTabs]);
 
   const cycle = useCallback((delta: -1 | 1) => {
     const cur = tabsRef.current;
@@ -400,6 +433,8 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
     activeId,
     active,
     draftRevision,
+    loadGate,
+    syncSchema,
     recordQueryDraft,
     getQueryDraft,
     openTable,
