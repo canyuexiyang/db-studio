@@ -15,13 +15,10 @@
  *   DB_STUDIO_UI_HEADLESS=1 npm run e2e:ui   # CI 用，跳过帧率断言
  */
 
-import { spawn } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { withRendererBrowser } from './renderer-server.mjs';
 
-const ROOT = join(fileURLToPath(new URL('.', import.meta.url)), '..');
-const RENDERER = join(ROOT, 'apps/desktop/renderer');
 const PORT = Number(process.env.DB_STUDIO_UI_PORT ?? 5199);
 const HEADLESS = process.env.DB_STUDIO_UI_HEADLESS === '1';
 
@@ -57,31 +54,6 @@ if (!executablePath) {
   console.log('⏭️  跳过 UI 验证：找不到 Chromium');
   console.log('    执行 npx playwright install chromium，或设 PLAYWRIGHT_CHROMIUM_EXECUTABLE');
   process.exit(0);
-}
-
-// ---------- 起 dev server ----------
-const server = spawn('npx', ['vite', '--port', String(PORT), '--strictPort'], {
-  cwd: RENDERER,
-  stdio: 'ignore',
-});
-const stop = () => { try { server.kill('SIGTERM'); } catch {} };
-process.on('exit', stop);
-
-async function waitForServer(timeoutMs = 30_000) {
-  const t0 = Date.now();
-  while (Date.now() - t0 < timeoutMs) {
-    try {
-      const r = await fetch(`http://localhost:${PORT}/`);
-      if (r.ok) return true;
-    } catch {}
-    await new Promise((r) => setTimeout(r, 300));
-  }
-  return false;
-}
-if (!(await waitForServer())) {
-  console.error('❌ dev server 起不来');
-  stop();
-  process.exit(1);
 }
 
 // ---------- 断言 ----------
@@ -164,7 +136,7 @@ async function toggleActiveConnectionReadOnly(page, readOnly) {
 }
 
 /** 独立窗口先准备演示数据，避免改变其他回归用例的连接、展开状态和主题。 */
-async function checkConnectionIcons(browser) {
+async function checkConnectionIcons(browser, url) {
   const window = await browser.newPage({ viewport: { width: 1100, height: 700 }, deviceScaleFactor: 2 });
   window.setDefaultTimeout(5000);
   const engines = [
@@ -177,7 +149,7 @@ async function checkConnectionIcons(browser) {
   try {
     // 用正式入口挂载 App。预先替换演示后端的空状态订阅，按主进程事件格式驱动连接行。
     await window.route('**/src/main.tsx', route => route.fulfill({ contentType: 'text/javascript', body: '' }));
-    await window.goto(`http://localhost:${PORT}/`);
+    await window.goto(url);
     await window.evaluate(async engines => {
       localStorage.setItem('dbstudio.layout.v1', JSON.stringify({ sidebarW: 180 }));
       const backend = (await import('/src/backend.ts')).pickBackend();
@@ -271,15 +243,14 @@ async function checkConnectionIcons(browser) {
   }
 }
 
-const browser = await chromium.launch({ executablePath, headless: HEADLESS });
-const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-const errors = [];
-page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
-page.on('pageerror', (e) => errors.push(String(e)));
+await withRendererBrowser(PORT, () => chromium.launch({ executablePath, headless: HEADLESS }), async (browser, url) => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  const errors = [];
+  page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+  page.on('pageerror', (e) => errors.push(String(e)));
 
-try {
-  await checkConnectionIcons(browser);
-  await page.goto(`http://localhost:${PORT}/`, { waitUntil: 'networkidle' });
+  await checkConnectionIcons(browser, url);
+  await page.goto(url, { waitUntil: 'networkidle' });
 
   /**
    * 🔴 必须先【点开一张表】，网格才有数据。
@@ -4796,10 +4767,7 @@ try {
 
   // 16. 控制台干净
   ok('无控制台错误', errors.length === 0, errors.slice(0, 2).join(' ; '));
-} finally {
-  await browser.close();
-  stop();
-}
+});
 
 const failed = results.filter((r) => !r.pass);
 const passed = results.length - failed.length;

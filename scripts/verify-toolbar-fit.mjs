@@ -23,13 +23,10 @@
  * 运行：npm run verify:toolbar-fit
  */
 
-import { spawn } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { withRendererBrowser } from './renderer-server.mjs';
 
-const ROOT = join(fileURLToPath(new URL('.', import.meta.url)), '..');
-const RENDERER = join(ROOT, 'apps/desktop/renderer');
 const PORT = Number(process.env.DB_STUDIO_FIT_PORT ?? 5201);
 
 let chromium;
@@ -63,31 +60,6 @@ if (!executablePath) {
   process.exit(0);
 }
 
-// ---------- dev server ----------
-const server = spawn('npx', ['vite', '--port', String(PORT), '--strictPort'], {
-  cwd: RENDERER,
-  stdio: 'ignore',
-});
-const stop = () => { try { server.kill('SIGTERM'); } catch { /* 已退出 */ } };
-process.on('exit', stop);
-
-async function waitForServer(timeoutMs = 30_000) {
-  const t0 = Date.now();
-  while (Date.now() - t0 < timeoutMs) {
-    try {
-      const r = await fetch(`http://localhost:${PORT}/`);
-      if (r.ok) return true;
-    } catch { /* 还没起来 */ }
-    await new Promise((r) => setTimeout(r, 300));
-  }
-  return false;
-}
-if (!(await waitForServer())) {
-  console.error('❌ dev server 起不来');
-  stop();
-  process.exit(1);
-}
-
 const results = [];
 function ok(name, pass, detail = '') {
   results.push({ name, pass, detail });
@@ -103,15 +75,22 @@ function ok(name, pass, detail = '') {
  */
 const WIDTHS = [1080, 1280, 1512, 2560];
 
-const browser = await chromium.launch({ executablePath, headless: true });
-const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-const errors = [];
-page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
-page.on('pageerror', (e) => errors.push(String(e)));
+const t0 = await withRendererBrowser(PORT, () => chromium.launch({ executablePath, headless: true }), async (browser, url) => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  const errors = [];
+  page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const start = Date.now();
+  try {
+    await verifyToolbar(page, url, errors);
+  } catch (e) {
+    ok('未捕获异常', false, e instanceof Error ? e.message : String(e));
+  }
+  return start;
+});
 
-const t0 = Date.now();
-try {
-  await page.goto(`http://localhost:${PORT}/`, { waitUntil: 'networkidle' });
+async function verifyToolbar(page, url, errors) {
+  await page.goto(url, { waitUntil: 'networkidle' });
   await page.waitForSelector('.tree-row', { timeout: 15_000 });
 
   // ⌘T 新建查询标签 → SQL 编辑器（含 .sql-toolbar）挂载
@@ -240,11 +219,6 @@ try {
   ok('Esc 可关闭最近 SQL 浮层', await page.getByTestId('sql-recent-pop').isHidden());
 
   ok('无控制台错误', errors.length === 0, errors.slice(0, 2).join(' | '));
-} catch (e) {
-  ok('未捕获异常', false, e instanceof Error ? e.message : String(e));
-} finally {
-  await browser.close().catch(() => {});
-  stop();
 }
 
 const failed = results.filter((r) => !r.pass);
