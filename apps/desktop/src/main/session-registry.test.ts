@@ -849,6 +849,113 @@ describe('写操作（单事务）', () => {
     await registry.connect(cfg(), 'pwd');
   });
 
+  describe('网格提交前在同一事务锁定目标并复核完整表结构', () => {
+    const expected = SCHEMA[0].tables[0];
+    const lock = 'SELECT 1 FROM `app_db`.`order` LIMIT 0';
+    const before = ['START TRANSACTION', 'USE `app_db`', lock];
+    const statements = [
+      { sql: 'INSERT INTO `app_db`.`order` (`title`) VALUES (?)', params: ['abc'] },
+      { sql: 'UPDATE `app_db`.`order` SET `title` = ? WHERE `id` = ?', params: ['b', 1] },
+      { sql: 'DELETE FROM `app_db`.`order` WHERE `id` = ?', params: [2] },
+    ];
+    const sqls = () => driver.calls.map(c => c.sql);
+    const save = (table = expected) => registry.applyMutation('c1', 'app_db', statements, 'grid-write', table);
+
+    it('不使用已缓存目录，空表估算变化不拦截，按范围只重读一次且不改变绑定', async () => {
+      const current = structuredClone(SCHEMA);
+      current[0].tables[0].estimatedRows = 0;
+      const read = vi.spyOn(driver as DriverLike, 'introspect').mockImplementation(async () => {
+        expect(sqls()).toEqual(before);
+        return current;
+      });
+      await expect(save()).resolves.toMatchObject({ committed: true });
+      expect(read).toHaveBeenCalledExactlyOnceWith(['app_db'], 'order');
+      expect(sqls()).toEqual([...before, ...statements.map(st => st.sql), 'COMMIT']);
+      expect(driver.calls.slice(3, 6).map(c => c.values)).toEqual(statements.map(st => st.params));
+    });
+
+    it('两个单列唯一键重建为复合键，列标记完全相同也不得用旧键更新、删除或先插入', async () => {
+      const table = structuredClone(expected);
+      table.uniqueGroups = [['id'], ['amount']];
+      for (const c of table.columns.slice(0, 2)) {
+        c.isPrimaryKey = false;
+        c.isUnique = true;
+      }
+      cache.save('c1', [{ ...SCHEMA[0], tables: [table] }]);
+      driver.introspectResult = [{ ...SCHEMA[0], tables: [{ ...table, uniqueGroups: [['id', 'amount']] }] }];
+      await expect(save(table)).rejects.toMatchObject({ code: 'SCHEMA_CHANGED', message: expect.stringContaining('刷新') });
+      expect(sqls()).toEqual([...before, 'ROLLBACK']);
+      expect(registry.stateOf('c1')).toBe('connected');
+    });
+
+    it.each<[string, (table: TableMeta) => void]>([
+      ['列类型', t => { t.columns[1].dataType = 'varchar(255)'; }],
+      ['列序', t => { t.columns.reverse(); }],
+      ['主键', t => { t.columns[0].isPrimaryKey = false; t.columns[1].isPrimaryKey = true; }],
+      ['隐藏列', t => { t.columns[1].mysqlInvisible = true; }],
+      ['表名', t => { t.name = 'other'; }],
+      ['视图', t => { t.kind = 'view'; }],
+      ['缺列', t => { t.columns = []; }],
+      ['唯一键组次序', t => { t.uniqueGroups!.reverse(); }],
+      ['组内次序', t => { t.uniqueGroups![1].reverse(); }],
+      ['索引信息缺失', t => { delete t.uniqueGroups; }],
+    ])('%s 变化整批拒绝', async (_, mutate) => {
+      driver.introspectResult = structuredClone(SCHEMA);
+      const live = driver.introspectResult[0].tables[0];
+      live.uniqueGroups = [['amount'], ['id', 'amount']];
+      live.columns[1].isUnique = true;
+      const table = structuredClone(live);
+      mutate(live);
+      await expect(save(table)).rejects.toMatchObject({ code: 'SCHEMA_CHANGED' });
+      expect(sqls()).toEqual([...before, 'ROLLBACK']);
+    });
+
+    it('隐藏列保留在结构中，不把合法可见主键误拒为结构变化；核对通过仍检查影响行数', async () => {
+      const table = structuredClone(expected);
+      table.columns[1].mysqlInvisible = true;
+      driver.introspectResult = [{ ...SCHEMA[0], tables: [structuredClone(table)] }];
+      await expect(registry.applyMutation('c1', 'app_db', [{ ...statements[1], expect: 'one' }], 'grid-write', table))
+        .resolves.toMatchObject({ outcome: 'conflict', committed: false });
+      expect(sqls()).toEqual([...before, statements[1].sql, 'ROLLBACK']);
+    });
+
+    it('库表分别引用，名称内的点与反引号不改变锁目标', async () => {
+      const name = 'a`b';
+      const table = { ...expected, name: 'order.1' };
+      const sql = 'DELETE FROM `a``b`.`order.1` WHERE `id` = ?';
+      driver.introspectResult = [{ ...SCHEMA[0], name, tables: [table] }];
+      await registry.applyMutation('c1', name, [{ sql, params: [2] }], 'grid-write', table);
+      expect(sqls()).toEqual(['START TRANSACTION', 'USE `a``b`', 'SELECT 1 FROM `a``b`.`order.1` LIMIT 0', sql, 'COMMIT']);
+    });
+
+    it('读权限和 AST 拒绝不启动事务；目标与计划中任一语句不符也不能写', async () => {
+      registry.setReadOnlyProvider(() => true);
+      await expect(save()).rejects.toMatchObject({ code: 'READ_ONLY' });
+      registry.setReadOnlyProvider(() => false);
+      for (const sql of ['DELETE FROM `app_db`.`order`', 'DELETE FROM `other`.`order` WHERE id=1']) {
+        await expect(registry.applyMutation('c1', 'app_db', [...statements, { sql, params: [] }], 'grid-write', expected))
+          .rejects.toMatchObject({ code: 'VALIDATION' });
+      }
+      expect(sqls()).toEqual([]);
+    });
+
+    it('结构核对等待期间切为只读，收到旧结果也不可写', async () => {
+      vi.spyOn(driver, 'introspect').mockImplementationOnce(async () => {
+        registry.setReadOnlyProvider(() => true);
+        return SCHEMA;
+      });
+      await expect(save()).rejects.toMatchObject({ code: 'READ_ONLY' });
+      expect(sqls()).toEqual([...before, 'ROLLBACK']);
+    });
+
+    it.each(['ER_NO_SUCH_TABLE', 'ER_TABLEACCESS_DENIED_ERROR', 'ECONNRESET'])('取锁失败 %s 无写回滚', async code => {
+      driver.throwOn = sql => sql === lock ? Object.assign(new Error('driver'), { code }) : null;
+      await expect(save()).rejects.toMatchObject({ code: code === 'ER_NO_SUCH_TABLE' ? 'SCHEMA_CHANGED' : code });
+      expect(sqls()).toEqual([...before, 'ROLLBACK']);
+      if (code === 'ECONNRESET') expect(registry.stateOf('c1')).not.toBe('connected');
+    });
+  });
+
   it('成功后 COMMIT，返回影响行数与 insertId', async () => {
     let n = 0;
     driver.handler = () => {
@@ -1641,6 +1748,49 @@ describe('D1 状态推送（每一次迁移都回调）', () => {
     await reg.disconnect(config.id);
     expect(replacementClose).toHaveBeenCalledOnce();
     expect(mgr.tunnels.every(t => t.closed)).toBe(true);
+  });
+
+  it.each([false, true])('网格核对失败后回滚断线，保留首错且不释放新连接（先手动重连 %s）', async reconnect => {
+    const first = new FakeDriver();
+    first.introspectResult = [];
+    const replacement = new FakeDriver();
+    const oldClose = vi.spyOn(first, 'close');
+    const newClose = vi.spyOn(replacement, 'close');
+    const mgr = new FakeTunnelManager();
+    const reg = new SessionRegistry(cache, vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(replacement), mgr, null, 0);
+    const config = sshCfg();
+    await reg.connect(config, null);
+    let signal!: () => void;
+    let finish!: () => void;
+    const started = new Promise<void>(resolve => { signal = resolve; });
+    const hold = new Promise<void>(resolve => { finish = resolve; });
+    const query = first.query.bind(first);
+    vi.spyOn(first, 'query').mockImplementation(async (sql, values) => {
+      if (sql !== 'ROLLBACK') return query(sql, values);
+      signal();
+      await hold;
+      throw Object.assign(new Error('回滚断线'), { code: 'ECONNRESET' });
+    });
+    const pending = reg.applyMutation(config.id, 'app_db', [
+      { sql: 'DELETE FROM `app_db`.`order` WHERE id = ?', params: [1] },
+    ], 'grid-write', SCHEMA[0].tables[0]);
+    await started;
+    if (reconnect) {
+      await reg.disconnect(config.id);
+      await reg.connect(config, null);
+    }
+    finish();
+    await expect(pending).rejects.toMatchObject({ code: 'SCHEMA_CHANGED' });
+    expect(reg.stateOf(config.id)).toBe(reconnect ? 'connected' : 'disconnected');
+    expect(oldClose).toHaveBeenCalledOnce();
+    expect(mgr.tunnels[0].closed).toBe(true);
+    expect(newClose).not.toHaveBeenCalled();
+    if (reconnect) {
+      expect(mgr.tunnels[1].closed).toBe(false);
+      await reg.runQuery(config.id, 'SELECT 99');
+      expect(replacement.calls.map(c => c.sql)).toEqual(['SELECT 99']);
+    }
+    await reg.disconnect(config.id);
   });
 
   it('MySQL 断线清理遇到已销毁的传输和关闭失败时仍释放隧道并保留原错误', async () => {

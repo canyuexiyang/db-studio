@@ -19,7 +19,7 @@
  *     （mysql2 行为），判定取消成功要看「提前返回」，不能看「抛异常」。
  */
 
-import { quoteIdentifier } from '@dbstudio/core-sql-ident';
+import { identifierIssue, quoteIdentifier, quoteQualified } from '@dbstudio/core-sql-ident';
 import { randomUUID } from 'node:crypto';
 import type { PgDriver } from '@dbstudio/core-driver-postgresql';
 import { PgDriverError, listPgDatabases, readPgCatalog } from '@dbstudio/core-driver-postgresql/metadata';
@@ -99,7 +99,7 @@ import type {
   PgTableTarget,
   QueryOutcomeDto,
 } from '../shared/ipc-channels.js';
-import { schemaShapeChanged } from './schema-shape.js';
+import { matchesGridTable, schemaShapeChanged } from './schema-shape.js';
 import { databaseSelectedByUse } from '../shared/sql-database.js';
 // T44：编码前的硬预算（按字节 + 行数双阈值，实测依据见 scripts/bench-result-memory.mjs）
 import { applyResultBudget, createResultCollector } from './result-budget.js';
@@ -2251,6 +2251,7 @@ export class SessionRegistry {
     database: string,
     statements: MutationApplyRequest['statements'],
     mode: MutationApplyRequest['mode'] = 'grid-write',
+    gridTable?: MutationApplyRequest['gridTable'],
   ): Promise<MutationApplyResult> {
     const s = this.sessions.get(connId);
     if (!s) throw new SessionError('NOT_CONNECTED', '连接未建立');
@@ -2278,12 +2279,21 @@ export class SessionRegistry {
      * T08 补充：DDL 入口（树右键删除/清空表）走 `checkDdlStatement`，否则
      * `DROP TABLE` 会被表达式白名单误拒 —— 那是把两类语义混用造成的既有缺陷。
      */
+    if (gridTable !== undefined && (mode !== 'grid-write' || identifierIssue(database) || identifierIssue(gridTable?.name))) {
+      throw new SessionError('VALIDATION', '网格预演的目标库表无效');
+    }
+    const target = gridTable && quoteQualified([database, gridTable.name]);
     for (const st of statements) {
       const guard =
         mode === 'ddl' ? checkDdlStatement(st.sql, 'mysql') : checkMutationStatement(st.sql, 'mysql');
       if (!guard.allowed) {
         // VALIDATION 而不是 READ_ONLY：这不是「连接只读」，是语句结构不合规
         throw new SessionError('VALIDATION', `写语句被安全校验拒绝：${guard.message}`);
+      }
+      // 仅新网格契约使用 core-mutation 的三种限定目标模板。不能锁甲表却写乙表。
+      if (target && !st.sql.startsWith(`UPDATE ${target} SET `) &&
+          !st.sql.startsWith(`DELETE FROM ${target} WHERE `) && !st.sql.startsWith(`INSERT INTO ${target} (`)) {
+        throw new SessionError('VALIDATION', '写语句与网格预演的目标表不一致');
       }
     }
 
@@ -2297,11 +2307,24 @@ export class SessionRegistry {
 
     try {
       await driver.query('START TRANSACTION');
+      let checkingTable = !!gridTable;
       try {
         if (database) {
           await driver.query('USE ' + quoteDb(database));
           s.currentDb = database;
         }
+        if (gridTable && target) {
+          // 确认之后才取目标表的元数据锁，直到 COMMIT/ROLLBACK。直接在本事务回源，
+          // 不取目录缓存，也不再次进入会话的并发闸门。
+          await driver.query(`SELECT 1 FROM ${target} LIMIT 0`);
+          const live = await driver.introspect([database], gridTable.name);
+          if (!matchesGridTable(database, gridTable, live)) throw gridSchemaChanged();
+          if (s.driver !== driver) throw new SessionError('NOT_CONNECTED', '连接已变化，请重新预演');
+          if (this.readOnlyProvider?.(connId) ?? s.cfg.readOnly) {
+            throw new SessionError('READ_ONLY', '只读连接不允许写操作');
+          }
+        }
+        checkingTable = false;
         for (let idx = 0; idx < statements.length; idx++) {
           const st = statements[idx];
           const res = await driver.query(st.sql, st.params ?? []);
@@ -2341,8 +2364,13 @@ export class SessionRegistry {
         // 回滚失败也要把原始错误抛出去 —— 原始错误才是用户需要看的
         try {
           await driver.query('ROLLBACK');
-        } catch {
-          /* 忽略：优先暴露原始失败原因 */
+        } catch (rollbackError) {
+          // 核对失败仍须保留首错；若直到回滚才断线，不能把失效连接交还给网格。
+          if (checkingTable && !isConnectionLostError(e)) await this.releaseFailedMysqlSession(s, driver, rollbackError);
+        }
+        if (checkingTable && !isConnectionLostError(e) &&
+            (isMissingObjectError(e) || (e as { code?: string })?.code === 'ER_BAD_DB_ERROR')) {
+          throw gridSchemaChanged();
         }
         throw e;
       }
@@ -2441,6 +2469,10 @@ const CONNECTION_LOST_CODES: ReadonlySet<string> = new Set([
   'PROTOCOL_ENQUEUE_AFTER_FATAL_ERROR',
   'ER_CLIENT_INTERACTION_TIMEOUT', // 服务端 wait_timeout 掐断（8.0+）
 ]);
+
+function gridSchemaChanged(): SessionError {
+  return new SessionError('SCHEMA_CHANGED', '表结构已变化或无法核对，本次未写入。请刷新数据后重新编辑。');
+}
 
 function isConnectionLostError(e: unknown): boolean {
   const code = (e as { code?: unknown } | null)?.code;

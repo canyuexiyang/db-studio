@@ -677,6 +677,7 @@ export function App() {
     afterSave?: ReloadOptions;
     tabId: string;
     source: GridDataSource;
+    gridTable?: TableMeta;
     pgPlanId?: string;
     pgRevision?: number;
     pgContext?: string;
@@ -2503,6 +2504,7 @@ export function App() {
       afterSave: afterSave?.options,
       tabId,
       source,
+      gridTable: tab.catalogTable ?? tab.table,
       statements: plan.statements.map((s) => {
         const meta = s.refId ? metaByRowId.get(s.refId) : undefined;
         return {
@@ -2593,6 +2595,7 @@ export function App() {
     const { tabId, source, statements } = preview;
     const tab = ws.getTable(tabId);
     if (!tab?.payload || tab.staleSchema || source.reader.payload !== tab.payload ||
+      (!preview.pgPlanId && preview.gridTable !== (tab.catalogTable ?? tab.table)) ||
       (preview.pgRevision !== undefined && source.revision !== preview.pgRevision)) {
       if (preview.pgPlanId) void backend.pgDiscardMutation(preview.pgPlanId).catch((error) => setToast(`取消预演失败：${String(error)}`));
       finishSavePreview();
@@ -2618,6 +2621,7 @@ export function App() {
       } : await backend.mutationApply({
         connId: tab.connId,
         database: tab.database,
+        gridTable: preview.gridTable,
         statements,
       });
 
@@ -2671,6 +2675,9 @@ export function App() {
       );
       if (pg && rows === null) setToast('已提交，刷新失败');
     } catch (e) {
+      if (!preview.pgPlanId && e instanceof Error && 'code' in e && e.code === 'SCHEMA_CHANGED') {
+        ws.rejectGridSchema(tabId, source.reader.payload);
+      }
       setToast(preview.pgPlanId ? `提交未获回执，请回读后核实：${e instanceof Error ? e.message : String(e)}`
         : `提交失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
@@ -2942,6 +2949,7 @@ export function App() {
       openSavePreview({
         tabId,
         source,
+        gridTable: tab.catalogTable ?? tab.table,
         // 删除后清脏标记：被删的行连同其未保存的编辑一起消失（用户意图明确）
         statements: plan.statements.map((st) => ({
           sql: st.sql,

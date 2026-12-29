@@ -1184,6 +1184,18 @@ describe('写操作 handler', () => {
     await ipc.call(IPC.CONN_CONNECT, { id: 'c1' });
   });
 
+  it('网格预演的完整结构经 IPC 传到事务，表消失时返回刷新提示且无写入及成功历史', async () => {
+    driver.introspectResult = [];
+    const r = await ipc.call(IPC.MUTATION_APPLY, {
+      connId: 'c1', database: 'app_db', gridTable: structuredClone(TABLE),
+      statements: [{ sql: 'DELETE FROM `app_db`.`order` WHERE `id` = ?', params: [1] }],
+    });
+    expect(r).toMatchObject({ ok: false, error: { code: 'SCHEMA_CHANGED', message: expect.stringContaining('刷新') } });
+    expect(driver.calls.map(c => c.sql).slice(-2)).toEqual(['SELECT 1 FROM `app_db`.`order` LIMIT 0', 'ROLLBACK']);
+    expect(driver.calls.some(c => c.sql.startsWith('DELETE'))).toBe(false);
+    expect(history.listHistory('c1', 10).some(h => h.success)).toBe(false);
+  });
+
   it('mutationApply 成功返回影响行数', async () => {
     driver.handler = () => ({
       rows: [],

@@ -18,6 +18,8 @@
  * 后台回源只额外遍历键成员，不深查全部列定义。完整刷新时由已打开的网格核对列。
  */
 
+import { isDeepStrictEqual } from 'node:util';
+import { isEditable, projectGridTable } from '@dbstudio/core-mutation';
 import type { DatabaseMeta, TableMeta } from '@dbstudio/core-schema-cache';
 
 /** 直接按层比较，不拼接标识符。旧快照缺组信息与已确认无可用组的 [] 含义不同。 */
@@ -33,6 +35,33 @@ function sameTable(a: TableMeta, b: TableMeta): boolean {
     if (group.length !== other.length || group.some((name, j) => name !== other[j])) return false;
   }
   return true;
+}
+
+/**
+ * 仅在网格提交时核对锁定后读取的单表，含不可见列。列定义和索引组都按原顺序，
+ * 不比较行数估算。旧快照的列级 isUnique 不能代替实库的索引组。
+ */
+export function matchesGridTable(database: string, expected: TableMeta, live: DatabaseMeta[]): boolean {
+  const db = live?.[0];
+  const table = db?.tables?.[0];
+  if (!table || live.length !== 1 || db.name !== database || db.tables.length !== 1 ||
+      table.kind !== 'table' || table.postgres || expected.postgres || table.name !== expected.name ||
+      table.kind !== expected.kind || table.engine !== expected.engine || table.collation !== expected.collation ||
+      !Array.isArray(table.columns) || !table.columns.length ||
+      !isDeepStrictEqual(table.columns, expected.columns) ||
+      !isDeepStrictEqual(table.uniqueGroups, expected.uniqueGroups)) return false;
+
+  const names = new Set<string>();
+  for (const column of table.columns) {
+    if (!column?.name || !column.dataType || names.has(column.name) ||
+        typeof column.isPrimaryKey !== 'boolean' || typeof column.isUnique !== 'boolean' ||
+        typeof column.nullable !== 'boolean' || (column.isUnique && !table.uniqueGroups)) return false;
+    names.add(column.name);
+  }
+  if (table.uniqueGroups !== undefined && (!Array.isArray(table.uniqueGroups) ||
+      table.uniqueGroups.some(group => !Array.isArray(group) || !group.length ||
+        group.some(name => !names.has(name))))) return false;
+  return isEditable(projectGridTable(table));
 }
 
 /**

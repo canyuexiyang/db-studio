@@ -38,6 +38,27 @@ function uniqueTable(groups: string[][] = [['a'], ['b']]): TableMeta {
 
 describe('已打开表的目录更新', () => {
   const payload = encodeColumnar([[1, 2, 'old']], ['a', 'b', 'label']);
+  it('确认时才发现漂移，仅锁定提交的载荷并保留脏稿；旧回执不锁定新结果', () => {
+    const ws = createWorkspace();
+    const old = uniqueTable();
+    const { id } = ws.openTable('c', 'db', old);
+    const loading = ws.loadGate.begin(id);
+    ws.patchTable(id, { payload, dirtyCount: 2, loading: true });
+    ws.rejectGridSchema(id, payload);
+    expect(ws.loadGate.isCurrent(id, loading)).toBe(false);
+    expect(ws.getTable(id)).toMatchObject({ staleSchema: true, pendingSchema: null, dirtyCount: 2, loading: false });
+    expect(ws.getTable(id)?.payload).toBe(payload);
+    expect(ws.getTable(id)?.table).toBe(old);
+    ws.patchTable(id, { dirtyCount: 0, loadError: '重读失败' });
+    expect(ws.getTable(id)?.staleSchema).toBe(true);
+    const current = encodeColumnar([[1, 3, 'new']], ['a', 'b', 'label']);
+    ws.patchTable(id, { ...projectTabTable(uniqueTable([['a', 'b']])), payload: current,
+      staleSchema: false, pendingSchema: undefined, loadError: null });
+    ws.rejectGridSchema(id, payload);
+    expect(ws.getTable(id)?.staleSchema).toBe(false);
+    expect(locateColumns(ws.getTable(id)!.table).map(c => c.name)).toEqual(['a', 'b']);
+  });
+
   it('普通表仅唯一键合并也要重读，并保留未确认放弃的旧载荷和草稿', () => {
     const ws = createWorkspace();
     const old = uniqueTable();

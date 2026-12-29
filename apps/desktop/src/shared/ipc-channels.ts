@@ -218,6 +218,7 @@ export function err<T>(code: string, message: string): IpcResult<T> {
 export const ERROR_CODES = {
   NOT_CONNECTED: 'NOT_CONNECTED',
   SOURCE_CHANGED: 'SOURCE_CHANGED',
+  SCHEMA_CHANGED: 'SCHEMA_CHANGED',
   CREDENTIAL_UNAVAILABLE: 'CREDENTIAL_UNAVAILABLE',
   SSH_PASSWORD_UNAVAILABLE: 'SSH_PASSWORD_UNAVAILABLE',
   PASSPHRASE_UNAVAILABLE: 'PASSPHRASE_UNAVAILABLE',
@@ -549,6 +550,8 @@ export interface MutationApplyRequest {
    *    「删除表」这类正常功能被表达式防线误伤（v0.6.1 实际缺陷）。
    */
   mode?: 'grid-write' | 'ddl';
+  /** MySQL 网格生成预演时的完整目录表（含隐藏列）。DDL 和旧版直接调用不提供。 */
+  gridTable?: TableMeta;
   /**
    * T08/R15：写语句 + 逐条「预期影响行数」契约。
    *

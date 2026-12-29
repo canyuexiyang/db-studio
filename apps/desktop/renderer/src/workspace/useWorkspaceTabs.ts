@@ -55,7 +55,7 @@ export interface TableTabState {
   snapshotQueryId?: string | null;
   /** 结构已经变化，旧结果只允许查看，成功重载后解除。 */
   staleSchema?: boolean;
-  /** 过期期间最后获知的目录结构（null 表示已移除）。只做版本比较，不能用来定位旧行。 */
+  /** 过期期间最后获知的目录结构（null 表示已移除或无法确认）。只做版本比较，不能用来定位旧行。 */
   pendingSchema?: TableMeta | null;
   deferred?: boolean;
   temporary?: boolean;
@@ -146,6 +146,7 @@ export interface WorkspaceTabsApi {
   draftRevision: number;
   loadGate: RequestGate;
   syncSchema(connId: string, databases: DatabaseMeta[]): void;
+  rejectGridSchema(id: string, payload: ColumnarPayload): void;
   recordQueryDraft(id: string, sql: string, dirty: boolean): void;
   getQueryDraft(id: string): QueryDraft | undefined;
   /**
@@ -426,6 +427,14 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
     [],
   );
 
+  // 事务内的复核只返回失败原因，不能用旧回执锁住某次成功重读后的新载荷。
+  const rejectGridSchema = useCallback((id: string, payload: ColumnarPayload) => {
+    const tab = getTable(id);
+    if (!tab || tab.payload !== payload || tab.pg || tab.table.postgres) return;
+    loadGate.begin(id);
+    patchTable(id, { staleSchema: true, pendingSchema: null, loading: false });
+  }, [getTable, loadGate, patchTable]);
+
   const active = useMemo(() => tabs.find((t) => t.id === activeId) ?? null, [tabs, activeId]);
 
   return {
@@ -435,6 +444,7 @@ export function useWorkspaceTabs(onLeaveTable?: (id: string) => void): Workspace
     draftRevision,
     loadGate,
     syncSchema,
+    rejectGridSchema,
     recordQueryDraft,
     getQueryDraft,
     openTable,
