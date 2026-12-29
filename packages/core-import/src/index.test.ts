@@ -73,6 +73,72 @@ describe('导入预演与执行的 Unicode 边界', () => {
   });
 });
 
+describe('MySQL 导入的精确数值绑定', () => {
+  const options = { hasHeader: false, exactMySqlNumbers: true, withPreview: true, json: true };
+  const padding = '0'.repeat(160);
+  const max = '-' + '9'.repeat(35) + '.' + '8'.repeat(30);
+
+  it.each([
+    ['bigint unsigned', '\t ' + padding + '18446744073709551615 ', '18446744073709551615'],
+    ['integer', '-' + padding + '2147483648', '-2147483648'],
+    ['tinyint unsigned', '-' + padding, '0'],
+    ['decimal(26,8)', '9007199254740993.12345678' + padding, '9007199254740993.12345678'],
+    ['NuMeRiC(26,8)', ' -' + padding + '.00123' + padding + ' ', '-0.00123'],
+    ['DECIMAL(10,3) ZEROFILL', '-00.' + padding, '0'],
+    ['decimal(65,30)', ' -000' + max.slice(1) + padding + ' ', max],
+    ['decimal(65,0)', padding + '9'.repeat(65), '9'.repeat(65)],
+    ['int', '0'.repeat(65) + '1', '1'],
+  ])('%s 仅在启用精确参数时化简冗余字符，预览与执行同源', (dataType, raw, value) => {
+    const columns = [C({ dataType })];
+    const rows = [[raw], [' 01 ']];
+    const plan = buildInsertBatches('db', 't', rows, ['c'], columns, options);
+    expect(plan.invalidRows).toEqual([]);
+    expect(plan.statements).toEqual([{
+      sql: 'INSERT INTO `db`.`t` (`c`) VALUES (?), (?)', params: [value, ' 01 '], rowCount: 2,
+      previewSql: "INSERT INTO `db`.`t` (`c`) VALUES ('" + value + "'), (' 01 ');",
+    }]);
+    expect(runtime.buildInsertBatches('db', 't', rows, ['c'], columns, options)).toEqual(plan);
+    expect(buildInsertBatches('db', 't', rows, ['c'], columns, { hasHeader: false }).statements[0].params).toEqual([raw, ' 01 ']);
+    expect(rows[0][0]).toBe(raw);
+  });
+
+  it('精确参数按映射只处理已转换且校验通过的长数值，保留原始错误及重试行号', () => {
+    const rows = [['fileA', 'fileB'], [padding + '1,234.5000', '000001'], [padding + '123.001', '000002'],
+      ['\u00a0' + padding + '79.00', '+000003'], [' 000.10 ', '000004']];
+    const mapping = ['b', 'a'];
+    const columns = [C({ name: 'a', dataType: 'int' }), C({ name: 'b', dataType: 'decimal(6,2)' })];
+    const opts = { ...options, hasHeader: true, parsers: ['number' as const], retryRows: [2, 0, 1, 0, 4] };
+    const plan = buildInsertBatches('db', 't', rows, mapping, columns, opts);
+    expect(plan.statements[0].params).toEqual(['1234.5', '000001']);
+    expect(plan.invalidRows).toMatchObject([
+      { fileRow: 3, column: 'b', raw: rows[2][0], reasonCode: 'decimal' },
+      { fileRow: 4, column: 'a', raw: '+000003', reasonCode: 'number' },
+    ]);
+    expect(validatePreview(rows, mapping, columns, true, opts).issues).toEqual(plan.invalidRows);
+  });
+
+  it('超过 65 位有效数字以外的负号和小数点也完整保留，短值和其他类型不动', () => {
+    const postgres = { oid: 1700, attributeNumber: 1, typeKind: 'b', generated: false, insertable: true, updatable: true };
+    const raw = padding + '1';
+    const short = '0'.repeat(64) + '1';
+    const columns = ['numeric(65,30)', 'integer', 'text', 'float', 'double unsigned', 'real', 'bit(1)', 'numeric', 'int']
+      .map((dataType, i) => C({ name: 'col' + i, dataType, postgres: i === 7 ? postgres : undefined }));
+    const values = [max, short, raw, raw, raw, raw, raw, raw, null];
+    const plan = buildInsertBatches('db', 't', [values], columns.map(c => c.name), columns, options);
+    expect(plan.statements[0].params).toEqual(values);
+  });
+
+  it('长尾只删去连续的零，不能忽略远端非零数位导致的超限', () => {
+    const zeros = '0'.repeat(400000);
+    const rows = [['000012.340' + zeros], ['12.34' + zeros + '1']];
+    const plan = buildInsertBatches('db', 't', rows, ['c'], [C({ dataType: 'decimal(5,2)' })], options);
+    expect(plan.statements[0].params[0] === '12.34').toBe(true);
+    expect(plan.invalidRows).toHaveLength(1);
+    expect(plan.invalidRows[0].fileRow).toBe(2);
+    expect(plan.invalidRows[0].raw).toBe(rows[1][0]);
+  });
+});
+
 describe('MySQL 数值列的空白边界', () => {
   it.each(['int', 'bigint unsigned', 'decimal(5,2)', 'numeric(2)', 'float', 'double(4,2)', 'real', 'bit(8)',
     'float unsigned', 'double unsigned', 'float(8,2) unsigned', 'double(8,2) unsigned zerofill'])(

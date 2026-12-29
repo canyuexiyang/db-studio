@@ -1,5 +1,6 @@
 import { buildDuplicateRowPlan, locateColumns, quoteChangeText, type BlankRowEdit } from '@dbstudio/core-mutation';
-import { baseType, isIntegerType, validateCellValue, type PastePlan } from '@dbstudio/core-clipboard';
+import cellValidation from '@dbstudio/core-import/src/cell-validation.cjs';
+import { validateCellValue, type PastePlan } from '@dbstudio/core-clipboard';
 import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
 import type { CellValue } from '@dbstudio/core-ipc-codec';
 import { displayValue } from '../grid/conflictProbe';
@@ -335,37 +336,21 @@ export function draftSaveError(dirty: readonly DirtyCell[]): string | null {
   return pasteSaveError(dirty);
 }
 
-/** 校验用十进制整数副本，不改草稿。只认 ASCII 空白，不经浮点数或 BigInt。 */
-function parseIntegerInput(value: string, column: ColumnMeta) {
-  const whole = /^[\t-\r ]*([+-]?[0-9]+)(?:\.0+)?[\t-\r ]*$/.exec(value)?.[1];
-  if (!whole) return { value, invalid: '请填写十进制整数，小数部分只能为零' };
-  const digits = whole.replace(/^[+-]?0*/, '');
-  const integer = digits ? (whole.startsWith('-') ? '-' + digits : digits) : '0';
-  return { value: integer, invalid: validateCellValue(integer, column) };
-}
-
-function parseDecimalInput(value: string, column: ColumnMeta) {
-  // 数字部分不可为空，避免长串空白在首尾两个空白匹配之间反复分配。
-  const parts = /^[\t-\r ]*([+-]?)([0-9]+(?:\.[0-9]*)?|\.[0-9]+)[\t-\r ]*$/.exec(value);
-  if (!parts) return { value, invalid: '请填写十进制定点数' };
-  const [digits, fraction = ''] = parts[2].split('.');
-  const whole = digits.replace(/^0+/, '') || '0';
-  // 从末位倒走，避免长串零后接非零数位时正则反复回扫。
-  let end = fraction.length;
-  while (end && fraction[end - 1] === '0') end--;
-  const sign = parts[1] === '-' && (whole !== '0' || end > 0) ? '-' : '';
-  const decimal = sign + whole + (end ? '.' + fraction.slice(0, end) : '');
-  return { value: decimal, invalid: validateCellValue(decimal, column) };
-}
-
+// 手输允许正号、.5、2.，整数还允许全零小数。仅化简与导入共用，语法检查保持独立。
 function parseNumericInput(column: ColumnMeta, value: string, includeDecimal: boolean) {
-  if (column.postgres) return null;
-  if (isIntegerType(column.dataType)) return parseIntegerInput(value, column);
-  if (includeDecimal) {
-    const type = baseType(column.dataType);
-    if (type === 'decimal' || type === 'numeric') return parseDecimalInput(value, column);
-  }
-  return null;
+  const type = cellValidation.exactMySqlNumberKind(column);
+  if (type === 'integer') {
+    if (!/^[\t-\r ]*[+-]?[0-9]+(?:\.0+)?[\t-\r ]*$/.test(value)) {
+      return { value, invalid: '请填写十进制整数，小数部分只能为零' };
+    }
+  } else if (includeDecimal && type === 'decimal') {
+    // 数字部分不可为空，避免长串空白在首尾两个空白匹配之间反复分配。
+    if (!/^[\t-\r ]*[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[\t-\r ]*$/.test(value)) {
+      return { value, invalid: '请填写十进制定点数' };
+    }
+  } else return null;
+  const compact = cellValidation.compactDecimal(value);
+  return { value: compact, invalid: validateCellValue(compact, column) };
 }
 
 /** 超长数值文本可能令 MySQL 预处理参数转为浮点数。旧两参调用只处理整数。

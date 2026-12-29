@@ -276,7 +276,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
     const options = { emptyAsNull, parsers, json };
     try {
       const plan = buildInsertBatches(database, table.name, previewRows.slice(0, headerRows + 20), mapping, table.columns,
-        { ...options, hasHeader: previewHeader, batchSize: 20, withPreview: true });
+        { ...options, hasHeader: previewHeader, batchSize: 20, withPreview: true, exactMySqlNumbers: true });
       return {
         ...validatePreview(previewRows, mapping, table.columns, previewHeader, options),
         sqlPreview: plan.statements.map(st => st.previewSql).join('\n'),
@@ -418,7 +418,7 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
           {step === 1 ? (
             <div className="import-step1">
               <p className="export-hint">
-                支持 CSV、TSV、Excel (.xlsx) 和 JSON 对象数组。仅<b>追加 INSERT</b>，不改已有数据。跳过错误行，完成后可查看明细并重试。
+                支持 CSV、TSV、Excel (.xlsx)、JSON 对象数组。仅<b>追加 INSERT</b>，不改原数据。跳过错误行，可查明细并重试。
               </p>
               <button className="primary" onClick={() => void loadPath()} data-testid="import-pick-file">
                 选择文件…
@@ -489,8 +489,8 @@ export function ImportWizard({ backend, connId, database, table, initialFilePath
                 <ul className="import-notes" data-testid="import-encoding-hint">
                   <li>
                     {streaming ? '样本探测' : '自动探测'}：{detectedEncoding === 'gbk' ? 'GBK' : 'UTF-8'}
-                    {bom ? '（文件带 BOM，已自动去掉）' : ''}
-                    {encoding !== detectedEncoding ? ` —— 已按你选择的 ${encoding === 'gbk' ? 'GBK' : 'UTF-8'} 重新解析` : ''}
+                    {bom ? '（已移除 BOM）' : ''}
+                    {encoding !== detectedEncoding ? `，已按 ${encoding === 'gbk' ? 'GBK' : 'UTF-8'} 重新解析` : ''}
                   </li>
                 </ul>
               ) : null}

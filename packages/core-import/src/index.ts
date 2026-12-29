@@ -103,6 +103,8 @@ export type ImportParseAs = 'auto' | 'text' | 'number' | 'date' | 'boolean';
 export type ImportCell = string | null;
 
 export interface ImportNormalizeOptions {
+  /** 仅在校验通过后化简超长 MySQL 整数和定点数。默认保留解析后的原文。 */
+  exactMySqlNumbers?: boolean;
   /** true = 空字段写 NULL；缺省时 JSON 保留空字符串，其他格式写 NULL */
   emptyAsNull?: boolean;
   /** 保留 JSON 的原生 null 和字符串，包括写成 NULL 的文本 */

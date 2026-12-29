@@ -93,7 +93,8 @@ async function importDelimited(job, startedAt, source, snapshot) {
   };
 
   try {
-    const { prepareRow, buildStatement, batchSize } = createImportBatchBuilder(database, tableName, mapping, columns, job);
+    const { prepareRow, buildStatement, batchSize } = createImportBatchBuilder(database, tableName, mapping, columns,
+      { ...job, exactMySqlNumbers: true });
     input = await openDelimitedReader(filePath, { source: snapshot ?? source, encoding: encoding ?? 'utf8',
       delimiter: delimiter || (format === 'tsv' ? '\t' : ',') });
     for await (const row of input.rows) {
@@ -173,6 +174,7 @@ async function importWorkbookOrJson(job, startedAt, source, snapshot) {
 
   const plan = buildInsertBatches(database, tableName, rows, mapping, columns, {
     hasHeader: effHeader,
+    exactMySqlNumbers: true,
     batchSize,
     retryRows,
     emptyAsNull,

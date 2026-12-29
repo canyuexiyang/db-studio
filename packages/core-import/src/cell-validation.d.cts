@@ -15,6 +15,8 @@ declare const validation: {
   baseType(dataType: string): string;
   isNumericType(dataType: string): boolean;
   isIntegerType(dataType: string): boolean;
+  exactMySqlNumberKind(col: ValidatedColumn): 'integer' | 'decimal' | null;
+  compactDecimal(text: string): string;
   isTemporalType(dataType: string): boolean;
   enumValues(dataType: string, includeSet?: boolean): string[];
   charMaxLength(dataType: string): number | null;

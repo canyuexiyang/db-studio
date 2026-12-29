@@ -19,6 +19,24 @@ function isIntegerType(dataType) {
   return /^(tinyint|smallint|mediumint|int|integer|bigint)$/.test(baseType(dataType));
 }
 
+function exactMySqlNumberKind(col) {
+  if (col.postgres) return null;
+  const type = baseType(col.dataType);
+  if (isIntegerType(type)) return 'integer';
+  return type === 'decimal' || type === 'numeric' ? 'decimal' : null;
+}
+
+/** 仅供各入口按各自语法核对后的十进制数使用。保留全部有效位，不经浮点数。 */
+function compactDecimal(text) {
+  const [digits, fraction = ''] = text.trim().split('.');
+  const whole = digits.replace(/^[+-]?0*/, '') || '0';
+  // 从末位倒走，避免长串零后接非零数位时正则反复回扫。
+  let end = fraction.length;
+  while (end && fraction[end - 1] === '0') end--;
+  const sign = digits.startsWith('-') && (whole !== '0' || end > 0) ? '-' : '';
+  return sign + whole + (end ? '.' + fraction.slice(0, end) : '');
+}
+
 // 负下界的绝对值、有符号上界、无符号上界。INTEGER 是 INT 的别名。
 const INTEGER_LIMITS = {
   tinyint: ['128', '127', '255'],
@@ -250,4 +268,4 @@ function validateValue(text, col, source, raw = text) {
   return null;
 }
 
-module.exports = { baseType, isNumericType, isIntegerType, isTemporalType, enumValues, charMaxLength, validateValue };
+module.exports = { baseType, isNumericType, isIntegerType, isTemporalType, enumValues, charMaxLength, validateValue, exactMySqlNumberKind, compactDecimal };

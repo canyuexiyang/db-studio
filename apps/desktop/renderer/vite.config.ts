@@ -94,8 +94,12 @@ export default defineConfig({
    */
   base: './',
   plugins: [react(), stripCrossorigin(), renderCsp()],
-  // 导入核心与标识符规则和原生 worker 共用 CJS，开发时也要转为浏览器模块。
-  optimizeDeps: { include: ['@dbstudio/core-sql-ident', '@dbstudio/core-import/preview', '@dbstudio/core-import/src/cell-validation.cjs'] },
+  optimizeDeps: {
+    // 工作区 CJS 源码变化不会使 Vite 的依赖缓存失效。开发服务重启时重新预构建，
+    // 让网格校验和导入预览与原生 worker 使用同一版规则。
+    force: true,
+    include: ['@dbstudio/core-sql-ident', '@dbstudio/core-import/preview', '@dbstudio/core-import/src/cell-validation.cjs'],
+  },
   resolve: {
     /**
      * ⚠️ 用【数组】而不是对象：Vite/rolldown 的 alias 是【前缀匹配】的，

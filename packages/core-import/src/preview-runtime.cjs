@@ -3,7 +3,7 @@
 
 // 工作区与安装包都将这两个包放在同级，独立 CJS 也能使用同一份标识符规则。
 const { identifierIssue, quoteIdentifier } = require('../../core-sql-ident/src/mysql.cjs');
-const { validateValue } = require('./cell-validation.cjs');
+const { validateValue, exactMySqlNumberKind, compactDecimal } = require('./cell-validation.cjs');
 
 function isNullLiteral(text) {
   return text.toUpperCase() === 'NULL' || text === '\\N';
@@ -14,7 +14,7 @@ function isNullLiteral(text) {
 /**
  * 0.10.0 P0-03：按「解析为」归一化一个单元格。
  *
- * 这是**导入侧**唯一的值变换点：validatePreview / buildInsertBatches 都走这里，
+ * 这是导入时的字段解析入口：validatePreview / buildInsertBatches 都走这里，
  * 保证「预览校验通过」与「真正写进去的值」同一口径。默认 auto 不做任何变换，
  * 只处理空字段与 NULL 文本，保持 0.7.x 行为。
  */
@@ -187,11 +187,14 @@ function createRowPreparer(cols, opts) {
     for (const c of cols) {
       const raw = row[c.fileIdx];
       const value = normalizeImportCell(raw, parsers[c.fileIdx], emptyAsNull, opts.json);
-      normalized.push(value);
       const issue = validateValue(value, c.col, 'import', raw);
       if (issue) {
         valid = false;
         onIssue({ fileRow, column: c.col.name, raw: issue.reasonCode === 'unicode' ? '' : raw ?? '', ...issue });
+      } else {
+        // 冗余字符可能令 MySQL 预处理参数转为浮点数。先校验原值，再化简超长精确数。
+        normalized.push(opts.exactMySqlNumbers === true && value?.length > 65 && exactMySqlNumberKind(c.col)
+          ? compactDecimal(value) : value);
       }
     }
     return valid ? normalized : null;

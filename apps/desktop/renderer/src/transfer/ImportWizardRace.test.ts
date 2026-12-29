@@ -77,6 +77,20 @@ function wizard(table = DEMO_TABLE_META, database = 'db') {
   return { pick, peek, toast, render, mount, click, close, start, send: (message: unknown) => deliver(message) };
 }
 
+it('导入向导保留采样原文，SQL 预览使用去除冗余补零的精确绑定值', async () => {
+  const columns = ['id', 'amount'].map((name, i) =>
+    ({ ...DEMO_TABLE_META.columns[0], name, dataType: i === 0 ? 'bigint' : 'decimal(26,8)' }));
+  const { peek, pick, click, render } = wizard({ ...DEMO_TABLE_META, name: 't', columns });
+  const padded = '9007199254740993.12345678' + '0'.repeat(160);
+  pick.mockResolvedValueOnce('amount.csv');
+  peek.mockResolvedValueOnce({ ...sample(), rows: [['id', 'amount'], ['0'.repeat(160) + '7', padded]] });
+  await click('import-pick-file');
+  await click('import-next-3');
+  expect(renderToStaticMarkup(render())).toContain(padded);
+  await click('import-preview-sql');
+  expect(renderToStaticMarkup(render())).toContain('VALUES (&#x27;7&#x27;, &#x27;9007199254740993.12345678&#x27;);');
+});
+
 describe('导入向导按样本版本确认', () => {
   const columns = ['name', 'city'].map(name => ({ ...DEMO_TABLE_META.columns[0], name, dataType: 'text' }));
   const open = async () => {

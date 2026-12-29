@@ -321,6 +321,36 @@ describe('CSV / TSV 预览区分字节上限、行数上限与文件末尾', () 
 });
 
 describe('导入 worker 保真与失败行回执', () => {
+  it.each(['csv', 'tsv', 'json', 'xlsx'] as const)('%s 强制精确绑定，后续同模板写入和重试仍按原行号及列顺序', async format => {
+    const filePath = join(fixtureDirectory, 'precision.' + format);
+    const zeros = '0'.repeat(160);
+    const first = ['9007199254740993', '9007199254740993.12345678', zeros + '1'];
+    const second = ['9007199254740995', '9007199254740995.12345679', '002'];
+    const rows = [[zeros + first[0], first[1] + zeros, first[2]], ['5', '0.000000001', '跳过'], second];
+    if (format === 'xlsx') {
+      const book = new ExcelJS.Workbook();
+      book.addWorksheet('amounts').addRows(rows);
+      await book.xlsx.writeFile(filePath);
+    } else if (format === 'json') {
+      writeFileSync(filePath, JSON.stringify(rows.map(([id, amount, note]) => ({ id, amount, note }))));
+    } else {
+      writeFileSync(filePath, rows.map(row => row.join(format === 'tsv' ? '\t' : ',')).join('\n'));
+    }
+    const columns = [integer('id'), { ...integer('amount'), dataType: 'decimal(26,8)' }, text('note')];
+    const job = { filePath, format, hasHeader: false, columns, batchSize: 1, exactMySqlNumbers: false };
+    const worker = runImport(job);
+    const report = await worker.result;
+    expect(report).toMatchObject({ type: 'done', rowsDone: 2, invalidRows: 1, invalidDetail: [
+      { fileRow: 2, column: 'amount', reasonCode: 'decimal' },
+    ] });
+    const sql = 'INSERT INTO `db`.`target` (`id`, `amount`, `note`) VALUES (?, ?, ?)';
+    expect(worker.execute.mock.calls).toEqual([[sql, first], [sql, second]]);
+    expect(worker.query).not.toHaveBeenCalled();
+    const retry = runImport({ ...job, retryRows: [1, 0, 0], sourceVersion: report.sourceVersion });
+    expect(await retry.result).toMatchObject({ type: 'done', rowsDone: 1, invalidRows: 1, invalidDetail: [{ fileRow: 2 }] });
+    expect(retry.execute.mock.calls).toEqual([[sql, first]]);
+  });
+
   it.each(['csv', 'json'] as const)('%s 数值列出现非 ASCII 空白时按原始行号跳过整行，文本照常绑定', async format => {
     const rows = [['1', ' 79 ', '\u00a079'], ['\u00a02', '79\u3000', '跳过'], ['3', '\ufeff79', '跳过'], ['4', '-0.25', '79\u2028']];
     const filePath = createFile('spaces.' + format, format === 'csv'
