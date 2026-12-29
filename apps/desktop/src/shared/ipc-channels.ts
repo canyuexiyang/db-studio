@@ -875,6 +875,8 @@ export interface ExportSnapshotBatch {
 
 export type ImportPeekResult = {
   delimiter: string;
+  /** 正式预检由主进程保证非空，首次导入按此核对，兼容旧版样本。 */
+  sourceVersion?: string;
   /** 仅 CSV / TSV 预览先达到字节上限时返回，rows 中只包含完整记录。 */
   byteLimit?: number;
   /** P1-10：实际用来解码的编码（探测结果或用户改过的值），向导下拉框据此预选 */
@@ -913,7 +915,7 @@ export interface ImportStartRequest extends ConnectionCredentials {
   batchSize?: number;
   /** E5 失败行重跑：只导这些 0 基数据行。缺省 = 全部行，空数组 = 不导入 */
   retryRows?: number[] | null;
-  /** 重试所依据的源文件版本。 */
+  /** 首次导入使用预检版本，重试使用上次回执版本。未预检的旧直调仍可省略。 */
   sourceVersion?: string;
   /**
    * true 将空字段写为 NULL。缺省时 JSON 保留空字符串，其他格式写 NULL。

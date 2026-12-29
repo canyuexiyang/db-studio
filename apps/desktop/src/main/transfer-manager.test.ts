@@ -52,6 +52,44 @@ describe('导出任务派发', () => {
     };
   }
 
+  describe('导入预检与首次执行', () => {
+    const request = (filePath: string) => ({ connId: 'c', format: 'csv' as const, filePath,
+      database: 'db', table: 'people', hasHeader: true, mapping: ['name'], columns: [] });
+
+    it('启动时已消失的已预检路径返回 SOURCE_CHANGED，旧直调仍为 NOT_FOUND', async () => {
+      const req = request(join(directory, 'gone.csv'));
+      await expect(transfers.importStart({ ...req, sourceVersion: 'sample' })).rejects.toMatchObject({
+        code: 'SOURCE_CHANGED', message: expect.stringContaining('重新预检'),
+      });
+      await expect(transfers.importStart(req)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      expect(passwordFor).not.toHaveBeenCalled();
+      expect(postMessage).not.toHaveBeenCalled();
+    });
+
+    it('预览错误保留版本失效原因，缺少文件版本的预览不能流入向导', async () => {
+      const filePath = join(directory, 'changed.csv');
+      writeFileSync(filePath, 'name\nnew');
+      const error = transfers.peekImportFile(filePath);
+      worker.emit('message', { error: '需要重新预检', code: 'SOURCE_CHANGED' });
+      await expect(error).rejects.toMatchObject({ code: 'SOURCE_CHANGED', message: '需要重新预检' });
+      const missing = transfers.peekImportFile(filePath);
+      worker.emit('message', { preview: { format: 'csv', rows: [['name'], ['new']], delimiter: ',' } });
+      await expect(missing).rejects.toThrow(/版本/);
+    });
+
+    it('原样传递预览工作进程的版本给首次执行，无需 retryRows', async () => {
+      const filePath = join(directory, 'valid.csv');
+      writeFileSync(filePath, 'name\nnew');
+      const pending = transfers.peekImportFile(filePath);
+      const preview = { format: 'csv', rows: [['name'], ['new']], delimiter: ',', sourceVersion: 'version' };
+      worker.emit('message', { preview });
+      const sample = await pending;
+      expect(sample).toEqual(preview);
+      await transfers.importStart({ ...request(filePath), sourceVersion: sample.sourceVersion });
+      expect(postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ filePath, sourceVersion: 'version', retryRows: undefined }));
+    });
+  });
+
   it('无效 CSV 分隔符在取凭据、建暂存目录和启动导出任务前拒绝，原文件不变', async () => {
     const req = request('records_db', 'SELECT 1 AS id');
     writeFileSync(req.outputPath, '原文件');

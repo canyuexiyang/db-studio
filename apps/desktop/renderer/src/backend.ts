@@ -990,7 +990,7 @@ const demoBackend: Backend = {
   exportPickPath: async () => null,
   importStart: async (req) => {
     if (/\.xls$/i.test(req.filePath)) throw new Error('不支持 .xls，请另存为 .xlsx 或 CSV 后导入');
-    if (req.retryRows?.length && req.sourceVersion !== 'demo-source-v1') {
+    if ((req.retryRows != null || req.sourceVersion !== undefined) && req.sourceVersion !== 'demo-source-v1') {
       throw Object.assign(new Error('源文件版本已变化，请重新预检'), { code: 'SOURCE_CHANGED' });
     }
     return { jobId: `demo-import-${Date.now()}` };
@@ -1000,7 +1000,8 @@ const demoBackend: Backend = {
   // demo 没有文件系统：按用户选的编码/分隔符回一个空预览（UI 流程照常可走）
   importPeek: async (filePath, _maxRows, opts) => {
     if (/\.xls$/i.test(filePath)) throw new Error('不支持 .xls，请另存为 .xlsx 或 CSV 后导入');
-    return { rows: [], delimiter: opts?.delimiter || ',', format: 'csv', encoding: opts?.encoding ?? 'utf8', bom: false };
+    return { rows: [], delimiter: opts?.delimiter || ',', format: 'csv', encoding: opts?.encoding ?? 'utf8', bom: false,
+      sourceVersion: 'demo-source-v1' };
   },
   // 脚本执行：demo 下没有真库也没有 worker，pickPath 返回 null 走不到 start，
   // 但接口必须齐全 —— 与导入 pickPath 的降级口径一致

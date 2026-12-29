@@ -56,7 +56,12 @@ function wizard(table = DEMO_TABLE_META, database = 'db') {
   const pick = vi.fn<Backend['importPickPath']>();
   const peek = vi.fn<Backend['importPeek']>();
   const toast = vi.fn();
-  const backend = { importPickPath: pick, importPeek: peek, importStart: start, onTransferEvent: () => () => {} } as unknown as Backend;
+  let deliver: (message: unknown) => void = () => {};
+  const backend = { importPickPath: pick, importPeek: peek, importStart: start,
+    onTransferEvent: (_kind: string, receive: typeof deliver) => {
+      deliver = receive;
+      return () => { deliver = () => {}; };
+    } } as unknown as Backend;
   function render(initialFilePath?: string) {
     hooks.index = 0;
     hooks.effects = [];
@@ -69,8 +74,84 @@ function wizard(table = DEMO_TABLE_META, database = 'db') {
     return () => cleanups.forEach(cleanup => cleanup?.());
   }
   const click = async (name: string) => { find(render(), name)!.onClick!(); await tick(); };
-  return { pick, peek, toast, render, mount, click, close, start };
+  return { pick, peek, toast, render, mount, click, close, start, send: (message: unknown) => deliver(message) };
 }
+
+describe('导入向导按样本版本确认', () => {
+  const columns = ['name', 'city'].map(name => ({ ...DEMO_TABLE_META.columns[0], name, dataType: 'text' }));
+  const open = async () => {
+    const view = wizard({ ...DEMO_TABLE_META, columns });
+    view.mount();
+    view.pick.mockResolvedValue('file.csv');
+    view.peek.mockResolvedValueOnce({ ...sample(), sourceVersion: 'A', rows: [['name', 'city'], ['Amy', 'LA']] })
+      .mockResolvedValueOnce({ ...sample(), sourceVersion: 'B', rows: [['city', 'name'], ['上海', '张三']] });
+    await view.click('import-pick-file');
+    return view;
+  };
+  const change = { type: 'error', jobId: 'first', code: 'SOURCE_CHANGED', message: '源文件已变化，请重新预检' };
+
+  it.each(['启动前', '工作进程内'])('%s 发现变化，重新预检使用新表头、新数据和新版本，旧消息无效', async when => {
+    const { click, send, start, render } = await open();
+    if (when === '启动前') start.mockRejectedValueOnce(Object.assign(new Error(change.message), { code: change.code }));
+    else start.mockResolvedValueOnce({ jobId: 'first' });
+    start.mockResolvedValueOnce({ jobId: 'second' });
+    await click('import-next-3');
+    await click('import-next-4');
+    await click('import-confirm');
+    if (when !== '启动前') send(change);
+    expect(start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sourceVersion: 'A', mapping: ['name', 'city'] }));
+    expect(renderToStaticMarkup(render())).toMatch(/源文件已变化.*本次未写入/);
+    await click('重新预检');
+    send({ type: 'done', jobId: 'first', rowsDone: 4 });
+    await click('import-next-3');
+    await click('import-preview-sql');
+    expect(renderToStaticMarkup(render())).toContain('(`city`, `name`) VALUES (&#x27;上海&#x27;, &#x27;张三&#x27;)');
+    await click('import-next-4');
+    expect(renderToStaticMarkup(render())).not.toContain('上次已写入');
+    await click('import-confirm');
+    expect(start.mock.calls[1][0]).toMatchObject({ sourceVersion: 'B', mapping: ['city', 'name'] });
+    send(change);
+    expect(find(render(), 'import-progress')).toBeDefined();
+    send({ type: 'done', jobId: 'second', rowsDone: 1 });
+    expect(find(render(), 'import-done')).toBeDefined();
+  });
+
+  it('重试沿用失败行所属版本，预检后仍提示历史写入，下一轮不沿用旧行号', async () => {
+    const { click, send, start, render } = await open();
+    start.mockResolvedValueOnce({ jobId: 'first' }).mockResolvedValueOnce({ jobId: 'retry' }).mockResolvedValueOnce({ jobId: 'new' });
+    await click('import-next-3');
+    await click('import-next-4');
+    await click('import-confirm');
+    send({ type: 'done', jobId: 'first', rowsDone: 1, invalidRows: 1, totalRows: 2, sourceVersion: 'A',
+      invalidDetail: [{ fileRow: 3, column: 'city', reason: '无效' }] });
+    await click('import-retry');
+    expect(start.mock.calls[1][0]).toMatchObject({ sourceVersion: 'A', retryRows: [1] });
+    send({ ...change, jobId: 'retry', rowsDone: 0 });
+    expect(renderToStaticMarkup(render())).toMatch(/上次已写入.*保留/);
+    await click('重新预检');
+    await click('import-next-3');
+    await click('import-next-4');
+    expect(renderToStaticMarkup(render())).toContain('避免重复导入');
+    await click('import-confirm');
+    expect(start.mock.calls[2][0]).toMatchObject({ sourceVersion: 'B', retryRows: undefined });
+    send({ ...change, jobId: 'new', rowsDone: 2 });
+    expect(renderToStaticMarkup(render())).toContain('已确认写入 2 行');
+  });
+
+  it('相同分隔符重新解码时，若源版本改变则放弃旧映射和解析设置', async () => {
+    const { click, start, render } = await open();
+    find(render(), 'import-parse-0')!.onChange!({ target: { value: 'date' } });
+    find(render(), 'import-encoding')!.onChange!({ target: { value: 'gbk' } });
+    await tick();
+    start.mockResolvedValueOnce({ jobId: 'new' });
+    await click('import-next-3');
+    await click('import-next-4');
+    await click('import-confirm');
+    expect(start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      sourceVersion: 'B', mapping: ['city', 'name'], parsers: ['auto', 'auto'], encoding: 'gbk',
+    }));
+  });
+});
 
 describe('导入向导校验目标标识符', () => {
   it('表头冲突提示跳过，手动跳过另一列后预览与启动参数只包含剩余原名', async () => {

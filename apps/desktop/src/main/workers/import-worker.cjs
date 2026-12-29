@@ -4,7 +4,7 @@
  *
  * 输入（parentPort 首条消息）：
  *   { jobId, filePath, format: 'csv'|'tsv'|'xlsx'|'json', delimiter?, encoding?, hasHeader,
- *     batchSize, mapping, columns, connection, database, tableName, retryRows? }
+ *     batchSize, mapping, columns, connection, database, tableName, retryRows?, sourceVersion? }
  *
  * encoding（P1-10）：'utf8'（默认）| 'gbk'，只对文本格式生效；xlsx 自带编码。
  *   🔴 必须是用户在向导里看到并确认过的那个值 —— 探测只是**预选**，
@@ -31,7 +31,7 @@ const { readFileSync } = require('node:fs');
 const { JSON_MAX_BYTES, importFileExtension, readJsonRows, readXlsxWorkbookRows } = require('./import-file.cjs');
 const { decodeBytes, buildInsertBatches, createImportBatchBuilder, filterRetryRows } = require('@dbstudio/core-import');
 const { openDelimitedReader } = require('./import-delimited.cjs');
-const { assertUnchanged, openSource, snapshotSource, sourceChanged, sourceStream } = require('./import-source.cjs');
+const { assertUnchanged, openSource, readFailure, snapshotSource, sourceChanged, sourceStream } = require('./import-source.cjs');
 const parentPort = process.parentPort;
 const MAX_BATCH_CHARS = 4 * 1024 * 1024;
 const MAX_INVALID_DETAILS = 1000;
@@ -67,6 +67,7 @@ async function importDelimited(job, startedAt, source, snapshot) {
   const flush = async (buildStatement) => {
     if (!batch.length) return;
     if (!connected) {
+      if (!snapshot) assertUnchanged(source);
       try {
         connected = await connectWorker(connection);
       } catch (error) {
@@ -154,8 +155,9 @@ async function importWorkbookOrJson(job, startedAt, source, snapshot) {
       rows = readJsonRows(decodeBytes(readFileSync(input.fd), encoding)).values;
     }
     if (!snapshot) assertUnchanged(source);
-  } catch (e) {
-    send({ type: 'error', jobId, code: e.code, message: '读取文件失败：' + String((e && e.message) || e) });
+  } catch (error) {
+    const e = readFailure(error, input);
+    send({ type: 'error', jobId, rowsDone: 0, code: e.code, message: '读取文件失败：' + String((e && e.message) || e) });
     return;
   }
 
@@ -193,6 +195,7 @@ async function importWorkbookOrJson(job, startedAt, source, snapshot) {
 
   // ---- 3. 执行 ----
   let connected;
+  if (!snapshot) assertUnchanged(source);
   try {
     connected = await connectWorker(connection);
   } catch (e) {
@@ -204,6 +207,7 @@ async function importWorkbookOrJson(job, startedAt, source, snapshot) {
   let rowsDone = 0;
   try {
     for (const st of plan.statements) {
+      if (!snapshot) assertUnchanged(source);
       await conn.execute(st.sql, st.params);
       rowsDone += st.rowCount;
       send({
@@ -235,16 +239,13 @@ parentPort.once('message', async ({ data: job }) => {
   let snapshot;
   try {
     importFileExtension(filePath);
-    source = openSource(filePath);
-    if (retryRows != null) {
-      if (source.version !== job.sourceVersion) throw sourceChanged();
-      snapshot = snapshotSource(source);
-    }
+    if (retryRows != null && !job.sourceVersion) throw sourceChanged();
+    source = openSource(filePath, job.sourceVersion);
+    if (retryRows != null) snapshot = snapshotSource(source);
     if (format === 'csv' || format === 'tsv') await importDelimited(job, startedAt, source, snapshot);
     else await importWorkbookOrJson(job, startedAt, source, snapshot);
   } catch (error) {
-    const stale = retryRows != null && error.code === 'ENOENT' ? sourceChanged() : error;
-    send({ type: 'error', jobId, rowsDone: 0, code: stale.code, message: String(stale.message ?? stale) });
+    send({ type: 'error', jobId, rowsDone: 0, code: error.code, message: String(error.message ?? error) });
   } finally {
     snapshot?.close();
     source?.close();

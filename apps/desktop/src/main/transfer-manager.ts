@@ -436,7 +436,7 @@ export class TransferManager {
   private async startImport(req: ImportRequest, owner?: WebContents): Promise<{ jobId: string }> {
     rejectLegacyExcel(req.filePath);
     if (!existsSync(req.filePath)) {
-      if (req.retryRows != null) {
+      if (req.retryRows != null || req.sourceVersion !== undefined) {
         throw Object.assign(new Error('原始导入文件已不存在，请重新预检'), { code: 'SOURCE_CHANGED' });
       }
       throw Object.assign(new Error('导入文件不存在'), { code: 'NOT_FOUND' });
@@ -621,9 +621,11 @@ export class TransferManager {
       const onDestroyed = () => finish(new Error('导入窗口已关闭'));
       owner?.once('destroyed', onDestroyed);
       child.on('message', (value) => {
-        const msg = value as { error?: string; preview?: Awaited<ReturnType<TransferManager['peekImportFile']>> };
-        if (msg?.preview) finish(null, msg.preview);
-        else finish(new Error(msg?.error ?? '无法读取文件预览'));
+        const msg = value as { error?: string; code?: string; preview?: ImportPeekResult };
+        if (!msg?.preview) finish(Object.assign(new Error(msg?.error ?? '无法读取文件预览'), { code: msg?.code }));
+        else if (typeof msg.preview.sourceVersion !== 'string' || !msg.preview.sourceVersion) {
+          finish(new Error('无法确认源文件版本，请重新选择文件'));
+        } else finish(null, msg.preview);
       });
       child.on('exit', () => finish(new Error('预览进程提前退出')));
       if (owner?.isDestroyed()) {

@@ -15,14 +15,18 @@ function sourceChanged() {
   return Object.assign(new Error('源文件已变化，请重新预检后再继续'), { code: 'SOURCE_CHANGED' });
 }
 
-function openSource(filePath) {
-  const fd = openSync(filePath, 'r');
+function openSource(filePath, expectedVersion) {
+  let fd;
   try {
+    fd = openSync(filePath, 'r');
     const stat = fstatSync(fd, statOptions);
+    const version = versionOf(stat);
+    if (expectedVersion !== undefined && version !== expectedVersion) throw sourceChanged();
     if (!stat.isFile()) throw new Error('请选择普通文件');
-    return { fd, filePath, size: Number(stat.size), version: versionOf(stat), close: () => closeSync(fd) };
+    return { fd, filePath, size: Number(stat.size), version, close: () => closeSync(fd) };
   } catch (error) {
-    closeSync(fd);
+    if (fd !== undefined) closeSync(fd);
+    if (expectedVersion !== undefined && ['ENOENT', 'ENOTDIR', 'EISDIR'].includes(error.code)) throw sourceChanged();
     throw error;
   }
 }
@@ -32,9 +36,22 @@ function assertUnchanged(source) {
     if (versionOf(statSync(source.filePath, statOptions)) === source.version &&
         versionOf(fstatSync(source.fd, statOptions)) === source.version) return;
   } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
+    if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
   }
   throw sourceChanged();
+}
+
+// 采样或首次导入时，破损的字符、引号或文档可能是并发改写的结果。
+// 重试快照没有 version，不根据原路径改写其错误。数据库错误不经过这里。
+function readFailure(error, source) {
+  if (source?.version && error.code !== 'SOURCE_CHANGED') {
+    try {
+      assertUnchanged(source);
+    } catch (checkError) {
+      if (checkError.code === 'SOURCE_CHANGED') return checkError;
+    }
+  }
+  return error;
 }
 
 function sourceStream(source, options) {
@@ -68,4 +85,4 @@ function snapshotSource(source) {
   }
 }
 
-module.exports = { assertUnchanged, openSource, snapshotSource, sourceChanged, sourceStream };
+module.exports = { assertUnchanged, openSource, readFailure, snapshotSource, sourceChanged, sourceStream };

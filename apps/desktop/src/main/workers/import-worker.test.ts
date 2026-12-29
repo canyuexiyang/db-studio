@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -37,7 +37,7 @@ interface WorkerResult {
   invalidRows?: number;
   invalidDetail?: { fileRow: number; column: string }[];
   invalidDetailsTruncated?: boolean;
-  preview?: { rows: (string | null)[][]; encoding?: string; delimiter?: string; bom?: boolean; byteLimit?: number };
+  preview?: { rows: (string | null)[][]; encoding?: string; delimiter?: string; bom?: boolean; byteLimit?: number; sourceVersion?: string };
   rowsRead?: number;
   totalRows?: number;
   bytesRead?: number;
@@ -57,6 +57,7 @@ function createFile(name: string, text: string | Uint8Array) {
 interface ImportHooks {
   sourceStream?: () => Readable;
   beforeConnect?: () => void;
+  afterOpen?: () => void;
 }
 
 function runWorker(name: string, data: unknown, execute = vi.fn(async (_sql: string, _params: unknown[]) => {}), hooks: ImportHooks = {}) {
@@ -73,6 +74,14 @@ function runWorker(name: string, data: unknown, execute = vi.fn(async (_sql: str
   // 只替换字节流，原有解码器、分隔符解析器、文件描述符和版本检查都照常工作。
   const requireWorker = (specifier: string) => {
     if (specifier === './worker-connection.cjs') return { connectWorker };
+    if (specifier === './import-source.cjs' && hooks.afterOpen) {
+      const original = workerRequire(specifier);
+      return { ...original, openSource(path: string, version?: string) {
+        const opened = original.openSource(path, version);
+        hooks.afterOpen!();
+        return opened;
+      } };
+    }
     if (specifier !== './import-delimited.cjs' || !hooks.sourceStream) return workerRequire(specifier);
     const reader = new URL(specifier, url);
     const module = { exports: {} };
@@ -116,6 +125,125 @@ function readPreview(filePath: string, maxRows = 50) {
 
 const integer = (name: string): Column => ({ name, dataType: 'bigint', nullable: false });
 const text = (name: string): Column => ({ name, dataType: 'text', nullable: true });
+
+describe('导入首次执行核对已采样的源文件版本', () => {
+  const changed = { type: 'error', code: 'SOURCE_CHANGED', rowsDone: 0, message: expect.stringContaining('重新预检') };
+  for (const format of ['csv', 'tsv', 'json', 'xlsx'] as const) {
+    async function input(name: string) {
+      const filePath = join(fixtureDirectory, name + '.' + format);
+      if (format === 'xlsx') {
+        const book = new ExcelJS.Workbook();
+        book.addWorksheet('data').addRows([['name', 'city'], ['Amy', 'LA']]);
+        await book.xlsx.writeFile(filePath);
+      } else {
+        writeFileSync(filePath, format === 'json' ? '[{"name":"Amy","city":"LA"}]' :
+          'name,city\nAmy,LA\n'.replaceAll(',', format === 'tsv' ? '\t' : ','));
+      }
+      return { filePath, format, hasHeader: true, columns: [text('name'), text('city')] };
+    }
+
+    it(format + ' 预览与执行使用同一个版本，等长替换后须重新预检', async () => {
+      const job = await input('version');
+      const { preview } = await readPreview(job.filePath);
+      expect(preview?.rows).toEqual([['name', 'city'], ['Amy', 'LA']]);
+      expect(preview?.sourceVersion).toEqual(expect.any(String));
+      const accepted = runImport({ ...job, sourceVersion: preview!.sourceVersion });
+      expect(await accepted.result).toMatchObject({ type: 'done', rowsDone: 1, sourceVersion: preview!.sourceVersion });
+      expect(accepted.execute.mock.calls.map(([, params]) => params)).toEqual([['Amy', 'LA']]);
+      // 原字节完全相同也必须识别同一路径下的另一个文件。
+      const next = createFile('replacement-' + format, readFileSync(job.filePath));
+      renameSync(next, job.filePath);
+      const stale = runImport({ ...job, sourceVersion: preview!.sourceVersion });
+      expect(await stale.result).toMatchObject(changed);
+      expect(stale.connectWorker).not.toHaveBeenCalled();
+      const fresh = (await readPreview(job.filePath)).preview!;
+      expect(fresh.sourceVersion).not.toBe(preview!.sourceVersion);
+      expect(await runImport({ ...job, sourceVersion: fresh.sourceVersion }).result).toMatchObject({ type: 'done', rowsDone: 1 });
+      renameSync(job.filePath, next);
+      const missing = runImport({ ...job, sourceVersion: fresh.sourceVersion });
+      expect(await missing.result).toMatchObject(changed);
+      expect(missing.connectWorker).not.toHaveBeenCalled();
+    });
+
+    it(format + ' 预检时路径已指向另一份文件，不能把旧内容和新版本一起返回', async () => {
+      const { filePath } = await input('while-reading');
+      const replacement = createFile('other-' + format, readFileSync(filePath));
+      const { result } = runWorker('./import-preview-worker.cjs', { filePath, maxRows: 2 }, undefined,
+        { afterOpen: () => renameSync(replacement, filePath) });
+      expect(await result).toMatchObject({ code: 'SOURCE_CHANGED', error: expect.stringContaining('重新预检') });
+      expect(await result).not.toHaveProperty('preview');
+    });
+
+    it(format + ' 首次执行校验先于连接，等待连接时更换源也不会写第一批', async () => {
+      const job = await input('connect');
+      const stale = runImport({ ...job, sourceVersion: 'other' });
+      expect(await stale.result).toMatchObject(changed);
+      expect(stale.connectWorker).not.toHaveBeenCalled();
+      const preview = (await readPreview(job.filePath)).preview!;
+      const worker = runImport({ ...job, sourceVersion: preview.sourceVersion }, undefined, {
+        beforeConnect: () => renameSync(job.filePath, job.filePath + '.moved'),
+      });
+      expect(await worker.result).toMatchObject(changed);
+      expect(worker.execute).not.toHaveBeenCalled();
+      expect(worker.close).toHaveBeenCalledOnce();
+    });
+  }
+
+  it('就地改写保留文件名、长度、inode 和 mtime 也拒绝旧版本，不按旧表头写新行', async () => {
+    const filePath = createFile('same.csv', 'name,city\nAmy,LA\n');
+    const time = new Date('2000-01-01T00:00:00Z');
+    utimesSync(filePath, time, time);
+    const { ino, size, mtimeMs } = statSync(filePath);
+    const { preview } = await readPreview(filePath);
+    writeFileSync(filePath, 'city,name\nLA,Amy\n');
+    utimesSync(filePath, time, time);
+    expect(statSync(filePath)).toMatchObject({ ino, size, mtimeMs });
+    const job = { filePath, format: 'csv' as const, hasHeader: true, columns: [text('name'), text('city')] };
+    const stale = runImport({ ...job, sourceVersion: preview!.sourceVersion });
+    expect(await stale.result).toMatchObject(changed);
+    expect(stale.connectWorker).not.toHaveBeenCalled();
+    const fresh = (await readPreview(filePath)).preview!;
+    const ready = runImport({ ...job, sourceVersion: fresh.sourceVersion, mapping: ['city', 'name'] });
+    expect(await ready.result).toMatchObject({ type: 'done', rowsDone: 1 });
+    expect(ready.execute).toHaveBeenCalledExactlyOnceWith('INSERT INTO `db`.`target` (`city`, `name`) VALUES (?, ?)', ['LA', 'Amy']);
+  });
+
+  it('预览只取前缀，首次执行仍逐批读取，后续版本变化只保留已确认批次', async () => {
+    const filePath = createFile('partial-version.csv', 'id,note\n1,one\n2,' + 'x'.repeat(4 * 1024 * 1024));
+    const { preview } = await readPreview(filePath, 2);
+    expect(preview?.sourceVersion).toEqual(expect.any(String));
+    expect(preview?.rows).toEqual([['id', 'note'], ['1', 'one']]);
+    const execute = vi.fn(async (_sql: string, _params: unknown[]) => { renameSync(filePath, filePath + '.moved'); });
+    const { result, progress } = runImport({ filePath, format: 'csv', sourceVersion: preview!.sourceVersion, batchSize: 1,
+      columns: [integer('id'), { ...text('note'), dataType: 'longtext' }], hasHeader: true }, execute);
+    expect(await result).toMatchObject({ ...changed, rowsDone: 1 });
+    expect(progress[0].bytesRead).toBeLessThan(progress[0].totalBytes!);
+    expect(execute).toHaveBeenCalledOnce();
+  });
+
+  it('表头已取样，首批待写时文件变化也须先于连接拒绝', async () => {
+    const filePath = createFile('preconnect.csv', 'id\n1\n2\n');
+    const { preview } = await readPreview(filePath);
+    const worker = runImport({ filePath, format: 'csv', hasHeader: true, columns: [integer('id')], batchSize: 1,
+      sourceVersion: preview!.sourceVersion }, undefined, { sourceStream() {
+        renameSync(filePath, filePath + '.other');
+        return Readable.from([Buffer.from('id\n1\n2\n')]);
+      } });
+    expect(await worker.result).toMatchObject(changed);
+    expect(worker.connectWorker).not.toHaveBeenCalled();
+  });
+
+  it('JSON 读取期间改写为无效文件时，预览和写入均应提示重新预检', async () => {
+    const filePath = createFile('torn.json', '[{"id":1}]');
+    const hooks = { afterOpen: () => writeFileSync(filePath, '[') };
+    const preview = runWorker('./import-preview-worker.cjs', { filePath, maxRows: 2 }, undefined, hooks);
+    expect(await preview.result).toMatchObject({ code: 'SOURCE_CHANGED', error: expect.stringContaining('重新预检') });
+    writeFileSync(filePath, '[{"id":2}]');
+    const worker = runImport({ filePath, format: 'json', hasHeader: false, columns: [integer('id')] }, undefined, hooks);
+    expect(await worker.result).toMatchObject(changed);
+    expect(worker.connectWorker).not.toHaveBeenCalled();
+  });
+});
 
 describe('导入工作线程的目标名称', () => {
   for (const format of ['csv', 'json'] as const) {

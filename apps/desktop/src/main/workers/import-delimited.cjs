@@ -3,23 +3,10 @@
 const { createReadStream } = require('node:fs');
 const { stat } = require('node:fs/promises');
 const { createDelimitedParser, normalizeEncoding, sniffDelimiter, sniffEncoding, utf8BomLength } = require('@dbstudio/core-import');
-const { assertUnchanged, sourceStream } = require('./import-source.cjs');
+const { readFailure, sourceStream } = require('./import-source.cjs');
 
 const READ_CHUNK_BYTES = 64 * 1024;
 const PREVIEW_BYTES = 4 * 1024 * 1024;
-
-// 文件在两块之间被改写时，断开的字符或引号可能先触发解析错误。
-// 只对普通导入核对版本。预览未打开版本源，重试读的是与原路径无关的快照。
-function readFailure(error, source) {
-  if (source?.version) {
-    try {
-      assertUnchanged(source);
-    } catch (checkError) {
-      if (checkError.code === 'SOURCE_CHANGED') return checkError;
-    }
-  }
-  return error;
-}
 
 /** 同一条字节流先看前缀再继续消费，既不重新读取前缀，也不等待全文件。 */
 async function openDelimitedReader(filePath, {
