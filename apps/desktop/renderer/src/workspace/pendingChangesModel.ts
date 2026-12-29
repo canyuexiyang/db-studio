@@ -1,4 +1,4 @@
-import { locateColumns, quoteChangeText, type BlankRowEdit } from '@dbstudio/core-mutation';
+import { buildDuplicateRowPlan, locateColumns, quoteChangeText, type BlankRowEdit } from '@dbstudio/core-mutation';
 import { validateCellValue, type PastePlan } from '@dbstudio/core-clipboard';
 import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
 import type { CellValue } from '@dbstudio/core-ipc-codec';
@@ -277,6 +277,37 @@ export function applyBlankRowDraft(source: GridDataSource, edits: readonly Blank
   }
   applyEditEntry(entry, 'redo', source);
   return entry;
+}
+
+/** 已加载行复制库中原值。追加行没有原始载荷，只复制实际存在的草稿格。 */
+export function applyDuplicateRowDraft(source: GridDataSource, table: TableMeta, from: number) {
+  const row = source.totalRows;
+  if (!Number.isInteger(from) || from < 0 || from >= row) {
+    return { ok: false as const, reason: '请重新选择要复制的行' };
+  }
+  const draft = from >= source.rowCount;
+  // 主键与 PostgreSQL 可插入列仍由核心判定。草稿的值和标记在下方一同取出。
+  const plan = buildDuplicateRowPlan(table, draft ? [] : table.columns.map((_, col) => source.raw(from, col)));
+  if (plan.rejected) return { ok: false as const, reason: plan.rejected };
+
+  const blank = draft && source.isBlankRow(from);
+  const entry: EditEntry = {
+    label: '复制行',
+    changes: [],
+    rowDelta: { before: source.extraRows, after: source.extraRows + 1 },
+  };
+  if (blank) entry.blankMarks = [{ row, before: false, after: true }];
+  for (const { col, kind, value, reason } of plan.edits) {
+    // 显式空白行沿用默认值。普通复制行仍保留自增列的空占位，避免空复制变成默认插入。
+    if (blank && kind === 'auto-skip') continue;
+    const state = draft && kind === 'copy'
+      ? source.snapshotCell(from, col)
+      : { value: value as string | null, valueKind: 'literal' as const, invalid: reason };
+    if (state) entry.changes.push({ row, col, before: null, after: { row, col, ...state } });
+  }
+  if (!blank && !entry.changes.length) return { ok: false as const, reason: '该行没有可复制的内容' };
+  applyEditEntry(entry, 'redo', source);
+  return { ok: true as const, entry, summary: plan.summary };
 }
 
 export function applyPasteDraft(source: GridDataSource, table: TableMeta, plan: PastePlan) {

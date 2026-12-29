@@ -81,7 +81,7 @@ import type { SqlFileActionsHandle } from './editor/SqlEditorPanel';
 import { resolveResultLocation } from './editor/resultCell';
 import { PendingChangesModal } from './workspace/PendingChangesModal';
 import {
-  applyBlankRowDraft, applyDraftBatch, adjacentPendingChange, collectPendingChanges, revertPendingChange, type PendingChangeTarget,
+  applyBlankRowDraft, applyDuplicateRowDraft, applyDraftBatch, adjacentPendingChange, collectPendingChanges, revertPendingChange, type PendingChangeTarget,
   applyCellDraft, applyPasteDraft, pasteSaveError, blankRowFocusColumn, type BlankRowFocus,
 } from './workspace/pendingChangesModel';
 // V7 目标库选择：组件很小，静态引入（避免弹窗加载间隙布局塌陷，不进 lazy）
@@ -115,7 +115,6 @@ import {
 import { cellFilterNotice, planCellFilterValue, planQuickFilterAppend, type CellFilterInput } from './grid/filterBarModel';
 import {
   buildMutationPlan,
-  buildDuplicateRowPlan,
   isEditable,
   locateColumns,
   locateStrategy,
@@ -2723,47 +2722,26 @@ export function App() {
     (tabId: string, source: GridDataSource, row: number) => {
       const tab = currentEditTable(tabId, source);
       if (!tab) return;
-      if (tab.table.postgres ? !tab.table.postgres.canInsert || readOnlyConns[tab.connId] : !isEditable(tab.table)) {
-        setToast('该表无主键/唯一键，网格只读，不支持复制行');
+      if (readOnlyConns[tab.connId]) {
+        setToast('该连接为只读模式，不支持复制行');
         return;
       }
-      const plan = buildDuplicateRowPlan(
-        tab.table,
-        // 原始行值（不含脏覆盖）——复制的是库里的现状
-        tab.table.columns.map((_, c) => source.raw(row, c)),
-      );
-      if (plan.rejected) {
-        setToast(plan.rejected);
+      if (tab.table.postgres && pgCatalogRef.current[tab.connId]?.activeDatabase !== tab.database) {
+        setToast('请切回此表所在的 PostgreSQL 数据库后再复制行');
         return;
       }
-      /**
-       * 🔴 追加位置必须用 `totalRows`（已加载 + 已追加），**不能用 `rowCount`**。
-       *
-       * `rowCount` 只有**已加载**的行数，不含追加行：连续两次追加会算出同一个行号，
-       * 第二次把第一次的脏单元格整个覆盖掉 —— 用户看到「按了两次 ⌘D 只多一行」。
-       * 粘贴路径此前用 `plan.appendedRows` 绕过了这个坑，复制行/新增行没有。
-       */
-      const newRow = source.totalRows;
-      for (const e of plan.edits) {
-        // needs-input 列（非自增主键）带 reason → 格子标红提示；值保持原始类型
-        source.setDirty(newRow, e.col, e.value as string | null, e.reason);
+      const result = applyDuplicateRowDraft(source, tab.table, row);
+      if (!result.ok) {
+        setToast(result.reason);
+        return;
       }
-      source.setExtraRows(source.extraRows + 1);
-      // T38：行级动作同样进撤销栈（撤销会连行数一起退回）
-      historyFor(tabId).push({
-        label: '复制行',
-        changes: plan.edits.map(({ col, value, reason }) => ({
-          row: newRow, col, before: null,
-          after: { row: newRow, col, value: value as string | null, valueKind: 'literal', invalid: reason },
-        })),
-        rowDelta: { before: source.extraRows - 1, after: source.extraRows },
-      });
+      historyFor(tabId).push(result.entry);
       ws.patchTable(tabId, { dirtyCount: source.dirtyCount });
       rerender();
-      setToast(plan.summary);
+      setToast(result.summary);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [ws, currentEditTable, readOnlyConns],
+    [ws, currentEditTable, readOnlyConns, pgCatalogRef],
   );
 
   // ---- T19：新增空白行 —— buildBlankRowPlan 构造一列值都没有的追加行 ----
