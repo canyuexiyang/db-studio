@@ -1,10 +1,10 @@
 import { buildDuplicateRowPlan, locateColumns, quoteChangeText, type BlankRowEdit } from '@dbstudio/core-mutation';
-import { validateCellValue, type PastePlan } from '@dbstudio/core-clipboard';
+import { isIntegerType, validateCellValue, type PastePlan } from '@dbstudio/core-clipboard';
 import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
 import type { CellValue } from '@dbstudio/core-ipc-codec';
 import { displayValue } from '../grid/conflictProbe';
 import { applyEditEntry, type CellChange, type CellState, type CellValueKind, type EditEntry } from '../grid/editHistory';
-import { cellKey, type GridDataSource } from '../grid/useGridData';
+import { cellKey, type DirtyCell, type GridDataSource } from '../grid/useGridData';
 import type { WorkspaceTab } from './useWorkspaceTabs';
 import { canWritePgCell } from './editability';
 
@@ -328,18 +328,49 @@ export function pasteSaveError(dirty: readonly { pasteIssue?: true }[]): string 
   return count ? `粘贴数据有 ${count} 处错误，请修正标红的单元格后再保存` : null;
 }
 
-/** 单格与批量修订共用。只重验尚未修正的粘贴问题，手动编辑的值不经粘贴转换。 */
+/** 未填必填列和待补主键的空占位仍交给预演逐行说明。 */
+export function draftSaveError(dirty: readonly DirtyCell[]): string | null {
+  if (dirty.some(cell => cell.invalid && !cell.pasteIssue && cell.value !== null)) {
+    return '输入的整数有误，请修正标红的单元格后再保存';
+  }
+  return pasteSaveError(dirty);
+}
+
+/** 校验用十进制整数副本，不改草稿。只认 ASCII 空白，不经浮点数或 BigInt。 */
+function parseIntegerInput(value: string, column: ColumnMeta) {
+  const whole = /^[\t-\r ]*([+-]?[0-9]+)(?:\.0+)?[\t-\r ]*$/.exec(value)?.[1];
+  if (!whole) return { value, invalid: '请填写十进制整数，小数部分只能为零' };
+  const digits = whole.replace(/^[+-]?0*/, '');
+  const integer = digits ? (whole.startsWith('-') ? '-' + digits : digits) : '0';
+  return { value: integer, invalid: validateCellValue(integer, column) };
+}
+
+/** 超长整数文本可能令 MySQL 预处理参数转为浮点数。以 DECIMAL 最大精度 65 位为保守界限，
+ * 仅对赋值的新值缩短冗余写法。定位、冲突检查的原值以及用户草稿均不经过这里。 */
+export function gridAssignmentValue(column: ColumnMeta | undefined, cell: DirtyCell): string | null {
+  const { value, valueKind } = cell;
+  if (typeof value !== 'string' || value.length <= 65 || valueKind === 'sql-expr' || cell.invalid ||
+      !column || column.postgres || !isIntegerType(column.dataType)) return value;
+  const parsed = parseIntegerInput(value, column);
+  return parsed.invalid ? value : parsed.value;
+}
+
+/** 单格与批量修订共用，手动编辑的值不经粘贴转换。 */
 export function applyCellDraft(
   source: GridDataSource, column: ColumnMeta | undefined,
   row: number, col: number, value: string | null, valueKind: CellValueKind = 'literal',
 ): CellChange {
   const before = source.snapshotCell(row, col);
-  const invalid = before?.pasteIssue && valueKind === 'literal'
-    ? (column ? validateCellValue(value, column) : before.invalid) : null;
   const after: CellState = { row, col, value, valueKind };
-  if (invalid) {
-    after.invalid = invalid;
-    after.pasteIssue = true;
+  if (valueKind === 'literal' && value !== null && column && !column.postgres && isIntegerType(column.dataType)) {
+    const { invalid } = parseIntegerInput(value, column);
+    if (invalid) after.invalid = invalid;
+  } else if (valueKind === 'literal' && before?.pasteIssue) {
+    const invalid = column ? validateCellValue(value, column) : before.invalid;
+    if (invalid) {
+      after.invalid = invalid;
+      after.pasteIssue = true;
+    }
   }
   source.setDirty(row, col, value, after.invalid, valueKind, after.pasteIssue);
   return { row, col, before: before ? { row, col, ...before } : null, after };
