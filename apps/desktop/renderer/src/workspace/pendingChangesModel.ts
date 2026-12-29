@@ -1,5 +1,5 @@
 import { buildDuplicateRowPlan, locateColumns, quoteChangeText, type BlankRowEdit } from '@dbstudio/core-mutation';
-import { isIntegerType, validateCellValue, type PastePlan } from '@dbstudio/core-clipboard';
+import { baseType, isIntegerType, validateCellValue, type PastePlan } from '@dbstudio/core-clipboard';
 import type { ColumnMeta, TableMeta } from '@dbstudio/core-schema-cache';
 import type { CellValue } from '@dbstudio/core-ipc-codec';
 import { displayValue } from '../grid/conflictProbe';
@@ -330,9 +330,8 @@ export function pasteSaveError(dirty: readonly { pasteIssue?: true }[]): string 
 
 /** 未填必填列和待补主键的空占位仍交给预演逐行说明。 */
 export function draftSaveError(dirty: readonly DirtyCell[]): string | null {
-  if (dirty.some(cell => cell.invalid && !cell.pasteIssue && cell.value !== null)) {
-    return '输入的整数有误，请修正标红的单元格后再保存';
-  }
+  const issue = dirty.find(cell => cell.invalid && !cell.pasteIssue && cell.value !== null);
+  if (issue) return issue.invalid + '，请修正标红的单元格后再保存';
   return pasteSaveError(dirty);
 }
 
@@ -345,14 +344,42 @@ function parseIntegerInput(value: string, column: ColumnMeta) {
   return { value: integer, invalid: validateCellValue(integer, column) };
 }
 
-/** 超长整数文本可能令 MySQL 预处理参数转为浮点数。以 DECIMAL 最大精度 65 位为保守界限，
- * 仅对赋值的新值缩短冗余写法。定位、冲突检查的原值以及用户草稿均不经过这里。 */
-export function gridAssignmentValue(column: ColumnMeta | undefined, cell: DirtyCell): string | null {
+function parseDecimalInput(value: string, column: ColumnMeta) {
+  // 数字部分不可为空，避免长串空白在首尾两个空白匹配之间反复分配。
+  const parts = /^[\t-\r ]*([+-]?)([0-9]+(?:\.[0-9]*)?|\.[0-9]+)[\t-\r ]*$/.exec(value);
+  if (!parts) return { value, invalid: '请填写十进制定点数' };
+  const [digits, fraction = ''] = parts[2].split('.');
+  const whole = digits.replace(/^0+/, '') || '0';
+  // 从末位倒走，避免长串零后接非零数位时正则反复回扫。
+  let end = fraction.length;
+  while (end && fraction[end - 1] === '0') end--;
+  const sign = parts[1] === '-' && (whole !== '0' || end > 0) ? '-' : '';
+  const decimal = sign + whole + (end ? '.' + fraction.slice(0, end) : '');
+  return { value: decimal, invalid: validateCellValue(decimal, column) };
+}
+
+function parseNumericInput(column: ColumnMeta, value: string, includeDecimal: boolean) {
+  if (column.postgres) return null;
+  if (isIntegerType(column.dataType)) return parseIntegerInput(value, column);
+  if (includeDecimal) {
+    const type = baseType(column.dataType);
+    if (type === 'decimal' || type === 'numeric') return parseDecimalInput(value, column);
+  }
+  return null;
+}
+
+/** 超长数值文本可能令 MySQL 预处理参数转为浮点数。旧两参调用只处理整数。
+ * 有效的 65 位数字加上符号、小数点仍可超过 65 字符，不能截断。 */
+export function gridAssignmentValue(column: ColumnMeta | undefined, cell: DirtyCell, includeDecimal = false) {
   const { value, valueKind } = cell;
-  if (typeof value !== 'string' || value.length <= 65 || valueKind === 'sql-expr' || cell.invalid ||
-      !column || column.postgres || !isIntegerType(column.dataType)) return value;
-  const parsed = parseIntegerInput(value, column);
-  return parsed.invalid ? value : parsed.value;
+  if (typeof value !== 'string' || value.length <= 65 || valueKind === 'sql-expr' || cell.invalid || !column) return value;
+  const parsed = parseNumericInput(column, value, includeDecimal);
+  return parsed && !parsed.invalid ? parsed.value : value;
+}
+
+/** 只用于 MySQL 的新值，定位、冲突检查的原值以及用户草稿均不经过这里。 */
+export function draftAssignmentValue(column: ColumnMeta | undefined, cell: DirtyCell) {
+  return gridAssignmentValue(column, cell, true);
 }
 
 /** 单格与批量修订共用，手动编辑的值不经粘贴转换。 */
@@ -362,14 +389,18 @@ export function applyCellDraft(
 ): CellChange {
   const before = source.snapshotCell(row, col);
   const after: CellState = { row, col, value, valueKind };
-  if (valueKind === 'literal' && value !== null && column && !column.postgres && isIntegerType(column.dataType)) {
-    const { invalid } = parseIntegerInput(value, column);
-    if (invalid) after.invalid = invalid;
-  } else if (valueKind === 'literal' && before?.pasteIssue) {
-    const invalid = column ? validateCellValue(value, column) : before.invalid;
-    if (invalid) {
-      after.invalid = invalid;
-      after.pasteIssue = true;
+  if (valueKind === 'literal') {
+    // 旧粘贴草稿可能只有裸 numeric，缺精度时沿用原来的修订提示。
+    const parsed = column && value !== null
+      ? parseNumericInput(column, value, !before?.pasteIssue || column.dataType.includes('(')) : null;
+    if (parsed) {
+      if (parsed.invalid) after.invalid = parsed.invalid;
+    } else if (before?.pasteIssue) {
+      const invalid = column ? validateCellValue(value, column) : before.invalid;
+      if (invalid) {
+        after.invalid = invalid;
+        after.pasteIssue = true;
+      }
     }
   }
   source.setDirty(row, col, value, after.invalid, valueKind, after.pasteIssue);

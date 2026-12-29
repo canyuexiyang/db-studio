@@ -82,7 +82,7 @@ import { resolveResultLocation } from './editor/resultCell';
 import { PendingChangesModal } from './workspace/PendingChangesModal';
 import {
   applyBlankRowDraft, applyDuplicateRowDraft, applyDraftBatch, adjacentPendingChange, collectPendingChanges, revertPendingChange, type PendingChangeTarget,
-  applyCellDraft, applyPasteDraft, draftSaveError, gridAssignmentValue, blankRowFocusColumn, type BlankRowFocus,
+  applyCellDraft, applyPasteDraft, draftSaveError, draftAssignmentValue, blankRowFocusColumn, type BlankRowFocus,
 } from './workspace/pendingChangesModel';
 // V7 目标库选择：组件很小，静态引入（避免弹窗加载间隙布局塌陷，不进 lazy）
 import { useTransferTasks, TransferTaskButton, TransferTaskCenter } from './transfer/TransferTaskCenter';
@@ -2436,7 +2436,7 @@ export function App() {
     const appended = new Map<number, Record<string, unknown>>();
     const appendedKinds = new Map<number, Record<string, 'literal' | 'sql-expr'>>();
     for (const d of dirty) {
-      const newValue = table.postgres ? d.value : gridAssignmentValue(table.columns[d.col], d);
+      const newValue = table.postgres ? d.value : draftAssignmentValue(table.columns[d.col], d);
       if (d.row >= source.rowCount) {
         const bucket = appended.get(d.row) ?? (table.postgres ? Object.create(null) : {});
         bucket[d.column] = newValue;
