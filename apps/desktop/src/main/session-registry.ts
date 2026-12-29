@@ -35,6 +35,7 @@ import { describeMongoError, MongoWorkspaceError } from './mongo-errors.js';
 import { MongoWorkspace, type MongoContext, type MongoSessionDriver } from './mongo-workspace.js';
 import type { PgCatalogCache } from './pg-catalog-cache.js';
 import { connectionCredentialsChanged, connectionTargetChanged } from '../shared/connection-target.js';
+import { buildRenameTableSql } from '../shared/mysql-object-names.js';
 import { logger } from './logger.js';
 import { executePgPlan, preparePgPlan, type PgMutationPlan } from './pg-mutation-plan.js';
 import {
@@ -2110,7 +2111,7 @@ export class SessionRegistry {
             s.currentDb = changeDb;
           }
           if (opts.gridTarget && !cancelled) {
-            await checkGridTarget(driver, opts.gridTarget, systemRead && guard?.allowed === true);
+            await checkMysqlTarget(driver, opts.gridTarget, systemRead && guard?.allowed === true ? 'system-read' : 'existing');
           }
         } catch (error) {
           if (!cancelled || !isQueryInterrupted(error)) throw error;
@@ -2267,7 +2268,7 @@ export class SessionRegistry {
   /**
    * 应用一个 mutation 计划（保存预演确认后）。
    *
-   * 网格写入按事务回滚。MySQL DDL 会隐式提交，目录删除或清空每次只处理一张表。
+   * 网格写入按事务回滚。MySQL DDL 会隐式提交，目录删除、清空和重命名每次只处理一张表。
    * 只读连接在这里【再拦一次】 —— 纵深防御，不依赖调用方自觉。
    *
    * 🔴 T08/R15：逐条核对预期影响行数。
@@ -2298,16 +2299,33 @@ export class SessionRegistry {
     }
 
     // 目录操作的声明必须先于空计划快捷返回做校验。DDL 隐式提交，不能事后靠行数判定冲突。
+    let renameTo: string | undefined;
     if (tableDdl !== undefined) {
       const st = Array.isArray(statements) && statements.length === 1 ? statements[0] : undefined;
       if (mode !== 'ddl' || gridTable !== undefined || identifierIssue(database) ||
-          (tableDdl?.action !== 'drop' && tableDdl?.action !== 'truncate') || !validTableDdlTarget(tableDdl.table) ||
+          (tableDdl?.action !== 'drop' && tableDdl?.action !== 'truncate' && tableDdl?.action !== 'rename') ||
+          !validTableDdlTarget(tableDdl.table) || (tableDdl.action !== 'rename' && 'newName' in tableDdl) ||
           !st || !Array.isArray(st.params) || st.params.length || st.kind !== undefined ||
           (st.expect !== undefined && st.expect !== 'any')) {
-        throw new SessionError('VALIDATION', '目录操作需提供完整表结构和单条删除或清空语句，请刷新表结构后重试。');
+        throw new SessionError('VALIDATION', '目录操作需提供完整表结构和单条删除、清空或重命名语句，请刷新表结构后重试。');
       }
-      const verb = tableDdl.action === 'drop' ? 'DROP' : 'TRUNCATE';
-      const sql = `${verb} TABLE ${quoteQualified([database, tableDdl.table.name])}`;
+      let sql: string;
+      if (tableDdl.action === 'rename') {
+        // 预演已经裁剪了新名称。旧名称只按目录原文匹配，不对它套用新名称规则。
+        renameTo = tableDdl.newName;
+        if (identifierIssue(renameTo) || renameTo !== renameTo.trim() || renameTo === tableDdl.table.name ||
+            /[\p{Cc}\p{Cs}]/u.test(renameTo)) {
+          throw new SessionError('VALIDATION', '预演中的新表名无效或与原表名相同。');
+        }
+        try {
+          sql = buildRenameTableSql(database, tableDdl.table.name, renameTo);
+        } catch (error) {
+          throw new SessionError('VALIDATION', error instanceof Error ? error.message : '新表名无效');
+        }
+      } else {
+        const verb = tableDdl.action === 'drop' ? 'DROP' : 'TRUNCATE';
+        sql = `${verb} TABLE ${quoteQualified([database, tableDdl.table.name])}`;
+      }
       if (st.sql !== sql) throw new SessionError('VALIDATION', '语句与预演的操作或目标表不一致。');
       // 只保留已校验的值，异步复核期间调用方改动原数组不能改变待执行语句。
       statements = [{ sql, params: [] }];
@@ -2368,12 +2386,13 @@ export class SessionRegistry {
           // 只有网格写入才取事务期元数据锁。DDL 隐式提交，不能靠这个锁保证原子性，
           // 也不额外要求用户拥有 SELECT 权限。两条路径都在当前会话串行区直接回源。
           if (target) await driver.query(`SELECT 1 FROM ${target} LIMIT 0`);
-          await checkGridTarget(driver, { database, table: expected.name, kind: 'table' });
+          await checkMysqlTarget(driver, { database, table: expected.name, kind: 'table' });
           const live = await driver.introspect([database], expected.name);
           if (tableDdl) {
             if (!matchesCatalogTable(database, expected, live) || live[0].tables[0].comment !== expected.comment) {
               throw tableDdlChanged();
             }
+            if (renameTo !== undefined) await checkMysqlTarget(driver, { database, table: renameTo }, 'rename-target');
           } else if (!matchesGridTable(database, expected, live)) throw gridSchemaChanged();
           if (s.driver !== driver) throw new SessionError('NOT_CONNECTED', '连接已变化，请重新预演');
           if (this.readOnlyProvider?.(connId) ?? s.cfg.readOnly) {
@@ -2530,15 +2549,22 @@ const CONNECTION_LOST_CODES: ReadonlySet<string> = new Set([
  * INFORMATION_SCHEMA 只列永久表。当前会话即使写了完整库名，仍可能命中同名临时表。
  * 每次在业务连接的串行区内核对，不能缓存，也不把定义原文传出或写入日志。
  */
-async function checkGridTarget(
-  driver: DriverLike, { database, table, kind }: GridTarget, systemRead = false,
+async function checkMysqlTarget(
+  driver: DriverLike, { database, table, kind }: GridTarget,
+  purpose: 'existing' | 'system-read' | 'rename-target' = 'existing',
 ): Promise<void> {
+  const systemRead = purpose === 'system-read';
   let result: QueryResult;
   try {
     result = await driver.query('SHOW CREATE TABLE ' + quoteQualified([database, table]));
   } catch (error) {
-    // 视图只获 SELECT 权限时 SHOW VIEW 会被拒绝。仅在明确为目录视图时保留原先的只读查询。
     const e = error as { code?: string; message?: string } | null;
+    if (purpose === 'rename-target') {
+      // 只认本次 SHOW 的明确不存在错误。权限不足、取消、网络异常或模糊文本都不能证明名称空闲。
+      if (e?.code === 'ER_NO_SUCH_TABLE') return;
+      throw error;
+    }
+    // 视图只获 SELECT 权限时 SHOW VIEW 会被拒绝。仅在明确为目录视图时保留原先的只读查询。
     if (e?.code === 'ER_TABLEACCESS_DENIED_ERROR' && /^SHOW VIEW\b/i.test(e.message ?? '')) {
       // 精确计数没有传入对象类型，只有遇到此项权限错误才查单表目录。
       if (!kind) {
@@ -2551,18 +2577,25 @@ async function checkGridTarget(
   }
 
   // SHOW CREATE TABLE 对视图返回 Create View，不能只取固定列号或搜索注释中的关键词。
-  const tableIndex = result.fields.findIndex(f => f.name === SHOW_CREATE_DDL_COLUMN.table);
-  const viewIndex = result.fields.findIndex(f => f.name === SHOW_CREATE_DDL_COLUMN.view);
-  const ddl = result.rows[0]?.[tableIndex >= 0 ? tableIndex : viewIndex];
-  if (typeof ddl === 'string' && result.rows.length === 1) {
+  const fields = Array.isArray(result?.fields) ? result.fields : [];
+  const tableIndex = fields.findIndex(f => f?.name === SHOW_CREATE_DDL_COLUMN.table);
+  const viewIndex = fields.findIndex(f => f?.name === SHOW_CREATE_DDL_COLUMN.view);
+  const ddl = result?.rows?.[0]?.[tableIndex >= 0 ? tableIndex : viewIndex];
+  if (typeof ddl === 'string' && Array.isArray(result.rows) && result.rows.length === 1) {
     if (/^CREATE\s+TEMPORARY\s+TABLE\s/i.test(ddl)) {
+      if (purpose === 'rename-target') {
+        throw new SessionError('SCHEMA_CHANGED', '当前连接已有同名临时表。请先处理临时表或更换新表名。');
+      }
       // INFORMATION_SCHEMA 不允许用户建表。MySQL 8.4 中 ENGINES 使用临时表描述，
       // CHARACTER_SETS 等返回系统视图。仅该库通过只读守卫的目录查询可兼容，写入无例外。
       if (systemRead && tableIndex >= 0 && viewIndex < 0) return;
       throw new SessionError('SCHEMA_CHANGED', '当前连接的同名临时表遮住了原表。请先处理临时表，再刷新数据。');
     }
-    if (tableIndex >= 0 && viewIndex < 0 && kind !== 'view' && /^CREATE\s+TABLE\s/i.test(ddl)) return;
-    if (viewIndex >= 0 && tableIndex < 0 && (kind !== 'table' || systemRead) && /^CREATE\s/i.test(ddl)) return;
+    const isTable = tableIndex >= 0 && viewIndex < 0 && /^CREATE\s+TABLE\s/i.test(ddl);
+    const isView = viewIndex >= 0 && tableIndex < 0 && /^CREATE\s/i.test(ddl);
+    if (purpose === 'rename-target') {
+      if (isTable || isView) throw new SessionError('SCHEMA_CHANGED', '已存在同名表或视图，请刷新表结构或更换新表名。');
+    } else if ((isTable && kind !== 'view') || (isView && (kind !== 'table' || systemRead))) return;
   }
   throw new SessionError('SCHEMA_CHANGED', '无法确认目标表，请刷新表结构后重试。');
 }

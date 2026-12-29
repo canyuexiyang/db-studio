@@ -1060,6 +1060,128 @@ describe('写操作（单事务）', () => {
     await registry.connect(cfg(), 'pwd');
   });
 
+  describe('目录重命名在同一会话核对源表和新名称', () => {
+    const original = SCHEMA[0].tables[0];
+    const ddl = 'RENAME TABLE `app_db`.`order` TO `app_db`.`new`;';
+    const dest = 'SHOW CREATE TABLE `app_db`.`new`';
+    const source = ['START TRANSACTION', 'USE `app_db`', 'SHOW CREATE TABLE `app_db`.`order`'];
+    const calls = () => driver.calls.map(c => c.sql);
+    const absent = () => Object.assign(new Error('missing'), { code: 'ER_NO_SUCH_TABLE' });
+    const rename = () => registry.applyMutation('c1', 'app_db', [{ sql: ddl, params: [] }], 'ddl',
+      undefined, { action: 'rename', table: original, newName: 'new' });
+
+    it.each([
+      ['sales.detail:01', 'where', '`sales.detail:01`', '`where`'],
+      ["汉字`' 字段", "汉字`' 新?", "`汉字``' 字段`", "`汉字``' 新?`"],
+      ['order', 'Order', '`order`', '`Order`'],
+      ['order', '表'.repeat(64), '`order`', '`' + '表'.repeat(64) + '`'],
+    ])('无主键、含隐藏列，核对 %s → %s 的限定名，按原文执行一次', async (name, newName, from, to) => {
+      const table = structuredClone(original);
+      table.name = name;
+      table.columns[0].isPrimaryKey = table.columns[0].autoIncrement = false;
+      table.columns[1].mysqlInvisible = true;
+      const prefix = ['START TRANSACTION', 'USE `a``b`', 'SHOW CREATE TABLE `a``b`.' + from];
+      const last = 'SHOW CREATE TABLE `a``b`.' + to;
+      const sql = 'RENAME TABLE `a``b`.' + from + ' TO `a``b`.' + to + ';';
+      driver.throwOn = query => query === last ? absent() : null;
+      const read = vi.spyOn(driver as DriverLike, 'introspect').mockImplementationOnce(async () => {
+        expect(calls()).toEqual(prefix);
+        return [{ ...SCHEMA[0], name: 'a`b', tables: [{ ...table, estimatedRows: 0 }] }];
+      });
+      const r = await registry.applyMutation('c1', 'a`b', [{ sql, params: [], expect: 'any' }],
+        'ddl', undefined, { action: 'rename', table, newName });
+      expect(r).toMatchObject({ committed: true, outcome: 'ok' });
+      expect(read).toHaveBeenCalledExactlyOnceWith(['a`b'], name);
+      expect(calls()).toEqual([...prefix, last, sql, 'COMMIT']);
+    });
+
+    it('串行复核，等待时改动原请求不能替换已确认的新旧名称和 SQL', async () => {
+      const subject = { action: 'rename' as const, table: structuredClone(original), newName: 'new' };
+      const statements = [{ sql: ddl, params: [] }];
+      driver.throwOn = sql => sql === dest ? absent() : null;
+      vi.spyOn(driver, 'introspect').mockImplementationOnce(async () => {
+        expect(registry.stateOf('c1')).toBe('busy');
+        await expect(rename()).rejects.toMatchObject({ code: 'BUSY' });
+        subject.newName = 'other';
+        subject.table.name = 'another';
+        statements[0].sql = 'DROP TABLE `app_db`.`order`';
+        return SCHEMA;
+      });
+      await registry.applyMutation('c1', 'app_db', statements, 'ddl', undefined, subject);
+      expect(calls()).toEqual([...source, dest, ddl, 'COMMIT']);
+    });
+
+    it.each(['消失', '隐藏列', '表注释', '临时表'])('源表%s变化，拒绝且不探测新名称', async change => {
+      driver.introspectResult = structuredClone(SCHEMA);
+      const t = driver.introspectResult[0].tables[0];
+      if (change === '消失') driver.introspectResult = [];
+      if (change === '隐藏列') t.columns[1].mysqlInvisible = true;
+      if (change === '表注释') t.comment = 'changed';
+      if (change === '临时表') driver.gridDdl.ddl = 'CREATE TEMPORARY TABLE `order` (secret TEXT)';
+      await expect(rename()).rejects.toMatchObject({ code: 'SCHEMA_CHANGED',
+        message: expect.stringMatching(change === '临时表' ? /临时表/ : /刷新/) });
+      expect(calls()).toEqual([...source, 'ROLLBACK']);
+    });
+
+    it.each([
+      ['Create Table', 'CREATE TABLE `new` (secret TEXT) COMMENT="TEMPORARY TABLE"', /已存在|占用/],
+      ['Create View', 'CREATE VIEW `new` AS SELECT secret', /已存在|占用/],
+      ['Create Table', 'CrEaTe TEMPORARY TABLE `new` (secret TEXT)', /临时表/],
+      ['Create Table', 'secret', /无法确认/],
+      ['Create Table', null, /无法确认/],
+    ] as const)('新名称已有 %s，空或异常响应也不能视为可用 #%#', async (column, text, message) => {
+      driver.throwOn = sql => {
+        if (sql === dest) driver.gridDdl = { column, ddl: text };
+        return null;
+      };
+      const pending = rename();
+      await expect(pending).rejects.toMatchObject({ code: 'SCHEMA_CHANGED', message: expect.stringMatching(message) });
+      await expect(pending).rejects.not.toThrow('secret');
+      expect(calls()).toEqual([...source, dest, 'ROLLBACK']);
+    });
+
+    it.each([{ fields: undefined }, { fields: {} }, { rows: undefined }, { fields: [null] }, { rows: [] }])(
+      '新名称查询返回残缺响应 #%# 时明确要求刷新', async patch => {
+        const query = driver.query.bind(driver);
+        vi.spyOn(driver, 'query').mockImplementation(async (sql, params) => {
+          const result = await query(sql, params);
+          return sql === dest ? { ...result, ...patch } as QueryResult : result;
+        });
+        await expect(rename()).rejects.toMatchObject({ code: 'SCHEMA_CHANGED', message: expect.stringContaining('刷新') });
+        expect(calls()).toEqual([...source, dest, 'ROLLBACK']);
+      });
+
+    it.each(['ER_BAD_TABLE', 'ER_TABLEACCESS_DENIED_ERROR', 'ECONNRESET', 'ER_QUERY_INTERRUPTED', 'OTHER'])(
+      '新名称查询报 %s 时不能将错误消息当作名称空缺', async code => {
+        driver.throwOn = sql => sql === dest ? Object.assign(new Error(code === 'OTHER' ? 'Unknown table' : 'driver'), { code }) : null;
+        await expect(rename()).rejects.toMatchObject({ code: ['ER_BAD_TABLE', 'OTHER'].includes(code) ? 'SCHEMA_CHANGED' : code });
+        expect(calls()).toEqual([...source, dest, 'ROLLBACK']);
+        expect(registry.stateOf('c1')).toBe(code === 'ECONNRESET' ? 'disconnected' : 'connected');
+      });
+
+    it.each(['READ_ONLY', 'NOT_CONNECTED'])('新名称核对期间切换 %s 仍不能执行', async code => {
+      const query = driver.query.bind(driver);
+      vi.spyOn(driver, 'query').mockImplementation(async (sql, params) => {
+        const result = await query(sql, params);
+        if (sql === dest) {
+          if (code === 'READ_ONLY') registry.setReadOnlyProvider(() => true);
+          else await registry.disconnect('c1');
+          throw absent();
+        }
+        return result;
+      });
+      await expect(rename()).rejects.toMatchObject({ code });
+      expect(calls()).toEqual([...source, dest, 'ROLLBACK']);
+    });
+
+    it('最后一刻名称被占用时保留服务器错误，不再尝试执行', async () => {
+      const conflict = Object.assign(new Error('occupied'), { code: 'ER_TABLE_EXISTS_ERROR' });
+      driver.throwOn = sql => sql === dest ? absent() : sql === ddl ? conflict : null;
+      await expect(rename()).rejects.toBe(conflict);
+      expect(calls()).toEqual([...source, dest, ddl, 'ROLLBACK']);
+    });
+  });
+
   describe('目录删除与清空在同一会话复核预演目标', () => {
     const original = SCHEMA[0].tables[0];
     const ddl = 'DROP TABLE `app_db`.`order`';

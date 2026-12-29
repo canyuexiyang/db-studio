@@ -1201,6 +1201,55 @@ describe('写操作 handler', () => {
     await ipc.call(IPC.CONN_CONNECT, { id: 'c1' });
   });
 
+  describe('目录重命名从 IPC 传入同库目标和新名称', () => {
+    const sql = 'RENAME TABLE `app_db`.`order` TO `app_db`.`new`;';
+    const stmt = { sql, params: [] };
+    const subject = { action: 'rename', table: TABLE, newName: 'new' };
+    const request = { connId: 'c1', database: 'app_db', mode: 'ddl', tableDdl: subject, statements: [stmt] };
+    const dest = 'SHOW CREATE TABLE `app_db`.`new`';
+
+    it.each([
+      ...['order', ' new', 'new ', 'new.name', 'new:name', 'new/name', 'n\tew', 'n\0ew', 'n\new',
+        'n\u007few', 'n\u009few', 'n\ud800ew', 'n'.repeat(65), '', null, undefined, 1, ['new'], {}].map(newName => ({
+        tableDdl: { ...subject, newName },
+        statements: [{ ...stmt, sql: sql.replace('new', String(newName)) }],
+      })),
+      { tableDdl: { ...subject, action: 'drop' }, statements: [{ ...stmt, sql: 'DROP TABLE `app_db`.`order`' }] },
+      { tableDdl: { ...subject, newName: 'other' } }, { tableDdl: { ...subject, action: 'drop' } },
+      { statements: [] }, { statements: [stmt, stmt] }, { gridTable: TABLE }, { mode: 'grid-write' },
+      ...[{ sql: sql.slice(0, -1) }, { sql: sql.replace('`order`', '`other`') },
+        { sql: sql.replace('TO `app_db`', 'TO `other`') }, { sql: 'DROP TABLE `app_db`.`order`' },
+        { params: [0] }, { expect: 'one' }, { kind: 'delete' }].map(patch => ({ statements: [{ ...stmt, ...patch }] })),
+    ])('非法名称或预演不匹配 #%# 在发起任何查询前拒绝', async patch => {
+      await expect(ipc.call(IPC.MUTATION_APPLY, { ...request, ...patch })).resolves.toMatchObject({
+        ok: false, error: { code: 'VALIDATION' },
+      });
+      expect(driver.calls).toEqual([]);
+      expect(history.listHistory('c1', 10)).toEqual([]);
+    });
+
+    it('同名临时表拒绝且不记成功，解决后再次确认仅执行一次', async () => {
+      driver.introspectResult = [{ name: 'app_db', tables: [TABLE], charset: null, collation: null }];
+      driver.throwOn = q => {
+        if (q === dest) driver.gridDdl = 'CREATE TEMPORARY TABLE `new` (do_not_echo INT)';
+        return null;
+      };
+      const blocked = await ipc.call(IPC.MUTATION_APPLY, request);
+      expect(blocked).toMatchObject({ ok: false, error: { code: 'SCHEMA_CHANGED', message: expect.stringContaining('临时表') } });
+      expect(JSON.stringify(blocked)).not.toContain('do_not_echo');
+      expect(history.listHistory('c1', 10)).toEqual([]);
+      driver.gridDdl = 'CREATE TABLE `order` (id INT)';
+      driver.throwOn = q => {
+        if (q === dest) throw Object.assign(new Error('missing'), { code: 'ER_NO_SUCH_TABLE' });
+        return null;
+      };
+      await expect(ipc.call(IPC.MUTATION_APPLY, request)).resolves.toMatchObject({ ok: true, data: { committed: true } });
+      const prefix = ['START TRANSACTION', 'USE `app_db`', 'SHOW CREATE TABLE `app_db`.`order`', dest];
+      expect(driver.calls.map(c => c.sql)).toEqual([...prefix, 'ROLLBACK', ...prefix, sql, 'COMMIT']);
+      expect(history.listHistory('c1', 10)).toEqual([expect.objectContaining({ sql, success: true })]);
+    });
+  });
+
   describe('目录表危险操作必须对上原始预演', () => {
     const stmt = { sql: 'DROP TABLE `app_db`.`order`', params: [] };
     const origin = { action: 'drop', table: TABLE };

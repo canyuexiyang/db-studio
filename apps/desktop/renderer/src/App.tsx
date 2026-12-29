@@ -3961,7 +3961,10 @@ export function App() {
         return;
       }
       try {
-        await backend.mutationApply({ connId, database, statements: [{ sql, params: [] }], mode: 'ddl' });
+        await backend.mutationApply({
+          connId, database, statements: [{ sql, params: [] }], mode: 'ddl',
+          tableDdl: { action: 'rename', table, newName },
+        });
         setRenameTable(null);
         // 登记在刷新之前（同 submitCreateDb 的说明）；回执在刷新之后再说，否则被"已刷新"盖掉
         pendingRevealRef.current = `obj:${connId}:${database}:${newName}`;
