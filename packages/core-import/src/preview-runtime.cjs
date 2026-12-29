@@ -55,36 +55,39 @@ function normName(s) {
 
 function guessMapping(fileHeaders, tableColumns) {
   const notes = [];
-  const used = new Set();
-  const mapping = new Array(fileHeaders.length).fill(null);
-
+  const conflicts = [];
+  // 前导空格、引号可以是列名的一部分。先对全表判定规范化是否唯一，
+  // 再按源文件次序保留所有原名。缺失的目标名称仍交给标识符校验。
+  const available = new Set(tableColumns.map(c => c.name ?? ''));
   const byName = new Map();
-  tableColumns.forEach((c, i) => byName.set(normName(c.name), i));
-
-  fileHeaders.forEach((h, fi) => {
-    const ti = byName.get(normName(h));
-    if (ti !== undefined && !used.has(ti)) {
-      const name = tableColumns[ti].name ?? '';
-      mapping[fi] = name;
-      used.add(ti);
-      if (h !== name) notes.push(`「${h}」按名称匹配到列「${name}」`);
+  for (const name of available) {
+    const key = normName(name);
+    byName.set(key, byName.has(key) ? null : name);
+  }
+  const mapping = fileHeaders.map(h => available.delete(h) ? h : undefined);
+  fileHeaders.forEach((h, i) => {
+    if (mapping[i] !== undefined) return;
+    const name = byName.get(normName(h));
+    if (name === undefined) return;
+    if (available.delete(name)) {
+      mapping[i] = name;
+      notes.push(`「${h}」按名称匹配「${name}」`);
+    } else {
+      mapping[i] = null;
+      conflicts.push(`「${h}」${name === null ? '匹配多列' : '目标已占用'}，将被跳过`);
     }
   });
 
-  // 未匹配的表列按原始顺序只走一遍，避免每个文件列都从头寻找。
-  // null 专供用户跳过，缺失的目标名称以空串交给标识符校验。
-  const remaining = tableColumns.filter((_, i) => !used.has(i)).map(c => c.name ?? '');
+  // 只有完全无候选的文件列才按位置补齐。向导只展示前几项，优先报告冲突。
+  const remaining = [...available];
   let next = 0;
-  fileHeaders.forEach((h, fi) => {
-    if (mapping[fi] !== null) return;
-    if (next < remaining.length) {
-      const name = remaining[next++];
-      mapping[fi] = name;
-      notes.push(`「${h}」无同名列，按位置对齐到「${name}」`);
-    } else notes.push(`文件列「${h}」无表列可对齐，将被跳过`);
+  fileHeaders.forEach((h, i) => {
+    if (mapping[i] !== undefined) return;
+    const name = remaining[next++] ?? null;
+    mapping[i] = name;
+    notes.push(name === null ? `「${h}」无对应列，将被跳过` : `「${h}」按位置对齐「${name}」`);
   });
-
-  return { mapping, unmatchedTableColumns: remaining.slice(next), notes };
+  return { mapping, unmatchedTableColumns: remaining.slice(next), notes: conflicts.concat(notes) };
 }
 
 // ---------- INSERT 生成 ----------

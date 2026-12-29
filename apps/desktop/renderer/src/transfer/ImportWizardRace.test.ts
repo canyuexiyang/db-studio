@@ -73,6 +73,24 @@ function wizard(table = DEMO_TABLE_META, database = 'db') {
 }
 
 describe('导入向导校验目标标识符', () => {
+  it('表头冲突提示跳过，手动跳过另一列后预览与启动参数只包含剩余原名', async () => {
+    const columns = ['rate', ' rate', 'note', 'extra'].map(name => ({ ...DEMO_TABLE_META.columns[0], name, dataType: 'int' }));
+    const { peek, pick, click, render, start } = wizard({ ...DEMO_TABLE_META, name: 't', columns });
+    pick.mockResolvedValueOnce('rates.csv');
+    peek.mockResolvedValueOnce({ ...sample(), rows: [['RATE', 'rate', ' rate', 'Note'], ['9', '1', '2', '3']] });
+    start.mockResolvedValue({ jobId: 'mock' });
+    await click('import-pick-file');
+    expect(renderToStaticMarkup(render())).toMatch(/RATE[^<]*跳过/);
+    await click('重新自动映射');
+    find(render(), 'note')!.onChange!({ target: { value: '' } });
+    await click('import-next-3');
+    await click('import-preview-sql');
+    expect(renderToStaticMarkup(render())).toContain('INSERT INTO `db`.`t` (`rate`, ` rate`) VALUES (&#x27;1&#x27;, &#x27;2&#x27;);');
+    await click('import-next-4');
+    await click('import-confirm');
+    expect(start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ mapping: [null, 'rate', ' rate', null] }));
+  });
+
   const meta = (name: string, column: string) => ({ ...DEMO_TABLE_META, name,
     columns: [column, 'safe'].map(n => ({ ...DEMO_TABLE_META.columns[0], name: n, dataType: 'int' })) });
   const long = '列'.repeat(65);

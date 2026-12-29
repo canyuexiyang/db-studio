@@ -277,6 +277,55 @@ describe('sniffDelimiter', () => {
 });
 
 describe('guessMapping', () => {
+  const columns = (names: string[]) => names.map(name => C({ name }));
+  it.each(['rate', '税额', 'Σ', '__proto__', 'constructor', 'a.?`'])('文件中的原名 %s 与包含空格、单双引号的列逐一对应', name => {
+    const variants = [name, ' ' + name, "'" + name + "'", '"' + name + '"', name + "'", '"' + name];
+    for (const names of [variants, variants.slice().reverse()]) {
+      const cols = columns(names);
+      for (const headers of [variants, [name], variants.slice(1).reverse()]) {
+        const result = guessMapping(headers, cols);
+        expect(result.mapping).toEqual(headers);
+        expect(result.unmatchedTableColumns).toEqual(names.filter(n => !headers.includes(n)));
+        expect(result.notes).toEqual([]);
+        expect(runtime.guessMapping(headers, cols)).toEqual(result);
+      }
+    }
+  });
+  it.each([
+    { headers: [' A ', 'a'], names: ['a', 'other'], mapping: [null, 'a'] },
+    { headers: ['x', 'bill', 'bill'], names: ['bill', ' bill', 'note'], mapping: [' bill', 'bill', null] },
+    { headers: [' A '], names: [' a', 'a', 'memo'], mapping: [null] },
+    { headers: ['a', 'A'], names: [' a', 'a', 'memo'], mapping: ['a', null] },
+    { headers: ['X', 'x', 'other'], names: [' X', 'memo', 'extra'], mapping: [' X', null, 'memo'] },
+  ])('先保留全部原名，多义和已占用的候选绝不改按位置写入 $headers', ({ headers, names, mapping }) => {
+    const actual = guessMapping(headers, columns(names));
+    expect(actual.mapping).toEqual(mapping);
+    expect(actual.unmatchedTableColumns).toEqual(names.filter(n => !mapping.includes(n)));
+    expect(actual.notes.some(note => note.includes('跳过') && /占用|不唯一|多列/.test(note))).toBe(true);
+  });
+  it('无表头占位名及空标题仍按顺序补齐，保留后面规范化唯一命中的位置', () => {
+    const cols = columns(['cost', 'name', 'id']);
+    expect(guessMapping(['列 1', '列 2', '列 3'], cols).mapping).toEqual(['cost', 'name', 'id']);
+    expect(guessMapping(['', '', ' Cost '], cols).mapping).toEqual(['name', 'id', 'cost']);
+  });
+  it('CSV 解析后的真实引号、空格和跳过项在预览、流式和整批绑定中位置一致', () => {
+    const cols = columns(['rate', ' rate', '"rate"', "'rate'", 'unused']);
+    const rows = parseDelimited('rate, rate,"""rate""",\'rate\',rate\r\n1,2,3,4,5\r\n6,7,8,9,10', ',');
+    const preview = require_('./preview-runtime.cjs');
+    const { mapping } = preview.guessMapping(rows[0], cols);
+    expect(mapping).toEqual(['rate', ' rate', '"rate"', "'rate'", null]);
+    const opts = { hasHeader: true, withPreview: true };
+    const plan = buildInsertBatches('db', 't', rows, mapping, cols, opts);
+    const stream = runtime.createImportBatchBuilder('db', 't', mapping, cols, opts);
+    expect(plan.statements).toEqual([stream.buildStatement(rows.slice(1).map((row, i) => stream.prepareRow(row, i + 2)))]);
+    expect(plan.statements[0]).toEqual({
+      sql: 'INSERT INTO `db`.`t` (`rate`, ` rate`, `"rate"`, `\'rate\'`) VALUES (?, ?, ?, ?), (?, ?, ?, ?)',
+      params: ['1', '2', '3', '4', '6', '7', '8', '9'], rowCount: 2,
+      previewSql: 'INSERT INTO `db`.`t` (`rate`, ` rate`, `"rate"`, `\'rate\'`) VALUES ' +
+        "('1', '2', '3', '4'), ('6', '7', '8', '9');",
+    });
+  });
+
   it('同名匹配优先，忽略大小写与空白', () => {
     const cols = [C({ name: 'id', dataType: 'bigint' }), C({ name: 'Name' })];
     const r = guessMapping([' ID ', 'name'], cols);
