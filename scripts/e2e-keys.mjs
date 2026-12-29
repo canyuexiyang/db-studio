@@ -546,13 +546,13 @@ async function runChecks(page, electronApp, consoleErrors) {
     const cm = page.locator('.cm-content').first();
     await cm.click();
     /**
-     * 🔴 先清空编辑器再输入。
+     * 🔴 先按宿主平台的全选键，再清空编辑器并输入。
      *
      * `newQuery()` 会预填 `SELECT * FROM `（方便用户接着写表名），脚本直接 type
      * 就会拼成 `SELECT * FROM SELECT id FROM ...` —— 语法错误。而「结果页签 +1」
      * 依然成立（错误也是页签），所以这个坑只有断言「不是错误页签」时才暴露。
      */
-    await page.keyboard.press('Meta+a');
+    await page.keyboard.press('ControlOrMeta+a');
     await page.keyboard.press('Delete');
     await page.waitForTimeout(150);
     // 必须写全限定名：查询标签的默认库未必是临时库，裸 `orders` 会执行失败
@@ -561,7 +561,7 @@ async function runChecks(page, electronApp, consoleErrors) {
 
     const resultTabsBefore = await page.locator('.sql-tab').count();
 
-    await page.keyboard.press('Meta+r');
+    await page.keyboard.press('ControlOrMeta+r');
     await page.waitForTimeout(2500);
     // 🔴 原断言写成 `afterRun > 0 || resultTabsBefore >= 0` —— 右边恒真，等于没断。
     //    这里只问一件事：**结果页签确实多出来了**（真类名是 `.sql-tab`）。
@@ -573,25 +573,25 @@ async function runChecks(page, electronApp, consoleErrors) {
 
     // ⌘/ 行注释（不改语义，只看文档文本变化）
     await cm.click();
-    await page.keyboard.press('Meta+/');
+    await page.keyboard.press('ControlOrMeta+/');
     await page.waitForTimeout(300);
     const text = await page.locator('.cm-content').first().innerText();
     ok('K4.2 ⌘/ 给当前行加行注释', text.includes('--'), `首行=「${text.split('\n')[0]}」`);
 
-    await page.keyboard.press('Meta+z');
+    await page.keyboard.press('ControlOrMeta+z');
     await page.waitForTimeout(250);
 
     // ⌘⏎ 执行选中：先全选，再执行
-    await page.keyboard.press('Meta+a');
+    await page.keyboard.press('ControlOrMeta+a');
     const tabsBeforeSel = await page.locator('.sql-tab').count();
-    await page.keyboard.press('Meta+Enter');
+    await page.keyboard.press('ControlOrMeta+Enter');
     await page.waitForTimeout(2000);
     ok('K4.3 ⌘⏎ 执行选中也出结果页签', (await page.locator('.sql-tab').count()) > tabsBeforeSel,
       `结果页签 ${tabsBeforeSel} → ${await page.locator('.sql-tab').count()}`);
 
     // ⇧⌘X EXPLAIN
     await cm.click();
-    await page.keyboard.press('Shift+Meta+x');
+    await page.keyboard.press('Shift+ControlOrMeta+x');
     await page.waitForTimeout(2500);
     const explainTabs = await page.locator('.sql-tab-title', { hasText: '执行计划' }).count();
     ok('K4.4 ⇧⌘X 触发执行计划（出现「执行计划」页签，且不是错误页签）',

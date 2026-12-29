@@ -859,13 +859,13 @@ await withDesktopFixture({
     const content = page.locator('.cm-content');
     await content.click();
     // 固定初始选区。点击位置受窗口大小影响，直接逐键追加会插入默认 SQL 中间。
-    await page.keyboard.press('Meta+a');
+    await page.keyboard.press('ControlOrMeta+a');
     await page.keyboard.type('SELE');
     const suggestion = page.locator('.cm-tooltip-autocomplete .cm-completionLabel').filter({ hasText: /^SELECT$/ });
     await suggestion.first().waitFor({ timeout: 3500 });
     ok('输入触发补全下拉（E4）', await suggestion.count() > 0);
     await page.keyboard.press('Escape');
-    await page.keyboard.press('Meta+a');
+    await page.keyboard.press('ControlOrMeta+a');
     await page.keyboard.insertText('SELECT * FROM ');
     await page.keyboard.type('ord');
     await page.waitForFunction(() => document.querySelector('.cm-content')?.textContent === 'SELECT * FROM ord');

@@ -190,7 +190,7 @@ async function setupPage(context, { tabs, activeIndex = 0, mainWindow = true, pa
 
 async function enterSql(page, sql) {
   await editor(page).click();
-  await page.keyboard.press('Meta+a');
+  await page.keyboard.press('ControlOrMeta+a');
   if (sql === '') await page.keyboard.press('Backspace');
   else await page.keyboard.insertText(sql);
   await page.waitForFunction((value) =>
@@ -297,7 +297,7 @@ try {
     await sqlPane(page).getByTestId('sql-db-select').selectOption('log_db');
     await runAll(page).click();
     await readTrace(page, 'runs', 1);
-    const shortcuts = ['Meta+r', 'Meta+Enter', 'Meta+Shift+x'];
+    const shortcuts = ['ControlOrMeta+r', 'ControlOrMeta+Enter', 'ControlOrMeta+Shift+x'];
     for (const [index, shortcut] of shortcuts.entries()) {
       await runAll(page).waitFor();
       await editor(page).click();
@@ -409,9 +409,9 @@ try {
     await runAll(page).click();
     const [{ queryId }] = await readTrace(page, 'runs', 1);
     await editor(page).click();
-    await page.keyboard.press('Meta+r');
-    await page.keyboard.press('Meta+Shift+x');
-    await page.keyboard.press('Meta+.');
+    await page.keyboard.press('ControlOrMeta+r');
+    await page.keyboard.press('ControlOrMeta+Shift+x');
+    await page.keyboard.press('ControlOrMeta+.');
     assert.deepEqual(await readTrace(page, 'cancels', 1), [queryId]);
     await page.waitForFunction(() =>
       !document.querySelector('.ws-tab-pane:not(.hidden) [data-testid="sql-run-all"]')?.disabled);
@@ -447,7 +447,7 @@ try {
       }];
     });
     await editor(page).click();
-    await page.keyboard.press('Meta+a');
+    await page.keyboard.press('ControlOrMeta+a');
     await sqlPane(page).getByTestId('sql-recent').click();
     const row = sqlPane(page).getByTestId('sql-recent-item').filter({ hasText: 'SELECT 482' });
     await row.click();

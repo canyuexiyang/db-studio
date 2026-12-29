@@ -1172,7 +1172,7 @@ await withRendererBrowser(PORT, () => chromium.launch({ executablePath, headless
 
   // 编辑器里能输入
   await page.locator('.cm-content').click();
-  await page.keyboard.press('Meta+a');
+  await page.keyboard.press('ControlOrMeta+a');
   await page.keyboard.type('SELECT 1; SELECT 2;');
   await page.waitForTimeout(400);
   const editorText = await page.locator('.cm-content').innerText().catch(() => '');
@@ -1648,7 +1648,7 @@ await withRendererBrowser(PORT, () => chromium.launch({ executablePath, headless
     }
     await page.waitForSelector('.cm-editor', { timeout: 15_000 });
     await page.locator('.cm-content').click();
-    await page.keyboard.press('Meta+a');
+    await page.keyboard.press('ControlOrMeta+a');
     const dangerSql = 'DELETE FROM `order`;';
     await page.keyboard.insertText(dangerSql);
     await page.waitForFunction(sql => document.querySelector('.cm-content')?.textContent?.trim() === sql,
@@ -2946,7 +2946,7 @@ await withRendererBrowser(PORT, () => chromium.launch({ executablePath, headless
    * 断言口径（每条都要能证伪，不写恒真断言）：
    *  - 右键菜单项数 ≥ 7（T28 最小集 6 项 + 已在动作目录登记 sql-context 的「执行全部」）；
    *  - **无选区**时「剪切/复制」必须 disabled（红线：菜单项没有真实对象时不许看着可用）；
-   *  - ⌘A 选中后同样两项转可用 —— 这一对正反断言证明 enabled 是**动态**的，不是写死的；
+   *  - 按宿主平台全选后同样两项转可用 —— 这一对正反断言证明 enabled 是**动态**的，不是写死的；
    *  - 工具栏「执行对象」随选区切换（无选区=当前语句，有选区=执行选中，T29 三者可辨）；
    *  - 目标连接与环境常驻展示，且生产环境带 data-production=1 标记。
    */
@@ -2954,7 +2954,7 @@ await withRendererBrowser(PORT, () => chromium.launch({ executablePath, headless
     await page.keyboard.press('Meta+t');
     await page.waitForSelector('.cm-editor', { timeout: 15_000 });
     await page.locator('.cm-content').click();
-    await page.keyboard.press('Meta+a');
+    await page.keyboard.press('ControlOrMeta+a');
     await page.keyboard.type('SELECT 1;\nSELECT 2;');
     await page.waitForTimeout(400);
 
@@ -3019,9 +3019,9 @@ await withRendererBrowser(PORT, () => chromium.launch({ executablePath, headless
     await page.waitForTimeout(250);
     ok('T28 Esc 关闭右键菜单', (await menu.count()) === 0);
 
-    // ---- T28/T29：有选区（⌘A）后，同一批项必须换个状态 ----
+    // ---- T28/T29：有选区（全选）后，同一批项必须换个状态 ----
     await page.locator('.cm-content').click();
-    await page.keyboard.press('Meta+a');
+    await page.keyboard.press('ControlOrMeta+a');
     await page.waitForTimeout(300);
     const selLabel = (await runSelBtn.innerText()) || '';
     const selHint = (await page.locator('[data-testid="sql-exec-target"]').innerText()) || '';
@@ -3575,7 +3575,7 @@ await withRendererBrowser(PORT, () => chromium.launch({ executablePath, headless
     await page.waitForSelector('.ws-tab-pane:not(.hidden) .cm-editor', { timeout: 15_000 });
     const activeCm = page.locator('.ws-tab-pane:not(.hidden) .cm-content');
     await activeCm.click();
-    await page.keyboard.press('Meta+a');
+    await page.keyboard.press('ControlOrMeta+a');
     await page.keyboard.type('SELECT 1 AS n;');
     await page.waitForTimeout(300);
     await page.locator('.ws-tab-pane:not(.hidden) .sql-toolbar [data-testid="sql-run-all"]').click();
@@ -4136,7 +4136,7 @@ await withRendererBrowser(PORT, () => chromium.launch({ executablePath, headless
     await page.waitForSelector('.ws-tab-pane:not(.hidden) .cm-editor', { timeout: 15_000 });
     const activeCm = page.locator('.ws-tab-pane:not(.hidden) .cm-content');
     await activeCm.click();
-    await page.keyboard.press('Meta+a');
+    await page.keyboard.press('ControlOrMeta+a');
     await page.keyboard.type(
       "SELECT 1 AS a;\nSELECT '__dbstudio_demo_fail_once__' AS b;\nSELECT 3 AS c;",
     );
@@ -4174,7 +4174,7 @@ await withRendererBrowser(PORT, () => chromium.launch({ executablePath, headless
 
     // 「全部停止」：再制造一次失败，然后放弃剩余语句
     await activeCm.click();
-    await page.keyboard.press('Meta+a');
+    await page.keyboard.press('ControlOrMeta+a');
     await page.keyboard.type("SELECT 1 AS a;\nSELECT '__dbstudio_demo_fail__' AS b;\nSELECT 3 AS c;");
     await page.waitForTimeout(300);
     await page.locator('.ws-tab-pane:not(.hidden) .sql-toolbar [data-testid="sql-run-all"]').click();

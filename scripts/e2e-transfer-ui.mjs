@@ -419,7 +419,7 @@ async function runChecks(page, consoleErrors, exportDir, saveDir, csvPath) {
     source + " a CROSS JOIN " + source + " b CROSS JOIN " + source + " c LIMIT 600";
   await page.getByTestId('btn-new-query').click();
   await page.locator('.cm-content:visible').click();
-  await page.keyboard.press('Meta+a');
+  await page.keyboard.press('ControlOrMeta+a');
   await page.keyboard.insertText(sql);
   const runButton = page.getByTestId('sql-run-all');
   await runButton.click();

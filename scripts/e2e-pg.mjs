@@ -376,7 +376,7 @@ async function testEditor(page, independentA, valueFor, oldValue) {
   const run = pane.getByTestId('sql-run-all');
   const enter = async (sql) => {
     await editor.click();
-    await editor.press('Meta+a');
+    await editor.press('ControlOrMeta+a');
     await page.keyboard.insertText(sql);
     await page.waitForFunction(text => document.querySelector('.ws-tab-pane:not(.hidden) .cm-content')?.textContent === text, sql);
     await run.click();
