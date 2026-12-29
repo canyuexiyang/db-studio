@@ -19,6 +19,7 @@
  */
 
 import { isDeepStrictEqual } from 'node:util';
+import { identifierIssue } from '@dbstudio/core-sql-ident';
 import { isEditable, projectGridTable } from '@dbstudio/core-mutation';
 import type { DatabaseMeta, TableMeta } from '@dbstudio/core-schema-cache';
 
@@ -37,20 +38,9 @@ function sameTable(a: TableMeta, b: TableMeta): boolean {
   return true;
 }
 
-/**
- * 仅在网格提交时核对锁定后读取的单表，含不可见列。列定义和索引组都按原顺序，
- * 不比较行数估算。旧快照的列级 isUnique 不能代替实库的索引组。
- */
-export function matchesGridTable(database: string, expected: TableMeta, live: DatabaseMeta[]): boolean {
-  const db = live?.[0];
-  const table = db?.tables?.[0];
-  if (!table || live.length !== 1 || db.name !== database || db.tables.length !== 1 ||
-      table.kind !== 'table' || table.postgres || expected.postgres || table.name !== expected.name ||
-      table.kind !== expected.kind || table.engine !== expected.engine || table.collation !== expected.collation ||
-      !Array.isArray(table.columns) || !table.columns.length ||
-      !isDeepStrictEqual(table.columns, expected.columns) ||
-      !isDeepStrictEqual(table.uniqueGroups, expected.uniqueGroups)) return false;
-
+// 旧快照的列级 isUnique 不能代替完整的索引组。
+function validColumns(table: TableMeta): boolean {
+  if (!Array.isArray(table.columns) || !table.columns.length) return false;
   const names = new Set<string>();
   for (const column of table.columns) {
     if (!column?.name || !column.dataType || names.has(column.name) ||
@@ -58,10 +48,47 @@ export function matchesGridTable(database: string, expected: TableMeta, live: Da
         typeof column.nullable !== 'boolean' || (column.isUnique && !table.uniqueGroups)) return false;
     names.add(column.name);
   }
-  if (table.uniqueGroups !== undefined && (!Array.isArray(table.uniqueGroups) ||
-      table.uniqueGroups.some(group => !Array.isArray(group) || !group.length ||
-        group.some(name => !names.has(name))))) return false;
-  return isEditable(projectGridTable(table));
+  if (table.uniqueGroups !== undefined) {
+    if (!Array.isArray(table.uniqueGroups)) return false;
+    for (const group of table.uniqueGroups) {
+      if (!Array.isArray(group) || !group.length) return false;
+      for (const name of group) if (!names.has(name)) return false;
+    }
+  }
+  return true;
+}
+
+function nullableText(value: unknown): boolean {
+  return value === null || typeof value === 'string';
+}
+
+/** 目录 DDL 不要求表有定位键，但预演必须携带可核对的 MySQL 表定义。 */
+export function validTableDdlTarget(table: TableMeta): boolean {
+  if (table?.kind !== 'table' || table.postgres !== undefined || identifierIssue(table.name) ||
+      !nullableText(table.engine) || !nullableText(table.collation) || !nullableText(table.comment) ||
+      !validColumns(table)) return false;
+  const unique = new Set(table.uniqueGroups?.flat());
+  return table.columns.every(c =>
+    !identifierIssue(c.name) && typeof c.dataType === 'string' && c.postgres === undefined &&
+    typeof c.autoIncrement === 'boolean' && unique.has(c.name) === c.isUnique &&
+    nullableText(c.defaultValue) && nullableText(c.comment) && nullableText(c.charset) && nullableText(c.collation) &&
+    (c.mysqlInvisible === undefined || c.mysqlInvisible === true) &&
+    (c.mysqlExpression === undefined || ['virtual', 'stored', 'default'].includes(c.mysqlExpression)));
+}
+
+/** 只比较单表回源得到的结构，包含隐藏列和有序索引组，不含估算行数。 */
+export function matchesCatalogTable(database: string, expected: TableMeta, live: DatabaseMeta[]): boolean {
+  const db = live?.[0];
+  const table = db?.tables?.[0];
+  return !!table && live.length === 1 && db.name === database && db.tables.length === 1 &&
+    table.kind === 'table' && !table.postgres && !expected.postgres && validColumns(table) &&
+    table.name === expected.name && table.kind === expected.kind &&
+    table.engine === expected.engine && table.collation === expected.collation &&
+    isDeepStrictEqual(table.columns, expected.columns) && isDeepStrictEqual(table.uniqueGroups, expected.uniqueGroups);
+}
+
+export function matchesGridTable(database: string, expected: TableMeta, live: DatabaseMeta[]): boolean {
+  return matchesCatalogTable(database, expected, live) && isEditable(projectGridTable(live[0].tables[0]));
 }
 
 /**

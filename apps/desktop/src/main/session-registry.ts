@@ -100,7 +100,7 @@ import type {
   PgTableTarget,
   QueryOutcomeDto,
 } from '../shared/ipc-channels.js';
-import { matchesGridTable, schemaShapeChanged } from './schema-shape.js';
+import { matchesCatalogTable, matchesGridTable, schemaShapeChanged, validTableDdlTarget } from './schema-shape.js';
 import { databaseSelectedByUse } from '../shared/sql-database.js';
 // T44：编码前的硬预算（按字节 + 行数双阈值，实测依据见 scripts/bench-result-memory.mjs）
 import { applyResultBudget, createResultCollector } from './result-budget.js';
@@ -2267,7 +2267,7 @@ export class SessionRegistry {
   /**
    * 应用一个 mutation 计划（保存预演确认后）。
    *
-   * 单事务执行：任何一条失败就整体回滚。
+   * 网格写入按事务回滚。MySQL DDL 会隐式提交，目录删除或清空每次只处理一张表。
    * 只读连接在这里【再拦一次】 —— 纵深防御，不依赖调用方自觉。
    *
    * 🔴 T08/R15：逐条核对预期影响行数。
@@ -2286,6 +2286,7 @@ export class SessionRegistry {
     statements: MutationApplyRequest['statements'],
     mode: MutationApplyRequest['mode'] = 'grid-write',
     gridTable?: MutationApplyRequest['gridTable'],
+    tableDdl?: MutationApplyRequest['tableDdl'],
   ): Promise<MutationApplyResult> {
     const s = this.sessions.get(connId);
     if (!s) throw new SessionError('NOT_CONNECTED', '连接未建立');
@@ -2296,6 +2297,22 @@ export class SessionRegistry {
       throw new SessionError('READ_ONLY', '只读连接不允许写操作');
     }
 
+    // 目录操作的声明必须先于空计划快捷返回做校验。DDL 隐式提交，不能事后靠行数判定冲突。
+    if (tableDdl !== undefined) {
+      const st = Array.isArray(statements) && statements.length === 1 ? statements[0] : undefined;
+      if (mode !== 'ddl' || gridTable !== undefined || identifierIssue(database) ||
+          (tableDdl?.action !== 'drop' && tableDdl?.action !== 'truncate') || !validTableDdlTarget(tableDdl.table) ||
+          !st || !Array.isArray(st.params) || st.params.length || st.kind !== undefined ||
+          (st.expect !== undefined && st.expect !== 'any')) {
+        throw new SessionError('VALIDATION', '目录操作需提供完整表结构和单条删除或清空语句，请刷新表结构后重试。');
+      }
+      const verb = tableDdl.action === 'drop' ? 'DROP' : 'TRUNCATE';
+      const sql = `${verb} TABLE ${quoteQualified([database, tableDdl.table.name])}`;
+      if (st.sql !== sql) throw new SessionError('VALIDATION', '语句与预演的操作或目标表不一致。');
+      // 只保留已校验的值，异步复核期间调用方改动原数组不能改变待执行语句。
+      statements = [{ sql, params: [] }];
+    }
+    const expected = tableDdl ? structuredClone(tableDdl.table) : gridTable;
     if (statements.length === 0) {
       return { affected: 0, elapsedMs: 0, insertIds: [], outcome: 'ok', conflicts: [], committed: true };
     }
@@ -2341,19 +2358,23 @@ export class SessionRegistry {
 
     try {
       await driver.query('START TRANSACTION');
-      let checkingTable = !!gridTable;
+      let checkingTable = !!expected;
       try {
         if (database) {
           await driver.query('USE ' + quoteDb(database));
           s.currentDb = database;
         }
-        if (gridTable && target) {
-          // 确认之后才取目标表的元数据锁，直到 COMMIT/ROLLBACK。直接在本事务回源，
-          // 不取目录缓存，也不再次进入会话的并发闸门。
-          await driver.query(`SELECT 1 FROM ${target} LIMIT 0`);
-          await checkGridTarget(driver, { database, table: gridTable.name, kind: 'table' });
-          const live = await driver.introspect([database], gridTable.name);
-          if (!matchesGridTable(database, gridTable, live)) throw gridSchemaChanged();
+        if (expected) {
+          // 只有网格写入才取事务期元数据锁。DDL 隐式提交，不能靠这个锁保证原子性，
+          // 也不额外要求用户拥有 SELECT 权限。两条路径都在当前会话串行区直接回源。
+          if (target) await driver.query(`SELECT 1 FROM ${target} LIMIT 0`);
+          await checkGridTarget(driver, { database, table: expected.name, kind: 'table' });
+          const live = await driver.introspect([database], expected.name);
+          if (tableDdl) {
+            if (!matchesCatalogTable(database, expected, live) || live[0].tables[0].comment !== expected.comment) {
+              throw tableDdlChanged();
+            }
+          } else if (!matchesGridTable(database, expected, live)) throw gridSchemaChanged();
           if (s.driver !== driver) throw new SessionError('NOT_CONNECTED', '连接已变化，请重新预演');
           if (this.readOnlyProvider?.(connId) ?? s.cfg.readOnly) {
             throw new SessionError('READ_ONLY', '只读连接不允许写操作');
@@ -2405,7 +2426,7 @@ export class SessionRegistry {
         }
         if (checkingTable && !isConnectionLostError(e) &&
             (isMissingObjectError(e) || (e as { code?: string })?.code === 'ER_BAD_DB_ERROR')) {
-          throw gridSchemaChanged();
+          throw tableDdl ? tableDdlChanged() : gridSchemaChanged();
         }
         throw e;
       }
@@ -2544,6 +2565,10 @@ async function checkGridTarget(
     if (viewIndex >= 0 && tableIndex < 0 && (kind !== 'table' || systemRead) && /^CREATE\s/i.test(ddl)) return;
   }
   throw new SessionError('SCHEMA_CHANGED', '无法确认目标表，请刷新表结构后重试。');
+}
+
+function tableDdlChanged(): SessionError {
+  return new SessionError('SCHEMA_CHANGED', '目标表已变化或无法核对，本次未执行。请刷新表结构后重试。');
 }
 
 function gridSchemaChanged(): SessionError {

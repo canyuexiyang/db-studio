@@ -4208,7 +4208,9 @@ export function App() {
       try {
         // T08：DDL 入口 —— 走 DDL 白名单，不走网格写语句的表达式白名单
         // （否则 DROP TABLE 会被「只允许 insert/update/delete」误拒）
-        await backend.mutationApply({ connId, database, statements: [{ sql, params: [] }], mode: 'ddl' });
+        await backend.mutationApply({
+          connId, database, statements: [{ sql, params: [] }], mode: 'ddl', tableDdl: { action, table },
+        });
         // 🔴 回执必须在 await 刷新「之后」：onRefreshConnSchema 自带「已刷新表结构」，
         //    旧的 setToast → void 刷新顺序会让删除结果被刷新提示盖掉（P0-3）。
         const refreshed = await onRefreshConnSchema(connId);
@@ -4428,6 +4430,7 @@ export function App() {
               database: g.database,
               statements: [{ sql, params: [] }],
               mode: 'ddl',
+              tableDdl: { action: 'drop', table: t },
             });
             okCount++;
             deleted.add(`${g.connId}\u0000${g.database}\u0000${t.name}`);

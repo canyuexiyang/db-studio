@@ -580,7 +580,7 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
       if (cfg?.readOnly) {
         throw Object.assign(new Error('只读连接不允许写操作'), { code: ERROR_CODES.READ_ONLY });
       }
-      const r = await sessions.applyMutation(req.connId, req.database, req.statements, req.mode, req.gridTable);
+      const r = await sessions.applyMutation(req.connId, req.database, req.statements, req.mode, req.gridTable, req.tableDdl);
       // 写操作也进历史，便于回溯"我刚才到底改了什么"。
       // 🔴 但「发了多少条语句」不等于「真的写进去了多少行」：冲突时整批
       //    ROLLBACK（committed=false），此时每条语句都**没有生效**。旧实现

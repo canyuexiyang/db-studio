@@ -1060,6 +1060,99 @@ describe('写操作（单事务）', () => {
     await registry.connect(cfg(), 'pwd');
   });
 
+  describe('目录删除与清空在同一会话复核预演目标', () => {
+    const original = SCHEMA[0].tables[0];
+    const ddl = 'DROP TABLE `app_db`.`order`';
+    const prefix = ['START TRANSACTION', 'USE `app_db`', 'SHOW CREATE TABLE `app_db`.`order`'];
+    const sqls = () => driver.calls.map(call => call.sql);
+    const drop = (expected = original) => registry.applyMutation('c1', 'app_db', [{ sql: ddl, params: [] }],
+      'ddl', undefined, { action: 'drop', table: expected });
+
+    it.each(['drop', 'truncate'] as const)('%s 验证含隐藏列的无键表，不加 SELECT 权限，不比较行数估算', async action => {
+      const table = structuredClone(original);
+      table.name = "分组`一'.新";
+      table.columns[0].isPrimaryKey = false;
+      table.columns[0].autoIncrement = false;
+      table.columns[1].mysqlInvisible = true;
+      const target = "`a``b`.`分组``一'.新`";
+      const sql = action.toUpperCase() + ' TABLE ' + target;
+      const checking = ['START TRANSACTION', 'USE `a``b`', 'SHOW CREATE TABLE ' + target];
+      const read = vi.spyOn(driver as DriverLike, 'introspect').mockImplementationOnce(async () => {
+        expect(sqls()).toEqual(checking);
+        expect(registry.stateOf('c1')).toBe('busy');
+        return [{ ...SCHEMA[0], name: 'a`b', tables: [{ ...structuredClone(table), estimatedRows: 0 }] }];
+      });
+      const r = await registry.applyMutation('c1', 'a`b', [{ sql, params: [], expect: 'any' }],
+        'ddl', undefined, { action, table });
+      expect(r).toMatchObject({ outcome: 'ok', committed: true, affected: 0 });
+      expect(read).toHaveBeenCalledExactlyOnceWith(['a`b'], table.name);
+      expect(sqls()).toEqual([...checking, sql, 'COMMIT']);
+      expect(registry.stateOf('c1')).toBe('connected');
+    });
+
+    it.each<[string, (table: TableMeta) => void]>([
+      ['新增隐藏列', t => t.columns.push({ ...t.columns[2], name: 'secret', mysqlInvisible: true })],
+      ['列的可见性', t => { t.columns[1].mysqlInvisible = true; }],
+      ['列类型', t => { t.columns[1].dataType = 'text'; }],
+      ['列序', t => t.columns.reverse()],
+      ['主键', t => { t.columns[0].isPrimaryKey = false; }],
+      ['唯一键组', t => { t.uniqueGroups = [['amount', 'title']]; }],
+      ['引擎', t => { t.engine = 'MyISAM'; }],
+      ['表注释', t => { t.comment = 'changed'; }],
+      ['同名视图', t => { t.kind = 'view'; }],
+      ['不同表', t => { t.name = 'other'; }],
+      ['缺列', t => { t.columns = []; }],
+    ])('实库%s变化时拒绝，不信任旧目录', async (_, change) => {
+      const table = structuredClone(original);
+      table.uniqueGroups = [['amount'], ['title']];
+      table.columns[1].isUnique = table.columns[2].isUnique = true;
+      cache.save('c1', [{ ...SCHEMA[0], tables: [table] }]);
+      driver.introspectResult = [{ ...SCHEMA[0], tables: [structuredClone(table)] }];
+      change(driver.introspectResult[0].tables[0]);
+      await expect(drop(table)).rejects.toMatchObject({ code: 'SCHEMA_CHANGED', message: expect.stringContaining('刷新') });
+      expect(sqls()).toEqual([...prefix, 'ROLLBACK']);
+    });
+
+    it('等待回源时只执行原先已验证的那一条，不能将后续修改带进会话', async () => {
+      const statements = [{ sql: ddl, params: [] }];
+      vi.spyOn(driver, 'introspect').mockImplementationOnce(async () => {
+        statements[0].sql = 'DROP TABLE `app_db`.`other`';
+        statements.push({ sql: ddl, params: [] });
+        return SCHEMA;
+      });
+      await registry.applyMutation('c1', 'app_db', statements, 'ddl', undefined, { action: 'drop', table: original });
+      expect(statements).toHaveLength(2);
+      expect(sqls()).toEqual([...prefix, ddl, 'COMMIT']);
+    });
+
+    it('复核期间切为只读或断开原会话，不得再执行', async () => {
+      vi.spyOn(driver, 'introspect').mockImplementationOnce(async () => {
+        registry.setReadOnlyProvider(() => true);
+        return SCHEMA;
+      }).mockImplementationOnce(async () => {
+        await registry.disconnect('c1');
+        return SCHEMA;
+      });
+      await expect(drop()).rejects.toMatchObject({ code: 'READ_ONLY' });
+      registry.setReadOnlyProvider(() => false);
+      await expect(drop()).rejects.toMatchObject({ code: 'NOT_CONNECTED' });
+      expect(sqls()).toEqual([...prefix, 'ROLLBACK', ...prefix, 'ROLLBACK']);
+    });
+
+    it.each(['ER_NO_SUCH_TABLE', 'ER_TABLEACCESS_DENIED_ERROR', 'ECONNRESET'])('SHOW 失败 %s 不发出 DDL', async code => {
+      driver.throwOn = sql => sql.startsWith('SHOW CREATE') ? Object.assign(new Error('driver'), { code }) : null;
+      await expect(drop()).rejects.toMatchObject({ code: code === 'ER_NO_SUCH_TABLE' ? 'SCHEMA_CHANGED' : code });
+      expect(sqls()).toEqual([...prefix, 'ROLLBACK']);
+      if (code === 'ECONNRESET') expect(registry.stateOf('c1')).not.toBe('connected');
+    });
+
+    it('通过核对后实际 DDL 执行失败，保留服务端错误，不重试', async () => {
+      driver.throwOn = sql => sql === ddl ? Object.assign(new Error('cannot drop'), { code: 'ER_BAD_TABLE_ERROR' }) : null;
+      await expect(drop()).rejects.toMatchObject({ code: 'ER_BAD_TABLE_ERROR', message: 'cannot drop' });
+      expect(sqls()).toEqual([...prefix, ddl, 'ROLLBACK']);
+    });
+  });
+
   describe('网格提交前在同一事务锁定目标并复核完整表结构', () => {
     const expected = SCHEMA[0].tables[0];
     const lock = 'SELECT 1 FROM `app_db`.`order` LIMIT 0';

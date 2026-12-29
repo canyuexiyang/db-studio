@@ -1201,6 +1201,63 @@ describe('写操作 handler', () => {
     await ipc.call(IPC.CONN_CONNECT, { id: 'c1' });
   });
 
+  describe('目录表危险操作必须对上原始预演', () => {
+    const stmt = { sql: 'DROP TABLE `app_db`.`order`', params: [] };
+    const origin = { action: 'drop', table: TABLE };
+    const request = { connId: 'c1', database: 'app_db', mode: 'ddl', tableDdl: origin, statements: [stmt] };
+
+    it.each([
+      { statements: [] }, { statements: null }, { statements: [null] }, { statements: { length: 1, 0: stmt } },
+      { statements: [stmt, stmt] }, { statements: [{ sql: stmt.sql }] },
+      ...[{ params: null }, { params: [1] }, { params: '' }, { kind: 'delete' }, { expect: 'one' }, { expect: null },
+        { sql: stmt.sql + ';' }, { sql: 'DROP TABLE `order`' }, { sql: 'DROP TABLE `app_db`.`other`' },
+        { sql: 'TRUNCATE TABLE `app_db`.`order`' }].map(patch => ({ statements: [{ ...stmt, ...patch }] })),
+      { gridTable: TABLE }, { mode: 'grid-write' }, { mode: 'ddl-other' }, { database: '' }, { database: 'other' },
+      { tableDdl: null }, { tableDdl: {} }, { tableDdl: { ...origin, action: 'other' } },
+      { tableDdl: { ...origin, table: null } },
+      ...[{ kind: 'view' }, { postgres: {} }, { name: '' }, { columns: undefined }, { columns: [] },
+        { engine: undefined }, { collation: false }, { comment: {} }, { uniqueGroups: [['missing']] },
+        { columns: [{ ...TABLE.columns[0], dataType: '' }] },
+        { columns: [{ ...TABLE.columns[0], postgres: {} }] },
+        { columns: [{ ...TABLE.columns[0], autoIncrement: null }] },
+        { columns: [{ ...TABLE.columns[0], isUnique: true }], uniqueGroups: [] },
+      ].map(patch => ({ tableDdl: { ...origin, table: { ...TABLE, ...patch } } })),
+    ])('异常请求 #%# 在启动事务前拒绝，不记成功', async patch => {
+      const r = await ipc.call(IPC.MUTATION_APPLY, { ...request, ...patch });
+      expect(r).toMatchObject({ ok: false, error: { code: 'VALIDATION' } });
+      expect(driver.calls).toEqual([]);
+      expect(history.listHistory('c1', 10)).toEqual([]);
+    });
+
+    it.each(['drop', 'truncate'])('%s 遇同名临时表，保留真实原因，不能触碰任一表', async action => {
+      driver.gridDdl = 'CREATE TEMPORARY TABLE `order` (do_not_echo INT)';
+      const result = await ipc.call(IPC.MUTATION_APPLY, {
+        ...request, tableDdl: { action, table: TABLE },
+        statements: [{ sql: action.toUpperCase() + ' TABLE `app_db`.`order`', params: [] }],
+      });
+      expect(result).toMatchObject({ ok: false, error: { code: 'SCHEMA_CHANGED', message: expect.stringMatching(/临时表.*刷新/) } });
+      expect(JSON.stringify(result)).not.toContain('do_not_echo');
+      expect(driver.calls.map(c => c.sql)).toEqual(['START TRANSACTION', 'USE `app_db`', 'SHOW CREATE TABLE `app_db`.`order`', 'ROLLBACK']);
+      expect(history.listHistory('c1', 10)).toEqual([]);
+    });
+
+    it('逐目标请求第一张已变化时第二张仍独立核验，只记录已执行的一张', async () => {
+      const second = { ...TABLE, name: 'other' };
+      const sql = 'DROP TABLE `app_db`.`other`';
+      const read = vi.spyOn(driver as DriverLike, 'introspect');
+      read.mockResolvedValueOnce([]).mockResolvedValueOnce([{ name: 'app_db', tables: [second], charset: null, collation: null }]);
+      const first = await ipc.call(IPC.MUTATION_APPLY, request);
+      const next = await ipc.call(IPC.MUTATION_APPLY, {
+        ...request, tableDdl: { action: 'drop', table: second }, statements: [{ sql, params: [] }],
+      });
+      expect(first).toMatchObject({ ok: false, error: { code: 'SCHEMA_CHANGED' } });
+      expect(next).toMatchObject({ ok: true, data: { committed: true, outcome: 'ok' } });
+      expect(read.mock.calls).toEqual([[['app_db'], 'order'], [['app_db'], 'other']]);
+      expect(driver.calls.map(c => c.sql).filter(s => s.startsWith('DROP'))).toEqual([sql]);
+      expect(history.listHistory('c1', 10)).toEqual([expect.objectContaining({ sql, success: true })]);
+    });
+  });
+
   it('网格预演的完整结构经 IPC 传到事务，表消失时返回刷新提示且无写入及成功历史', async () => {
     driver.introspectResult = [];
     const r = await ipc.call(IPC.MUTATION_APPLY, {
