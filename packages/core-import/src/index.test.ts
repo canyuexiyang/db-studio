@@ -73,6 +73,45 @@ describe('导入预演与执行的 Unicode 边界', () => {
   });
 });
 
+describe('MySQL 数值列的空白边界', () => {
+  it.each(['int', 'bigint unsigned', 'decimal(5,2)', 'numeric(2)', 'float', 'double(4,2)', 'real', 'bit(8)',
+    'float unsigned', 'double unsigned', 'float(8,2) unsigned', 'double(8,2) unsigned zerofill'])(
+    '%s 只允许首尾 ASCII 空白，预检和实际批次都保留原文和行号', dataType => {
+      const good = [' ', '\t', '\n', '\v', '\f', '\r'].map(s => s + '79' + s);
+      const bad = ['\u00a079', '79\u3000', '\ufeff79', ' 79\u2028 ', '7\t9', '7 9', '7\u202f9', '79\u0085'];
+      const rows = [['c'], ...[...good, ...bad, 'NULL', '\\N', ''].map(value => [value])];
+      const columns = [C({ dataType })];
+      for (const parser of ['auto', 'text'] as const) {
+        const preview = validatePreview(rows, ['c'], columns, true, { parsers: [parser] });
+        const plan = buildInsertBatches('db', 't', rows, ['c'], columns, { hasHeader: true, parsers: [parser] });
+        expect(preview.invalidRowCount).toBe(bad.length);
+        expect(preview.issues).toMatchObject(bad.map((raw, i) =>
+          ({ raw, fileRow: i + 2 + good.length, column: 'c', reasonCode: 'number' })));
+        expect(plan.invalidRows).toEqual(preview.issues);
+        expect(plan.statements[0].params).toEqual([...good, null, null, null]);
+      }
+    },
+  );
+
+  it('显式按数字解析才剥离空白和千分位，普通文本不变', () => {
+    const raw = '\u00a01,2\u202f34.50\u3000';
+    const rows = [[raw, raw]];
+    const columns = [C({ dataType: 'decimal(6,2)' }), C({ name: 'label' })];
+    const mapping = ['c', 'label'];
+    const plan = buildInsertBatches('db', 't', rows, mapping, columns, { hasHeader: false, parsers: ['number', 'auto'] });
+    expect(validatePreview(rows, mapping, columns, false, { parsers: ['number', 'auto'] }).issues).toEqual([]);
+    expect(plan.statements[0].params).toEqual(['1234.50', raw]);
+  });
+
+  it('长空白不拼入浮点列错误说明，原始值可单独定位', () => {
+    const padding = ' '.repeat(250000);
+    const bad = [padding + '\u00a079', '79' + padding + 'x', padding + 'x'];
+    const preview = validatePreview(bad.map(value => [value]), ['c'], [C({ dataType: 'float' })], false);
+    expect(preview.issues.every(issue => issue.reason.length < 130)).toBe(true);
+    expect(preview.issues.map(issue => issue.raw)).toEqual(bad);
+  });
+});
+
 describe('MySQL 整数的预演与绑定范围', () => {
   const opts = { hasHeader: false, json: true, withPreview: true };
   it.each([

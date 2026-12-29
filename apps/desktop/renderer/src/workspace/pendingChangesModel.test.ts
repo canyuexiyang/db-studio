@@ -323,6 +323,27 @@ describe('粘贴问题保留原始坐标和值，修正前阻止整批保存', (
     expect(pasteSaveError(source.dirtyCells())).toBeNull();
   });
 
+  it('数值粘贴错误保留原文，修正全部错误才允许保存，撤销修正重新拦截', () => {
+    const { source, table, plan } = setup(false);
+    const input = plan('\u00a079\t\u00a079\t1.5\n2\t乙\t"31.90\u3000"');
+    expect(input.issues).toMatchObject([
+      { row: 0, col: 0, column: 'id', raw: '\u00a079' }, { row: 1, col: 2, column: 'amount', raw: '31.90\u3000' },
+    ]);
+    expect(applyPasteDraft(source, table, input).ok).toBe(true);
+    expect(source.value(0, 0)).toBe('\u00a079');
+    expect(source.value(0, 1)).toBe('\u00a079');
+    expect(source.value(1, 2)).toBe('31.90\u3000');
+    expect(pasteSaveError(source.dirtyCells())).toMatch(/2 处/);
+    applyCellDraft(source, table.columns[0], 0, 0, '79', 'literal');
+    expect(pasteSaveError(source.dirtyCells())).toMatch(/1 处/);
+    const fix = applyCellDraft(source, table.columns[2], 1, 2, '31.90', 'literal');
+    expect(pasteSaveError(source.dirtyCells())).toBeNull();
+    applyEditEntry({ label: '修正', changes: [fix] }, 'undo', source);
+    expect(source.value(1, 2)).toBe('31.90\u3000');
+    expect(pasteSaveError(source.dirtyCells())).toMatch(/1 处/);
+    expect(setup(true).plan('\u00a079\t甲\t31.90\u3000').issues).toEqual([]);
+  });
+
   it('全错、空输入和字面 NULL 保留原文，按显示顺序跳过隐藏列，手动修订仍校验', () => {
     const { source, table, plan } = setup(false);
     const input = plan('NULL\t\nbad\t\\N', [2, 0]);

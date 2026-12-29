@@ -321,6 +321,21 @@ describe('CSV / TSV 预览区分字节上限、行数上限与文件末尾', () 
 });
 
 describe('导入 worker 保真与失败行回执', () => {
+  it.each(['csv', 'json'] as const)('%s 数值列出现非 ASCII 空白时按原始行号跳过整行，文本照常绑定', async format => {
+    const rows = [['1', ' 79 ', '\u00a079'], ['\u00a02', '79\u3000', '跳过'], ['3', '\ufeff79', '跳过'], ['4', '-0.25', '79\u2028']];
+    const filePath = createFile('spaces.' + format, format === 'csv'
+      ? rows.map(row => row.join(',')).join('\n')
+      : JSON.stringify(rows.map(([id, price, note]) => ({ id, price, note }))));
+    const columns = [integer('id'), { ...integer('price'), dataType: 'double' }, text('note')];
+    const { result, execute, close } = runImport({ filePath, format, hasHeader: false, columns, batchSize: 1 });
+    expect(await result).toMatchObject({ type: 'done', rowsDone: 2, invalidRows: 2, invalidDetail: [
+      { fileRow: 2, column: 'id', reasonCode: 'number' }, { fileRow: 2, column: 'price', reasonCode: 'number' },
+      { fileRow: 3, column: 'price', reasonCode: 'number' },
+    ] });
+    expect(execute.mock.calls.map(call => call[1])).toEqual([rows[0], rows[3]]);
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['csv', 'json'] as const)('%s 枚举值原文入参，不接收拆开的片段', async format => {
     const values = ['a,b', 'a', "it's", "it''s", 'C:\\temp', '', '🐋'];
     const filePath = createFile('enum.' + format, format === 'csv'

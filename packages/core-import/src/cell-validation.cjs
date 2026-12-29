@@ -3,12 +3,12 @@
 
 // 只解析完整声明，不从 enum 候选项等文字中截取类型名。
 const INTEGER_DECL = /^(tinyint|smallint|mediumint|int|integer|bigint)\b(?:\s*\(\s*\d+\s*\))?(?:\s*(?:unsigned|signed)\b)?(?:\s*zerofill)?$/;
-const DECIMAL_DECL = /^(decimal|numeric)\b(?:\s*\(\s*(\d+)(?:\s*,\s*(\d+))?\s*\))?(?:\s*(?:unsigned|signed)\b)?(?:\s*zerofill)?$/i;
+const SCALED_DECL = /^(decimal|numeric|float|double|real)\b(?:\s*\(\s*(\d+)(?:\s*,\s*(\d+))?\s*\))?(?:\s*(?:unsigned|signed)\b)?(?:\s*zerofill)?$/i;
 const UNSIGNED = /\b(?:unsigned|zerofill)\b/i;
 
 function baseType(dataType) {
   const declaration = (dataType || '').trim().toLowerCase();
-  return INTEGER_DECL.exec(declaration)?.[1] ?? DECIMAL_DECL.exec(declaration)?.[1] ?? declaration.replace(/\([\s\S]*\)$/, '').trim();
+  return INTEGER_DECL.exec(declaration)?.[1] ?? SCALED_DECL.exec(declaration)?.[1] ?? declaration.replace(/\([\s\S]*\)$/, '').trim();
 }
 
 function isNumericType(dataType) {
@@ -49,7 +49,7 @@ function integerRangeIssue(text, col, type) {
 
 /** 只计数，不转换原值。整数前导零和小数尾零均不占用有效位。 */
 function decimalIssue(text, col) {
-  const declaration = DECIMAL_DECL.exec(col.dataType.trim());
+  const declaration = SCALED_DECL.exec(col.dataType.trim());
   if (!declaration) return null;
   const negative = text.startsWith('-');
   const dot = text.indexOf('.');
@@ -202,11 +202,13 @@ function validateValue(text, col, source, raw = text) {
   }
 
   if (isNumericType(type)) {
-    const trimmed = text.trim();
+    // 只放过 MySQL 能识别的首尾 ASCII 空白。显式“数字”转换已在导入时完成。
+    // 至少一个数字隔开两侧空白，避免长空白串反复回扫。PostgreSQL 沿用原来的 trim。
+    const trimmed = /^[\t-\r ]*(-?\d+(?:\.\d+)?)[\t-\r ]*$/.exec(col.postgres ? text.trim() : text)?.[1];
     const integer = isIntegerType(type);
     const decimal = type === 'decimal' || type === 'numeric';
-    if (!/^-?\d+(\.\d+)?$/.test(trimmed)) {
-      const sample = (integer || decimal) && text.length > 64 ? '' : ` "${text}" `;
+    if (!trimmed) {
+      const sample = text.length > 64 && (!col.postgres || integer || decimal) ? '' : ` "${text}" `;
       return { reasonCode: 'number', reason: `列 ${col.name} 是 ${type}，但值${sample}不是合法数值` };
     }
     if (integer && trimmed.includes('.')) {

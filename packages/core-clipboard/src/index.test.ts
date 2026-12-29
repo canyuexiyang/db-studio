@@ -498,6 +498,23 @@ describe('仅识别占据整个剪贴板的 HTML 表格', () => {
 });
 
 describe('类型校验', () => {
+  it.each(['float unsigned', 'DOUBLE UNSIGNED', 'float(8,2) unsigned', 'Double (8, 2) unsigned zerofill',
+    'REAL SIGNED', 'FLOAT(24) ZEROFILL'])('%s 粘贴拒绝非 ASCII 空白，保留合法数值的原文', dataType => {
+    const column = col('rate', { dataType });
+    const plan = planPasteFromText(' 79.00 \n"\u00a079"\n79\u3000\n7 9\nNULL',
+      { startRow: 0, startCol: 0, loadedRows: 5, columns: [column], editable: true });
+    expect(plan.cells.map(cell => cell.value)).toEqual([' 79.00 ', null]);
+    expect(plan.issues.map(issue => [issue.row, issue.raw])).toEqual([[1, '\u00a079'], [2, '79\u3000'], [3, '7 9']]);
+    expect(isNumericType(dataType)).toBe(true);
+  });
+
+  it('浮点声明只识别完整类型，普通文本和自定义类型不套用数值规则', () => {
+    for (const dataType of ["enum('float unsigned','\u00a079')", 'money_double unsigned', 'real rate', 'float(8,2) unsigned label']) {
+      expect(isNumericType(dataType)).toBe(false);
+      expect(validateCellValue('\u00a079', col('v', { dataType }))).toBeNull();
+    }
+  });
+
   it('粘贴按列校验 TIME、YEAR 和日历时间，保留原文与网格已有的函数输入约定', () => {
     const columns = ['time(6)', 'year', 'date', 'datetime(6)', 'timestamp(6)'].map(type => col(type, { dataType: type }));
     const target = { startRow: 0, startCol: 0, loadedRows: 1, columns, editable: true };
