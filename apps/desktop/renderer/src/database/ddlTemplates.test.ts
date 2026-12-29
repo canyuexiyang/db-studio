@@ -135,6 +135,44 @@ describe('RENAME / COPY / 维护', () => {
     });
   });
 
+  describe('按源表真实列顺序复制数据', () => {
+    const source = { database: 'shop', table: 'source', targetDatabase: 'archive', newTable: 'copy', withData: true };
+    const create = 'CREATE TABLE `archive`.`copy` LIKE `shop`.`source`;';
+
+    it('隐藏、自增、带表达式默认值的列都保留，虚拟列和存储生成列由目标计算', () => {
+      const columns = [
+        { name: ' 主`键', mysqlInvisible: true, autoIncrement: true },
+        { name: 'v', mysqlExpression: 'virtual' },
+        { name: 'a,b', mysqlExpression: 'default', mysqlInvisible: true },
+        { name: 's', mysqlExpression: 'stored', mysqlInvisible: true },
+        { name: 'select' }, { name: 'a.b?' }, { name: '__proto__' }, { name: '*' },
+      ] as const;
+      const list = '` 主``键`, `a,b`, `select`, `a.b?`, `__proto__`, `*`';
+      expect(buildCopyTableSql({ ...source, columns })).toEqual([
+        create, 'INSERT INTO `archive`.`copy` (' + list + ') SELECT ' + list + ' FROM `shop`.`source`;',
+      ]);
+      expect(buildCopyTableSql({ ...source, columns, withData: false })).toEqual([create]);
+    });
+
+    it('仅剩隐藏列可写时仍复制该列，不能退回星号', () => {
+      const columns = [{ name: 'gen', mysqlExpression: 'virtual' }, { name: 'id', mysqlInvisible: true }] as const;
+      expect(buildCopyTableSql({ ...source, columns })).toEqual([
+        create, 'INSERT INTO `archive`.`copy` (`id`) SELECT `id` FROM `shop`.`source`;',
+      ]);
+    });
+
+    it.each([
+      [], null, undefined, 'all', {}, [null], new Array(2), [{ name: 'id' }, { name: 'id' }],
+      [{ name: '' }], [{ name: 8 }], [{ name: 'x\0y' }], [{ name: 'x'.repeat(65) }], [{ name: 'x\ud800' }],
+      [{ name: 'x' }, { name: 'x', mysqlExpression: 'stored' }],
+      [{ name: 'id', mysqlExpression: 'unknown' }], [{ name: 'id', mysqlInvisible: 'yes' }],
+      [{ name: 'x', autoIncrement: 'true' }], [{ name: 'id', autoIncrement: true }, { name: 'b', autoIncrement: true }],
+      [{ name: 's', mysqlExpression: 'stored' }, { name: 'v', mysqlExpression: 'virtual' }],
+    ].map(columns => ({ columns })))('缺少可写列或列元数据异常时不预演建表 #%#', ({ columns }) => {
+      expect(() => buildCopyTableSql({ ...source, columns: columns as never })).toThrow(/列|字段/);
+    });
+  });
+
   it('复制表：不带数据只有一条 CREATE … LIKE', () => {
     const sql = buildCopyTableSql({ database: 'shop', table: 'orders', newTable: 'orders_copy', withData: false });
     expect(sql).toEqual(['CREATE TABLE `shop`.`orders_copy` LIKE `shop`.`orders`;']);

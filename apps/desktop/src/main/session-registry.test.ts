@@ -1064,7 +1064,8 @@ describe('写操作（单事务）', () => {
     const from = '`源``库`.` 订单.号`';
     const to = '`收件`.`新``表`';
     const create = `CREATE TABLE ${to} LIKE ${from};`;
-    const insert = `INSERT INTO ${to} SELECT * FROM ${from};`;
+    const columns = '`id`, `amount`, `title`';
+    const insert = `INSERT INTO ${to} (${columns}) SELECT ${columns} FROM ${from};`;
     const sourceShow = 'SHOW CREATE TABLE ' + from;
     const targetShow = 'SHOW CREATE TABLE ' + to;
     const locks = [from, to].map(t => 'SELECT 1 FROM ' + t + ' LIMIT 0');
@@ -1083,9 +1084,9 @@ describe('写操作（单事务）', () => {
       [{ sql: action === 'copy-create' ? create : insert, params: [] }],
       action === 'copy-create' ? 'ddl' : 'grid-write', undefined, { ...subject, action });
 
-    function prepare() {
-      const source = { ...structuredClone(src), estimatedRows: 0 };
-      const target = { ...structuredClone(src), name: targetName, estimatedRows: 913 };
+    function prepare(expected = src) {
+      const source = { ...structuredClone(expected), estimatedRows: 0 };
+      const target = { ...structuredClone(expected), name: targetName, estimatedRows: 913 };
       const meta = vi.spyOn(driver as DriverLike, 'introspect')
         .mockResolvedValueOnce([{ ...SCHEMA[0], name: '源`库', tables: [source] }])
         .mockResolvedValueOnce([{ ...SCHEMA[0], name: '收件', tables: [target] }]);
@@ -1095,6 +1096,122 @@ describe('写操作（单事务）', () => {
       });
       return { source, target, meta };
     }
+
+    it.each([
+      `INSERT INTO ${to} SELECT * FROM ${from};`,
+      insert.replaceAll('`amount`, ', ''), insert.replace('`title`)', '`price`)'),
+      insert.replace('SELECT `id`', 'SELECT 1'), insert.replace('`id`, `amount`', '`amount`, `id`'),
+      insert.replaceAll('`id`, `amount`', '`amount`, `id`'), insert.replaceAll('`title`', '`amount`'),
+      insert.replaceAll(', ', ','), insert.replace('SELECT `id`, `amount`', 'SELECT `amount`, `id`'),
+    ])('复制的列名、顺序或格式不一致时拒绝 %s', async sql => {
+      await expect(registry.applyMutation('c1', '收件', [{ sql, params: [] }], 'grid-write', undefined,
+        { ...subject, action: 'copy-data' })).rejects.toMatchObject({ code: 'VALIDATION' });
+      expect(calls()).toEqual([]);
+    });
+
+    it('伪称隐藏列是生成列可骗过模板时，由服务器实际元数据拒绝', async () => {
+      prepare();
+      const table = structuredClone(src);
+      table.columns[1].mysqlExpression = 'stored';
+      const sql = insert.replaceAll('`amount`, ', '');
+      await expect(registry.applyMutation('c1', '收件', [{ sql, params: [] }], 'grid-write', undefined,
+        { ...subject, table, action: 'copy-data' })).rejects.toMatchObject({ code: 'SCHEMA_CHANGED' });
+      expect(calls()).toEqual([...start, ...locks, sourceShow, 'ROLLBACK']);
+    });
+
+    describe.each(['copy-create', 'copy-data'] as const)('%s 保留源表自增值', action => {
+      const making = action === 'copy-create';
+      const mode = 'SELECT @@SESSION.sql_mode AS sql_mode';
+      const probe = 'SELECT 1 FROM ' + from + ' WHERE ` 数``?` = 0 LIMIT 1' + (making ? '' : ' LOCK IN SHARE MODE');
+      const list = '`id`, ` 数``?`, `title`';
+      const write = making ? create : `INSERT INTO ${to} (${list}) SELECT ${list} FROM ${from};`;
+      const prefix = [...start, ...(making ? [] : locks), sourceShow, targetShow, ...(making ? [] : [emptyCheck])];
+      function setup(withData = true) {
+        const table = structuredClone(src);
+        table.columns[1] = { ...table.columns[1], name: ' 数`?', autoIncrement: true, dataType: 'bigint' };
+        table.columns[2].mysqlExpression = 'default';
+        table.columns.push(
+          { ...table.columns[0], name: 'v', mysqlExpression: 'virtual' },
+          { ...table.columns[0], name: 's', mysqlExpression: 'stored', mysqlInvisible: true },
+        );
+        prepare(table);
+        const handler = driver.handler;
+        const modeResult = { ...handler(mode), fields: [{ name: 'sql_mode', type: 253 }], rows: [['']] as unknown[][] };
+        const probeResult: QueryResult = { ...handler(probe), fields: [{ name: '1', type: MYSQL.LONG }] };
+        driver.handler = sql => sql === mode ? modeResult : sql === probe ? probeResult : handler(sql);
+        driver.throwOn = sql => making && sql === targetShow ? absent() : null;
+        const copy = () => registry.applyMutation('c1', '收件', [{ sql: write, params: [] }],
+          making ? 'ddl' : 'grid-write', undefined, { ...subject, table, action, withData });
+        return { modeResult, probeResult, copy };
+      }
+
+      if (making) it('仅复制结构不查模式、不读源表数据', async () => {
+        await expect(setup(false).copy()).resolves.toMatchObject({ committed: true });
+        expect(calls()).toEqual([...prefix, write, 'COMMIT']);
+      });
+
+      it.each([
+        ['', true], ['STRICT_TRANS_TABLES', true], ['NO_AUTO_VALUE_ON_ZERO_OTHER', true],
+        ['NO_AUTO_VALUE_ON_ZERO', false], ['ANSI_QUOTES,NO_AUTO_VALUE_ON_ZERO,NO_BACKSLASH_ESCAPES', false],
+      ] as const)('检查模式 %j，仅必要时查询是否含 0', async (sqlMode, check) => {
+        const { modeResult, probeResult, copy } = setup();
+        modeResult.rows = [[sqlMode]];
+        if (!check) probeResult.rows = [[1]];
+        await expect(copy()).resolves.toMatchObject({ committed: true });
+        expect(calls()).toEqual([...prefix, mode, ...(check ? [probe] : []), write, 'COMMIT']);
+      });
+
+      it.each([[MYSQL.LONG, 1], [MYSQL.LONGLONG, '1']] as const)(
+        '发现自增零值会改号时停止，不改设置，不自动删除，type=%i，返回 %j', async (type, one) => {
+          const { probeResult, copy } = setup();
+          probeResult.fields = [{ name: '1', type }];
+          probeResult.rows = [[one]];
+          await expect(copy()).rejects.toMatchObject({ message: expect.stringMatching(/自增.*NO_AUTO_VALUE_ON_ZERO/) });
+          expect(calls()).toEqual([...prefix, mode, probe, 'ROLLBACK']);
+        });
+
+      it.each([
+        { fields: [] }, { fields: [{ name: 'wrong' }] }, { fields: [{ name: 'sql_mode' }, { name: 'other' }] },
+        { rows: [] }, { rows: null }, { rows: [[null]] }, { rows: [[1]] }, { rows: ['NO_AUTO_VALUE_ON_ZERO'] },
+        { rows: [['NO_AUTO_VALUE_ON_ZERO'], ['']] }, { rows: [['NO_AUTO_VALUE_ON_ZERO', '']] },
+        { rows: [['NO_AUTO_VALUE_ON_ZERO, ']] },
+      ])('模式响应不确定时不探测、不写入 #%#', async patch => {
+        const { modeResult, copy } = setup();
+        Object.assign(modeResult, patch);
+        await expect(copy()).rejects.toThrow(/模式/);
+        expect(calls()).toEqual([...prefix, mode, 'ROLLBACK']);
+      });
+
+      it.each([
+        { fields: [] }, { fields: [{ name: 'wrong' }] }, { fields: [{ name: '1' }, { name: 'x' }] },
+        { rows: {} }, { rows: null }, { rows: [null] }, { rows: [[1], [1]] }, { rows: [[1, 2]] },
+        ...[0, 2, true, null, '0', '01', ' 1', '1 ', '1.0', '1e0', [1]].map(value => ({ rows: [[value]] })),
+      ])('零值响应异常时不写入 #%#', async patch => {
+        const { probeResult, copy } = setup();
+        Object.assign(probeResult, patch);
+        await expect(copy()).rejects.toThrow(/无法确认源表自增列/);
+        expect(calls()).toEqual([...prefix, mode, probe, 'ROLLBACK']);
+      });
+
+      it.each([mode, probe])('读 %s 没有权限时保留异常，不发送写入', async q => {
+        const { copy } = setup();
+        const before = driver.throwOn!;
+        driver.throwOn = sql => sql === q ? Object.assign(new Error('拒绝'), { code: 'ER_TABLEACCESS_DENIED_ERROR' }) : before(sql);
+        await expect(copy()).rejects.toMatchObject({ code: 'ER_TABLEACCESS_DENIED_ERROR' });
+        expect(calls()).toEqual([...prefix, mode, ...(q === probe ? [probe] : []), 'ROLLBACK']);
+      });
+
+      it('零值检查期间切只读也必须阻止写入', async () => {
+        const { copy } = setup();
+        const handler = driver.handler;
+        driver.handler = sql => {
+          if (sql === probe) registry.setReadOnlyProvider(() => true);
+          return handler(sql);
+        };
+        await expect(copy()).rejects.toMatchObject({ code: 'READ_ONLY' });
+        expect(calls()).toEqual([...prefix, mode, probe, 'ROLLBACK']);
+      });
+    });
 
     it.each([false, true])('建表阶段 withData=%s 仅在新表名明确空闲时建表，无需读行权限', async withData => {
       const { meta } = prepare();

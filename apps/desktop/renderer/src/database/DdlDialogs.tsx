@@ -19,6 +19,7 @@ import { useEscapeClose } from '../ui/useEscapeClose';
 import {
   CHARSET_PRESETS,
   buildCopyTableSql,
+  type CopyTableInput,
   buildCreateDatabaseSql,
   collationsOf,
   validateNewName,
@@ -286,6 +287,7 @@ export function CreateDatabaseModal({
 export interface CopyTableModalProps {
   database: string;
   table: string;
+  columns: NonNullable<CopyTableInput['columns']>;
   /** 可选目标库（含源库本身；跨库复制是常见需求） */
   databases: string[];
   /** 目标库已有的表名（每个库一份，重名判定按所选目标库取） */
@@ -299,6 +301,7 @@ export interface CopyTableModalProps {
 export function CopyTableModal({
   database,
   table,
+  columns,
   databases,
   existingByDb,
   busy,
@@ -323,7 +326,7 @@ export function CopyTableModal({
   let previewError = missing ? '目标库不在当前目录中，请重新选择目标库' : check.error;
   if (!previewError) {
     try {
-      preview = buildCopyTableSql({ database, table, newTable: check.value, targetDatabase: targetDb, withData });
+      preview = buildCopyTableSql({ database, table, columns, newTable: check.value, targetDatabase: targetDb, withData });
     } catch (e) {
       previewError = e instanceof Error ? e.message : '无法生成复制表预览';
     }
@@ -383,8 +386,8 @@ export function CopyTableModal({
 
           <SqlPreview statements={preview} testId="copy-table-sql" />
           <p className="ddl-hint">
-            结构通过 <code>CREATE TABLE … LIKE</code> 复制（索引/默认值一并带上）；勾选数据时追加一条
-            <code>INSERT … SELECT</code>。两步不是同一个事务：若表已建好而数据失败，会如实告诉你哪一步失败了。
+            <code>CREATE TABLE … LIKE</code> 复制结构、索引和默认值。勾选后，<code>INSERT … SELECT</code>
+            会复制隐藏列，生成列由新表计算。两步分别提交，数据复制失败时新表会保留。
           </p>
           {error ? (
             <p className="ddl-error" data-testid="copy-table-server-error">

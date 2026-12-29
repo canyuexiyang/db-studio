@@ -1206,7 +1206,7 @@ describe('写操作 handler', () => {
     const mode = create ? 'ddl' : 'grid-write';
     const tableDdl = { action, table: TABLE, newName: 'order', sourceDatabase: 'app_db', withData: true };
     const sql = create ? 'CREATE TABLE `dest`.`order` LIKE `app_db`.`order`;'
-      : 'INSERT INTO `dest`.`order` SELECT * FROM `app_db`.`order`;';
+      : 'INSERT INTO `dest`.`order` (`id`, `title`) SELECT `id`, `title` FROM `app_db`.`order`;';
     const stmt = { sql, params: [] };
     const request = { connId: 'c1', database: 'dest', tableDdl, mode, statements: [stmt] };
 
@@ -1216,6 +1216,8 @@ describe('写操作 handler', () => {
         { newName: undefined }, { newName: ' order ' }, { newName: 'other' }, { table: null },
         { table: { ...TABLE, kind: 'view' } }, { table: { ...TABLE, columns: [] } },
         { action: create ? 'copy-data' : 'copy-create' }].map(patch => ({ tableDdl: { ...tableDdl, ...patch } })),
+      { tableDdl: { ...tableDdl, table: { ...TABLE, columns: TABLE.columns.map(c =>
+        ({ ...c, autoIncrement: false, mysqlExpression: 'virtual' })) } } },
       { database: ' dest' }, { gridTable: TABLE }, { statements: [] }, { statements: [stmt, stmt] },
       { mode: undefined }, { mode: create ? 'grid-write' : 'ddl' },
       ...[{ params: [1] }, { params: null }, { params: undefined }, { expect: 'one' }, { kind: 'insert' },
@@ -1238,9 +1240,13 @@ describe('写操作 handler', () => {
         return null;
       };
       const handler = driver.handler;
-      driver.handler = q => ({ ...handler(q), fields: [{ name: '1', type: 3 }] });
+      const modeSql = 'SELECT @@SESSION.sql_mode AS sql_mode';
+      driver.handler = q => q === modeSql
+        ? { ...handler(q), fields: [{ name: 'sql_mode', type: 253 }], rows: [['NO_AUTO_VALUE_ON_ZERO']] }
+        : { ...handler(q), fields: [{ name: '1', type: 3 }] };
       await expect(ipc.call(IPC.MUTATION_APPLY, request)).resolves.toMatchObject({ ok: true, data: { committed: true } });
       expect(read.mock.calls).toEqual(create ? [[['app_db'], 'order']] : [[['app_db'], 'order'], [['dest'], 'order']]);
+      expect(driver.calls.filter(c => c.sql === modeSql)).toHaveLength(1);
       expect(driver.calls.map(c => c.sql).slice(-2)).toEqual([sql, 'COMMIT']);
       expect(history.listHistory('c1', 10)).toEqual([expect.objectContaining({ sql, success: true, database: 'dest' })]);
     });

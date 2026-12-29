@@ -1,5 +1,6 @@
 /** MySQL 目录新对象名称与重命名、复制模板。渲染层预演和主进程核对使用同一规则。 */
-import { quoteQualified } from '@dbstudio/core-sql-ident';
+import { identifierIssue, joinIdentifiers, quoteQualified } from '@dbstudio/core-sql-ident';
+import type { ColumnMeta } from '@dbstudio/core-schema-cache';
 
 /** MySQL 标识符上限（与 core-sql-ident 同值；这里只用于提前给中文提示） */
 export const MAX_IDENT_LEN = 64;
@@ -85,7 +86,31 @@ export interface CopyTableInput {
   newTable: string;
   /** 目标库（默认同库）；跨库复制用 `CREATE TABLE 目标库.新表 LIKE 源库.源表` */
   targetDatabase?: string | null;
+  /** 新入口传完整目录列，包括隐藏列。仅兼容旧模板调用时允许不传。 */
+  columns?: readonly (Pick<ColumnMeta, 'name'> & Partial<ColumnMeta>)[];
   withData: boolean;
+}
+
+/** INSERT 和 SELECT 共用同一份列表。隐藏列仍需复制，默认表达式不能覆盖源行的实际值。 */
+function copyColumnList(columns: CopyTableInput['columns']): string {
+  if (!Array.isArray(columns)) throw new Error('缺少源表列信息，请刷新表结构');
+  const seen = new Set<string>();
+  const writable: string[] = [];
+  let hasAuto = false;
+  for (const c of columns) {
+    if (identifierIssue(c?.name) || /\p{Cs}/u.test(c.name) || seen.has(c.name) ||
+        (c.mysqlInvisible !== undefined && c.mysqlInvisible !== true) ||
+        (c.mysqlExpression !== undefined && !['default', 'stored', 'virtual'].includes(c.mysqlExpression)) ||
+        (c.autoIncrement !== undefined && typeof c.autoIncrement !== 'boolean') ||
+        (c.autoIncrement && (hasAuto || c.mysqlExpression))) {
+      throw new Error('源表列信息无效，请刷新表结构');
+    }
+    seen.add(c.name);
+    if (c.autoIncrement) hasAuto = true;
+    if (c.mysqlExpression !== 'stored' && c.mysqlExpression !== 'virtual') writable.push(c.name);
+  }
+  if (!writable.length) throw new Error('源表没有可写列，无法复制数据');
+  return joinIdentifiers(writable);
 }
 
 /**
@@ -111,7 +136,9 @@ export function buildCopyTableSql(input: CopyTableInput): string[] {
 
   const from = quoteQualified([input.database, input.table]);
   const to = quoteQualified([targetDb, target.value]);
-  const out = [`CREATE TABLE ${to} LIKE ${from};`];
-  if (input.withData) out.push(`INSERT INTO ${to} SELECT * FROM ${from};`);
-  return out;
+  const create = `CREATE TABLE ${to} LIKE ${from};`;
+  if (!input.withData) return [create];
+  if (!('columns' in input)) return [create, `INSERT INTO ${to} SELECT * FROM ${from};`];
+  const list = copyColumnList(input.columns);
+  return [create, `INSERT INTO ${to} (${list}) SELECT ${list} FROM ${from};`];
 }

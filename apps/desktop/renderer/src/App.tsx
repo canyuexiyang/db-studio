@@ -4051,6 +4051,7 @@ export function App() {
         statements = buildCopyTableSql({
           database,
           table: table.name,
+          columns: source.table.columns,
           newTable: newName,
           targetDatabase,
           withData,
@@ -7350,6 +7351,7 @@ if (table.kind === 'table') {
         <CopyTableModal
           database={copyTable.database}
           table={copyTable.table.name}
+          columns={copyTable.table.columns}
           databases={(schemas[copyTable.connId] ?? []).map((d) => d.name)}
           existingByDb={Object.fromEntries(
             (schemas[copyTable.connId] ?? []).map((d) => [d.name, d.tables.map((t) => t.name)]),

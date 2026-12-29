@@ -2555,7 +2555,8 @@ function catalogStatement(database: string, op: CatalogOperation): string {
   try {
     if (action === 'rename') return buildRenameTableSql(database, table.name, newName);
     const steps = buildCopyTableSql({
-      database: op.sourceDatabase, table: table.name, targetDatabase: database, newTable: newName, withData: op.withData,
+      database: op.sourceDatabase, table: table.name, columns: table.columns,
+      targetDatabase: database, newTable: newName, withData: op.withData,
     });
     return steps[action === 'copy-data' ? 1 : 0];
   } catch (error) {
@@ -2571,6 +2572,40 @@ async function checkCatalogTable(driver: DriverLike, database: string, expected:
   }
 }
 
+function hasSingleField(result: QueryResult, name: string): boolean {
+  return Array.isArray(result?.fields) && result.fields.length === 1 && result.fields[0]?.name === name &&
+    Array.isArray(result.rows);
+}
+
+/** 建表前发现确定的改号风险即可停止。数据阶段须重新核对当前会话和源表中的零值。 */
+async function checkCopyAutoIncrement(
+  driver: DriverLike, database: string, table: TableMeta, lock: boolean,
+): Promise<void> {
+  const auto = table.columns.find(c => c.autoIncrement);
+  if (!auto) return;
+  const mode = await driver.query('SELECT @@SESSION.sql_mode AS sql_mode');
+  const row = mode?.rows?.[0];
+  if (!hasSingleField(mode, 'sql_mode') || mode.rows.length !== 1 || !Array.isArray(row) || row.length !== 1 ||
+      typeof row[0] !== 'string' || (row[0] !== '' && !/^[A-Z][A-Z0-9_]*(?:,[A-Z][A-Z0-9_]*)*$/i.test(row[0]))) {
+    throw new SessionError('VALIDATION', '无法确认当前会话的 SQL 模式，已停止复制。');
+  }
+  if (row[0].toUpperCase().split(',').includes('NO_AUTO_VALUE_ON_ZERO')) return;
+
+  // 在 InnoDB 默认隔离级别下，锁定读既能看到新提交的零值，也会保护缺失的零值所在间隙。
+  const source = quoteQualified([database, table.name]);
+  const sql = `SELECT 1 FROM ${source} WHERE ${quoteIdentifier(auto.name)} = 0 LIMIT 1`;
+  const probe = await driver.query(lock ? sql + ' LOCK IN SHARE MODE' : sql);
+  // SELECT 1 的字段也可能是 BIGINT，驱动会将结果无损返回为字符串。
+  const hit = probe?.rows?.[0];
+  if (!hasSingleField(probe, '1') || probe.rows.length > 1 ||
+      (probe.rows.length === 1 && (!Array.isArray(hit) || hit.length !== 1 || (hit[0] !== 1 && hit[0] !== '1')))) {
+    throw new SessionError('VALIDATION', '无法确认源表自增列是否有零值，已停止复制。');
+  }
+  if (probe.rows.length) {
+    throw new SessionError('VALIDATION', '源表自增列中有 0，当前会话未启用 NO_AUTO_VALUE_ON_ZERO，复制会重新编号，已停止。');
+  }
+}
+
 /** 必须在当前会话串行区内执行。DDL 隐式提交，只有复制数据阶段才在事务内先锁两张表。 */
 async function checkCatalogOperation(driver: DriverLike, database: string, op: CatalogOperation): Promise<void> {
   const source = op.action === 'copy-create' || op.action === 'copy-data' ? op.sourceDatabase : database;
@@ -2582,15 +2617,16 @@ async function checkCatalogOperation(driver: DriverLike, database: string, op: C
     await checkCatalogTable(driver, database, { ...op.table, name: op.newName });
     // 普通一致性读可能仍是事务早先的快照。用当前读检查目标，不能把其他会话已提交的行忽略。
     const probe = await driver.query(`SELECT 1 FROM ${target} LIMIT 1 LOCK IN SHARE MODE`);
-    if (!Array.isArray(probe?.fields) || probe.fields.length !== 1 || probe.fields[0]?.name !== '1' ||
-        !Array.isArray(probe.rows)) throw tableDdlChanged();
+    if (!hasSingleField(probe, '1')) throw tableDdlChanged();
     if (probe.rows.length) throw new SessionError('SCHEMA_CHANGED', '目标表已有数据，已停止复制。请刷新表结构并检查目标表。');
+    await checkCopyAutoIncrement(driver, source, op.table, true);
     return;
   }
   await checkCatalogTable(driver, source, op.table);
   if (op.action === 'rename' || op.action === 'copy-create') {
     await checkMysqlTarget(driver, { database, table: op.newName }, 'free-name');
   }
+  if (op.action === 'copy-create' && op.withData) await checkCopyAutoIncrement(driver, source, op.table, false);
 }
 
 /**

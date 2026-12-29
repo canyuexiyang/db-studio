@@ -17,7 +17,7 @@ vi.mock('../ui/useEscapeClose', () => ({ useEscapeClose: vi.fn() }));
 
 type Control = {
   'data-testid'?: string; children?: unknown; disabled?: boolean;
-  onChange(e: { target: { value: string } }): void;
+  onChange(e: { target: { value: string; checked?: boolean } }): void;
   onClick(): void;
 };
 function find(node: unknown, id: string): Control | undefined {
@@ -31,7 +31,7 @@ it.each([' archive', 'archive ', '', '  ', 'bad.name'])('目标库 %j 不可用�
   const onConfirm = vi.fn();
   const render = (busy = false) => {
     hooks.i = 0;
-    return CopyTableModal({ database: 'app', table: 'orders', databases: ['app', invalid, 'archive'],
+    return CopyTableModal({ database: 'app', table: 'orders', columns: [{ name: 'id' }], databases: ['app', invalid, 'archive'],
       existingByDb: { app: ['orders'], archive: [] }, busy, error: null, onCancel: vi.fn(), onConfirm });
   };
   const change = (id: string, value: string) => find(render(), id)!.onChange({ target: { value } });
@@ -48,6 +48,7 @@ it.each([' archive', 'archive ', '', '  ', 'bad.name'])('目标库 %j 不可用�
   const recovered = render();
   expect(find(recovered, 'copy-table-error')).toBeUndefined();
   expect(renderToStaticMarkup(recovered)).toContain('CREATE TABLE `archive`.`orders` LIKE `app`.`orders`;');
+  expect(renderToStaticMarkup(recovered)).toContain('INSERT INTO `archive`.`orders` (`id`) SELECT `id` FROM `app`.`orders`;');
   expect(find(render(true), 'copy-table-ok')?.disabled).toBe(true);
   expect(find(recovered, 'copy-table-ok')?.disabled).toBe(false);
   find(recovered, 'copy-table-ok')!.onClick();
@@ -59,7 +60,7 @@ it.each(['Archive', '__proto__'])('跨库复制目标 %s 从目录消失时显�
   const onConfirm = vi.fn();
   const render = (databases: string[]) => {
     hooks.i = 0;
-    return CopyTableModal({ database: 'app', table: 'orders', databases,
+    return CopyTableModal({ database: 'app', table: 'orders', columns: [{ name: 'id' }], databases,
       existingByDb: Object.fromEntries(databases.map(d => [d, []])), busy: false, error: null,
       onCancel: vi.fn(), onConfirm });
   };
@@ -84,4 +85,35 @@ it.each(['Archive', '__proto__'])('跨库复制目标 %s 从目录消失时显�
   find(render(retired), 'copy-table-db')!.onChange({ target: { value: 'archive' } });
   find(render(retired), 'copy-table-ok')!.onClick();
   expect(onConfirm).toHaveBeenCalledExactlyOnceWith({ name: 'orders_copy', targetDatabase: 'archive', withData: true });
+});
+
+it('完整预览显示实际写入的隐藏列和默认值，列不可用时只能改选仅结构', () => {
+  hooks.values = [];
+  const onConfirm = vi.fn();
+  const render = (generatedOnly = false) => {
+    hooks.i = 0;
+    const columns = [
+      { name: 'generated', mysqlExpression: 'stored' },
+      { name: 'hidden', mysqlInvisible: true },
+      { name: 'v', mysqlExpression: 'virtual' },
+      { name: 'price', mysqlExpression: 'default' },
+    ] as const;
+    return CopyTableModal({ database: 'app', table: 'orders', columns: generatedOnly ? columns.slice(0, 1) : columns,
+      databases: ['app'], existingByDb: { app: ['orders'] }, busy: false, error: null, onCancel: vi.fn(), onConfirm });
+  };
+  expect(renderToStaticMarkup(render())).toContain(
+    'INSERT INTO `app`.`orders_copy` (`hidden`, `price`) SELECT `hidden`, `price` FROM `app`.`orders`;');
+  const blocked = render(true);
+  expect(renderToStaticMarkup(blocked)).not.toContain('data-testid="copy-table-sql"');
+  expect(find(blocked, 'copy-table-error')?.children).toMatch(/可写列/);
+  expect(find(blocked, 'copy-table-ok')?.disabled).toBe(true);
+  find(blocked, 'copy-table-ok')!.onClick();
+  expect(onConfirm).not.toHaveBeenCalled();
+  find(blocked, 'copy-table-withdata')!.onChange({ target: { value: '', checked: false } });
+  const schemaOnly = render(true);
+  expect(find(schemaOnly, 'copy-table-error')).toBeUndefined();
+  expect(renderToStaticMarkup(schemaOnly)).toContain('CREATE TABLE `app`.`orders_copy` LIKE `app`.`orders`;');
+  expect(renderToStaticMarkup(schemaOnly)).not.toContain('INSERT INTO');
+  find(schemaOnly, 'copy-table-ok')!.onClick();
+  expect(onConfirm).toHaveBeenCalledExactlyOnceWith({ name: 'orders_copy', targetDatabase: 'app', withData: false });
 });
