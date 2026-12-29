@@ -14,6 +14,7 @@
  */
 
 import { useMemo, useState } from 'react';
+import { isImeComposing } from '../ui/imeGuard';
 import { useEscapeClose } from '../ui/useEscapeClose';
 import {
   CHARSET_PRESETS,
@@ -105,6 +106,7 @@ export function NamePromptModal({
                 setValue(e.target.value);
               }}
               onKeyDown={(e) => {
+                if (isImeComposing(e)) return;
                 if (e.key === 'Enter') submit();
               }}
             />
@@ -207,6 +209,7 @@ export function CreateDatabaseModal({
                 setName(e.target.value);
               }}
               onKeyDown={(e) => {
+                if (isImeComposing(e)) return;
                 if (e.key === 'Enter' && check.ok && !busy) onConfirm({ name: check.value, charset, collation });
               }}
             />

@@ -12,6 +12,7 @@
 import { useMemo, useState } from 'react';
 import type { ChangeSummary } from '@dbstudio/core-mutation';
 import { fillParams, countPlaceholders } from './fillParams';
+import { isImeComposing } from '../ui/imeGuard';
 import { useEscapeClose } from '../ui/useEscapeClose';
 import { toHexText } from '../detail/hex';
 
@@ -242,6 +243,7 @@ export function SavePreviewModal({
               autoFocus
               onChange={(e) => setGateInput(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeComposing(e)) return;
                 if (e.key === 'Enter' && canSubmit) onConfirm();
               }}
             />
