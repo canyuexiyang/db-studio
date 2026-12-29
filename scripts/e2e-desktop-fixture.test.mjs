@@ -32,11 +32,13 @@ function load(file, mocks, context) {
 
 async function scenario(script, faults, { keep = false, installed = false } = {}) {
   const events = [], logs = [], removed = [], created = [];
+  const databases = [], drops = [], signals = [], timers = [], screenshots = [];
   const fault = name => {
     events.push(name);
     if (faults.includes(name)) throw new Error('故障-' + name);
   };
   const exists = file => !(faults.includes('missing') && file.endsWith('/Electron'))
+    && !(faults.includes('no-app') && file.endsWith('/DB Studio'))
     && !(faults.includes('no-main') && file.endsWith('main.cjs'));
   const fs = {
     constants: { X_OK: 1, R_OK: 4 }, existsSync: exists,
@@ -51,25 +53,48 @@ async function scenario(script, faults, { keep = false, installed = false } = {}
       created.push(dir);
       return dir;
     },
-    mkdirSync: () => fault('mkdir'), writeFileSync: () => fault('file'),
+    mkdirSync: () => fault('mkdir'),
+    writeFileSync(file, data, options) {
+      if (file.endsWith('.png')) {
+        screenshots.push({ file, data, flag: options.flag, mode: options.mode });
+        fault('collision');
+      } else fault('file');
+    },
     rmSync: dir => { removed.push(dir); fault('remove' + created.indexOf(dir)); },
   };
-  const child = { exitCode: faults.includes('exited') ? 1 : null, signalCode: null, kill: () => fault('kill') };
+  const child = {
+    exitCode: faults.includes('exited') ? 1 : null,
+    signalCode: faults.includes('signalled') ? 'SIGTERM' : null,
+    kill(signal) { signals.push(signal); fault('kill'); return true; },
+  };
   const page = {
     on: () => fault('listen'), isClosed: () => false, evaluate: async () => null,
     waitForLoadState: async () => { throw new Error('故障-ui'); },
+    waitForFunction: async () => { throw new Error('故障-ui'); },
+    screenshot: async options => {
+      if (options?.path) fault('overwrite');
+      return '图片';
+    },
   };
   const electron = { launch: async options => {
     fault('launch');
     assert.ok(created.includes(options.env.DB_STUDIO_E2E_USER_DATA));
     assert.equal(options.timeout, 60_000);
+    assert.ok(options.args.includes('--user-data-dir=' + options.env.DB_STUDIO_E2E_USER_DATA));
+    assert.equal(options.env.DB_STUDIO_NO_SINGLE_LOCK, '1');
+    assert.equal(options.executablePath.endsWith('/DB Studio'), installed);
+    assert.equal(options.args.some(arg => arg.endsWith('/main.cjs')), !installed);
     return {
       process: () => {
         if (events.includes('close')) fault('process');
         return child;
       },
       firstWindow: async () => { fault('window'); return page; },
-      evaluate: async () => fault('destroy'), close: async () => fault('close'),
+      evaluate: async () => fault('destroy'),
+      async close() {
+        fault('close');
+        if (faults.includes('hang')) return new Promise(() => {});
+      },
     };
   } };
   let driverId = 0;
@@ -77,9 +102,15 @@ async function scenario(script, faults, { keep = false, installed = false } = {}
     id = driverId++;
     async connect() { fault('connect' + this.id); }
     async query(sql) {
-      if (sql.startsWith('CREATE DATABASE ')) fault('create');
-      if (sql.trimStart().startsWith('CREATE TABLE ')) fault('prepare');
-      if (sql.startsWith('DROP DATABASE ')) fault('drop');
+      if (sql.startsWith('CREATE DATABASE ')) {
+        fault(databases.length ? 'create-second' : 'create');
+        databases.push(sql.split('`')[1]);
+      }
+      if (sql.trimStart().startsWith('CREATE TABLE ')) fault(databases.length === 2 ? 'prepare-second' : 'prepare');
+      if (sql.startsWith('DROP DATABASE ')) {
+        drops.push(sql.split('`')[1]);
+        fault('drop');
+      }
     }
     async close() { fault('dbClose' + this.id); }
   }
@@ -94,6 +125,7 @@ async function scenario(script, faults, { keep = false, installed = false } = {}
     '../packages/core-driver-mysql/src/index.ts': { MySqlDriver },
     '../packages/core-ipc-codec/src/index.ts': {}, '../packages/core-mutation/src/index.ts': {},
     '../packages/core-sql-ident/src/mysql.cjs': { quoteIdentifier },
+    '../packages/core-sql-ident/src/index.ts': { quoteQualified: () => assert.fail('不应进入查询阶段') },
     './e2e-credentials.mjs': { mysqlFixturePassword: () => 'mock' },
     './e2e-fixture-suffix.mjs': { e2eFixtureSuffix: () => 'abcdef1234' },
   };
@@ -102,7 +134,12 @@ async function scenario(script, faults, { keep = false, installed = false } = {}
     env: { KEEP_FIXTURE: keep ? '1' : '0', DB_STUDIO_USE_DIST: installed ? '0' : '1' },
     exitCode: 0, exit(code) { this.exitCode = code; throw this; },
   };
-  const context = { process, console: { log: print, error: print } };
+  const context = {
+    process, console: { log: print, error: print }, crypto: { randomUUID: () => 'e13646c4-bdf3-4474-9cdf-367736f90b56' },
+    // 仅模拟关闭计时器，挂起路径在微任务耗尽后触发，不必实际等待 5 秒。
+    setTimeout(fn, ms) { timers.push(ms); return setImmediate(fn); },
+    clearTimeout(handle) { clearImmediate(handle); fault('clear'); },
+  };
   mocks['./e2e-desktop-fixture.mjs'] = await load('./e2e-desktop-fixture.mjs', mocks, context);
   function report(error) {
     print(String(error));
@@ -112,7 +149,10 @@ async function scenario(script, faults, { keep = false, installed = false } = {}
   catch (error) {
     if (error !== process) { process.exitCode = 1; report(error); }
   }
-  return { events, created, removed, exit: process.exitCode, skip: logs.some(detectSkip), output: logs.join('\n') };
+  return {
+    events, created, removed, databases, drops, signals, timers, screenshots,
+    exit: process.exitCode, skip: logs.some(detectSkip), output: logs.join('\n'),
+  };
 }
 
 for (const script of ['./e2e-app.mjs', './e2e-script-ui.mjs']) {
@@ -225,4 +265,133 @@ test('正常执行仅关闭应用，成功后不再尝试终止进程', async ()
     'CREATE DATABASE `fixture` CHARACTER SET utf8mb4', 'USE `fixture`', 'prepare', 'db-close',
     'ok', 'close', 'DROP DATABASE IF EXISTS `fixture`', 'db-close',
   ]);
+});
+
+const keys = './e2e-keys.mjs';
+const idle = './e2e-idle-ui.mjs';
+const transfer = './e2e-transfer-ui.mjs';
+
+for (const script of [keys, idle, transfer]) {
+  const dbCount = script === keys ? 2 : script === idle ? 0 : 1;
+  test(script + ' 缺运行时跳过，缺构建或权限错误则失败，均不能建库或创建目录', async () => {
+    for (const failure of ['missing', 'no-main', 'access']) {
+      const run = await scenario(script, [failure]);
+      assert.equal(run.exit, failure === 'missing' ? 0 : 1);
+      assert.equal(run.skip, failure === 'missing');
+      assert.deepEqual(run.created, []);
+      assert.ok(!run.events.includes('connect0'));
+    }
+  });
+
+  const stages = ['dir0', 'file', 'launch', 'window', 'ui'];
+  if (script !== idle) stages.push('listen');
+  if (script === transfer) stages.push('mkdir', 'dir1');
+  for (const failure of stages) {
+    test(script + ' ' + failure + ' 失败不残留库、目录和窗口', async () => {
+      const run = await scenario(script, [failure]);
+      assert.equal(run.exit, 1);
+      assert.equal(run.skip, false);
+      assert.match(run.output, new RegExp('故障-' + failure));
+      assert.equal(run.databases.length, dbCount);
+      assert.deepEqual(run.drops.sort(), run.databases.sort());
+      assert.deepEqual(run.removed.sort(), run.created.sort());
+      if (script === idle) assert.ok(!run.events.includes('connect0'));
+      const launched = ['window', 'listen', 'ui'].includes(failure);
+      assert.equal(run.events.filter(e => e === 'close').length, Number(launched));
+      assert.deepEqual(run.signals, []);
+    });
+  }
+
+  test(script + ' 关闭和删目录再次失败仍保留首错并继续清理', async () => {
+    const run = await scenario(script, ['window', 'close', 'remove0', 'drop']);
+    assert.equal(run.exit, 1);
+    for (const fault of ['window', 'close', 'remove0']) assert.match(run.output, new RegExp('故障-' + fault));
+    assert.equal(run.created.length, script === transfer ? 2 : 1);
+    assert.deepEqual(run.removed.sort(), run.created.sort());
+    assert.equal(run.databases.length, dbCount);
+    assert.deepEqual(run.drops.sort(), run.databases.sort());
+    if (dbCount) assert.match(run.output, /故障-drop/);
+    assert.equal(run.signals.length, 1);
+  });
+}
+
+test('键盘第一库同名不清理，第二库同名仅清第一库', async () => {
+  for (const stage of ['create', 'create-second']) {
+    const run = await scenario(keys, [stage]);
+    assert.equal(run.exit, 1);
+    assert.match(run.output, new RegExp('故障-' + stage));
+    assert.deepEqual(run.drops, stage === 'create' ? [] : ['e2e_keys_abcdef1234']);
+    assert.deepEqual(run.created, []);
+  }
+});
+
+test('键盘 5 秒上限仅在关闭超时或报错后终止本次仍运行的进程', async () => {
+  for (const problem of ['hang', 'close']) {
+    for (const state of ['live', 'exited', 'signalled']) {
+      const run = await scenario(keys, ['window', problem, state]);
+      assert.equal(run.exit, 1);
+      assert.match(run.output, /故障-window/);
+      assert.match(run.output, problem === 'hang' ? /关闭.*超时/ : /故障-close/);
+      assert.deepEqual(run.timers, [5_000]);
+      assert.ok(run.events.includes('clear'));
+      assert.deepEqual(run.signals, state === 'live' ? ['SIGKILL'] : []);
+      assert.equal(run.drops.length, 2);
+    }
+  }
+});
+
+test('键盘截图仅以独占方式写入临时目录，冲突不覆盖、保留首错', async () => {
+  for (const conflict of [false, true]) {
+    const run = await scenario(keys, ['ui', ...(conflict ? ['collision'] : [])]);
+    assert.equal(run.exit, 1);
+    assert.match(run.output, /故障-ui/);
+    assert.ok(!run.events.includes('overwrite'));
+    assert.equal(run.screenshots.length, 1);
+    const { file, data, flag, mode } = run.screenshots[0];
+    assert.match(file, /^\/mock\/e2e-keys-failure-[a-z0-9-]+\.png$/);
+    assert.equal(data, '图片');
+    assert.equal(flag, 'wx');
+    assert.equal(mode, 0o600);
+    assert.equal(run.output.includes('现场截图：' + file), !conflict);
+    assert.equal(run.drops.length, 2);
+  }
+});
+
+test('传输验证默认走安装版，缺应用不创建库，KEEP_FIXTURE 仍关闭应用', async () => {
+  const skip = await scenario(transfer, ['no-app'], { installed: true });
+  assert.equal(skip.skip, true);
+  assert.deepEqual(skip.databases, []);
+  const run = await scenario(transfer, ['window', 'missing', 'no-main'], { installed: true, keep: true });
+  assert.equal(run.exit, 1);
+  assert.match(run.output, /故障-window/);
+  assert.match(run.output, /KEEP_FIXTURE/);
+  assert.ok(run.events.includes('close'));
+  assert.equal(run.created.length, 2);
+  assert.deepEqual(run.removed, []);
+  assert.deepEqual(run.drops, []);
+});
+
+test('键盘两库独立清理，第二库建表失败且回收连接失败时仍清理首库', async () => {
+  const run = await scenario(keys, ['prepare-second', 'connect1']);
+  assert.equal(run.exit, 1);
+  assert.match(run.output, /故障-prepare-second[\s\S]*故障-connect1/);
+  assert.deepEqual(run.databases, ['e2e_keys_abcdef1234', 'e2e_keys_abcdef1234_ro']);
+  assert.deepEqual(run.drops, ['e2e_keys_abcdef1234']);
+  assert.ok(run.events.includes('dbClose1') && run.events.includes('dbClose2'));
+});
+
+test('键盘关闭成功取消超时，不再索取进程', async () => {
+  const run = await scenario(keys, ['window']);
+  assert.equal(run.exit, 1);
+  assert.match(run.output, /故障-window/);
+  assert.deepEqual(run.timers, [5_000]);
+  assert.ok(run.events.includes('clear'));
+  assert.ok(!run.events.includes('process'));
+});
+
+test('传输脚本无法使用 Playwright 时不启动应用或建库，不新增跳过条件', async () => {
+  const run = await scenario(transfer, ['unsupported']);
+  assert.equal(run.exit, 1);
+  assert.equal(run.skip, false);
+  assert.deepEqual(run.databases, []);
 });

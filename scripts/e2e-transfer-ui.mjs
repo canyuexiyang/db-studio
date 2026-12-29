@@ -13,8 +13,8 @@
  *   DB_STUDIO_USE_DIST=1 使用 npm run build 构建的桌面端
  */
 
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { desktopEntry, withDesktopFixture, withDriver } from './e2e-desktop-fixture.mjs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { mysqlFixturePassword, submitFixturePassword, useManualPassword } from './e2e-credentials.mjs';
@@ -24,17 +24,19 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const APP = process.env.DB_STUDIO_INSTALLED_APP ?? '/Applications/DB Studio.app';
 const BIN = join(APP, 'Contents/MacOS/DB Studio');
 const USE_DIST = process.env.DB_STUDIO_USE_DIST === '1';
-const executablePath = USE_DIST ? join(ROOT, 'node_modules/electron/dist/Electron.app/Contents/MacOS/Electron') : BIN;
 const main = join(ROOT, 'apps/desktop/dist/main/main.cjs');
 const DB_NAME = `transfer_ui_${e2eFixtureSuffix(() => crypto.randomUUID().slice(0, 8))}`;
 const TBL = 'items';
 const CONN_NAME = '导出导入自测';
 
 if (USE_DIST && !existsSync(main)) throw new Error('桌面主进程尚未构建，请先运行 npm run build');
-if (!existsSync(executablePath)) {
-  console.log(`⏭️  跳过：找不到被测应用 ${executablePath}`);
+if (!USE_DIST && !existsSync(BIN)) {
+  console.log(`⏭️  跳过：找不到被测应用 ${BIN}`);
   process.exit(0);
 }
+
+const entry = desktopEntry(ROOT, USE_DIST ? undefined : BIN);
+if (!entry) process.exit(0);
 
 let electron;
 try {
@@ -45,19 +47,14 @@ try {
   process.exit(0);
 }
 
+if (typeof electron?.launch !== 'function') throw new Error('playwright-core 无法启动 Electron');
+
 // ---------- 准备 fixture 库（真库，跑完好删） ----------
 const { quoteQualified } = await import('../packages/core-sql-ident/src/index.ts');
 const { MySqlDriver } = await import('../packages/core-driver-mysql/src/index.ts');
 const FIXTURE = { host: '127.0.0.1', port: 13306, user: 'root', password: mysqlFixturePassword() };
 
-const admin = new MySqlDriver(FIXTURE, {});
-let ownsDatabase = false;
-let csvPath;
-try {
-  await admin.connect();
-  await admin.query(`CREATE DATABASE \`${DB_NAME}\` CHARACTER SET utf8mb4`);
-  ownsDatabase = true;
-  await admin.query(`USE \`${DB_NAME}\``);
+async function prepare(admin) {
   await admin.query(`CREATE TABLE \`${TBL}\` (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
     name VARCHAR(64) NOT NULL,
@@ -74,54 +71,7 @@ try {
     ('数据戊', 50.75, 'paid', NULL, '2026-09-23 06:00:00.000000'),
     ('数据己', 60.10, 'new', '备注己', '2026-09-22 05:00:00.000000')`);
   console.log(`【准备】fixture 库 ${DB_NAME}.${TBL}（6 行，含中文/NULL/微秒）`);
-} catch (error) {
-  if (ownsDatabase) await admin.query(`DROP DATABASE IF EXISTS \`${DB_NAME}\``);
-  throw error;
-} finally {
-  await admin.close().catch(() => {});
 }
-
-// 导入用 CSV：3 行有效 + 1 行金额非法（应被校验拦下，不写入）
-const tmp = mkdtempSync(join(tmpdir(), 'dbstudio-xfer-'));
-const exportDir = join(tmp, 'out');
-/** P1-10：失败明细 CSV 的落盘目录（FILE_SAVE_BINARY 的 e2e 接缝） */
-const saveDir = join(tmp, 'saved');
-const { mkdirSync } = await import('node:fs');
-mkdirSync(exportDir, { recursive: true });
-csvPath = join(tmp, 'import-items.csv');
-writeFileSync(
-  csvPath,
-  'name,amount,note,created_at\n' +
-    '导入甲,11.50,中文备注甲,2026-09-26 12:00:00\n' +
-    '导入乙,22.00,,2026-09-26 13:00:00\n' +
-    '导入丙,33.33,备注丙,\n' +
-    '导入坏,abc,坏行,2026-09-26 14:00:00\n',
-  'utf8',
-);
-
-// ---------- 起被测应用（一次性 userData + 测试接缝） ----------
-const userData = mkdtempSync(join(tmpdir(), 'dbstudio-xfer-user-'));
-const childEnv = { ...process.env };
-delete childEnv.ELECTRON_RUN_AS_NODE;
-delete childEnv.DB_STUDIO_E2E_PWD;
-delete childEnv.DB_STUDIO_DEV_URL;
-childEnv.DB_STUDIO_E2E_USER_DATA = userData;
-childEnv.DB_STUDIO_E2E_TRANSFER_DIR = exportDir;
-childEnv.DB_STUDIO_E2E_SAVE_DIR = saveDir;
-childEnv.DB_STUDIO_E2E_IMPORT_FILE = csvPath;
-childEnv.DB_STUDIO_NO_SINGLE_LOCK = '1';
-
-const electronApp = await electron.launch({
-  executablePath,
-  args: ['--no-sandbox', '--user-data-dir=' + userData, ...(USE_DIST ? [main] : [])],
-  env: childEnv,
-  timeout: 60_000,
-});
-const page = await electronApp.firstWindow();
-const consoleErrors = [];
-page.on('console', (m) => { if (m.type() === 'error') consoleErrors.push(m.text()); });
-page.on('pageerror', (e) => consoleErrors.push(String(e)));
-page.on('dialog', (d) => void d.accept().catch(() => {}));
 
 const results = [];
 function ok(name, pass, detail = '') {
@@ -129,44 +79,114 @@ function ok(name, pass, detail = '') {
   console.log(`${pass ? '✅' : '❌'} ${name}${detail ? ' — ' + detail : ''}`);
 }
 
-/**
- * 打开导出弹窗 —— **必须兼容工具栏两种密度**。
- *
- * 0.9.0 起工具栏按「可用宽度」分密度（`workspace/identity.ts` 的
- * `TOOLBAR_COMPACT_BELOW = 820`）：窄于 820px 时导出/导入/设计/粘贴收进
- * `更多 ▾`（`btn-more` → `more-export`），`btn-export` **不在 DOM 里**。
- *
- * 本脚本不设窗口尺寸，跑的是真实 userData 里持久化的布局 —— 侧栏或详情面板
- * 一宽就可能掉进 compact。2026-12-05 实测：只找 `btn-export` 会 30s 超时，
- * 而功能本身完好（折叠后入口仍在）。故此处两条路径都走。
- */
-async function openExportModal() {
-  const direct = page.locator('[data-testid="btn-export"]');
-  if ((await direct.count()) > 0) {
-    await direct.click();
-  } else {
-    await page.locator('[data-testid="btn-more"]').click();
-    await page.locator('[data-testid="more-export"]').click();
-  }
-  await page.waitForSelector('[data-testid="export-modal"]', { timeout: 10_000 });
-}
-
-async function exportViaModal(format) {
-  await openExportModal();
-  await page.locator(`[data-testid="export-format-${format}"]`).check();
-  await page.locator('[data-testid="export-start"]').click();
-  await submitFixturePassword(page, CONN_NAME, FIXTURE.password);
-  await page.waitForSelector('[data-testid="export-done"]', { timeout: 30_000 });
-  const text = await page.locator('[data-testid="export-done"]').innerText();
-  await page.locator('.export-modal footer button', { hasText: '关闭' }).click();
-  await page.waitForTimeout(300);
-  return text;
-}
-
 /** 主流程抛错时记下来 —— 结尾必须据此判死，不能只看 `failed` 计数（见结尾注释） */
 let aborted = null;
 
-try {
+await withDesktopFixture({
+  database: DB_NAME, createDriver: () => new MySqlDriver(FIXTURE, {}),
+  utf8mb4: true, keep: process.env.KEEP_FIXTURE === '1',
+}, prepare, async ({ tempDir, launch, defer }) => {
+  // 导入用 CSV：3 行有效 + 1 行金额非法（应被校验拦下，不写入）
+  const tmp = tempDir('dbstudio-xfer-');
+  const exportDir = join(tmp, 'out');
+  /** P1-10：失败明细 CSV 的落盘目录（FILE_SAVE_BINARY 的 e2e 接缝） */
+  const saveDir = join(tmp, 'saved');
+  mkdirSync(exportDir, { recursive: true });
+  const csvPath = join(tmp, 'import-items.csv');
+  writeFileSync(
+    csvPath,
+    'name,amount,note,created_at\n' +
+      '导入甲,11.50,中文备注甲,2026-09-26 12:00:00\n' +
+      '导入乙,22.00,,2026-09-26 13:00:00\n' +
+      '导入丙,33.33,备注丙,\n' +
+      '导入坏,abc,坏行,2026-09-26 14:00:00\n',
+    'utf8',
+  );
+
+  // ---------- 起被测应用（一次性 userData + 测试接缝） ----------
+  const userData = tempDir('dbstudio-xfer-user-');
+  const childEnv = { ...process.env };
+  delete childEnv.ELECTRON_RUN_AS_NODE;
+  delete childEnv.DB_STUDIO_E2E_PWD;
+  delete childEnv.DB_STUDIO_DEV_URL;
+  childEnv.DB_STUDIO_E2E_USER_DATA = userData;
+  childEnv.DB_STUDIO_E2E_TRANSFER_DIR = exportDir;
+  childEnv.DB_STUDIO_E2E_SAVE_DIR = saveDir;
+  childEnv.DB_STUDIO_E2E_IMPORT_FILE = csvPath;
+  childEnv.DB_STUDIO_NO_SINGLE_LOCK = '1';
+
+  const electronApp = await launch(electron, {
+    executablePath: entry.executablePath,
+    args: ['--no-sandbox', '--user-data-dir=' + userData, ...entry.args],
+    env: childEnv,
+    timeout: 60_000,
+  });
+  // 隔离窗口含测试 SQL 草稿。原生关窗守卫由 e2e:app 专项覆盖。
+  defer(() => electronApp.evaluate(({ BrowserWindow }) => {
+    for (const win of BrowserWindow.getAllWindows()) win.destroy();
+  }));
+  const page = await electronApp.firstWindow();
+  const consoleErrors = [];
+  page.on('console', (m) => { if (m.type() === 'error') consoleErrors.push(m.text()); });
+  page.on('pageerror', (e) => consoleErrors.push(String(e)));
+  page.on('dialog', (d) => void d.accept().catch(() => {}));
+
+  try {
+    await runChecks(page, consoleErrors, exportDir, saveDir, csvPath);
+  } catch (e) {
+    if (process.env.DB_STUDIO_SCREENSHOT_DIR) {
+      await page.screenshot({ path: join(process.env.DB_STUDIO_SCREENSHOT_DIR, 'transfer-failed.png') }).catch(() => {});
+    }
+    // 失败现场 dump，别对着一句 timeout 猜
+    const dump = await page
+      .evaluate(() => ({
+        modal: document.querySelector('.modal')?.textContent?.slice(0, 200) ?? null,
+        banner: document.querySelector('.banner')?.textContent?.slice(0, 200) ?? null,
+        tree: document.querySelector('.tree')?.textContent?.slice(0, 120) ?? null,
+      }))
+      .catch(() => null);
+    console.error('❌ 异常：', String(e).slice(0, 200));
+    console.error('   现场：', JSON.stringify(dump));
+    aborted = e;
+    process.exitCode = 1;
+  }
+});
+
+async function runChecks(page, consoleErrors, exportDir, saveDir, csvPath) {
+  /**
+   * 打开导出弹窗 —— **必须兼容工具栏两种密度**。
+   *
+   * 0.9.0 起工具栏按「可用宽度」分密度（`workspace/identity.ts` 的
+   * `TOOLBAR_COMPACT_BELOW = 820`）：窄于 820px 时导出/导入/设计/粘贴收进
+   * `更多 ▾`（`btn-more` → `more-export`），`btn-export` **不在 DOM 里**。
+   *
+   * 本脚本不设窗口尺寸，跑的是真实 userData 里持久化的布局 —— 侧栏或详情面板
+   * 一宽就可能掉进 compact。2026-12-05 实测：只找 `btn-export` 会 30s 超时，
+   * 而功能本身完好（折叠后入口仍在）。故此处两条路径都走。
+   */
+  async function openExportModal() {
+    const direct = page.locator('[data-testid="btn-export"]');
+    if ((await direct.count()) > 0) {
+      await direct.click();
+    } else {
+      await page.locator('[data-testid="btn-more"]').click();
+      await page.locator('[data-testid="more-export"]').click();
+    }
+    await page.waitForSelector('[data-testid="export-modal"]', { timeout: 10_000 });
+  }
+
+  async function exportViaModal(format) {
+    await openExportModal();
+    await page.locator(`[data-testid="export-format-${format}"]`).check();
+    await page.locator('[data-testid="export-start"]').click();
+    await submitFixturePassword(page, CONN_NAME, FIXTURE.password);
+    await page.waitForSelector('[data-testid="export-done"]', { timeout: 30_000 });
+    const text = await page.locator('[data-testid="export-done"]').innerText();
+    await page.locator('.export-modal footer button', { hasText: '关闭' }).click();
+    await page.waitForTimeout(300);
+    return text;
+  }
+
   await page.waitForLoadState('domcontentloaded');
   await page.waitForSelector('.sidebar', { timeout: 20_000 });
 
@@ -362,9 +382,7 @@ try {
 
   // ---------- 6. 回读真库核对 ----------
   // ⚠️ MySqlDriver 的 rows 是【数组形态】（rowsAsArray，R10 列式口径），按列下标取值
-  const verify = new MySqlDriver(FIXTURE, {});
-  try {
-    await verify.connect();
+  await withDriver(new MySqlDriver(FIXTURE, {}), async verify => {
     await verify.query(`USE \`${DB_NAME}\``);
     const cnt = await verify.query(`SELECT COUNT(*) AS n FROM \`${TBL}\``);
     const n = Number(cnt.rows[0]?.[0] ?? 0);
@@ -372,9 +390,7 @@ try {
     const zh = await verify.query(`SELECT note, status FROM \`${TBL}\` WHERE name = '导入甲'`);
     ok('🔴 导入的中文数据无损', zh.rows[0]?.[0] === '中文备注甲', JSON.stringify(zh.rows[0]));
     ok('未映射列走表默认值（status=new）', zh.rows[0]?.[1] === 'new', JSON.stringify(zh.rows[0]));
-  } finally {
-    await verify.close().catch(() => {});
-  }
+  });
 
   // 任务中心须保留关闭向导后的真实终态，包括部分成功的导入。
   await page.getByTestId('open-transfer-tasks').click();
@@ -418,41 +434,6 @@ try {
   ok('预览被完整结果替换', /600/.test(await page.locator('.sql-result-message').innerText()));
 
   ok('无控制台错误', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' ; '));
-} catch (e) {
-  if (process.env.DB_STUDIO_SCREENSHOT_DIR) {
-    await page.screenshot({ path: join(process.env.DB_STUDIO_SCREENSHOT_DIR, 'transfer-failed.png') }).catch(() => {});
-  }
-  // 失败现场 dump，别对着一句 timeout 猜
-  const dump = await page
-    .evaluate(() => ({
-      modal: document.querySelector('.modal')?.textContent?.slice(0, 200) ?? null,
-      banner: document.querySelector('.banner')?.textContent?.slice(0, 200) ?? null,
-      tree: document.querySelector('.tree')?.textContent?.slice(0, 120) ?? null,
-    }))
-    .catch(() => null);
-  console.error('❌ 异常：', String(e).slice(0, 200));
-  console.error('   现场：', JSON.stringify(dump));
-  aborted = e;
-  process.exitCode = 1;
-} finally {
-  // 本脚本的隔离窗口含测试 SQL 草稿。原生关窗守卫由 e2e:app 专项覆盖。
-  await electronApp.evaluate(({ BrowserWindow }) => {
-    for (const win of BrowserWindow.getAllWindows()) win.destroy();
-  }).catch(() => {});
-  await electronApp.close().catch(() => {});
-  // 清理 fixture 库与临时目录（KEEP_FIXTURE=1 时保留现场供人工排查）
-  if (process.env.KEEP_FIXTURE !== '1') {
-    try {
-      const cleanup = new MySqlDriver(FIXTURE, {});
-      await cleanup.connect();
-      await cleanup.query(`DROP DATABASE IF EXISTS \`${DB_NAME}\``);
-      await cleanup.close();
-    } catch {}
-    rmSync(tmp, { recursive: true, force: true });
-    rmSync(userData, { recursive: true, force: true });
-  } else {
-    console.log(`ℹ️ KEEP_FIXTURE=1：保留 ${DB_NAME} 与 ${tmp}`);
-  }
 }
 
 const failed = results.filter((r) => !r.pass);

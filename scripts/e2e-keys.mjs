@@ -30,14 +30,14 @@
  * 前置：docker dbstudio-mysql 在 13306；缺 playwright/Electron/fixture/产物则跳过（不算失败）
  */
 
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
+import { desktopEntry, withDesktopFixture } from './e2e-desktop-fixture.mjs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { e2eFixtureSuffix } from './e2e-fixture-suffix.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const DESKTOP = join(ROOT, 'apps/desktop');
 
 const FIXTURE = {
   host: '127.0.0.1',
@@ -87,37 +87,12 @@ if (!fixtureAlive) {
   process.exit(0);
 }
 
-const electronPath = join(ROOT, 'node_modules/electron/dist/Electron.app/Contents/MacOS/Electron');
-if (!existsSync(electronPath)) {
-  console.log('⏭️  跳过键盘矩阵：找不到 Electron 可执行文件');
-  process.exit(0);
-}
-if (!existsSync(join(DESKTOP, 'dist/main/main.cjs'))) {
-  console.log('⏭️  跳过键盘矩阵：尚未 build（dist/main/main.cjs 不存在）');
-  process.exit(0);
-}
+const entry = desktopEntry(ROOT);
+if (!entry) process.exit(0);
 
 // ---------- 准备真库（写操作隔离在临时库里）----------
 const { MySqlDriver } = await import('../packages/core-driver-mysql/src/index.ts');
-const admin = new MySqlDriver(FIXTURE, {});
-const ownedDatabases = [];
-async function cleanupDatabases() {
-  if (ownedDatabases.length === 0) return;
-  const cleanup = new MySqlDriver(FIXTURE, {});
-  try {
-    await cleanup.connect();
-    for (const database of ownedDatabases) {
-      await cleanup.query(`DROP DATABASE IF EXISTS \`${database}\``);
-    }
-  } finally {
-    await cleanup.close();
-  }
-}
-try {
-  await admin.connect();
-  await admin.query(`CREATE DATABASE \`${dbName}\``);
-  ownedDatabases.push(dbName);
-  await admin.query(`USE \`${dbName}\``);
+async function prepare(admin, createAndUse) {
   await admin.query(`
     CREATE TABLE \`orders\` (
       id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -136,9 +111,7 @@ try {
    * 理由：树是扁平序列，两条连接都可能展开同名表 ——「第几个 orders」这种定位
    * 一改脚本顺序就失效。用唯一表名，K9 的定位就与其它段落无关。
    */
-  await admin.query(`CREATE DATABASE \`${dbNameRo}\``);
-  ownedDatabases.push(dbNameRo);
-  await admin.query(`USE \`${dbNameRo}\``);
+  await createAndUse(dbNameRo);
   await admin.query(`
     CREATE TABLE \`ro_orders\` (
       id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -148,136 +121,6 @@ try {
   `);
   await admin.query(`INSERT INTO \`ro_orders\` (status, note) VALUES ('new', '只读示例')`);
   console.log(`\n【准备】临时库 ${dbName}（orders 60 行，有主键 ⇒ 可编辑）+ ${dbNameRo}（ro_orders，只读连接用）`);
-} catch (error) {
-  await cleanupDatabases();
-  throw error;
-} finally {
-  await admin.close().catch(() => {});
-}
-
-// ---------- 预置连接（必须在起应用之前）----------
-// 为什么不能建完再 reload：本应用的关闭守卫把 reload 当成关窗，窗口直接没了。
-// 详见 scripts/e2e-idle-ui.mjs 的注释。
-const userData = mkdtempSync(join(tmpdir(), 'dbstudio-keys-'));
-writeFileSync(
-  join(userData, 'connections.json'),
-  JSON.stringify(
-    {
-      version: 1,
-      connections: [
-        {
-          id: 'e2e-keys-conn',
-          name: 'e2e-keys',
-          type: 'mysql',
-          host: FIXTURE.host,
-          port: FIXTURE.port,
-          user: FIXTURE.user,
-          passwordEnc: null,
-          promptEveryTime: true,
-          defaultDatabase: dbName,
-          group: null,
-          colorTag: null,
-          note: null,
-          readOnly: false,
-          ssh: { enabled: false, host: '', port: 22, user: '', authType: 'privateKey', passwordEnc: null, privateKeyPath: null, passphraseEnc: null },
-          ssl: { enabled: false, caPath: null, certPath: null, keyPath: null, rejectUnauthorized: true },
-        },
-        // T14：只读连接 —— 六类写入口应全部禁用并给出原因
-        {
-          id: 'e2e-keys-ro',
-          name: 'e2e-keys-ro',
-          type: 'mysql',
-          host: FIXTURE.host,
-          port: FIXTURE.port,
-          user: FIXTURE.user,
-          passwordEnc: null,
-          promptEveryTime: true,
-          defaultDatabase: dbNameRo,
-          group: null,
-          colorTag: null,
-          note: null,
-          readOnly: true,
-          ssh: { enabled: false, host: '', port: 22, user: '', authType: 'privateKey', passwordEnc: null, privateKeyPath: null, passphraseEnc: null },
-          ssl: { enabled: false, caPath: null, certPath: null, keyPath: null, rejectUnauthorized: true },
-        },
-      ],
-    },
-    null,
-    2,
-  ),
-  'utf8',
-);
-
-const childEnv = { ...process.env };
-delete childEnv.ELECTRON_RUN_AS_NODE;
-
-const electronApp = await electron.launch({
-  executablePath: electronPath,
-  args: ['--no-sandbox', `--user-data-dir=${userData}`, join(DESKTOP, 'dist/main/main.cjs')],
-  env: {
-    ...childEnv,
-    DB_STUDIO_E2E_USER_DATA: userData,
-    DB_STUDIO_NO_SINGLE_LOCK: '1',
-    NODE_ENV: 'production',
-  },
-  timeout: 60_000,
-});
-
-const page = await electronApp.firstWindow();
-const consoleErrors = [];
-page.on('console', (m) => {
-  if (m.type() === 'error') consoleErrors.push(m.text());
-});
-page.on('pageerror', (e) => consoleErrors.push(String(e)));
-
-/** 标签数 / 脏改动角标 —— 这两条是「唯一响应」的客观计数源 */
-const tabCount = () => page.locator('.ws-tab').count();
-/** 标签上的脏点：只表示「这个标签脏了」，**不随脏格数增长**（一片标签 ≤ 1 个点） */
-const dirtyBadges = () => page.locator('.ws-tab-dirty').count();
-/**
- * 脏**单元格**数，从状态栏读。
- *
- * 🔴 断言「改了一格脏格数 +1」必须用这个 —— 用 `.ws-tab-dirty` 会错：
- *    该角标是**标签**上的一个点，同一标签里改 1 格和改 10 格都只显示 1 个点，
- *    `dirtyBadges()+1` 这种断言在同一标签内永远不成立（写断言时踩过）。
- */
-const dirtyCells = async () => {
-  const t = await page.locator('.statusbar').innerText();
-  const m = /脏单元格：(\d+)/.exec(t.replace(/\n/g, ' '));
-  return m ? Number(m[1]) : -1;
-};
-const gridSearch = () => page.locator('.gd-search').count();
-const cellEditor = () => page.locator('[data-testid="cell-editor"]').count();
-
-/**
- * 在树里定位「**某条连接、某个库**下的某个对象节点」。
- *
- * 🔴 为什么不能只按表名找（两个坑，都踩过）：
- *  1. 两条连接指向**同一个 MySQL 实例**，MySQL 里「连接可见的库」= 该实例上的全部库 ——
- *     也就是说 `e2e-keys` 同样看得到 `..._ro` 库、看得到 `ro_orders`。
- *     用 `.first()` 会命中**非只读连接**下的那一份，于是「只读」断言全跑错连接。
- *  2. 这台 fixture 上还累积着历史 e2e 跑出来的库，`orders` / `src` 这类通用表名
- *     在几十个库里都有（实测树 287 行）。只按表名找会命中**别的库**里的同名表，
- *     打开的既不是我们的临时表、也不是目标连接 —— 断言绿/红都无意义。
- *
- * 所以按「连接 → 库 → 对象」三级精确定位：靠 `.tree-row` 的
- * `data-node-kind` / `data-node-depth` 语义钩子（不靠观感），逐级收敛。
- */
-async function findObjectRow(connName, dbName, tableName) {
-  /**
-   * 一次 evaluate 取回全部行的 {kind, depth, label}。
-   * 🔴 不要逐行 `locator.nth(i).getAttribute()` —— 树有几百行，每行 3 次 CDP
-   *    往返，单次定位能跑到几十秒（实测 287 行）。语义钩子照样用，只是批量取。
-   */
-  const flat = await page.evaluate(() =>
-    Array.from(document.querySelectorAll('.tree-row')).map((el) => ({
-      kind: el.getAttribute('data-node-kind') ?? '',
-      depth: Number(el.getAttribute('data-node-depth') ?? -1),
-      label: (el.querySelector('.tree-label')?.textContent ?? '').trim(),
-    })),
-  );
-  const idx = locateInFlat(flat, connName, dbName, tableName);
-  return idx >= 0 ? page.locator('.tree-row').nth(idx) : null;
 }
 
 /**
@@ -311,59 +154,203 @@ export function locateInFlat(flat, connName, dbName, tableName) {
   return -1;
 }
 
-/** 定位失败时的现场取证：「找不到」必须能看出为什么找不到（连接 + 库层足够定位问题） */
-async function dumpTree(tag = '') {
-  const flat = await page.evaluate(() =>
-    Array.from(document.querySelectorAll('.tree-row')).map((el) => ({
-      kind: el.getAttribute('data-node-kind') ?? '',
-      depth: Number(el.getAttribute('data-node-depth') ?? -1),
-      label: (el.querySelector('.tree-label')?.textContent ?? '').trim(),
-    })),
+await withDesktopFixture({
+  database: dbName, createDriver: () => new MySqlDriver(FIXTURE, {}),
+}, prepare, async ({ tempDir, launch }) => {
+  // ---------- 预置连接（必须在起应用之前）----------
+  // 为什么不能建完再 reload：本应用的关闭守卫把 reload 当成关窗，窗口直接没了。
+  // 详见 scripts/e2e-idle-ui.mjs 的注释。
+  const userData = tempDir('dbstudio-keys-');
+  writeFileSync(
+    join(userData, 'connections.json'),
+    JSON.stringify(
+      {
+        version: 1,
+        connections: [
+          {
+            id: 'e2e-keys-conn',
+            name: 'e2e-keys',
+            type: 'mysql',
+            host: FIXTURE.host,
+            port: FIXTURE.port,
+            user: FIXTURE.user,
+            passwordEnc: null,
+            promptEveryTime: true,
+            defaultDatabase: dbName,
+            group: null,
+            colorTag: null,
+            note: null,
+            readOnly: false,
+            ssh: { enabled: false, host: '', port: 22, user: '', authType: 'privateKey', passwordEnc: null, privateKeyPath: null, passphraseEnc: null },
+            ssl: { enabled: false, caPath: null, certPath: null, keyPath: null, rejectUnauthorized: true },
+          },
+          // T14：只读连接 —— 六类写入口应全部禁用并给出原因
+          {
+            id: 'e2e-keys-ro',
+            name: 'e2e-keys-ro',
+            type: 'mysql',
+            host: FIXTURE.host,
+            port: FIXTURE.port,
+            user: FIXTURE.user,
+            passwordEnc: null,
+            promptEveryTime: true,
+            defaultDatabase: dbNameRo,
+            group: null,
+            colorTag: null,
+            note: null,
+            readOnly: true,
+            ssh: { enabled: false, host: '', port: 22, user: '', authType: 'privateKey', passwordEnc: null, privateKeyPath: null, passphraseEnc: null },
+            ssl: { enabled: false, caPath: null, certPath: null, keyPath: null, rejectUnauthorized: true },
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+    'utf8',
   );
-  const conns = flat
-    .map((f, i) => ({ ...f, i }))
-    .filter((f) => f.kind === 'connection')
-    .map((f) => `#${f.i} ${f.label}`);
-  const dbs = flat.filter((f) => f.kind === 'database').map((f) => f.label);
-  console.log(`   [诊断] 树${tag} 共 ${flat.length} 行`);
-  console.log(`   [诊断] 连接行：${conns.join(' | ')}`);
-  console.log(`   [诊断] 库行(${dbs.length})：${dbs.slice(0, 80).join(' | ')}${dbs.length > 80 ? ' …' : ''}`);
-}
 
-/** 展开树：反复点「第一个仍是 ▸ 的 caret」直到没有 —— 单调收敛，不会来回抖 */
-async function expandAll() {
-  for (let k = 0; k < 500; k++) {
-    const caret = page.locator('.tree-row .tree-caret', { hasText: '▸' }).first();
-    if ((await caret.count()) === 0) return k;
-    await caret.click({ timeout: 3000 }).catch(() => {});
-    await page.waitForTimeout(30);
-  }
-  return -1;
-}
+  const childEnv = { ...process.env };
+  delete childEnv.ELECTRON_RUN_AS_NODE;
 
-/** 在指定元素上派发一个「可指定组合状态」的 keydown */
-async function dispatchKey(selector, init) {
-  return page.evaluate(
-    ({ sel, init: i }) => {
-      const el = sel === 'window' ? window : document.querySelector(sel);
-      if (!el) return false;
-      // KeyboardEventInit 里 `isComposing` 是标准字段；keyCode 在 Chromium 里
-      // 不接受构造参数，所以只依赖 isComposing（这与 Chromium 真实行为一致）。
-      const ev = new KeyboardEvent('keydown', {
-        key: i.key,
-        code: i.code ?? i.key,
-        bubbles: true,
-        cancelable: true,
-        isComposing: i.isComposing === true,
-      });
-      el.dispatchEvent(ev);
-      return true;
+  // 有脏草稿时，关窗守卫可能一直等确认。沿用 5 秒上限，只在未关闭时终止本次启动的应用进程。
+  const electronApp = await launch(electron, {
+    executablePath: entry.executablePath,
+    args: ['--no-sandbox', `--user-data-dir=${userData}`, ...entry.args],
+    env: {
+      ...childEnv,
+      DB_STUDIO_E2E_USER_DATA: userData,
+      DB_STUDIO_NO_SINGLE_LOCK: '1',
+      NODE_ENV: 'production',
     },
-    { sel: selector, init },
-  );
-}
+    timeout: 60_000,
+  }, { closeMs: 5_000, killSignal: 'SIGKILL' });
 
-try {
+  const page = await electronApp.firstWindow();
+  const consoleErrors = [];
+  page.on('console', (m) => {
+    if (m.type() === 'error') consoleErrors.push(m.text());
+  });
+  page.on('pageerror', (e) => consoleErrors.push(String(e)));
+
+  try {
+    await runChecks(page, electronApp, consoleErrors);
+  } catch (e) {
+    ok('未捕获异常', false, e instanceof Error ? e.message : String(e));
+    try {
+      // 失败现场供人工排查，不能覆盖既有文件或跟随同名符号链接。
+      const path = join(tmpdir(), `e2e-keys-failure-${crypto.randomUUID()}.png`);
+      writeFileSync(path, await page.screenshot(), { flag: 'wx', mode: 0o600 });
+      console.log('   现场截图：' + path);
+    } catch (error) {
+      console.error('   未保存现场截图：', String(error));
+    }
+  }
+});
+
+async function runChecks(page, electronApp, consoleErrors) {
+  /** 标签数 / 脏改动角标 —— 这两条是「唯一响应」的客观计数源 */
+  const tabCount = () => page.locator('.ws-tab').count();
+  /** 标签上的脏点：只表示「这个标签脏了」，**不随脏格数增长**（一片标签 ≤ 1 个点） */
+  const dirtyBadges = () => page.locator('.ws-tab-dirty').count();
+  /**
+   * 脏**单元格**数，从状态栏读。
+   *
+   * 🔴 断言「改了一格脏格数 +1」必须用这个 —— 用 `.ws-tab-dirty` 会错：
+   *    该角标是**标签**上的一个点，同一标签里改 1 格和改 10 格都只显示 1 个点，
+   *    `dirtyBadges()+1` 这种断言在同一标签内永远不成立（写断言时踩过）。
+   */
+  const dirtyCells = async () => {
+    const t = await page.locator('.statusbar').innerText();
+    const m = /脏单元格：(\d+)/.exec(t.replace(/\n/g, ' '));
+    return m ? Number(m[1]) : -1;
+  };
+  const gridSearch = () => page.locator('.gd-search').count();
+  const cellEditor = () => page.locator('[data-testid="cell-editor"]').count();
+
+  /**
+   * 在树里定位「**某条连接、某个库**下的某个对象节点」。
+   *
+   * 🔴 为什么不能只按表名找（两个坑，都踩过）：
+   *  1. 两条连接指向**同一个 MySQL 实例**，MySQL 里「连接可见的库」= 该实例上的全部库 ——
+   *     也就是说 `e2e-keys` 同样看得到 `..._ro` 库、看得到 `ro_orders`。
+   *     用 `.first()` 会命中**非只读连接**下的那一份，于是「只读」断言全跑错连接。
+   *  2. 这台 fixture 上还累积着历史 e2e 跑出来的库，`orders` / `src` 这类通用表名
+   *     在几十个库里都有（实测树 287 行）。只按表名找会命中**别的库**里的同名表，
+   *     打开的既不是我们的临时表、也不是目标连接 —— 断言绿/红都无意义。
+   *
+   * 所以按「连接 → 库 → 对象」三级精确定位：靠 `.tree-row` 的
+   * `data-node-kind` / `data-node-depth` 语义钩子（不靠观感），逐级收敛。
+   */
+  async function findObjectRow(connName, dbName, tableName) {
+    /**
+     * 一次 evaluate 取回全部行的 {kind, depth, label}。
+     * 🔴 不要逐行 `locator.nth(i).getAttribute()` —— 树有几百行，每行 3 次 CDP
+     *    往返，单次定位能跑到几十秒（实测 287 行）。语义钩子照样用，只是批量取。
+     */
+    const flat = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('.tree-row')).map((el) => ({
+        kind: el.getAttribute('data-node-kind') ?? '',
+        depth: Number(el.getAttribute('data-node-depth') ?? -1),
+        label: (el.querySelector('.tree-label')?.textContent ?? '').trim(),
+      })),
+    );
+    const idx = locateInFlat(flat, connName, dbName, tableName);
+    return idx >= 0 ? page.locator('.tree-row').nth(idx) : null;
+  }
+
+  /** 定位失败时的现场取证：「找不到」必须能看出为什么找不到（连接 + 库层足够定位问题） */
+  async function dumpTree(tag = '') {
+    const flat = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('.tree-row')).map((el) => ({
+        kind: el.getAttribute('data-node-kind') ?? '',
+        depth: Number(el.getAttribute('data-node-depth') ?? -1),
+        label: (el.querySelector('.tree-label')?.textContent ?? '').trim(),
+      })),
+    );
+    const conns = flat
+      .map((f, i) => ({ ...f, i }))
+      .filter((f) => f.kind === 'connection')
+      .map((f) => `#${f.i} ${f.label}`);
+    const dbs = flat.filter((f) => f.kind === 'database').map((f) => f.label);
+    console.log(`   [诊断] 树${tag} 共 ${flat.length} 行`);
+    console.log(`   [诊断] 连接行：${conns.join(' | ')}`);
+    console.log(`   [诊断] 库行(${dbs.length})：${dbs.slice(0, 80).join(' | ')}${dbs.length > 80 ? ' …' : ''}`);
+  }
+
+  /** 展开树：反复点「第一个仍是 ▸ 的 caret」直到没有 —— 单调收敛，不会来回抖 */
+  async function expandAll() {
+    for (let k = 0; k < 500; k++) {
+      const caret = page.locator('.tree-row .tree-caret', { hasText: '▸' }).first();
+      if ((await caret.count()) === 0) return k;
+      await caret.click({ timeout: 3000 }).catch(() => {});
+      await page.waitForTimeout(30);
+    }
+    return -1;
+  }
+
+  /** 在指定元素上派发一个「可指定组合状态」的 keydown */
+  async function dispatchKey(selector, init) {
+    return page.evaluate(
+      ({ sel, init: i }) => {
+        const el = sel === 'window' ? window : document.querySelector(sel);
+        if (!el) return false;
+        // KeyboardEventInit 里 `isComposing` 是标准字段；keyCode 在 Chromium 里
+        // 不接受构造参数，所以只依赖 isComposing（这与 Chromium 真实行为一致）。
+        const ev = new KeyboardEvent('keydown', {
+          key: i.key,
+          code: i.code ?? i.key,
+          bubbles: true,
+          cancelable: true,
+          isComposing: i.isComposing === true,
+        });
+        el.dispatchEvent(ev);
+        return true;
+      },
+      { sel: selector, init },
+    );
+  }
+
   await page.waitForFunction(() => window.dbStudioRuntime?.hasIpc === true, { timeout: 20_000 });
   await page.waitForSelector('.statusbar', { timeout: 10_000 });
   await page.waitForTimeout(800);
@@ -905,38 +892,6 @@ try {
 
   console.log('\n【K8】控制台');
   ok('K8.1 无控制台错误', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' ; '));
-} catch (e) {
-  ok('未捕获异常', false, e instanceof Error ? e.message : String(e));
-  try {
-    await page.screenshot({ path: '/tmp/e2e-keys-failure.png' });
-    console.log('   现场截图：/tmp/e2e-keys-failure.png');
-  } catch {
-    /* 截图失败不影响结论 */
-  }
-} finally {
-  /**
-   * 🔴 收尾必须先关窗，但要**带超时**。
-   *
-   * 应用有「关闭守卫」：标签里有未保存改动时，渲染层会弹确认而不答复 ——
-   * 这是**正确行为**（防误关丢数据），但对自动化就是**永久挂起**：
-   * `electronApp.close()` 等不到 `window-all-closed`，脚本卡死、
-   * 进而把 `npm run verify` 一起拖住（实测跑完所有断言后仍挂 >5 分钟）。
-   * 别为了收尾去改产品行为；这里退一步：给 5 秒体面退出，然后强杀。
-   */
-  await Promise.race([
-    electronApp.close().catch(() => {}),
-    new Promise((r) => setTimeout(r, 5_000)),
-  ]);
-  try {
-    if (!electronApp.process()?.killed) electronApp.process()?.kill('SIGKILL');
-  } catch {
-    /* 进程可能已退出 */
-  }
-  try {
-    await cleanupDatabases();
-  } finally {
-    rmSync(userData, { recursive: true, force: true });
-  }
 }
 
 const failed = results.filter((r) => !r.pass);

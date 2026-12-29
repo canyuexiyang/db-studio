@@ -24,13 +24,12 @@
  * 前置：docker dbstudio-mysql 在 13306 监听；缺 fixture / 缺 Electron / 没 build 就跳过（不算失败）
  */
 
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { writeFileSync } from 'node:fs';
+import { desktopEntry, withDesktopApp } from './e2e-desktop-fixture.mjs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const DESKTOP = join(ROOT, 'apps/desktop');
 
 const FIXTURE = {
   host: '127.0.0.1',
@@ -75,78 +74,75 @@ if (!fixtureAlive) {
   process.exit(0);
 }
 
-function findElectron() {
-  const p = join(ROOT, 'node_modules/electron/dist/Electron.app/Contents/MacOS/Electron');
-  return existsSync(p) ? p : undefined;
-}
-const electronPath = findElectron();
-if (!electronPath) {
-  console.log('⏭️  跳过：找不到 Electron 可执行文件');
-  process.exit(0);
-}
-if (!existsSync(join(DESKTOP, 'dist/main/main.cjs'))) {
-  console.log('⏭️  跳过：尚未 build（dist/main/main.cjs 不存在）');
-  process.exit(0);
-}
+const entry = desktopEntry(ROOT);
+if (!entry) process.exit(0);
 
-// ---------- 预置连接（必须在起应用之前）----------
-const userData = mkdtempSync(join(tmpdir(), 'dbstudio-idle-ui-'));
-writeFileSync(
-  join(userData, 'connections.json'),
-  JSON.stringify(
-    {
-      version: 1,
-      connections: [
-        {
-          id: 'e2e-idle-conn',
-          name: 'e2e-idle',
-          type: 'mysql',
-          host: FIXTURE.host,
-          port: FIXTURE.port,
-          user: FIXTURE.user,
-          // 预置配置里写不出 safeStorage 密文，走「每次手输」—— 建连时由脚本传密码
-          passwordEnc: null,
-          promptEveryTime: true,
-          defaultDatabase: null,
-          group: null,
-          colorTag: null,
-          note: null,
-          readOnly: false,
-          ssh: { enabled: false, host: '', port: 22, user: '', authType: 'privateKey', passwordEnc: null, privateKeyPath: null, passphraseEnc: null },
-          ssl: { enabled: false, caPath: null, certPath: null, keyPath: null, rejectUnauthorized: true },
-          idleTimeoutMs: IDLE_MS,
-        },
-      ],
+await withDesktopApp(async ({ tempDir, launch }) => {
+  // ---------- 预置连接（必须在起应用之前）----------
+  const userData = tempDir('dbstudio-idle-ui-');
+  writeFileSync(
+    join(userData, 'connections.json'),
+    JSON.stringify(
+      {
+        version: 1,
+        connections: [
+          {
+            id: 'e2e-idle-conn',
+            name: 'e2e-idle',
+            type: 'mysql',
+            host: FIXTURE.host,
+            port: FIXTURE.port,
+            user: FIXTURE.user,
+            // 预置配置里写不出 safeStorage 密文，走「每次手输」—— 建连时由脚本传密码
+            passwordEnc: null,
+            promptEveryTime: true,
+            defaultDatabase: null,
+            group: null,
+            colorTag: null,
+            note: null,
+            readOnly: false,
+            ssh: { enabled: false, host: '', port: 22, user: '', authType: 'privateKey', passwordEnc: null, privateKeyPath: null, passphraseEnc: null },
+            ssl: { enabled: false, caPath: null, certPath: null, keyPath: null, rejectUnauthorized: true },
+            idleTimeoutMs: IDLE_MS,
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  );
+
+  /**
+   * ⚠️ 与 e2e-app 同口径：宿主环境若导出了 ELECTRON_RUN_AS_NODE，
+   * Electron 会退化成纯 Node，require('electron') 直接 MODULE_NOT_FOUND。
+   */
+  const childEnv = { ...process.env };
+  delete childEnv.ELECTRON_RUN_AS_NODE;
+
+  const electronApp = await launch(electron, {
+    executablePath: entry.executablePath,
+    // --no-sandbox 的理由见 e2e-app.mjs：自动化宿主不允许 Chromium 再套一层沙箱。
+    // --user-data-dir 必须一起给：渲染层 localStorage 不适用 DB_STUDIO_E2E_USER_DATA，
+    //   不隔离就会恢复上一次运行留下的会话快照（详见 e2e-app.mjs 同名注释）。
+    args: ['--no-sandbox', `--user-data-dir=${userData}`, ...entry.args],
+    env: {
+      ...childEnv,
+      DB_STUDIO_E2E_USER_DATA: userData,
+      DB_STUDIO_NO_SINGLE_LOCK: '1',
+      NODE_ENV: 'production',
     },
-    null,
-    2,
-  ),
-  'utf8',
-);
+    timeout: 60_000,
+  });
 
-/**
- * ⚠️ 与 e2e-app 同口径：宿主环境若导出了 ELECTRON_RUN_AS_NODE，
- * Electron 会退化成纯 Node，require('electron') 直接 MODULE_NOT_FOUND。
- */
-const childEnv = { ...process.env };
-delete childEnv.ELECTRON_RUN_AS_NODE;
-
-const electronApp = await electron.launch({
-  executablePath: electronPath,
-  // --no-sandbox 的理由见 e2e-app.mjs：自动化宿主不允许 Chromium 再套一层沙箱。
-  // --user-data-dir 必须一起给：渲染层 localStorage 不适用 DB_STUDIO_E2E_USER_DATA，
-  //   不隔离就会恢复上一次运行留下的会话快照（详见 e2e-app.mjs 同名注释）。
-  args: ['--no-sandbox', `--user-data-dir=${userData}`, join(DESKTOP, 'dist/main/main.cjs')],
-  env: {
-    ...childEnv,
-    DB_STUDIO_E2E_USER_DATA: userData,
-    DB_STUDIO_NO_SINGLE_LOCK: '1',
-    NODE_ENV: 'production',
-  },
-  timeout: 60_000,
+  try {
+    await runChecks(electronApp);
+  } catch (e) {
+    ok('未捕获异常', false, e instanceof Error ? e.message : String(e));
+  }
 });
 
-try {
+async function runChecks(electronApp) {
   const page = await electronApp.firstWindow();
   await page.waitForFunction(() => window.dbStudioRuntime?.hasIpc === true, { timeout: 20_000 });
   await page.waitForSelector('.statusbar', { timeout: 10_000 });
@@ -174,11 +170,6 @@ try {
   await page.waitForTimeout(300);
   const barAgain = await barText();
   ok('重连后状态栏回到「已连接」', c2?.ok === true && barAgain.includes('连接：已连接'), barAgain);
-} catch (e) {
-  ok('未捕获异常', false, e instanceof Error ? e.message : String(e));
-} finally {
-  await electronApp.close().catch(() => {});
-  rmSync(userData, { recursive: true, force: true });
 }
 
 const failed = results.filter((r) => !r.pass);

@@ -51,24 +51,48 @@ export function withDriver(driver, run) {
 }
 
 export function withDesktopFixture({ database, createDriver, utf8mb4 = false, keep = false }, prepare, run) {
-  return withCleanup(async defer => {
-    const name = quoteIdentifier(database);
+  return withDesktopApp(async resources => {
     await withDriver(createDriver(), async admin => {
-      await admin.query('CREATE DATABASE ' + name + (utf8mb4 ? ' CHARACTER SET utf8mb4' : ''));
-      // CREATE 失败（尤其是同名库）时绝不登记 DROP。
-      defer(() => keep ? console.log('ℹ️ KEEP_FIXTURE=1：保留 ' + database)
-        : withDriver(createDriver(), cleanup => cleanup.query('DROP DATABASE IF EXISTS ' + name)));
-      await admin.query('USE ' + name);
-      await prepare(admin);
+      async function createAndUse(database) {
+        const name = quoteIdentifier(database);
+        await admin.query('CREATE DATABASE ' + name + (utf8mb4 ? ' CHARACTER SET utf8mb4' : ''));
+        // 每个库各自登记。第二库同名时仅清理已建的第一库，某次清理失败不影响下一库。
+        resources.defer(() => keep ? console.log('ℹ️ KEEP_FIXTURE=1：保留 ' + database)
+          : withDriver(createDriver(), cleanup => cleanup.query('DROP DATABASE IF EXISTS ' + name)));
+        await admin.query('USE ' + name);
+      }
+      await createAndUse(database);
+      await prepare(admin, createAndUse);
     });
+    return run(resources);
+  }, keep);
+}
 
+async function closeApp(app, closeMs) {
+  if (closeMs === undefined) return app.close();
+  let timer;
+  try {
+    await Promise.race([
+      app.close(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`关闭测试应用超时（${closeMs} ms）`)), closeMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// 空闲重连只需隔离窗口和临时目录，不需要建库。
+export function withDesktopApp(run, keep = false) {
+  return withCleanup(async defer => {
     function tempDir(prefix) {
       const path = mkdtempSync(join(tmpdir(), prefix));
       defer(() => keep ? console.log('ℹ️ KEEP_FIXTURE=1：保留 ' + path)
         : rmSync(path, { recursive: true, force: true }));
       return path;
     }
-    async function launch(electron, options) {
+    async function launch(electron, options, { closeMs, killSignal } = {}) {
       const app = await electron.launch(options);
       // 逆序先走 Playwright 关闭；失败后才尝试终止本次启动且仍在运行的子进程。
       // 两次清理各自登记，避免 process() 或 kill() 失败覆盖 close() 的报错。
@@ -76,10 +100,12 @@ export function withDesktopFixture({ database, createDriver, utf8mb4 = false, ke
       defer(() => {
         if (closed) return;
         const child = app.process();
-        if (child.exitCode === null && child.signalCode === null) child.kill();
+        if (child?.exitCode === null && child.signalCode === null && !child.killed) {
+          if (child.kill(killSignal) === false) throw new Error('未能终止本次测试应用进程');
+        }
       });
       defer(async () => {
-        await app.close();
+        await closeApp(app, closeMs);
         closed = true;
       });
       return app;
