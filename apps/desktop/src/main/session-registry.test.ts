@@ -1060,6 +1060,139 @@ describe('写操作（单事务）', () => {
     await registry.connect(cfg(), 'pwd');
   });
 
+  describe('目录复制分两阶段核对完整源表和目标表', () => {
+    const from = '`源``库`.` 订单.号`';
+    const to = '`收件`.`新``表`';
+    const create = `CREATE TABLE ${to} LIKE ${from};`;
+    const insert = `INSERT INTO ${to} SELECT * FROM ${from};`;
+    const sourceShow = 'SHOW CREATE TABLE ' + from;
+    const targetShow = 'SHOW CREATE TABLE ' + to;
+    const locks = [from, to].map(t => 'SELECT 1 FROM ' + t + ' LIMIT 0');
+    const emptyCheck = 'SELECT 1 FROM ' + to + ' LIMIT 1 LOCK IN SHARE MODE';
+    const start = ['START TRANSACTION', 'USE `收件`'];
+    const calls = () => driver.calls.map(c => c.sql);
+    const absent = () => Object.assign(new Error('missing'), { code: 'ER_NO_SUCH_TABLE' });
+    const src = structuredClone(SCHEMA[0].tables[0]);
+    src.name = ' 订单.号';
+    src.comment = '示例';
+    src.columns[0].isPrimaryKey = src.columns[0].autoIncrement = false;
+    src.columns[1].mysqlInvisible = true;
+    const targetName = '新`表';
+    const subject = { sourceDatabase: '源`库', newName: targetName, table: src, withData: true };
+    const run = (action: 'copy-create' | 'copy-data') => registry.applyMutation('c1', '收件',
+      [{ sql: action === 'copy-create' ? create : insert, params: [] }],
+      action === 'copy-create' ? 'ddl' : 'grid-write', undefined, { ...subject, action });
+
+    function prepare() {
+      const source = { ...structuredClone(src), estimatedRows: 0 };
+      const target = { ...structuredClone(src), name: targetName, estimatedRows: 913 };
+      const meta = vi.spyOn(driver as DriverLike, 'introspect')
+        .mockResolvedValueOnce([{ ...SCHEMA[0], name: '源`库', tables: [source] }])
+        .mockResolvedValueOnce([{ ...SCHEMA[0], name: '收件', tables: [target] }]);
+      const handler = driver.handler;
+      driver.handler = sql => ({
+        ...handler(sql), fields: sql === emptyCheck ? [{ name: '1', type: MYSQL.LONG }] : [],
+      });
+      return { source, target, meta };
+    }
+
+    it.each([false, true])('建表阶段 withData=%s 仅在新表名明确空闲时建表，无需读行权限', async withData => {
+      const { meta } = prepare();
+      driver.throwOn = q => q === targetShow ? absent() : null;
+      const result = await registry.applyMutation('c1', '收件', [{ sql: create, params: [], expect: 'any' }],
+        'ddl', undefined, { ...subject, withData, action: 'copy-create' });
+      expect(result).toMatchObject({ outcome: 'ok', committed: true });
+      expect(meta).toHaveBeenCalledExactlyOnceWith(['源`库'], src.name);
+      expect(calls()).toEqual([...start, sourceShow, targetShow, create, 'COMMIT']);
+    });
+
+    it('复制数据前先锁两张表，再回源并当前读确认空表，等待期间不得串入另一请求或改写已确认参数', async () => {
+      const { meta } = prepare();
+      const details = { ...structuredClone(subject), action: 'copy-data' as const };
+      const statements = [{ sql: insert, params: [] }];
+      driver.throwOn = sql => {
+        if (sql === 'START TRANSACTION') {
+          details.table.columns.length = 0;
+          details.newName = details.sourceDatabase = '其他';
+          statements[0].sql = create;
+        }
+        if (sql === sourceShow) expect(calls()).toEqual([...start, ...locks, sourceShow]);
+        if (sql === emptyCheck) expect(meta).toHaveBeenCalledTimes(2);
+        return null;
+      };
+      const pending = registry.applyMutation('c1', '收件', statements, 'grid-write', undefined, details);
+      await Promise.all([
+        expect(run('copy-data')).rejects.toMatchObject({ code: 'BUSY' }),
+        expect(pending).resolves.toMatchObject({ committed: true, affected: 0 }),
+      ]);
+      expect(meta.mock.calls).toEqual([[['源`库'], src.name], [['收件'], targetName]]);
+      expect(calls()).toEqual([...start, ...locks, sourceShow, targetShow, emptyCheck, insert, 'COMMIT']);
+    });
+
+    it.each([
+      ['copy-create', sourceShow], ['copy-create', targetShow], ['copy-data', sourceShow], ['copy-data', targetShow],
+    ] as const)('%s 中 %s 被临时表遮蔽时停止，不泄漏定义', async (action, side) => {
+      prepare();
+      driver.throwOn = sql => {
+        if (sql === side) driver.gridDdl.ddl = 'CREATE TEMPORARY TABLE t (secret INT)';
+        return null;
+      };
+      const pending = run(action);
+      await expect(pending).rejects.toMatchObject({ code: 'SCHEMA_CHANGED', message: expect.stringContaining('临时表') });
+      await expect(pending).rejects.not.toThrow('secret');
+      expect(calls()).not.toContain(create);
+      expect(calls()).not.toContain(insert);
+      expect(calls().at(-1)).toBe('ROLLBACK');
+    });
+
+    it.each(['copy-create', 'copy-data'] as const)('%s 源表新增隐藏列，连目标也不继续检查', async action => {
+      const { source } = prepare();
+      source.columns.push({ ...source.columns[1], name: 'another' });
+      await expect(run(action)).rejects.toMatchObject({ code: 'SCHEMA_CHANGED' });
+      expect(calls()).toEqual([...start, ...(action === 'copy-data' ? locks : []), sourceShow, 'ROLLBACK']);
+    });
+
+    it.each(['注释', '列顺序', '列可见性', '类型', '唯一键', '视图', '名称'])('复制数据时新表%s与源表不一致，拒绝写入', async change => {
+      const { target } = prepare();
+      if (change === '注释') target.comment = '其他';
+      if (change === '列顺序') target.columns.reverse();
+      if (change === '列可见性') delete target.columns[1].mysqlInvisible;
+      if (change === '类型') target.columns[1].dataType = 'float';
+      if (change === '唯一键') target.uniqueGroups = [['title']];
+      if (change === '视图') target.kind = 'view';
+      if (change === '名称') target.name = 'else';
+      await expect(run('copy-data')).rejects.toMatchObject({ code: 'SCHEMA_CHANGED' });
+      expect(calls()).toEqual([...start, ...locks, sourceShow, targetShow, 'ROLLBACK']);
+    });
+
+    it.each(['已写入', '无法确认', '切只读', '断开'])('数据复制最后一步发现%s，保留已建表且不发送 INSERT', async change => {
+      prepare();
+      const query = driver.query.bind(driver);
+      vi.spyOn(driver, 'query').mockImplementation(async (sql, params) => {
+        const res = await query(sql, params);
+        if (sql === emptyCheck) {
+          if (change === '已写入') return { ...res, rows: [[1]], affectedRows: 1 };
+          if (change === '无法确认') return { ...res, fields: [] };
+          if (change === '切只读') registry.setReadOnlyProvider(() => true);
+          if (change === '断开') await registry.disconnect('c1');
+        }
+        return res;
+      });
+      const code = change === '切只读' ? 'READ_ONLY' : change === '断开' ? 'NOT_CONNECTED' : 'SCHEMA_CHANGED';
+      await expect(run('copy-data')).rejects.toMatchObject({ code });
+      expect(calls()).toEqual([...start, ...locks, sourceShow, targetShow, emptyCheck, 'ROLLBACK']);
+    });
+
+    it.each([sourceShow, targetShow, ...locks, emptyCheck, insert])('复制数据期间 %s 断线时释放会话，不重试或删除表', async query => {
+      prepare();
+      driver.throwOn = sql => sql === query ? Object.assign(new Error('lost'), { code: 'ECONNRESET' }) : null;
+      await expect(run('copy-data')).rejects.toMatchObject({ code: 'ECONNRESET' });
+      const order = [...start, ...locks, sourceShow, targetShow, emptyCheck, insert];
+      expect(calls()).toEqual([...order.slice(0, order.indexOf(query) + 1), 'ROLLBACK']);
+      expect(registry.stateOf('c1')).toBe('disconnected');
+    });
+  });
+
   describe('目录重命名在同一会话核对源表和新名称', () => {
     const original = SCHEMA[0].tables[0];
     const ddl = 'RENAME TABLE `app_db`.`order` TO `app_db`.`new`;';

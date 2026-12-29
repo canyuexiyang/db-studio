@@ -1,4 +1,4 @@
-/** MySQL 目录新对象名称与重命名模板。渲染层预演和主进程核对使用同一规则。 */
+/** MySQL 目录新对象名称与重命名、复制模板。渲染层预演和主进程核对使用同一规则。 */
 import { quoteQualified } from '@dbstudio/core-sql-ident';
 
 /** MySQL 标识符上限（与 core-sql-ident 同值；这里只用于提前给中文提示） */
@@ -74,4 +74,44 @@ export function buildRenameTableSql(database: string, from: string, to: string):
   const target = validateNewName(to, { label: '新表名' });
   if (!target.ok) throw new Error(target.error ?? '新表名不合法');
   return `RENAME TABLE ${quoteQualified([database, from])} TO ${quoteQualified([database, target.value])};`;
+}
+
+export interface CopyTableInput {
+  /** 源库 */
+  database: string;
+  /** 源表 */
+  table: string;
+  /** 新表名 */
+  newTable: string;
+  /** 目标库（默认同库）；跨库复制用 `CREATE TABLE 目标库.新表 LIKE 源库.源表` */
+  targetDatabase?: string | null;
+  withData: boolean;
+}
+
+/**
+ * 复制表：`CREATE TABLE … LIKE` +（可选）`INSERT … SELECT`。
+ *
+ * 🔴 返回**数组**而不是一条拼接串：`mutationApply` 的 ddl 入口只收单条语句，
+ *    而第二条 INSERT 走的是另一套（写语句）白名单 —— 两条必须分别发。
+ */
+export function buildCopyTableSql(input: CopyTableInput): string[] {
+  const target = validateNewName(input.newTable, { label: '新表名' });
+  if (!target.ok) throw new Error(target.error ?? '新表名不合法');
+  if (/[\p{Cc}\p{Cs}]/u.test(target.value)) throw new Error('新表名含控制字符或无效字符');
+  // 库名来自目录。显式空值不能回退，去空白可能把写入导向另一个已存在的库。
+  const targetDb = input.targetDatabase ?? input.database;
+  if (typeof targetDb !== 'string' || targetDb !== targetDb.trim() || /[\p{Cc}\p{Cs}]/u.test(targetDb)) {
+    throw new Error('目标库名含首尾空白或无效字符，请重新选择目标库');
+  }
+  // 目标库名同样走标识符校验（它是从下拉里选的，但入口不因此放松）
+  const dbCheck = validateNewName(targetDb, { label: '目标库名' });
+  if (!dbCheck.ok) throw new Error(dbCheck.error ?? '目标库名不合法');
+
+  if (input.database === targetDb && input.table === target.value) throw new Error('同库复制时新表名不能与源表相同');
+
+  const from = quoteQualified([input.database, input.table]);
+  const to = quoteQualified([targetDb, target.value]);
+  const out = [`CREATE TABLE ${to} LIKE ${from};`];
+  if (input.withData) out.push(`INSERT INTO ${to} SELECT * FROM ${from};`);
+  return out;
 }

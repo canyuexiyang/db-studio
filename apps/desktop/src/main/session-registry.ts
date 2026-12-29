@@ -35,7 +35,7 @@ import { describeMongoError, MongoWorkspaceError } from './mongo-errors.js';
 import { MongoWorkspace, type MongoContext, type MongoSessionDriver } from './mongo-workspace.js';
 import type { PgCatalogCache } from './pg-catalog-cache.js';
 import { connectionCredentialsChanged, connectionTargetChanged } from '../shared/connection-target.js';
-import { buildRenameTableSql } from '../shared/mysql-object-names.js';
+import { buildCopyTableSql, buildRenameTableSql } from '../shared/mysql-object-names.js';
 import { logger } from './logger.js';
 import { executePgPlan, preparePgPlan, type PgMutationPlan } from './pg-mutation-plan.js';
 import {
@@ -2285,7 +2285,7 @@ export class SessionRegistry {
     connId: string,
     database: string,
     statements: MutationApplyRequest['statements'],
-    mode: MutationApplyRequest['mode'] = 'grid-write',
+    mode?: MutationApplyRequest['mode'],
     gridTable?: MutationApplyRequest['gridTable'],
     tableDdl?: MutationApplyRequest['tableDdl'],
   ): Promise<MutationApplyResult> {
@@ -2299,38 +2299,24 @@ export class SessionRegistry {
     }
 
     // 目录操作的声明必须先于空计划快捷返回做校验。DDL 隐式提交，不能事后靠行数判定冲突。
-    let renameTo: string | undefined;
     if (tableDdl !== undefined) {
       const st = Array.isArray(statements) && statements.length === 1 ? statements[0] : undefined;
-      if (mode !== 'ddl' || gridTable !== undefined || identifierIssue(database) ||
-          (tableDdl?.action !== 'drop' && tableDdl?.action !== 'truncate' && tableDdl?.action !== 'rename') ||
-          !validTableDdlTarget(tableDdl.table) || (tableDdl.action !== 'rename' && 'newName' in tableDdl) ||
+      const requiredMode = tableDdl?.action === 'copy-data' ? 'grid-write' : 'ddl';
+      if (mode !== requiredMode || gridTable !== undefined || identifierIssue(database) ||
+          !validTableDdlTarget(tableDdl?.table) ||
           !st || !Array.isArray(st.params) || st.params.length || st.kind !== undefined ||
           (st.expect !== undefined && st.expect !== 'any')) {
-        throw new SessionError('VALIDATION', '目录操作需提供完整表结构和单条删除、清空或重命名语句，请刷新表结构后重试。');
+        throw new SessionError('VALIDATION', '目录操作需提供完整表结构和单条预演语句，请刷新表结构后重试。');
       }
-      let sql: string;
-      if (tableDdl.action === 'rename') {
-        // 预演已经裁剪了新名称。旧名称只按目录原文匹配，不对它套用新名称规则。
-        renameTo = tableDdl.newName;
-        if (identifierIssue(renameTo) || renameTo !== renameTo.trim() || renameTo === tableDdl.table.name ||
-            /[\p{Cc}\p{Cs}]/u.test(renameTo)) {
-          throw new SessionError('VALIDATION', '预演中的新表名无效或与原表名相同。');
-        }
-        try {
-          sql = buildRenameTableSql(database, tableDdl.table.name, renameTo);
-        } catch (error) {
-          throw new SessionError('VALIDATION', error instanceof Error ? error.message : '新表名无效');
-        }
-      } else {
-        const verb = tableDdl.action === 'drop' ? 'DROP' : 'TRUNCATE';
-        sql = `${verb} TABLE ${quoteQualified([database, tableDdl.table.name])}`;
-      }
+      // 首次异步操作前固定双方身份、表结构和唯一允许的语句。调用方之后修改原请求无效。
+      tableDdl = structuredClone(tableDdl);
+      const sql = catalogStatement(database, tableDdl);
       if (st.sql !== sql) throw new SessionError('VALIDATION', '语句与预演的操作或目标表不一致。');
-      // 只保留已校验的值，异步复核期间调用方改动原数组不能改变待执行语句。
       statements = [{ sql, params: [] }];
+    } else if (mode === undefined) {
+      mode = 'grid-write';
     }
-    const expected = tableDdl ? structuredClone(tableDdl.table) : gridTable;
+    const expected = tableDdl?.table ?? gridTable;
     if (statements.length === 0) {
       return { affected: 0, elapsedMs: 0, insertIds: [], outcome: 'ok', conflicts: [], committed: true };
     }
@@ -2383,17 +2369,14 @@ export class SessionRegistry {
           s.currentDb = database;
         }
         if (expected) {
-          // 只有网格写入才取事务期元数据锁。DDL 隐式提交，不能靠这个锁保证原子性，
-          // 也不额外要求用户拥有 SELECT 权限。两条路径都在当前会话串行区直接回源。
-          if (target) await driver.query(`SELECT 1 FROM ${target} LIMIT 0`);
-          await checkMysqlTarget(driver, { database, table: expected.name, kind: 'table' });
-          const live = await driver.introspect([database], expected.name);
           if (tableDdl) {
-            if (!matchesCatalogTable(database, expected, live) || live[0].tables[0].comment !== expected.comment) {
-              throw tableDdlChanged();
-            }
-            if (renameTo !== undefined) await checkMysqlTarget(driver, { database, table: renameTo }, 'rename-target');
-          } else if (!matchesGridTable(database, expected, live)) throw gridSchemaChanged();
+            await checkCatalogOperation(driver, database, tableDdl);
+          } else {
+            await driver.query(`SELECT 1 FROM ${target} LIMIT 0`);
+            await checkMysqlTarget(driver, { database, table: expected.name, kind: 'table' });
+            const live = await driver.introspect([database], expected.name);
+            if (!matchesGridTable(database, expected, live)) throw gridSchemaChanged();
+          }
           if (s.driver !== driver) throw new SessionError('NOT_CONNECTED', '连接已变化，请重新预演');
           if (this.readOnlyProvider?.(connId) ?? s.cfg.readOnly) {
             throw new SessionError('READ_ONLY', '只读连接不允许写操作');
@@ -2545,13 +2528,78 @@ const CONNECTION_LOST_CODES: ReadonlySet<string> = new Set([
   'ER_CLIENT_INTERACTION_TIMEOUT', // 服务端 wait_timeout 掐断（8.0+）
 ]);
 
+type CatalogOperation = NonNullable<MutationApplyRequest['tableDdl']>;
+
+/** 只接受操作自身生成的单条语句。已有对象按目录原名核对，新表名必须已在预演中归一。 */
+function catalogStatement(database: string, op: CatalogOperation): string {
+  const { action, table } = op;
+  if (action !== 'copy-create' && action !== 'copy-data' && ('sourceDatabase' in op || 'withData' in op)) {
+    throw new SessionError('VALIDATION', '当前目录操作不接受复制参数。');
+  }
+  if (action === 'drop' || action === 'truncate') {
+    if ('newName' in op) throw new SessionError('VALIDATION', '删除或清空操作不接受新表名。');
+    return `${action === 'drop' ? 'DROP' : 'TRUNCATE'} TABLE ${quoteQualified([database, table.name])}`;
+  }
+  if (action !== 'rename' && action !== 'copy-create' && action !== 'copy-data') {
+    throw new SessionError('VALIDATION', '不支持的目录操作。');
+  }
+  const { newName } = op;
+  if (identifierIssue(newName) || newName !== newName.trim() || /[\p{Cc}\p{Cs}]/u.test(newName) ||
+      (action === 'rename' && newName === table.name)) {
+    throw new SessionError('VALIDATION', '预演中的新表名无效或与原表名相同。');
+  }
+  if (action !== 'rename' && (identifierIssue(op.sourceDatabase) || typeof op.withData !== 'boolean' ||
+      (action === 'copy-data' && !op.withData))) {
+    throw new SessionError('VALIDATION', '源库名或复制数据选项无效。');
+  }
+  try {
+    if (action === 'rename') return buildRenameTableSql(database, table.name, newName);
+    const steps = buildCopyTableSql({
+      database: op.sourceDatabase, table: table.name, targetDatabase: database, newTable: newName, withData: op.withData,
+    });
+    return steps[action === 'copy-data' ? 1 : 0];
+  } catch (error) {
+    throw new SessionError('VALIDATION', error instanceof Error ? error.message : '目标库表名无效');
+  }
+}
+
+async function checkCatalogTable(driver: DriverLike, database: string, expected: TableMeta): Promise<void> {
+  await checkMysqlTarget(driver, { database, table: expected.name, kind: 'table' });
+  const live = await driver.introspect([database], expected.name);
+  if (!matchesCatalogTable(database, expected, live) || live[0].tables[0].comment !== expected.comment) {
+    throw tableDdlChanged();
+  }
+}
+
+/** 必须在当前会话串行区内执行。DDL 隐式提交，只有复制数据阶段才在事务内先锁两张表。 */
+async function checkCatalogOperation(driver: DriverLike, database: string, op: CatalogOperation): Promise<void> {
+  const source = op.action === 'copy-create' || op.action === 'copy-data' ? op.sourceDatabase : database;
+  if (op.action === 'copy-data') {
+    const target = quoteQualified([database, op.newName]);
+    await driver.query(`SELECT 1 FROM ${quoteQualified([source, op.table.name])} LIMIT 0`);
+    await driver.query(`SELECT 1 FROM ${target} LIMIT 0`);
+    await checkCatalogTable(driver, source, op.table);
+    await checkCatalogTable(driver, database, { ...op.table, name: op.newName });
+    // 普通一致性读可能仍是事务早先的快照。用当前读检查目标，不能把其他会话已提交的行忽略。
+    const probe = await driver.query(`SELECT 1 FROM ${target} LIMIT 1 LOCK IN SHARE MODE`);
+    if (!Array.isArray(probe?.fields) || probe.fields.length !== 1 || probe.fields[0]?.name !== '1' ||
+        !Array.isArray(probe.rows)) throw tableDdlChanged();
+    if (probe.rows.length) throw new SessionError('SCHEMA_CHANGED', '目标表已有数据，已停止复制。请刷新表结构并检查目标表。');
+    return;
+  }
+  await checkCatalogTable(driver, source, op.table);
+  if (op.action === 'rename' || op.action === 'copy-create') {
+    await checkMysqlTarget(driver, { database, table: op.newName }, 'free-name');
+  }
+}
+
 /**
  * INFORMATION_SCHEMA 只列永久表。当前会话即使写了完整库名，仍可能命中同名临时表。
  * 每次在业务连接的串行区内核对，不能缓存，也不把定义原文传出或写入日志。
  */
 async function checkMysqlTarget(
   driver: DriverLike, { database, table, kind }: GridTarget,
-  purpose: 'existing' | 'system-read' | 'rename-target' = 'existing',
+  purpose: 'existing' | 'system-read' | 'free-name' = 'existing',
 ): Promise<void> {
   const systemRead = purpose === 'system-read';
   let result: QueryResult;
@@ -2559,7 +2607,7 @@ async function checkMysqlTarget(
     result = await driver.query('SHOW CREATE TABLE ' + quoteQualified([database, table]));
   } catch (error) {
     const e = error as { code?: string; message?: string } | null;
-    if (purpose === 'rename-target') {
+    if (purpose === 'free-name') {
       // 只认本次 SHOW 的明确不存在错误。权限不足、取消、网络异常或模糊文本都不能证明名称空闲。
       if (e?.code === 'ER_NO_SUCH_TABLE') return;
       throw error;
@@ -2583,7 +2631,7 @@ async function checkMysqlTarget(
   const ddl = result?.rows?.[0]?.[tableIndex >= 0 ? tableIndex : viewIndex];
   if (typeof ddl === 'string' && Array.isArray(result.rows) && result.rows.length === 1) {
     if (/^CREATE\s+TEMPORARY\s+TABLE\s/i.test(ddl)) {
-      if (purpose === 'rename-target') {
+      if (purpose === 'free-name') {
         throw new SessionError('SCHEMA_CHANGED', '当前连接已有同名临时表。请先处理临时表或更换新表名。');
       }
       // INFORMATION_SCHEMA 不允许用户建表。MySQL 8.4 中 ENGINES 使用临时表描述，
@@ -2593,7 +2641,7 @@ async function checkMysqlTarget(
     }
     const isTable = tableIndex >= 0 && viewIndex < 0 && /^CREATE\s+TABLE\s/i.test(ddl);
     const isView = viewIndex >= 0 && tableIndex < 0 && /^CREATE\s/i.test(ddl);
-    if (purpose === 'rename-target') {
+    if (purpose === 'free-name') {
       if (isTable || isView) throw new SessionError('SCHEMA_CHANGED', '已存在同名表或视图，请刷新表结构或更换新表名。');
     } else if ((isTable && kind !== 'view') || (isView && (kind !== 'table' || systemRead))) return;
   }

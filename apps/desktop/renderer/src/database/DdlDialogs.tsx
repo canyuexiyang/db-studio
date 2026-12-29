@@ -309,23 +309,26 @@ export function CopyTableModal({
   const [targetDb, setTargetDb] = useState(database);
   const [name, setName] = useState(`${table}_copy`);
   const [withData, setWithData] = useState(true);
-  const [touched, setTouched] = useState(false);
   useEscapeClose(onCancel, !busy, ':has(> [data-testid="copy-table-modal"])');
 
+  // 目录可能在窗口打开期间刷新。保留失效选项，防止下拉框显示第一项而预演仍指向旧库。
+  const missing = !databases.includes(targetDb);
   const check = validateNewName(name, {
     label: '新表名',
-    existing: existingByDb[targetDb] ?? [],
+    existing: missing ? [] : existingByDb[targetDb] ?? [],
     conflictSuffix: `${targetDb} 中`,
   });
 
-  const preview = useMemo(() => {
-    if (!check.ok) return [];
+  let preview: string[] = [];
+  let previewError = missing ? '目标库不在当前目录中，请重新选择目标库' : check.error;
+  if (!previewError) {
     try {
-      return buildCopyTableSql({ database, table, newTable: check.value, targetDatabase: targetDb, withData });
-    } catch {
-      return [];
+      preview = buildCopyTableSql({ database, table, newTable: check.value, targetDatabase: targetDb, withData });
+    } catch (e) {
+      previewError = e instanceof Error ? e.message : '无法生成复制表预览';
     }
-  }, [check.ok, check.value, database, table, targetDb, withData]);
+  }
+  const canSubmit = preview.length > 0 && !busy;
 
   return (
     <div className="modal-mask" onClick={busy ? undefined : onCancel}>
@@ -341,11 +344,9 @@ export function CopyTableModal({
                 className="ddl-input"
                 value={targetDb}
                 data-testid="copy-table-db"
-                onChange={(e) => {
-                  setTouched(true);
-                  setTargetDb(e.target.value);
-                }}
+                onChange={(e) => setTargetDb(e.target.value)}
               >
+                {missing && <option value={targetDb} disabled>{targetDb}（不可用）</option>}
                 {databases.map((d) => (
                   <option key={d} value={d}>
                     {d}
@@ -360,16 +361,13 @@ export function CopyTableModal({
                 value={name}
                 autoFocus
                 data-testid="copy-table-name"
-                onChange={(e) => {
-                  setTouched(true);
-                  setName(e.target.value);
-                }}
+                onChange={(e) => setName(e.target.value)}
               />
             </label>
           </div>
-          {touched && check.error ? (
+          {previewError ? (
             <p className="ddl-error" data-testid="copy-table-error">
-              {check.error}
+              {previewError}
             </p>
           ) : null}
 
@@ -400,8 +398,8 @@ export function CopyTableModal({
           </button>
           <button
             className="primary"
-            disabled={!check.ok || busy}
-            onClick={() => check.ok && onConfirm({ name: check.value, targetDatabase: targetDb, withData })}
+            disabled={!canSubmit}
+            onClick={() => canSubmit && onConfirm({ name: check.value, targetDatabase: targetDb, withData })}
             data-testid="copy-table-ok"
           >
             {busy ? '复制中…' : '开始复制'}

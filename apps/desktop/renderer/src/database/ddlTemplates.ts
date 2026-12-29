@@ -17,7 +17,7 @@
 import { quoteIdentifier, quoteQualified } from '@dbstudio/core-sql-ident';
 import { MAX_IDENT_LEN, validateNewName } from '../../../src/shared/mysql-object-names.js';
 
-export { MAX_IDENT_LEN, validateNewName, buildRenameTableSql, type NameRules, type NameCheck }
+export { MAX_IDENT_LEN, validateNewName, buildRenameTableSql, buildCopyTableSql, type CopyTableInput, type NameRules, type NameCheck }
   from '../../../src/shared/mysql-object-names.js';
 
 /** 裸值白名单：字符集 / 排序规则只允许字母数字下划线 */
@@ -75,39 +75,6 @@ export function buildDropDatabaseSql(name: string): string {
 }
 
 // ---------- 表 ----------
-
-export interface CopyTableInput {
-  /** 源库 */
-  database: string;
-  /** 源表 */
-  table: string;
-  /** 新表名 */
-  newTable: string;
-  /** 目标库（默认同库）；跨库复制用 `CREATE TABLE 目标库.新表 LIKE 源库.源表` */
-  targetDatabase?: string | null;
-  withData: boolean;
-}
-
-/**
- * 复制表：`CREATE TABLE … LIKE` +（可选）`INSERT … SELECT`。
- *
- * 🔴 返回**数组**而不是一条拼接串：`mutationApply` 的 ddl 入口只收单条语句，
- *    而第二条 INSERT 走的是另一套（写语句）白名单 —— 两条必须分别发。
- */
-export function buildCopyTableSql(input: CopyTableInput): string[] {
-  const target = validateNewName(input.newTable, { label: '新表名' });
-  if (!target.ok) throw new Error(target.error ?? '新表名不合法');
-  const targetDb = (input.targetDatabase ?? '').trim() || input.database;
-  // 目标库名同样走标识符校验（它是从下拉里选的，但入口不因此放松）
-  const dbCheck = validateNewName(targetDb, { label: '目标库名' });
-  if (!dbCheck.ok) throw new Error(dbCheck.error ?? '目标库名不合法');
-
-  const from = quoteQualified([input.database, input.table]);
-  const to = quoteQualified([dbCheck.value, target.value]);
-  const out = [`CREATE TABLE ${to} LIKE ${from};`];
-  if (input.withData) out.push(`INSERT INTO ${to} SELECT * FROM ${from};`);
-  return out;
-}
 
 /** 表维护三件套（服务端命令，不改行数据） */
 export type MaintenanceAction = 'optimize' | 'analyze' | 'check';

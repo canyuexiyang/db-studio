@@ -552,10 +552,11 @@ export interface MutationApplyRequest {
   mode?: 'grid-write' | 'ddl';
   /** MySQL 网格生成预演时的完整目录表（含隐藏列）。DDL 和旧版直接调用不提供。 */
   gridTable?: TableMeta;
-  /** MySQL 目录删除、清空或同库重命名，一次只确认一张完整表（含隐藏列），与 gridTable 互斥。 */
+  /** MySQL 目录操作按步骤核对完整源表（含隐藏列），与 gridTable 互斥。复制时 database 指目标库。 */
   tableDdl?:
     | { action: 'drop' | 'truncate'; table: TableMeta }
-    | { action: 'rename'; table: TableMeta; newName: string };
+    | { action: 'rename'; table: TableMeta; newName: string }
+    | { action: 'copy-create' | 'copy-data'; table: TableMeta; sourceDatabase: string; newName: string; withData: boolean };
   /**
    * T08/R15：写语句 + 逐条「预期影响行数」契约。
    *

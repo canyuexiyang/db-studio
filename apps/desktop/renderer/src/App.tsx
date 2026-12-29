@@ -4044,14 +4044,16 @@ export function App() {
         setToast('该连接已标记为只读，不允许复制表（写语句会被主进程 AST 守卫拦截）');
         return;
       }
+      const { name: newName, targetDatabase, withData } = v;
+      const source = { table: structuredClone(table), sourceDatabase: database, newName, withData };
       let statements: string[];
       try {
         statements = buildCopyTableSql({
           database,
           table: table.name,
-          newTable: v.name,
-          targetDatabase: v.targetDatabase,
-          withData: v.withData,
+          newTable: newName,
+          targetDatabase,
+          withData,
         });
       } catch (e) {
         setCopyError(e instanceof Error ? e.message : String(e));
@@ -4063,9 +4065,10 @@ export function App() {
       try {
         await backend.mutationApply({
           connId,
-          database: v.targetDatabase,
+          database: targetDatabase,
           statements: [{ sql: createSql, params: [] }],
           mode: 'ddl',
+          tableDdl: { action: 'copy-create', ...source },
         });
       } catch (e) {
         setCopyError(e instanceof Error ? e.message : String(e));
@@ -4076,15 +4079,16 @@ export function App() {
         try {
           await backend.mutationApply({
             connId,
-            database: v.targetDatabase,
+            database: targetDatabase,
             statements: [{ sql: insertSql, params: [] }],
             mode: 'grid-write',
+            tableDdl: { action: 'copy-data', ...source },
           });
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
           setCopyError(`表结构已复制成功，但数据没进来：${msg}`);
           setCopyBusy(false);
-          pendingRevealRef.current = `obj:${connId}:${v.targetDatabase}:${v.name}`;
+          pendingRevealRef.current = `obj:${connId}:${targetDatabase}:${newName}`;
           await onRefreshConnSchema(connId);
           return;
         }
@@ -4092,11 +4096,11 @@ export function App() {
       setCopyBusy(false);
       setCopyTable(null);
       // 登记在刷新之前、回执在刷新之后（同 submitCreateDb 的说明）
-      pendingRevealRef.current = `obj:${connId}:${v.targetDatabase}:${v.name}`;
+      pendingRevealRef.current = `obj:${connId}:${targetDatabase}:${newName}`;
       const refreshed = await onRefreshConnSchema(connId);
       setToast(
         withRefreshNote(
-          `已复制 ${database}.${table.name} → ${v.targetDatabase}.${v.name}${v.withData ? '（含数据）' : '（仅结构）'}`,
+          `已复制 ${database}.${table.name} → ${targetDatabase}.${newName}${withData ? '（含数据）' : '（仅结构）'}`,
           refreshed,
         ),
       );

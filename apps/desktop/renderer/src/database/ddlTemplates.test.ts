@@ -107,6 +107,34 @@ describe('RENAME / COPY / 维护', () => {
     expect(() => buildRenameTableSql('shop', 'orders', 'orders.2025')).toThrow(/英文句点/);
   });
 
+  describe('复制表的完整源名和明确目标', () => {
+    const input = { database: 'shop', table: 'orders', newTable: 'orders_copy', withData: true };
+
+    it.each(['', '  ', '\t', ' shop', 'shop ', ' archive', 'archive\t', 'a\0b', 'a\u007fb', '库'.repeat(65)])(
+      '目标库 %j 无效时不裁剪、不改用源库', targetDatabase => {
+        expect(() => buildCopyTableSql({ ...input, targetDatabase })).toThrow(/目标库/);
+      });
+
+    it.each([undefined, null])('省略目标库 %j 仍默认本库，保留源名称原文', targetDatabase => {
+      expect(buildCopyTableSql({ ...input, table: ' 订单.号', targetDatabase, newTable: ' 备`份 ' })).toEqual([
+        'CREATE TABLE `shop`.`备``份` LIKE `shop`.` 订单.号`;',
+        'INSERT INTO `shop`.`备``份` SELECT * FROM `shop`.` 订单.号`;',
+      ]);
+    });
+
+    it('跨库同名保留源库前导空格，同库同名不能覆盖原表', () => {
+      expect(buildCopyTableSql({ ...input, database: ' shop', targetDatabase: 'shop', newTable: 'orders' })).toEqual([
+        'CREATE TABLE `shop`.`orders` LIKE ` shop`.`orders`;',
+        'INSERT INTO `shop`.`orders` SELECT * FROM ` shop`.`orders`;',
+      ]);
+      expect(() => buildCopyTableSql({ ...input, newTable: ' orders ' })).toThrow(/同名|相同/);
+    });
+
+    it.each(['坏\u007f名字', '非法\udc00', '不\n允许'])('新名称 %j 不能生成预览', newTable => {
+      expect(() => buildCopyTableSql({ ...input, newTable })).toThrow(/新表名/);
+    });
+  });
+
   it('复制表：不带数据只有一条 CREATE … LIKE', () => {
     const sql = buildCopyTableSql({ database: 'shop', table: 'orders', newTable: 'orders_copy', withData: false });
     expect(sql).toEqual(['CREATE TABLE `shop`.`orders_copy` LIKE `shop`.`orders`;']);

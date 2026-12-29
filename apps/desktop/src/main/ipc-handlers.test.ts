@@ -1201,6 +1201,51 @@ describe('写操作 handler', () => {
     await ipc.call(IPC.CONN_CONNECT, { id: 'c1' });
   });
 
+  describe.each(['copy-create', 'copy-data'] as const)('目录复制 %s 的 IPC 契约', action => {
+    const create = action === 'copy-create';
+    const mode = create ? 'ddl' : 'grid-write';
+    const tableDdl = { action, table: TABLE, newName: 'order', sourceDatabase: 'app_db', withData: true };
+    const sql = create ? 'CREATE TABLE `dest`.`order` LIKE `app_db`.`order`;'
+      : 'INSERT INTO `dest`.`order` SELECT * FROM `app_db`.`order`;';
+    const stmt = { sql, params: [] };
+    const request = { connId: 'c1', database: 'dest', tableDdl, mode, statements: [stmt] };
+
+    it.each([
+      ...[{ withData: undefined }, { withData: 'true' }, { withData: create ? 1 : false },
+        { sourceDatabase: '' }, { sourceDatabase: 'other' }, { sourceDatabase: undefined },
+        { newName: undefined }, { newName: ' order ' }, { newName: 'other' }, { table: null },
+        { table: { ...TABLE, kind: 'view' } }, { table: { ...TABLE, columns: [] } },
+        { action: create ? 'copy-data' : 'copy-create' }].map(patch => ({ tableDdl: { ...tableDdl, ...patch } })),
+      { database: ' dest' }, { gridTable: TABLE }, { statements: [] }, { statements: [stmt, stmt] },
+      { mode: undefined }, { mode: create ? 'grid-write' : 'ddl' },
+      ...[{ params: [1] }, { params: null }, { params: undefined }, { expect: 'one' }, { kind: 'insert' },
+        { sql: sql.slice(0, -1) }, { sql: sql.replace('app_db', 'other') }, { sql: sql.replace('dest', 'other') },
+        { sql: sql.toLowerCase() }].map(patch => ({ statements: [{ ...stmt, ...patch }] })),
+      { database: 'app_db', statements: [{ ...stmt, sql: sql.replace('dest', 'app_db') }] },
+    ])('不完整声明或与预演不一致 #%#，事务前拒绝', async patch => {
+      await expect(ipc.call(IPC.MUTATION_APPLY, { ...request, ...patch })).resolves.toMatchObject({
+        ok: false, error: { code: 'VALIDATION' },
+      });
+      expect(driver.calls).toEqual([]);
+      expect(history.listHistory('c1', 10)).toEqual([]);
+    });
+
+    it('跨库同名通过原有 AST 校验，逐步写入历史', async () => {
+      const read = vi.spyOn(driver as DriverLike, 'introspect');
+      for (const name of ['app_db', 'dest']) read.mockResolvedValueOnce([{ name, tables: [TABLE], charset: null, collation: null }]);
+      driver.throwOn = q => {
+        if (create && q === 'SHOW CREATE TABLE `dest`.`order`') throw Object.assign(new Error('missing'), { code: 'ER_NO_SUCH_TABLE' });
+        return null;
+      };
+      const handler = driver.handler;
+      driver.handler = q => ({ ...handler(q), fields: [{ name: '1', type: 3 }] });
+      await expect(ipc.call(IPC.MUTATION_APPLY, request)).resolves.toMatchObject({ ok: true, data: { committed: true } });
+      expect(read.mock.calls).toEqual(create ? [[['app_db'], 'order']] : [[['app_db'], 'order'], [['dest'], 'order']]);
+      expect(driver.calls.map(c => c.sql).slice(-2)).toEqual([sql, 'COMMIT']);
+      expect(history.listHistory('c1', 10)).toEqual([expect.objectContaining({ sql, success: true, database: 'dest' })]);
+    });
+  });
+
   describe('目录重命名从 IPC 传入同库目标和新名称', () => {
     const sql = 'RENAME TABLE `app_db`.`order` TO `app_db`.`new`;';
     const stmt = { sql, params: [] };
