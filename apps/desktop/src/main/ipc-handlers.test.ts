@@ -88,6 +88,7 @@ class FakeDriver implements DriverLike {
   });
   throwOn: ((sql: string) => string | null) | null = null;
   introspectResult: DatabaseMeta[] = [];
+  gridDdl = 'CREATE TABLE `order` (id INT)';
 
   async connect() {
     this.serverVersion = '8.4.0-fake';
@@ -97,6 +98,10 @@ class FakeDriver implements DriverLike {
     this.calls.push({ sql, values: _values });
     const msg = this.throwOn?.(sql);
     if (msg) throw new Error(msg);
+    if (sql.startsWith('SHOW CREATE TABLE ')) return {
+      rows: [['order', this.gridDdl]], fields: [{ name: 'Table', type: 253 }, { name: 'Create Table', type: 253 }],
+      affectedRows: 1, insertId: null, info: null, warnings: 0, elapsedMs: 1,
+    };
     return this.handler(sql);
   }
   async introspect() {
@@ -1101,6 +1106,18 @@ describe('查询与历史', () => {
       });
     });
 
+    it('会话临时表不能经目录筛选或计数显示，定义原文不进入回执或历史', async () => {
+      driver.gridDdl = 'CREATE TEMPORARY TABLE `order` (do_not_echo INT)';
+      const open = await ipc.call(IPC.QUERY_OPEN_TABLE, { ...target, where: '`id` > ?', whereParams: [3] });
+      const count = await ipc.call(IPC.QUERY_COUNT_TABLE, { ...target, filter, queryId: 'count-temporary' });
+      for (const result of [open, count]) {
+        expect(result).toMatchObject({ ok: false, error: { code: 'SCHEMA_CHANGED', message: expect.stringContaining('临时表') } });
+        expect(JSON.stringify(result)).not.toContain('do_not_echo');
+      }
+      expect(driver.calls.map(call => call.sql)).toEqual(Array(2).fill('SHOW CREATE TABLE `app_db`.`order`'));
+      expect(history.listHistory('c1', 10)).toEqual([]);
+    });
+
     it('原样交给只读守卫，查询的筛选参数先于分页参数且只发一次', async () => {
       const built = toOpenTableFilter(filter)!;
       const result = await ipc.call(IPC.QUERY_OPEN_TABLE, {
@@ -1191,7 +1208,9 @@ describe('写操作 handler', () => {
       statements: [{ sql: 'DELETE FROM `app_db`.`order` WHERE `id` = ?', params: [1] }],
     });
     expect(r).toMatchObject({ ok: false, error: { code: 'SCHEMA_CHANGED', message: expect.stringContaining('刷新') } });
-    expect(driver.calls.map(c => c.sql).slice(-2)).toEqual(['SELECT 1 FROM `app_db`.`order` LIMIT 0', 'ROLLBACK']);
+    expect(driver.calls.map(c => c.sql).slice(-3)).toEqual([
+      'SELECT 1 FROM `app_db`.`order` LIMIT 0', 'SHOW CREATE TABLE `app_db`.`order`', 'ROLLBACK',
+    ]);
     expect(driver.calls.some(c => c.sql.startsWith('DELETE'))).toBe(false);
     expect(history.listHistory('c1', 10).some(h => h.success)).toBe(false);
   });

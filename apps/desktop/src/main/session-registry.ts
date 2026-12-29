@@ -44,6 +44,7 @@ import {
 import { readFile } from 'node:fs/promises';
 import {
   MySqlDriver,
+  SHOW_CREATE_DDL_COLUMN,
   buildOpenTableSql,
   DriverError,
   type FieldMeta,
@@ -148,6 +149,8 @@ export interface OpenTableOptions {
   /** 与 where 中 `?` 一一对应；顺序必须在 LIMIT 参数之前 */
   whereParams?: unknown[];
 }
+
+type GridTarget = { database: string; table: string; kind?: ObjectKind };
 
 export interface QueryOutcome {
   payload: ColumnarPayload;
@@ -1982,7 +1985,7 @@ export class SessionRegistry {
   async openTable(connId: string, o: OpenTableOptions): Promise<QueryOutcome> {
     const limit = Number.isFinite(o.limit) ? Math.max(0, Math.floor(o.limit!)) : DEFAULT_PAGE_SIZE;
     const cached = this.sessions.get(connId)?.schema?.find((db) => db.name === o.database)
-      ?.tables.find((table) => table.name === o.table);
+      ?.tables.find((table) => table.name === o.table && (table.kind === 'table' || table.kind === 'view'));
     // 树缓存未加载跨库外键的目标表时，读取该表就足以完成数据编码。
     const table = cached ?? await this.getTable(connId, o.database, o.table, { scope: 'table' });
     const columnTypes = table?.columns.map((c) => c.dataType);
@@ -1995,7 +1998,9 @@ export class SessionRegistry {
       where: o.where ?? null,
       whereParams: o.whereParams ?? [],
     });
-    return this.runQuery(connId, built.sql, built.params, { columnTypes, pageLimit: limit });
+    return this.runQuery(connId, built.sql, built.params, {
+      columnTypes, pageLimit: limit, gridTarget: { database: o.database, table: o.table, kind: table?.kind },
+    });
   }
 
   /**
@@ -2014,6 +2019,8 @@ export class SessionRegistry {
       database?: string | null;
       onProgress?: (payload: ColumnarPayload, queryId: string) => void;
       pageLimit?: number;
+      /** 只由目录打开表和精确计数提供，编辑器显式查询仍按自己的会话对象执行。 */
+      gridTarget?: GridTarget;
     } = {},
   ): Promise<QueryOutcome> {
     const pending = this.activeBackgroundSchema(connId);
@@ -2027,7 +2034,8 @@ export class SessionRegistry {
 
     const statementKind = statementKindOf(sql, 'mysql');
     const readOnly = this.readOnlyProvider?.(connId) ?? s.cfg.readOnly;
-    const guard = readOnly || (statementKind === 'select' && driver.queryRows) ? checkReadOnly(sql, 'mysql') : null;
+    const systemRead = statementKind === 'select' && opts.gridTarget?.database.toLowerCase() === 'information_schema';
+    const guard = readOnly || systemRead || (statementKind === 'select' && driver.queryRows) ? checkReadOnly(sql, 'mysql') : null;
     if (readOnly && guard && !guard.allowed) {
       throw new SessionError('READ_ONLY', `只读连接：${guard.message}`);
     }
@@ -2079,23 +2087,29 @@ export class SessionRegistry {
     try {
       // 查询标签声明的库与会话当前库不一致时补一条 USE（同一库不重复发，省一个来回）。
       // beginQuery 已把该连接上的查询串行化，USE + 查询不会与其他语句交错。
-      if (opts.database && opts.database !== s.currentDb) {
+      const changeDb = opts.database !== s.currentDb ? opts.database : null;
+      if (changeDb || opts.gridTarget) {
         try {
-          await driver.query('USE ' + quoteDb(opts.database));
+          if (changeDb) {
+            await driver.query('USE ' + quoteDb(changeDb));
+            s.currentDb = changeDb;
+          }
+          if (opts.gridTarget && !cancelled) {
+            await checkGridTarget(driver, opts.gridTarget, systemRead && guard?.allowed === true);
+          }
         } catch (error) {
           if (!cancelled || !isQueryInterrupted(error)) throw error;
         }
-        // 取消可能只中断了 USE，不能再把目标语句交给同一连接执行。
+        // 取消可能只中断了 USE 或识别表名的 SHOW，不能继续发送目标查询。
         if (cancelled) {
           await waitForStop();
-          s.currentDb = null;
+          if (changeDb) s.currentDb = null;
           return {
             payload: encodeColumnar([], []), elapsedMs: Date.now() - startedAt,
             rowCount: 0, affectedRows: 0, insertId: null, statementKind,
             info: null, warnings: 0, cancelled: true, truncated: false, queryId,
           };
         }
-        s.currentDb = opts.database;
       }
       let fields: FieldMeta[] = [];
       let rows: unknown[][];
@@ -2317,6 +2331,7 @@ export class SessionRegistry {
           // 确认之后才取目标表的元数据锁，直到 COMMIT/ROLLBACK。直接在本事务回源，
           // 不取目录缓存，也不再次进入会话的并发闸门。
           await driver.query(`SELECT 1 FROM ${target} LIMIT 0`);
+          await checkGridTarget(driver, { database, table: gridTable.name, kind: 'table' });
           const live = await driver.introspect([database], gridTable.name);
           if (!matchesGridTable(database, gridTable, live)) throw gridSchemaChanged();
           if (s.driver !== driver) throw new SessionError('NOT_CONNECTED', '连接已变化，请重新预演');
@@ -2469,6 +2484,47 @@ const CONNECTION_LOST_CODES: ReadonlySet<string> = new Set([
   'PROTOCOL_ENQUEUE_AFTER_FATAL_ERROR',
   'ER_CLIENT_INTERACTION_TIMEOUT', // 服务端 wait_timeout 掐断（8.0+）
 ]);
+
+/**
+ * INFORMATION_SCHEMA 只列永久表。当前会话即使写了完整库名，仍可能命中同名临时表。
+ * 每次在业务连接的串行区内核对，不能缓存，也不把定义原文传出或写入日志。
+ */
+async function checkGridTarget(
+  driver: DriverLike, { database, table, kind }: GridTarget, systemRead = false,
+): Promise<void> {
+  let result: QueryResult;
+  try {
+    result = await driver.query('SHOW CREATE TABLE ' + quoteQualified([database, table]));
+  } catch (error) {
+    // 视图只获 SELECT 权限时 SHOW VIEW 会被拒绝。仅在明确为目录视图时保留原先的只读查询。
+    const e = error as { code?: string; message?: string } | null;
+    if (e?.code === 'ER_TABLEACCESS_DENIED_ERROR' && /^SHOW VIEW\b/i.test(e.message ?? '')) {
+      // 精确计数没有传入对象类型，只有遇到此项权限错误才查单表目录。
+      if (!kind) {
+        const [db] = await driver.introspect([database], table);
+        if (db?.name === database) kind = db.tables.find(t => t.name === table)?.kind;
+      }
+      if (kind === 'view' || systemRead) return;
+    }
+    throw error;
+  }
+
+  // SHOW CREATE TABLE 对视图返回 Create View，不能只取固定列号或搜索注释中的关键词。
+  const tableIndex = result.fields.findIndex(f => f.name === SHOW_CREATE_DDL_COLUMN.table);
+  const viewIndex = result.fields.findIndex(f => f.name === SHOW_CREATE_DDL_COLUMN.view);
+  const ddl = result.rows[0]?.[tableIndex >= 0 ? tableIndex : viewIndex];
+  if (typeof ddl === 'string' && result.rows.length === 1) {
+    if (/^CREATE\s+TEMPORARY\s+TABLE\s/i.test(ddl)) {
+      // INFORMATION_SCHEMA 不允许用户建表。MySQL 8.4 中 ENGINES 使用临时表描述，
+      // CHARACTER_SETS 等返回系统视图。仅该库通过只读守卫的目录查询可兼容，写入无例外。
+      if (systemRead && tableIndex >= 0 && viewIndex < 0) return;
+      throw new SessionError('SCHEMA_CHANGED', '当前连接的同名临时表遮住了原表。请先处理临时表，再刷新数据。');
+    }
+    if (tableIndex >= 0 && viewIndex < 0 && kind !== 'view' && /^CREATE\s+TABLE\s/i.test(ddl)) return;
+    if (viewIndex >= 0 && tableIndex < 0 && (kind !== 'table' || systemRead) && /^CREATE\s/i.test(ddl)) return;
+  }
+  throw new SessionError('SCHEMA_CHANGED', '无法确认目标表，请刷新表结构后重试。');
+}
 
 function gridSchemaChanged(): SessionError {
   return new SessionError('SCHEMA_CHANGED', '表结构已变化或无法核对，本次未写入。请刷新数据后重新编辑。');

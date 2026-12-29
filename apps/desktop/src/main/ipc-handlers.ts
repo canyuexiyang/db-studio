@@ -554,7 +554,9 @@ export function registerIpcHandlers(deps: HandlerDeps): void {
       const built = filter ? toOpenTableFilter(filter) : null;
       const table = quoteQualified([req.database, req.table]);
       const sql = `SELECT COUNT(*) FROM ${table}` + (built ? ` WHERE ${built.where}` : '');
-      const out = await sessions.runQuery(req.connId, sql, built?.params, { queryId: req.queryId });
+      const out = await sessions.runQuery(req.connId, sql, built?.params, {
+        queryId: req.queryId, gridTarget: { database: req.database, table: req.table },
+      });
       if (out.cancelled) return null;
       const count = new ColumnarReader(out.payload).decodeCell(0, 0);
       if (count === null || !/^\d+$/.test(String(count))) throw new Error('数据库未返回有效行数');

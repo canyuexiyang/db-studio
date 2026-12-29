@@ -45,6 +45,9 @@ class FakeDriver implements DriverLike {
     elapsedMs: 1,
   });
 
+  /** SHOW CREATE TABLE 可返回表或视图，DDL 列的位置以字段名为准。 */
+  gridDdl: { column: string; ddl: string | null } = { column: 'Create Table', ddl: 'CREATE TABLE `order` (`id` INT)' };
+
   /** 让 connect 失败 */
   failConnect: string | null = null;
   /** 让 query 抛异常（模拟被 kill / 语法错误 / 断线 —— 抛 Error 对象可带 code） */
@@ -94,6 +97,12 @@ class FakeDriver implements DriverLike {
     if (thrown) throw typeof thrown === 'string' ? new Error(thrown) : thrown;
     if (this.queryDelayMs > 0) {
       await new Promise((r) => setTimeout(r, this.queryDelayMs));
+    }
+    if (sql.startsWith('SHOW CREATE TABLE ')) {
+      return {
+        rows: [['order', this.gridDdl.ddl]], fields: [{ name: 'Table', type: 253 }, { name: this.gridDdl.column, type: 253 }],
+        affectedRows: 1, insertId: null, info: null, warnings: 0, elapsedMs: 1,
+      };
     }
     return this.handler(sql);
   }
@@ -729,6 +738,120 @@ describe('查询', () => {
     expect(out.cancelled).toBe(false);
   });
 
+  describe('只在目录网格读取时核实会话对象', () => {
+    const target = { database: 'app_db', table: 'order' };
+    const show = 'SHOW CREATE TABLE `app_db`.`order`';
+    const temporary = 'CREATE TEMPORARY TABLE `order` (do_not_echo VARCHAR(20))';
+    const current = () => driver.calls.map(c => c.sql);
+
+    it.each([false, true])('每次读取重新识别同名临时表，正常重试保留筛选、排序和分页（只读 %s）', async readOnly => {
+      registry.setReadOnlyProvider(() => readOnly);
+      const request = { ...target, limit: 5, offset: 2, orderBy: [{ column: 'id', direction: 'DESC' as const }],
+        where: '`id` > ?', whereParams: [3] };
+      const select = 'SELECT * FROM `app_db`.`order` WHERE `id` > ? ORDER BY `id` DESC LIMIT ? OFFSET ?';
+      driver.gridDdl.ddl = "CREATE TABLE `order` (x TEXT) COMMENT='CREATE TEMPORARY TABLE'";
+      expect((await registry.openTable('c1', request)).rowCount).toBe(0);
+      driver.gridDdl.ddl = temporary;
+      await expect(registry.openTable('c1', request)).rejects.toMatchObject({
+        code: 'SCHEMA_CHANGED', message: expect.stringMatching(/临时表.*刷新/),
+      });
+      expect(current()).toEqual([show, select, show]);
+      expect(registry.stateOf('c1')).toBe('connected');
+      driver.gridDdl.ddl = 'CREATE TABLE `TEMPORARY TABLE` (id INT)';
+      await registry.openTable('c1', request);
+      expect(current()).toEqual([show, select, show, show, select]);
+      expect(driver.calls.at(-1)?.values).toEqual([3, 6, 2]);
+    });
+
+    it.each(['', null, 'detail CREATE TABLE t', 'CREATE TABLEX do_not_echo'])('无法识别的定义 %s 不返回数据或原文', async ddl => {
+      driver.gridDdl.ddl = ddl;
+      await expect(registry.openTable('c1', target)).rejects.toMatchObject({
+        code: 'SCHEMA_CHANGED', message: expect.not.stringContaining('do_not_echo'),
+      });
+      expect(current()).toEqual([show]);
+    });
+
+    it('视图保留 SELECT，显式缺少 SHOW VIEW 时也可查询，临时表仍要拒绝', async () => {
+      driver.introspectResult = structuredClone(SCHEMA);
+      driver.introspectResult[0].tables[0].kind = 'view';
+      driver.gridDdl = { column: 'Create View', ddl: 'CREATE ALGORITHM=UNDEFINED VIEW `order` AS SELECT 1' };
+      await registry.openTable('c1', target);
+      driver.throwOn = sql => sql === show ? Object.assign(new Error('SHOW VIEW command denied'), { code: 'ER_TABLEACCESS_DENIED_ERROR' }) : null;
+      await registry.openTable('c1', target);
+      driver.throwOn = null;
+      driver.gridDdl = { column: 'Create Table', ddl: temporary };
+      await expect(registry.openTable('c1', target)).rejects.toThrow(/临时表/);
+      expect(current().filter(sql => sql === show)).toHaveLength(3);
+      expect(current().filter(sql => sql.startsWith('SELECT * FROM'))).toHaveLength(2);
+    });
+
+    it.each(['ER_TABLEACCESS_DENIED_ERROR', 'ECONNRESET'])('普通表取定义失败 %s 不发送目标查询', async code => {
+      driver.throwOn = sql => sql === show ? Object.assign(new Error('SHOW VIEW command denied'), { code }) : null;
+      await expect(registry.openTable('c1', target)).rejects.toMatchObject({ code });
+      expect(current()).toEqual([show]);
+      expect(registry.stateOf('c1')).toBe(code === 'ECONNRESET' ? 'disconnected' : 'connected');
+    });
+
+    it.each([
+      ['information_schema', 'Create View', 'CREATE ALGORITHM=UNDEFINED VIEW CHARACTER_SETS AS SELECT 1'],
+      ['INFORMATION_SCHEMA', 'Create Table', 'CREATE TEMPORARY TABLE CHARACTER_SETS (x INT)'],
+    ])('只读目录查询接受系统库 %s 的虚拟对象定义', async (database, column, ddl) => {
+      driver.introspectResult = [{ ...SCHEMA[0], name: database, tables: [{ ...SCHEMA[0].tables[0], name: 'CHARACTER_SETS' }] }];
+      registry.setReadOnlyProvider(() => true);
+      driver.gridDdl = { column, ddl };
+      const read = await registry.openTable('c1', { database, table: 'CHARACTER_SETS' });
+      expect(read.rowCount).toBe(0);
+      expect(current()).toEqual([
+        `SHOW CREATE TABLE \`${database}\`.\`CHARACTER_SETS\``,
+        `SELECT * FROM \`${database}\`.\`CHARACTER_SETS\` LIMIT ?`,
+      ]);
+    });
+
+    it.each(['information_schema_data', 'sys', 'performance_schema', 'mysql'])('其它库 %s 不按虚拟系统表放行', async database => {
+      driver.gridDdl.ddl = temporary;
+      await expect(registry.openTable('c1', { ...target, database })).rejects.toThrow(/临时表/);
+      expect(current().some(sql => sql.startsWith('SELECT'))).toBe(false);
+    });
+
+    it('不能把错误中的对象名当作缺 SHOW VIEW 权限', async () => {
+      driver.introspectResult = structuredClone(SCHEMA);
+      driver.introspectResult[0].tables[0].kind = 'view';
+      driver.throwOn = sql => sql === show ? Object.assign(new Error("SELECT command denied for table 'SHOW VIEW'"),
+        { code: 'ER_TABLEACCESS_DENIED_ERROR' }) : null;
+      await expect(registry.openTable('c1', target)).rejects.toMatchObject({ code: 'ER_TABLEACCESS_DENIED_ERROR' });
+      expect(current()).toEqual([show]);
+    });
+
+    it('切库成功、识别表失败后仍按真实当前库决定下一次 USE', async () => {
+      await registry.runQuery('c1', 'SELECT 1', [], { database: 'prev' });
+      driver.gridDdl.ddl = temporary;
+      await expect(registry.runQuery('c1', 'SELECT * FROM `app_db`.`order`', [], { database: 'app_db', gridTarget: target }))
+        .rejects.toThrow(/临时表/);
+      await registry.runQuery('c1', 'SELECT 2', [], { database: 'prev' });
+      expect(current()).toEqual(['USE `prev`', 'SELECT 1', 'USE `app_db`', show, 'USE `prev`', 'SELECT 2']);
+    });
+
+    it('核对期间串行闸门和取消均有效，不执行后续 SELECT', async () => {
+      await registry.getSchema('c1');
+      const pending = registry.openTable('c1', target);
+      const [handle] = registry.listRunning();
+      expect(current()).toEqual([show]);
+      const blocked = registry.runQuery('c1', 'SELECT 42');
+      const cancel = registry.cancelQuery(handle.queryId);
+      await expect(blocked).rejects.toMatchObject({ code: 'BUSY' });
+      expect(await cancel).toBe(true);
+      expect((await pending).cancelled).toBe(true);
+      expect(current()).toEqual([show]);
+      expect(registry.listRunning()).toEqual([]);
+    });
+
+    it('显式 SQL 仍能查询会话对象，与目录打开相互独立', async () => {
+      driver.gridDdl.ddl = temporary;
+      await registry.runQuery('c1', 'SELECT * FROM `app_db`.`order`');
+      expect(current()).toEqual(['SELECT * FROM `app_db`.`order`']);
+    });
+  });
+
   it('openTable 生成带 LIMIT 的 SQL，并把排序交给服务端', async () => {
     driver.handler = () => ({
       rows: [],
@@ -852,7 +975,8 @@ describe('写操作（单事务）', () => {
   describe('网格提交前在同一事务锁定目标并复核完整表结构', () => {
     const expected = SCHEMA[0].tables[0];
     const lock = 'SELECT 1 FROM `app_db`.`order` LIMIT 0';
-    const before = ['START TRANSACTION', 'USE `app_db`', lock];
+    const afterLock = ['START TRANSACTION', 'USE `app_db`', lock];
+    const before = [...afterLock, 'SHOW CREATE TABLE `app_db`.`order`'];
     const statements = [
       { sql: 'INSERT INTO `app_db`.`order` (`title`) VALUES (?)', params: ['abc'] },
       { sql: 'UPDATE `app_db`.`order` SET `title` = ? WHERE `id` = ?', params: ['b', 1] },
@@ -871,7 +995,7 @@ describe('写操作（单事务）', () => {
       await expect(save()).resolves.toMatchObject({ committed: true });
       expect(read).toHaveBeenCalledExactlyOnceWith(['app_db'], 'order');
       expect(sqls()).toEqual([...before, ...statements.map(st => st.sql), 'COMMIT']);
-      expect(driver.calls.slice(3, 6).map(c => c.values)).toEqual(statements.map(st => st.params));
+      expect(driver.calls.slice(4, 7).map(c => c.values)).toEqual(statements.map(st => st.params));
     });
 
     it('两个单列唯一键重建为复合键，列标记完全相同也不得用旧键更新、删除或先插入', async () => {
@@ -925,7 +1049,7 @@ describe('写操作（单事务）', () => {
       const sql = 'DELETE FROM `a``b`.`order.1` WHERE `id` = ?';
       driver.introspectResult = [{ ...SCHEMA[0], name, tables: [table] }];
       await registry.applyMutation('c1', name, [{ sql, params: [2] }], 'grid-write', table);
-      expect(sqls()).toEqual(['START TRANSACTION', 'USE `a``b`', 'SELECT 1 FROM `a``b`.`order.1` LIMIT 0', sql, 'COMMIT']);
+      expect(sqls()).toEqual(['START TRANSACTION', 'USE `a``b`', 'SELECT 1 FROM `a``b`.`order.1` LIMIT 0', 'SHOW CREATE TABLE `a``b`.`order.1`', sql, 'COMMIT']);
     });
 
     it('读权限和 AST 拒绝不启动事务；目标与计划中任一语句不符也不能写', async () => {
@@ -937,6 +1061,29 @@ describe('写操作（单事务）', () => {
           .rejects.toMatchObject({ code: 'VALIDATION' });
       }
       expect(sqls()).toEqual([]);
+    });
+
+    it.each([0, 1, 2])('临时表遮蔽时事务先锁后查，任何网格操作（%s）均不发出，错误不含定义', async idx => {
+      driver.gridDdl.ddl = 'cReAtE TEMPORARY TABLE `order` (do_not_echo INT)';
+      const saveRow = registry.applyMutation('c1', 'app_db', [statements[idx]], 'grid-write', expected);
+      await expect(saveRow).rejects.toMatchObject({
+        code: 'SCHEMA_CHANGED', message: expect.stringMatching(/临时表.*刷新/),
+      });
+      await expect(saveRow).rejects.not.toThrow('do_not_echo');
+      expect(sqls()).toEqual([...before, 'ROLLBACK']);
+      expect(driver.introspectCalls).toBe(0);
+    });
+
+    it('仅凭视图定义或空定义不能写入，缺权限不回退', async () => {
+      driver.gridDdl = { column: 'Create View', ddl: 'CREATE VIEW `order` AS SELECT 7' };
+      await expect(save()).rejects.toMatchObject({ code: 'SCHEMA_CHANGED' });
+      driver.gridDdl = { column: 'Create Table', ddl: '' };
+      await expect(save()).rejects.toMatchObject({ code: 'SCHEMA_CHANGED' });
+      driver.throwOn = sql => sql.startsWith('SHOW CREATE') ? Object.assign(
+        new Error('SHOW VIEW command denied'), { code: 'ER_TABLEACCESS_DENIED_ERROR' },
+      ) : null;
+      await expect(save()).rejects.toMatchObject({ code: 'ER_TABLEACCESS_DENIED_ERROR' });
+      expect(sqls()).toEqual(Array(3).fill([...before, 'ROLLBACK']).flat());
     });
 
     it('结构核对等待期间切为只读，收到旧结果也不可写', async () => {
@@ -951,7 +1098,7 @@ describe('写操作（单事务）', () => {
     it.each(['ER_NO_SUCH_TABLE', 'ER_TABLEACCESS_DENIED_ERROR', 'ECONNRESET'])('取锁失败 %s 无写回滚', async code => {
       driver.throwOn = sql => sql === lock ? Object.assign(new Error('driver'), { code }) : null;
       await expect(save()).rejects.toMatchObject({ code: code === 'ER_NO_SUCH_TABLE' ? 'SCHEMA_CHANGED' : code });
-      expect(sqls()).toEqual([...before, 'ROLLBACK']);
+      expect(sqls()).toEqual([...afterLock, 'ROLLBACK']);
       if (code === 'ECONNRESET') expect(registry.stateOf('c1')).not.toBe('connected');
     });
   });
