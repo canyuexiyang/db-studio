@@ -17,16 +17,16 @@
  * 用法：npm run e2e:app
  */
 
-import { spawn } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { desktopEntry, withDesktopFixture, withDriver } from './e2e-desktop-fixture.mjs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { mysqlFixturePassword } from './e2e-credentials.mjs';
 import { e2eFixtureSuffix } from './e2e-fixture-suffix.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const DESKTOP = join(ROOT, 'apps/desktop');
+const entry = desktopEntry(ROOT);
+if (!entry) process.exit(0);
 
 const FIXTURE = {
   host: '127.0.0.1',
@@ -47,7 +47,7 @@ try {
   console.log('⏭️  跳过真机验证：未安装 playwright-core');
   process.exit(0);
 }
-if (!electron) {
+if (typeof electron?.launch !== 'function') {
   console.log('⏭️  跳过真机验证：playwright-core 无 Electron 支持');
   process.exit(0);
 }
@@ -93,13 +93,7 @@ function ok(name, pass, detail = '') {
   console.log(`${pass ? '✅' : '❌'} ${name}${detail ? ' — ' + detail : ''}`);
 }
 
-const admin = new MySqlDriver(FIXTURE, {});
-let ownsDatabase = false;
-try {
-  await admin.connect();
-  await admin.query(`CREATE DATABASE \`${dbName}\``);
-  ownsDatabase = true;
-  await admin.query(`USE \`${dbName}\``);
+async function prepare(admin) {
   await admin.query(`
     CREATE TABLE \`order\` (
       id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -142,177 +136,165 @@ try {
     );
   }
   console.log(`\n【准备】临时库 ${dbName}（order 5000 行 + no_key_table + blank_pure）`);
-} catch (error) {
-  if (ownsDatabase) await admin.query(`DROP DATABASE IF EXISTS \`${dbName}\``);
-  throw error;
-} finally {
-  await admin.close().catch(() => {});
 }
 
 // ---------- 起 Electron ----------
-/**
- * 定位 Electron 可执行文件。
- *
- * ⚠️ 必须显式指定 executablePath：playwright 自带的 Electron 版本与本项目
- * 锁定的 44.x 不一致（且它未必下载过）。用项目自己 node_modules 里那一份，
- * 才能保证验证的是「真正会发布的那套运行时」。
- */
-function findElectron() {
-  const p = join(ROOT, 'node_modules/electron/dist/Electron.app/Contents/MacOS/Electron');
-  return existsSync(p) ? p : undefined;
-}
+await withDesktopFixture({
+  database: dbName, createDriver: () => new MySqlDriver(FIXTURE, {}),
+}, prepare, async ({ tempDir, launch, defer }) => {
+  const userData = tempDir('dbstudio-app-');
 
-const electronPath = findElectron();
-if (!electronPath) {
-  console.log('⏭️  跳过真机验证：找不到 Electron 可执行文件');
-  console.log('    执行 npm i 安装 electron（当前锁定 44.x）');
-  process.exit(0);
-}
-
-const userData = mkdtempSync(join(tmpdir(), 'dbstudio-app-'));
-
-/**
- * P2-18j 的接缝：连接配置的导入/导出默认要弹原生打开/保存框，自动化弹不出来。
- *
- * - `DB_STUDIO_E2E_SAVE_DIR`：导出直接落到该目录（与 CSV 导出共用同一变量，
- *   语义一致：都是"跳过保存框，落到确定位置"）
- * - `DB_STUDIO_E2E_BUNDLE_FILE`：导入直接从该文件读（**独立变量**，不与
- *   `DB_STUDIO_E2E_IMPORT_FILE` 共用 —— 一次运行里两种导入可能同时存在）
- *
- * 预置文件里**故意塞了 `passwordEnc` 与 `promptEveryTime: false`**：
- * 这是"用户手工改过 / 来自别处"的配置文件，用来证伪"导入会把密文带进内存模型"。
- */
-const bundleDir = join(userData, 'bundle-io');
-const bundleIn = join(bundleDir, 'incoming.json');
-mkdirSync(bundleDir, { recursive: true });
-writeFileSync(
-  bundleIn,
-  JSON.stringify(
-    {
-      format: 'dbstudio.connections',
-      version: 1,
-      exportedAt: 1_700_000_000_000,
-      count: 1,
-      connections: [
-        {
-          name: 'e2e-import-probe',
-          type: 'mysql',
-          host: '127.0.0.1',
-          port: 3306,
-          user: 'probe',
-          // 故意与"应当"相反：导入侧必须把它改回 true
-          promptEveryTime: false,
-          // 手工塞的假密文：导入后绝不许留在内存模型里
-          passwordEnc: 'c25lYWt5LXNlY3JldA==',
-          defaultDatabase: null,
-          // group 留空：分组会把新连接藏进折叠的组节点里，断言就退化成"看不见"
-          group: null,
-          colorTag: 'blue',
-          note: '来自另一台机器',
-          readOnly: false,
-          ssh: {
-            enabled: false,
-            host: '',
-            port: 22,
-            user: '',
-            authType: 'password',
-            passwordEnc: null,
-            privateKeyPath: null,
-            passphraseEnc: null,
+  /**
+   * P2-18j 的接缝：连接配置的导入/导出默认要弹原生打开/保存框，自动化弹不出来。
+   *
+   * - `DB_STUDIO_E2E_SAVE_DIR`：导出直接落到该目录（与 CSV 导出共用同一变量，
+   *   语义一致：都是"跳过保存框，落到确定位置"）
+   * - `DB_STUDIO_E2E_BUNDLE_FILE`：导入直接从该文件读（**独立变量**，不与
+   *   `DB_STUDIO_E2E_IMPORT_FILE` 共用 —— 一次运行里两种导入可能同时存在）
+   *
+   * 预置文件里**故意塞了 `passwordEnc` 与 `promptEveryTime: false`**：
+   * 这是"用户手工改过 / 来自别处"的配置文件，用来证伪"导入会把密文带进内存模型"。
+   */
+  const bundleDir = join(userData, 'bundle-io');
+  const bundleIn = join(bundleDir, 'incoming.json');
+  mkdirSync(bundleDir, { recursive: true });
+  writeFileSync(
+    bundleIn,
+    JSON.stringify(
+      {
+        format: 'dbstudio.connections',
+        version: 1,
+        exportedAt: 1_700_000_000_000,
+        count: 1,
+        connections: [
+          {
+            name: 'e2e-import-probe',
+            type: 'mysql',
+            host: '127.0.0.1',
+            port: 3306,
+            user: 'probe',
+            // 故意与"应当"相反：导入侧必须把它改回 true
+            promptEveryTime: false,
+            // 手工塞的假密文：导入后绝不许留在内存模型里
+            passwordEnc: 'c25lYWt5LXNlY3JldA==',
+            defaultDatabase: null,
+            // group 留空：分组会把新连接藏进折叠的组节点里，断言就退化成"看不见"
+            group: null,
+            colorTag: 'blue',
+            note: '来自另一台机器',
+            readOnly: false,
+            ssh: {
+              enabled: false,
+              host: '',
+              port: 22,
+              user: '',
+              authType: 'password',
+              passwordEnc: null,
+              privateKeyPath: null,
+              passphraseEnc: null,
+            },
+            ssl: { enabled: false, caPath: null, certPath: null, keyPath: null, rejectUnauthorized: true },
+            idleTimeoutMs: 7_200_000,
           },
-          ssl: { enabled: false, caPath: null, certPath: null, keyPath: null, rejectUnauthorized: true },
-          idleTimeoutMs: 7_200_000,
-        },
-      ],
+        ],
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  );
+
+  /**
+   * ⚠️ 必须清掉 ELECTRON_RUN_AS_NODE。
+   * 某些宿主环境（如本机的 Agent 运行时，它自己就是 Electron 应用）会把这个
+   * 变量导出到子进程。置位时 Electron 二进制【退化成纯 Node】，
+   * 内置模块 'electron' 不存在，require 直接 MODULE_NOT_FOUND ——
+   * 表现是 "Cannot find module 'electron'"，极易误判成打包配置错了。
+   */
+  const childEnv = { ...process.env };
+  delete childEnv.ELECTRON_RUN_AS_NODE;
+  delete childEnv.DB_STUDIO_E2E_PWD;
+  delete childEnv.DB_STUDIO_DEV_URL;
+
+  /**
+   * ⚠️ 自动化下必须 --no-sandbox，否则进程直接 SIGTRAP 自杀。
+   *
+   * 现象（最小复现：一个只有 BrowserWindow + data URL 的空 app 也这样）：
+   *   sandbox initialization failed: Operation not permitted
+   *   GPU process exited unexpectedly: exit_code=6
+   *   FATAL: gpu_data_manager_impl_private.cc:417] GPU process isn't usable. Goodbye.
+   *   signal=SIGTRAP
+   *
+   * 根因是**宿主执行环境**（CI / Agent 沙箱）不允许 Chromium 再套一层自己的
+   * 子进程沙箱，跟本项目代码无关。实测对照：不加 --no-sandbox 100% 崩；
+   * 加上后窗口正常创建、无 FATAL。
+   *
+   * 📌 代价要说清楚：这一步关掉的是【Chromium 渲染进程沙箱】，
+   * 意味着本脚本**无法验证沙箱相关的安全行为**。我们验证的目标是
+   * 「IPC 接线 + 列式载荷跨进程 + 只读拦截」，不依赖沙箱，可以接受。
+   * 真机人工验收（不跑本脚本时）仍是带沙箱的，两者不冲突。
+   */
+  /**
+   * 🔴 `--user-data-dir` 必须一起给，否则两次运行之间会互相污染。
+   *
+   * 主进程侧的文件（connections.json / schema 缓存 / 历史库）已经被
+   * `DB_STUDIO_E2E_USER_DATA` 接管，但**渲染层的 localStorage 不适用那个变量** ——
+   * 它走 Chromium 的 user data 目录，也就是真实 userData。
+   * 于是上一次跑留下的 `dbstudio.session.v1`（会话快照）会在下一次跑时被恢复出来：
+   * 一个指向**已被删掉的连接**的 query 标签 → 状态栏显示「连接：未知」、
+   * 执行按钮变成可点（因为它只判 `!connId`）→ 「无连接时执行按钮被禁用」这条断言
+   * 上一轮还是绿的、下一轮就红了。**同一份代码、同一个脚本，结果靠运行历史决定。**
+   *
+   * 隔离之后每次跑都是真正的冷启动，断言才有基线可言。
+   */
+  const LAUNCH_ARGS = ['--no-sandbox', `--user-data-dir=${userData}`];
+
+  const electronApp = await launch(electron, {
+    executablePath: entry.executablePath,
+    args: [...LAUNCH_ARGS, ...entry.args],
+    env: {
+      ...childEnv,
+      DB_STUDIO_E2E_USER_DATA: userData,
+      // P2-18j：连接配置导入/导出的文件接缝（跳过原生对话框）
+      DB_STUDIO_E2E_SAVE_DIR: bundleDir,
+      DB_STUDIO_E2E_BUNDLE_FILE: bundleIn,
+      // 关掉单实例锁：自动化下残留进程会占住锁导致新实例立刻退出
+      DB_STUDIO_NO_SINGLE_LOCK: '1',
+      NODE_ENV: 'production',
     },
-    null,
-    2,
-  ),
-  'utf8',
-);
+    timeout: 60_000,
+  });
 
-/**
- * ⚠️ 必须清掉 ELECTRON_RUN_AS_NODE。
- * 某些宿主环境（如本机的 Agent 运行时，它自己就是 Electron 应用）会把这个
- * 变量导出到子进程。置位时 Electron 二进制【退化成纯 Node】，
- * 内置模块 'electron' 不存在，require 直接 MODULE_NOT_FOUND ——
- * 表现是 "Cannot find module 'electron'"，极易误判成打包配置错了。
- */
-const childEnv = { ...process.env };
-delete childEnv.ELECTRON_RUN_AS_NODE;
-delete childEnv.DB_STUDIO_E2E_PWD;
-delete childEnv.DB_STUDIO_DEV_URL;
+  let page;
+  // 异常时未处理的关闭确认会让 close 一直等待。这里抛错也必须继续关闭应用。
+  defer(async () => {
+    if (!page?.isClosed()) {
+      await electronApp.evaluate(({ BrowserWindow }) => {
+        for (const win of BrowserWindow.getAllWindows()) win.destroy();
+      });
+    }
+  });
 
-/**
- * ⚠️ 自动化下必须 --no-sandbox，否则进程直接 SIGTRAP 自杀。
- *
- * 现象（最小复现：一个只有 BrowserWindow + data URL 的空 app 也这样）：
- *   sandbox initialization failed: Operation not permitted
- *   GPU process exited unexpectedly: exit_code=6
- *   FATAL: gpu_data_manager_impl_private.cc:417] GPU process isn't usable. Goodbye.
- *   signal=SIGTRAP
- *
- * 根因是**宿主执行环境**（CI / Agent 沙箱）不允许 Chromium 再套一层自己的
- * 子进程沙箱，跟本项目代码无关。实测对照：不加 --no-sandbox 100% 崩；
- * 加上后窗口正常创建、无 FATAL。
- *
- * 📌 代价要说清楚：这一步关掉的是【Chromium 渲染进程沙箱】，
- * 意味着本脚本**无法验证沙箱相关的安全行为**。我们验证的目标是
- * 「IPC 接线 + 列式载荷跨进程 + 只读拦截」，不依赖沙箱，可以接受。
- * 真机人工验收（不跑本脚本时）仍是带沙箱的，两者不冲突。
- */
-/**
- * 🔴 `--user-data-dir` 必须一起给，否则两次运行之间会互相污染。
- *
- * 主进程侧的文件（connections.json / schema 缓存 / 历史库）已经被
- * `DB_STUDIO_E2E_USER_DATA` 接管，但**渲染层的 localStorage 不适用那个变量** ——
- * 它走 Chromium 的 user data 目录，也就是真实 userData。
- * 于是上一次跑留下的 `dbstudio.session.v1`（会话快照）会在下一次跑时被恢复出来：
- * 一个指向**已被删掉的连接**的 query 标签 → 状态栏显示「连接：未知」、
- * 执行按钮变成可点（因为它只判 `!connId`）→ 「无连接时执行按钮被禁用」这条断言
- * 上一轮还是绿的、下一轮就红了。**同一份代码、同一个脚本，结果靠运行历史决定。**
- *
- * 隔离之后每次跑都是真正的冷启动，断言才有基线可言。
- */
-const LAUNCH_ARGS = ['--no-sandbox', `--user-data-dir=${userData}`];
+  // 主进程 stdout/stderr 直接透出：窗口起不来时没有这些日志根本没法排查
+  electronApp.process().stdout?.on('data', (d) => process.stdout.write(`[main] ${d}`));
+  electronApp.process().stderr?.on('data', (d) => process.stderr.write(`[main:err] ${d}`));
 
-const electronApp = await electron.launch({
-  executablePath: electronPath,
-  args: [...LAUNCH_ARGS, join(DESKTOP, 'dist/main/main.cjs')],
-  env: {
-    ...childEnv,
-    DB_STUDIO_E2E_USER_DATA: userData,
-    // P2-18j：连接配置导入/导出的文件接缝（跳过原生对话框）
-    DB_STUDIO_E2E_SAVE_DIR: bundleDir,
-    DB_STUDIO_E2E_BUNDLE_FILE: bundleIn,
-    // 关掉单实例锁：自动化下残留进程会占住锁导致新实例立刻退出
-    DB_STUDIO_NO_SINGLE_LOCK: '1',
-    NODE_ENV: 'production',
-  },
-  timeout: 60_000,
-});
+  // 等第一个窗口
+  page = await electronApp.firstWindow();
+  const consoleErrors = [];
+  page.on('console', (m) => {
+    if (m.type() === 'error') consoleErrors.push(m.text());
+  });
+  page.on('pageerror', (e) => consoleErrors.push(String(e)));
 
-// 主进程 stdout/stderr 直接透出：窗口起不来时没有这些日志根本没法排查
-electronApp.process().stdout?.on('data', (d) => process.stdout.write(`[main] ${d}`));
-electronApp.process().stderr?.on('data', (d) => process.stderr.write(`[main:err] ${d}`));
+  /**
+   * 在渲染进程里直接调 window.dbStudio —— 这是本脚本的核心：
+   * 验证 preload 暴露的 API 真的能穿透到主进程并返回正确结构。
+   */
+  async function callIpc(fnBody, ...args) {
+    return page.evaluate(fnBody, ...args);
+  }
 
-// 等第一个窗口
-const page = await electronApp.firstWindow();
-const consoleErrors = [];
-page.on('console', (m) => {
-  if (m.type() === 'error') consoleErrors.push(m.text());
-});
-page.on('pageerror', (e) => consoleErrors.push(String(e)));
-
-/**
- * 在渲染进程里直接调 window.dbStudio —— 这是本脚本的核心：
- * 验证 preload 暴露的 API 真的能穿透到主进程并返回正确结构。
- */
-async function callIpc(fnBody, ...args) {
-  return page.evaluate(fnBody, ...args);
-}
-
-try {
   await page.waitForLoadState('domcontentloaded');
   await page.waitForFunction(() => window.dbStudioRuntime?.hasIpc === true, { timeout: 20_000 });
 
@@ -1196,8 +1178,7 @@ try {
     const preview = page.getByTestId('save-preview-mask');
     const dirty = pane.locator('.grid-cell.dirty');
     const readNote = async () => (await verify.query('SELECT note FROM `order` WHERE id = 8')).rows;
-    try {
-      await verify.connect();
+    await withDriver(verify, async () => {
       await row.waitFor();
       const before = await readNote();
       const verifiedTarget = (await row.locator('[data-col="0"]').innerText()).trim() === '8' &&
@@ -1239,9 +1220,7 @@ try {
         const after = await readNote();
         ok(`D-002 MySQL 独立回读显式写入 ${literal}`, after.length === 1 && after[0][0] === expected);
       }
-    } finally {
-      await verify.close().catch(() => {});
-    }
+    });
   }
 
   const connTotal =
@@ -1362,25 +1341,7 @@ try {
     closeDialog.getByTestId('tab-dirty-close-confirm').click({ timeout: 5_000 }),
   ]);
   ok('确认后原生窗口关闭', page.isClosed());
-} finally {
-  // 测试异常中断时，未处理的关闭确认会让 electronApp.close() 一直等待。
-  if (!page.isClosed()) {
-    await electronApp.evaluate(({ BrowserWindow }) => {
-      for (const win of BrowserWindow.getAllWindows()) win.destroy();
-    }).catch(() => {});
-  }
-  await electronApp.close().catch(() => {});
-  // 清理临时库与 userData
-  try {
-    const cleanup = new MySqlDriver(FIXTURE, {});
-    await cleanup.connect();
-    await cleanup.query(`DROP DATABASE IF EXISTS \`${dbName}\``);
-    await cleanup.close();
-  } catch {
-    /* 清理失败不影响结论 */
-  }
-  rmSync(userData, { recursive: true, force: true });
-}
+});
 
 const failed = results.filter((r) => !r.pass);
 console.log(`\n通过 ${results.length - failed.length}/${results.length}`);

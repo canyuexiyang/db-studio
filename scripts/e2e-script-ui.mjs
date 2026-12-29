@@ -13,8 +13,8 @@
  *   DB_STUDIO_INSTALLED_APP=... 可指定被测 .app（默认 /Applications/DB Studio.app）
  */
 
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, writeFileSync } from 'node:fs';
+import { desktopEntry, withDesktopFixture, withDriver } from './e2e-desktop-fixture.mjs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { mysqlFixturePassword, submitFixturePassword, useManualPassword } from './e2e-credentials.mjs';
@@ -30,10 +30,8 @@ const CONN_NAME = '脚本自测';
 //（与 e2e-app.mjs 同款：npm run build 之后即可回归，不必先打 .app）
 const USE_DIST = process.env.DB_STUDIO_USE_DIST === '1' || !existsSync(BIN);
 
-if (!USE_DIST && !existsSync(BIN)) {
-  console.log(`⏭️  跳过：找不到被测应用 ${BIN}`);
-  process.exit(0);
-}
+const entry = desktopEntry(ROOT, USE_DIST ? undefined : BIN);
+if (!entry) process.exit(0);
 
 let electron;
 try {
@@ -44,85 +42,20 @@ try {
   process.exit(0);
 }
 
+if (typeof electron?.launch !== 'function') {
+  console.log('⏭️  跳过：playwright-core 无 Electron 支持');
+  process.exit(0);
+}
+
 // ---------- 准备 fixture 库（真库，跑完好删） ----------
 const { MySqlDriver } = await import('../packages/core-driver-mysql/src/index.ts');
 const FIXTURE = { host: '127.0.0.1', port: 13306, user: 'root', password: mysqlFixturePassword() };
 
-const admin = new MySqlDriver(FIXTURE, {});
-let ownsDatabase = false;
-try {
-  await admin.connect();
-  await admin.query(`CREATE DATABASE \`${DB_NAME}\` CHARACTER SET utf8mb4`);
-  ownsDatabase = true;
-  await admin.query(`USE \`${DB_NAME}\``);
+async function prepare(admin) {
   await admin.query(`CREATE TABLE \`legacy\` (id INT PRIMARY KEY, tag VARCHAR(16))`);
   await admin.query(`INSERT INTO \`legacy\` VALUES (1, 'old')`);
   console.log(`【准备】fixture 库 ${DB_NAME}（含旧表 legacy，将被脚本重建）`);
-} catch (error) {
-  if (ownsDatabase) await admin.query(`DROP DATABASE IF EXISTS \`${DB_NAME}\``);
-  throw error;
-} finally {
-  await admin.close().catch(() => {});
 }
-
-const tmp = mkdtempSync(join(tmpdir(), 'dbstudio-script-'));
-// 脚本 1：mysqldump 风格（注释 + 条件注释 + DROP/CREATE/INSERT）—— 好脚本，3 条语句
-const goodScript = join(tmp, 'rebuild.sql');
-writeFileSync(
-  goodScript,
-  `-- 脚本重建测试（含中文注释；分号在注释里 ; 不分割）\n` +
-    `/*!40101 SET NAMES utf8mb4 */;\n` +
-    `DROP TABLE IF EXISTS \`legacy\`;\n` +
-    `# 行注释也支持\n` +
-    `CREATE TABLE \`items\` (\n` +
-    `  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,\n` +
-    `  name VARCHAR(64) NOT NULL,\n` +
-    `  price DECIMAL(12,2) NOT NULL,\n` +
-    `  created_at DATETIME(6) NULL\n` +
-    `) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;\n` +
-    `INSERT INTO \`items\` (name, price, created_at) VALUES\n` +
-    `  ('商品甲', 12.50, '2026-09-27 10:00:00.000001'),\n` +
-    `  ('商品;乙', 99.99, NULL);\n`,
-  'utf8',
-);
-// 脚本 2：1 条好 + 1 条坏 —— 停止模式应停在失败处（executed=1, failed=1, aborted）
-const badScript = join(tmp, 'broken.sql');
-writeFileSync(
-  badScript,
-  `CREATE TABLE \`t_ok\` (id INT PRIMARY KEY);\n` +
-    `INSERT INTO \`不存在的表\` VALUES (1);\n` +
-    `CREATE TABLE \`t_never\` (id INT);\n`,
-  'utf8',
-);
-const readScript = join(tmp, 'read-policy.sql');
-writeFileSync(readScript, 'SELECT 1;\n', 'utf8');
-const sentinelScript = join(tmp, 'write-policy.sql');
-writeFileSync(sentinelScript, "UPDATE `items` SET price = 987.65 WHERE name = '商品甲';\n", 'utf8');
-
-// ---------- 起被测应用（一次性 userData + 测试接缝） ----------
-const userData = mkdtempSync(join(tmpdir(), 'dbstudio-script-user-'));
-const childEnv = { ...process.env };
-delete childEnv.ELECTRON_RUN_AS_NODE;
-delete childEnv.DB_STUDIO_E2E_PWD;
-delete childEnv.DB_STUDIO_DEV_URL;
-childEnv.DB_STUDIO_E2E_USER_DATA = userData;
-childEnv.DB_STUDIO_E2E_SCRIPT_FILES = [goodScript, badScript, readScript, sentinelScript].join('\n');
-childEnv.DB_STUDIO_NO_SINGLE_LOCK = '1';
-
-const electronApp = await electron.launch({
-  executablePath: USE_DIST
-    ? join(ROOT, 'node_modules/electron/dist/Electron.app/Contents/MacOS/Electron')
-    : BIN,
-  args: ['--no-sandbox', `--user-data-dir=${userData}`,
-    ...(USE_DIST ? [join(ROOT, 'apps/desktop/dist/main/main.cjs')] : [])],
-  env: childEnv,
-  timeout: 60_000,
-});
-const page = await electronApp.firstWindow();
-const consoleErrors = [];
-page.on('console', (m) => { if (m.type() === 'error') consoleErrors.push(m.text()); });
-page.on('pageerror', (e) => consoleErrors.push(String(e)));
-page.on('dialog', (d) => void d.accept().catch(() => {}));
 
 const results = [];
 function ok(name, pass, detail = '') {
@@ -130,7 +63,7 @@ function ok(name, pass, detail = '') {
   console.log(`${pass ? '✅' : '❌'} ${name}${detail ? ' — ' + detail : ''}`);
 }
 
-async function scanScriptViaDbNode() {
+async function scanScriptViaDbNode(page) {
   await page.locator('.tree-row', { hasText: DB_NAME }).first().click({ button: 'right' });
   await page.waitForSelector('.ctx-menu', { timeout: 5_000 });
   await page.locator('.ctx-item', { hasText: '运行 SQL 脚本…' }).click();
@@ -141,8 +74,8 @@ async function scanScriptViaDbNode() {
 }
 
 /** 库级入口：右键库节点 → 运行 SQL 脚本 → 选文件 → 摘要 → 确认 → 完成 */
-async function runScriptViaDbNode() {
-  await scanScriptViaDbNode();
+async function runScriptViaDbNode(page) {
+  await scanScriptViaDbNode(page);
   const stats = await page.locator('[data-testid="script-stats"]').innerText();
   await page.locator('[data-testid="script-confirm-run"]').click();
   await page.waitForSelector('[data-testid="script-done"]', { timeout: 60_000 });
@@ -152,8 +85,8 @@ async function runScriptViaDbNode() {
   return { stats, done };
 }
 
-async function confirmAfterSwitchingToReadOnly(filePath, label) {
-  await scanScriptViaDbNode();
+async function confirmAfterSwitchingToReadOnly(page, filePath, label) {
+  await scanScriptViaDbNode(page);
   const scanStats = page.getByTestId('script-stats');
   ok(`${label} 已完成扫描并等待确认`, /^1$/.test((await scanStats.locator('td').first().innerText()).trim()));
   const policy = await page.evaluate(async ({ connName, database, filePath }) => {
@@ -192,7 +125,7 @@ async function confirmAfterSwitchingToReadOnly(filePath, label) {
  *
  * 连接名以 CONN_NAME 定位（本脚本自建的连接）。返回是否弹过目标库选择器。
  */
-async function runScriptViaConnNode() {
+async function runScriptViaConnNode(page) {
   await page.locator('.tree-row', { hasText: CONN_NAME }).first().click({ button: 'right' });
   await page.waitForSelector('.ctx-menu', { timeout: 5_000 });
   const menu = await page.locator('.ctx-item .ctx-label').allInnerTexts();
@@ -221,7 +154,84 @@ async function runScriptViaConnNode() {
   return { hasEntry, picked, pickerText, title };
 }
 
-try {
+await withDesktopFixture({
+  database: DB_NAME, createDriver: () => new MySqlDriver(FIXTURE, {}),
+  utf8mb4: true, keep: process.env.KEEP_FIXTURE === '1',
+}, prepare, async ({ tempDir, launch }) => {
+  const tmp = tempDir('dbstudio-script-');
+  // 脚本 1：mysqldump 风格（注释 + 条件注释 + DROP/CREATE/INSERT）—— 好脚本，3 条语句
+  const goodScript = join(tmp, 'rebuild.sql');
+  writeFileSync(
+    goodScript,
+    `-- 脚本重建测试（含中文注释；分号在注释里 ; 不分割）\n` +
+      `/*!40101 SET NAMES utf8mb4 */;\n` +
+      `DROP TABLE IF EXISTS \`legacy\`;\n` +
+      `# 行注释也支持\n` +
+      `CREATE TABLE \`items\` (\n` +
+      `  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,\n` +
+      `  name VARCHAR(64) NOT NULL,\n` +
+      `  price DECIMAL(12,2) NOT NULL,\n` +
+      `  created_at DATETIME(6) NULL\n` +
+      `) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;\n` +
+      `INSERT INTO \`items\` (name, price, created_at) VALUES\n` +
+      `  ('商品甲', 12.50, '2026-09-27 10:00:00.000001'),\n` +
+      `  ('商品;乙', 99.99, NULL);\n`,
+    'utf8',
+  );
+  // 脚本 2：1 条好 + 1 条坏 —— 停止模式应停在失败处（executed=1, failed=1, aborted）
+  const badScript = join(tmp, 'broken.sql');
+  writeFileSync(
+    badScript,
+    `CREATE TABLE \`t_ok\` (id INT PRIMARY KEY);\n` +
+      `INSERT INTO \`不存在的表\` VALUES (1);\n` +
+      `CREATE TABLE \`t_never\` (id INT);\n`,
+    'utf8',
+  );
+  const readScript = join(tmp, 'read-policy.sql');
+  writeFileSync(readScript, 'SELECT 1;\n', 'utf8');
+  const sentinelScript = join(tmp, 'write-policy.sql');
+  writeFileSync(sentinelScript, "UPDATE `items` SET price = 987.65 WHERE name = '商品甲';\n", 'utf8');
+
+  // ---------- 起被测应用（一次性 userData + 测试接缝） ----------
+  const userData = tempDir('dbstudio-script-user-');
+  const childEnv = { ...process.env };
+  delete childEnv.ELECTRON_RUN_AS_NODE;
+  delete childEnv.DB_STUDIO_E2E_PWD;
+  delete childEnv.DB_STUDIO_DEV_URL;
+  childEnv.DB_STUDIO_E2E_USER_DATA = userData;
+  childEnv.DB_STUDIO_E2E_SCRIPT_FILES = [goodScript, badScript, readScript, sentinelScript].join('\n');
+  childEnv.DB_STUDIO_NO_SINGLE_LOCK = '1';
+
+  const electronApp = await launch(electron, {
+    executablePath: entry.executablePath,
+    args: ['--no-sandbox', `--user-data-dir=${userData}`, ...entry.args],
+    env: childEnv,
+    timeout: 60_000,
+  });
+  const page = await electronApp.firstWindow();
+  const consoleErrors = [];
+  page.on('console', (m) => { if (m.type() === 'error') consoleErrors.push(m.text()); });
+  page.on('pageerror', (e) => consoleErrors.push(String(e)));
+  page.on('dialog', (d) => void d.accept().catch(() => {}));
+
+  try {
+    await runChecks(page, consoleErrors, readScript, sentinelScript);
+  } catch (e) {
+    // 失败现场 dump，别对着一句 timeout 猜
+    const dump = await page
+      .evaluate(() => ({
+        modal: document.querySelector('.modal')?.textContent?.slice(0, 240) ?? null,
+        banner: document.querySelector('.banner')?.textContent?.slice(0, 200) ?? null,
+        tree: document.querySelector('.tree')?.textContent?.slice(0, 160) ?? null,
+      }))
+      .catch(() => null);
+    console.error('❌ 异常：', String(e).slice(0, 200));
+    console.error('   现场：', JSON.stringify(dump));
+    process.exitCode = 1;
+  }
+});
+
+async function runChecks(page, consoleErrors, readScript, sentinelScript) {
   await page.waitForLoadState('domcontentloaded');
   await page.waitForSelector('.sidebar', { timeout: 20_000 });
 
@@ -252,7 +262,7 @@ try {
 
   // ---------- 2. 库级入口：好脚本（DROP 旧表 + 建新表 + 写数据） ----------
   // 4 条语句：条件注释 SET（session）+ DROP legacy（DDL）+ CREATE items（DDL）+ INSERT（DML）
-  const r1 = await runScriptViaDbNode();
+  const r1 = await runScriptViaDbNode(page);
   ok('扫描摘要：4 条语句（DDL 2 / DML 1 / 其他 1）', /4/.test(r1.stats) && /2/.test(r1.stats) && /1/.test(r1.stats), r1.stats.replace(/\n/g, ' ').slice(0, 60));
   ok('🔴 脚本执行 4 条全部成功', /已执行 4 条/.test(r1.done), r1.done.replace(/\n/g, ' ').slice(0, 60));
 
@@ -295,7 +305,7 @@ try {
 
   // ---------- 4.5 V7 连接级入口：右键连接节点 →（多库时先选目标库）→ 既有脚本流程 ----------
   {
-    const r = await runScriptViaConnNode();
+    const r = await runScriptViaConnNode(page);
     ok('V7 连接节点右键含「运行 SQL 脚本…」', r.hasEntry);
     ok('V7 连接级先弹目标库选择器（真库挂多库）', r.picked, r.pickerText.split('\n').slice(0, 3).join(' / ').slice(0, 70));
     ok('V7 选定库后进入既有脚本流程（标题带库名）',
@@ -304,9 +314,7 @@ try {
 
   // ---------- 5. 回读真库核对（保真三件套抽两项：中文 + 微秒） ----------
   // ⚠️ MySqlDriver 的 rows 是【数组形态】（rowsAsArray，R10 列式口径），按列下标取值
-  const verify = new MySqlDriver(FIXTURE, {});
-  try {
-    await verify.connect();
+  await withDriver(new MySqlDriver(FIXTURE, {}), async verify => {
     await verify.query(`USE \`${DB_NAME}\``);
     const legacy = await verify.query(`SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${DB_NAME}' AND table_name='legacy'`);
     ok('🔴 legacy 已被脚本 DROP', Number(legacy.rows[0]?.[0] ?? 1) === 0);
@@ -319,42 +327,13 @@ try {
     const never = await verify.query(`SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${DB_NAME}' AND table_name='t_never'`);
     ok('🔴 停止模式：失败后的语句未执行（t_never 不存在）', Number(never.rows[0]?.[0] ?? 1) === 0);
 
-    await confirmAfterSwitchingToReadOnly(readScript, 'D-004 SELECT');
-    await confirmAfterSwitchingToReadOnly(sentinelScript, 'D-004 UPDATE');
+    await confirmAfterSwitchingToReadOnly(page, readScript, 'D-004 SELECT');
+    await confirmAfterSwitchingToReadOnly(page, sentinelScript, 'D-004 UPDATE');
     const sentinel = await verify.query("SELECT price FROM `items` WHERE name = '商品甲'");
     ok('D-004 独立回读：只读确认未修改哨兵价格', sentinel.rows.length === 1 && Number(sentinel.rows[0][0]) === 12.5);
-  } finally {
-    await verify.close().catch(() => {});
-  }
+  });
 
   ok('无控制台错误', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' ; '));
-} catch (e) {
-  // 失败现场 dump，别对着一句 timeout 猜
-  const dump = await page
-    .evaluate(() => ({
-      modal: document.querySelector('.modal')?.textContent?.slice(0, 240) ?? null,
-      banner: document.querySelector('.banner')?.textContent?.slice(0, 200) ?? null,
-      tree: document.querySelector('.tree')?.textContent?.slice(0, 160) ?? null,
-    }))
-    .catch(() => null);
-  console.error('❌ 异常：', String(e).slice(0, 200));
-  console.error('   现场：', JSON.stringify(dump));
-  process.exitCode = 1;
-} finally {
-  await electronApp.close().catch(() => {});
-  // 清理 fixture 库与临时目录（KEEP_FIXTURE=1 时保留现场供人工排查）
-  if (process.env.KEEP_FIXTURE !== '1') {
-    try {
-      const cleanup = new MySqlDriver(FIXTURE, {});
-      await cleanup.connect();
-      await cleanup.query(`DROP DATABASE IF EXISTS \`${DB_NAME}\``);
-      await cleanup.close();
-    } catch {}
-    rmSync(tmp, { recursive: true, force: true });
-    rmSync(userData, { recursive: true, force: true });
-  } else {
-    console.log(`ℹ️ KEEP_FIXTURE=1：保留 ${DB_NAME} 与 ${tmp}`);
-  }
 }
 
 const failed = results.filter((r) => !r.pass);
